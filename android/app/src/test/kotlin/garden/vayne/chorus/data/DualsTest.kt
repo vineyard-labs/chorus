@@ -186,6 +186,53 @@ class DualsTest {
     }
     private fun kinds(ops: List<DualOp>) = ops.map { it.kind to it.payload.keys().asSequence().sorted().joinToString(",") }
 
+    @Test fun pairHistoryAndLegacySuccessorUseOneCompleteRow() {
+        val type = rowId(500)
+        val id = rowId(501)
+        val r = replica(listOf(Op(day0, "reltype.set", type, JSONObject().put("name", "Friend").put("is_symmetric", true)),
+            Op(day0 + 1, "relationship.set", id, JSONObject().put("from_member_id", wren).put("to_kind", "member")
+                .put("to_id", kai).put("type_id", type).put("visibility", JSONObject().put("mode", "private")))))
+        val before = Model.parse(JSONObject(r.projection()), ME, now = NOW)
+        val original = RelationMore.fields(before.identityProjection, id)!!
+        val patch = JSONObject().put("certain", false).put("see", JSONObject.NULL)
+        var n = 810
+        val ops = RelationMore.plan(id, original, patch, true, NOW, null, symmetric = true) { rowId(n++) }
+        assertEquals(2, ops.size)
+        RelationMore.write(r, ops, ME, JSONObject().put("now", NOW).put("tz_offset_min", 0).toString())
+        val after = Model.parse(JSONObject(r.projection()), ME, now = NOW + 1)
+        val pairs = RelationMore.pairs(after, wren, NOW + 1)
+        assertEquals(id, pairs.single { it.ended }.id)
+        assertEquals(ops.last().entity, pairs.single { !it.ended && it.uncertain }.id)
+        val next = RelationMore.fields(after.identityProjection, ops.last().entity!!)!!
+        assertTrue(next.has("see") && next.isNull("see"))
+        assertEquals(NOW, next.getLong("since_at"))
+        assertEquals("peer", next.getJSONArray("ends").getJSONObject(0).getString("role"))
+    }
+
+    @Test fun replacementSharesItsConditionalAndClearedFieldsWithTheSummary() {
+        val condition = RelationMore.time("08:00", "17:00", listOf(1))
+        val model = model(listOf(dualRow(1, listOf(wren, ember)) {
+            put("condition", condition).put("see", JSONObject.NULL).put("act", "off")
+        }))
+        val dual = model.duals!!.of(wren).single()
+        val d = draft(listOf(dual), listOf(wren, ember, kai))
+        val written = DualEdit.write(writer(true), d).last().payload
+        assertTrue(written.has("see") && written.isNull("see"))
+        assertEquals(condition.toString(), written.getJSONObject("condition").toString())
+        val shown = DualEdit.summary(model.identityProjection, template.id, d).second
+        assertEquals(written.toString(), shown.toString())
+        val summary = RelationMore.preview(model, ME, "draft", shown, NOW, dual = true)
+        assertTrue(dual.members.contains(ember))
+        assertTrue(summary.toString(), summary.none { it.contains("The same goes between") })
+        val none = JSONObject(shown.toString()).apply {
+            remove("condition")
+            for (key in RelationMore.effects.keys) put(key, JSONObject.NULL)
+        }
+        val quiet = RelationMore.preview(model, ME, "draft", none, NOW, dual = true)
+        assertTrue(quiet.toString(), quiet.first().startsWith("Name only."))
+        assertTrue(summary.toString(), summary.any { it.contains("weren't fully checked") })
+    }
+
     @Test fun dualSummaryAndRowMoreUseCoreBeforeAndAfterAnOverrideReset() {
         val pair = listOf(wren, ember)
         val draft = JSONObject().put("type_id", template.id).put("ends", ends(pair))
@@ -205,8 +252,14 @@ class DualsTest {
         val changed = RelationMore.fields(JSONObject(r.projection()), rowId(1))!!
         assertEquals("inherit", changed.getString("see"))
         val note = PostCompose.payload(model, ME, "note", wren, "Changed.", "", "", "private", "", "")
-        val ops = RelationMore.plan(rowId(1), changed, JSONObject(), true, NOW + 1, note) { rowId(n++) }
-        apply(r, ops, NOW + 1)
+        val ops = RelationMore.plan(rowId(1), changed, JSONObject().put("certain", true), true, NOW + 1, note) { rowId(n++) }
+        RelationMore.write(r, ops, ME, JSONObject().put("now", NOW + 1).put("tz_offset_min", 0).toString())
+        val stored = JSONObject(r.takeRecordChanges()).getJSONArray("ops")
+        val byId = (0 until stored.length()).associate { index ->
+            val entry = stored.getJSONObject(index)
+            entry.getString("id") to JSONObject(entry.getString("json"))
+        }
+        for (op in ops) assertEquals(JSONArray(ops.map { it.id }).toString(), byId.getValue(op.id).getJSONArray("unit").toString())
         val saved = JSONObject(r.projection())
         assertEquals(NOW + 1, RelationMore.fields(saved, rowId(1))!!.getLong("until_at"))
         assertEquals(rowId(1), RelationMore.fields(saved, ops[1].entity!!)!!.getString("supersedes"))

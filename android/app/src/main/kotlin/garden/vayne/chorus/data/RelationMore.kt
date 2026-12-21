@@ -6,6 +6,37 @@ import uniffi.chorus_ffi.identityPreviewRelation
 
 /** Editor wire adapter. Core owns the effect merge, warnings, and patch version selection. */
 internal object RelationMore {
+    const val OFFLINE = "This can't be changed right now. Connect to your server and try again."
+    const val MOVED = "This relationship started or ended while this was open. Open it again."
+    const val CHANGED = "This relationship changed on another device. Open it again."
+    const val FAILED = "Couldn't work out what this changes, so it can't be saved yet. Close this and try again."
+    const val BLOCKED = "This relationship doesn't fit its type, so it does nothing. Change the type first."
+
+    fun canCommit(allowed: Boolean, displayed: List<String>?, latest: List<String>) = allowed && displayed == latest
+
+    fun checkWrite(allowed: Boolean, original: JSONObject, live: JSONObject?, type: JSONObject?, latest: JSONObject?) {
+        check(allowed) { OFFLINE }
+        check(original.toString() == live.toString() && type.toString() == latest.toString()) { CHANGED }
+    }
+
+    fun canRecord(f: JSONObject, now: Long, dirty: Boolean) = dirty &&
+        f.optLong("since_at", Long.MIN_VALUE) < now && f.optLong("until_at", Long.MAX_VALUE) > now
+
+    /** null means that the complete expression must be retained until explicitly removed. */
+    fun clauses(value: Any?): List<JSONObject>? {
+        if (value == null || value === JSONObject.NULL) return emptyList()
+        val obj = value as? JSONObject ?: return null
+        val all = obj.optJSONArray("all") ?: JSONArray().put(obj)
+        if (all.length() !in 1..16) return null
+        return List(all.length()) { i ->
+            val node = all.optJSONObject(i) ?: return null
+            val p = node.optJSONObject("present")
+            val t = node.optJSONObject("time")
+            if (p != null && p.optJSONObject("who") != null && p.optJSONArray("layers")?.length() != 0 ||
+                t != null && t.optJSONArray("days")?.length() != 0) node else return null
+        }
+    }
+
     val effects = linkedMapOf("see" to "See private chats", "act" to "Speak in private chats",
         "see_messages" to "Read messages kept to them", "inseparable" to "Excluded together",
         "present" to "Count as present for…", "one_shown" to "Show only one at a time",
@@ -15,13 +46,14 @@ internal object RelationMore {
         "reading" to "Read marks", "chat_alerts" to "Chat alerts", "authorship" to "Default speaker")
 
     fun presence(kind: String, who: String, front: String, layers: List<String>): JSONObject {
-        val p = JSONObject().put("who", JSONObject().put(kind, who)).put("front", front)
+        val p = JSONObject().put("who", JSONObject().put(kind, who))
+        if (front.isNotEmpty()) p.put("front", front)
         if (layers.isNotEmpty()) p.put("layers", JSONArray(layers))
         return JSONObject().put("present", p)
     }
 
     fun time(from: String, to: String, days: List<Int>) = JSONObject().put("time",
-        JSONObject().put("from", from).put("to", to).put("days", JSONArray(days)).put("zone", "system"))
+        JSONObject().put("from", from).put("to", to).apply { if (days.size < 7) put("days", JSONArray(days)) }.put("zone", "system"))
 
     fun withDirection(current: JSONObject, side: String, value: Any) =
         JSONObject(current.toString()).put(side, value)
@@ -34,8 +66,98 @@ internal object RelationMore {
         p?.optJSONObject("rows")?.optJSONObject(table)?.optJSONObject(id)?.takeIf { it.optBoolean("exists") }
             ?.optJSONObject("fields")?.takeIf { it.isNull("deleted_at") }
 
+    data class PairRow(val id: String, val names: List<String>, val type: String, val firstId: String, val since: Long?, val until: Long?,
+                       val ended: Boolean, val explicit: Boolean, val uncertain: Boolean)
+
+    /** One list for both entry points. Only local member pairs can open More. */
+    fun pairs(model: Model, member: String, now: Long): List<PairRow> {
+        val snapshot = model.identityProjection
+        val rows = model.relationships.mapNotNull { link -> fields(snapshot, link.id)?.let { link.id to it } }
+        val replaced = rows.mapNotNull { (_, f) -> f.optString("supersedes").takeIf { it.isNotBlank() } }.toSet()
+        val own = model.ownMemberIds
+        return rows.mapNotNull { (id, f) ->
+            val ends = f.optJSONArray("ends")
+            val ids = if (ends != null) {
+                if (ends.length() != 2 || (0..1).any { ends.getJSONObject(it).optString("kind") != "member" }) return@mapNotNull null
+                (0..1).map { ends.getJSONObject(it).getString("id") }
+            } else {
+                if (f.optString("to_kind") != "member") return@mapNotNull null
+                listOf(f.optString("from_member_id"), f.optString("to_id"))
+            }
+            val current = ids.map { model.lineage?.current(it) ?: listOf(it) }
+            if (ids.any { it !in own } || current.none { member in it }) return@mapNotNull null
+            val until = f.optLong("until_at").takeUnless { f.isNull("until_at") }
+            PairRow(id, current.map { Lineage.andNames(it.map(model::memberName)) },
+                model.relationshipTypes.find { it.id == f.optString("type_id") }?.name ?: "Relationship",
+                ids.first(), f.optLong("since_at").takeUnless { f.isNull("since_at") }, until,
+                id in replaced || (until != null && until <= now), ends != null, !f.optBoolean("certain", true))
+        }
+    }
+
+    fun problem(nodes: List<JSONObject>?): String? {
+        val clock = Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+        for (node in nodes.orEmpty()) {
+            val who = node.optJSONObject("present")?.optJSONObject("who")
+            if (who != null && who.optString("member").isBlank() && who.optString("group").isBlank())
+                return "Choose who has to be here."
+            val time = node.optJSONObject("time") ?: continue
+            if (!clock.matches(time.optString("from")) || !clock.matches(time.optString("to"))) return "Choose both times."
+            if (time.optJSONArray("days")?.length() == 0) return "Choose at least one day."
+        }
+        return null
+    }
+
+    fun direction(value: Any?): String {
+        if (value !is JSONObject) return value?.toString() ?: "inherit"
+        val a = value.opt("forward")?.toString() ?: "inherit"
+        val b = value.opt("back")?.toString() ?: "inherit"
+        return when (a to b) {
+            "inherit" to "inherit" -> "inherit"
+            "null" to "null" -> "null"
+            "false" to "false" -> "off"
+            "true" to "true" -> "both"
+            "true" to "null" -> "forward"
+            "null" to "true" -> "back"
+            else -> "custom"
+        }
+    }
+
+    fun unchanged(original: JSONObject, key: String, value: Any): Boolean {
+        val prior = original.opt(key) ?: when (key) {
+            "certain" -> true
+            "condition", "note" -> JSONObject.NULL
+            else -> "inherit"
+        }
+        fun normalized(v: Any): String {
+            if (key == "present" && v is JSONObject) {
+                val each = purposes.keys.map { v.opt(it) ?: "inherit" }
+                if (each.all { direction(it) == "inherit" }) return "inherit"
+                return each.joinToString { if (direction(it) == "custom") it.toString() else direction(it) }
+            }
+            if (key in effects && v is JSONObject && !v.has("scopes") && direction(v) != "custom") return direction(v)
+            return v.toString()
+        }
+        return normalized(prior) == normalized(value)
+    }
+
+    private fun ends(f: JSONObject, symmetric: Boolean): JSONArray {
+        f.optJSONArray("ends")?.let { return it }
+        fun end(role: String, key: String) = JSONObject().put("kind", "member")
+            .put("role", if (symmetric) "peer" else role).put("id", f.getString(key))
+        return JSONArray().put(end("from", "from_member_id")).put(end("to", "to_id"))
+    }
+
+    fun replaces(ops: List<DualOp>) = ops.any { it.payload.has("supersedes") }
+
+    /** D-547. Replacement and any Journal companion share the same acceptance decision. */
+    fun write(live: uniffi.chorus_ffi.CoreReplica, ops: List<DualOp>, account: String, now: String): String {
+        val json = JSONArray(ops.map { it.json(account) }).toString()
+        return if (replaces(ops)) live.createUnit(json, now)
+            else live.createBatch(json, now)
+    }
+
     fun plan(id: String, fields: JSONObject, patch: JSONObject, record: Boolean, now: Long,
-             journal: JSONObject?, newId: () -> String): List<DualOp> = buildList {
+             journal: JSONObject?, symmetric: Boolean = false, newId: () -> String): List<DualOp> = buildList {
         fun set(row: String, payload: JSONObject) { add(DualOp(newId(), "relationship.set", row, payload)) }
         if (!record) {
             if (patch.has("note") && fields.optJSONArray("ends") == null) {
@@ -46,19 +168,12 @@ internal object RelationMore {
             return@buildList
         }
         val next = merged(fields, patch)
-        require(fields.optLong("since_at", Long.MIN_VALUE) < now && next.optLong("until_at", Long.MAX_VALUE) > now) {
-            "Choose Update in place for a past or future relationship."
-        }
+        require(canRecord(fields, now, patch.length() > 0)) { MOVED }
         set(id, JSONObject().put("until_at", now))
         val fresh = newId()
         val common = JSONObject()
         for (k in listOf("type_id", "note", "visibility", "to_label")) if (next.has(k)) common.put(k, next.get(k))
-        val body = if (next.optJSONArray("ends") != null) common.put("form", "v2").put("ends", next.get("ends"))
-        else {
-            for (k in listOf("from_member_id", "to_kind", "to_id")) common.put(k, next.get(k))
-            set(fresh, common)
-            JSONObject()
-        }
+        val body = common.put("form", "v2").put("ends", ends(next, symmetric))
         for (k in effects.keys + listOf("certain", "priority", "condition", "until_at"))
             if (next.has(k)) body.put(k, next.get(k))
         set(fresh, body.put("since_at", now).put("supersedes", id))
@@ -66,21 +181,24 @@ internal object RelationMore {
     }
 
     fun lines(result: JSONObject, summary: Boolean = false): List<String> = buildList {
-        fun section(key: String) {
+        require((result.optJSONArray("blocking_rows")?.length() ?: 0) == 0) { BLOCKED }
+        fun section(key: String, title: String? = null) {
             val a = result.optJSONArray(key) ?: return
+            if (title != null && a.length() > 0) add(title)
             for (i in 0 until a.length()) add(a.getString(i))
         }
         fun line(key: String) { if (!result.isNull(key)) add(result.getString(key)) }
         line("uncertain_warning")
-        section("sentences")
+        if (!summary) section("banner")
+        section("sentences", if (summary) null else "What this relationship does")
         if (!summary) {
-            section("gains")
-            section("losses")
-            section("conditional")
+            section("gains", "Who gains access")
+            section("losses", "Who loses access")
+            section("conditional", "Conditional or future changes")
         }
         line("incomplete_warning")
         if (!summary) {
-            section("display")
+            section("display", "Display and lists")
             line("no_access_change")
         }
         line("footer")
@@ -101,21 +219,20 @@ internal object RelationMore {
             types.put(type, JSONObject().put("exists", true).put("fields", template.patches.reduce(::merged)))
         }
         val change = JSONObject(draft.toString()).put("id", id).put("effects", draft)
-        if (!draft.has("ends")) {
-            val same = stored?.optBoolean("is_symmetric") == true || stored?.optInt("is_symmetric") == 1
-            fun end(role: String, key: String) = JSONObject().put("kind", "member")
-                .put("role", if (same) "peer" else role).put("id", draft.getString(key))
-            change.put("ends", JSONArray().put(end("from", "from_member_id")).put(end("to", "to_id")))
-        }
+        change.put("ends", ends(draft, stored?.optBoolean("is_symmetric") == true || stored?.optInt("is_symmetric") == 1))
         if (record) {
             change.put("since_at", now)
             change.remove("created_seq")
-            change.remove("created_hlc")
+            change.put("created_hlc", "ffffffffffff-ffff-ffffffff")
         }
         val names = JSONObject()
         model.members.forEach { names.put(it.id, it.shownName) }
         model.groups.forEach { names.put(it.id, it.name) }
-        model.channels.forEach { names.put(it.id, it.name) }
+        model.channels.forEach { channel ->
+            val people = channel.memberIds.mapNotNull { model.member(it)?.shownName }
+            names.put(channel.id, if (channel.isMemberDm && people.isNotEmpty()) Lineage.andNames(people)
+                else channel.name.ifBlank { model.spaces.find { it.id == channel.spaceId }?.name.orEmpty() })
+        }
         model.relationshipTypes.forEach { names.put(it.id, it.name) }
         if (dual && stored == null) names.put(type, "Dual")
         val moment = JSONObject().put("at", now).put("presence", devicePresence(snapshot, account))
@@ -131,7 +248,6 @@ internal object RelationMore {
             })
         val cfg = JSONObject().put("projection", projection).put("account", account)
         val result = JSONObject(identityPreviewRelation(cfg.toString(), moment.toString(), change.toString()))
-        require(result.getJSONArray("blocking_rows").length() == 0) { "The ends don't match this relationship type." }
         return lines(result, dual)
     }
 }

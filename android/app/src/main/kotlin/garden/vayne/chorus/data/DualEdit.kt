@@ -63,6 +63,31 @@ object DualEdit {
         return if (ends[0] in dual.rows[0].ends) Change.ORDER else Change.REPLACE
     }
 
+    /** Preview and save share the complete successor, including explicit nulls. */
+    private fun newRow(typeId: String, d: Draft): JSONObject {
+        val rows = d.from.flatMap { it.rows }
+        val since = if (rows.isEmpty()) d.since else d.at
+        val until = d.from.firstOrNull()?.until
+        val row = JSONObject().put("visibility", JSONObject().put("mode", "private"))
+        for ((k, v) in d.from.firstOrNull()?.keeps.orEmpty()) row.put(k, v)
+        row.put("form", "v2").put("type_id", typeId).put("ends", peers(d.ends))
+        if (since != null) row.put("since_at", since)
+        if (until != null && until > d.at) row.put("until_at", until)
+        if (rows.isNotEmpty()) row.put("supersedes", rows[0].id)
+        return row
+    }
+
+    private fun reordered(lead: Duals.Held, d: Draft) = peers(listOf(d.ends[0]) + lead.ends.filter { it != d.ends[0] })
+
+    fun summary(snapshot: JSONObject?, typeId: String, d: Draft): Pair<String, JSONObject> {
+        val change = changeOf(d.from, d.ends)
+        if (change == Change.NEW || change == Change.REPLACE) return "draft" to newRow(typeId, d)
+        val lead = d.from.first().rows.first()
+        val row = JSONObject(checkNotNull(RelationMore.fields(snapshot, lead.id)).toString())
+        if (change == Change.ORDER) row.put("ends", reordered(lead, d))
+        return lead.id to row
+    }
+
     fun write(w: Writer, d: Draft): List<DualOp> {
         require(d.ends.distinct().size >= 2) { "A dual has at least two alternates." }
         val ops = ArrayList<DualOp>()
@@ -71,18 +96,10 @@ object DualEdit {
         if (change == Change.NEW || change == Change.REPLACE) {
             if (!w.hasType) for (patch in w.template.patches) ops += op(w, "reltype.set", w.template.id, patch)
             for (r in rows) ops += op(w, "relationship.set", r.id, JSONObject().put("until_at", d.at))
-            val since = if (change == Change.NEW) d.since else d.at
-            val until = d.from.firstOrNull()?.until
-            val row = JSONObject().put("visibility", JSONObject().put("mode", "private"))
-            for ((k, v) in d.from.firstOrNull()?.keeps.orEmpty()) row.put(k, v)
-            row.put("form", "v2").put("type_id", w.template.id).put("ends", peers(d.ends))
-            if (since != null) row.put("since_at", since)
-            if (until != null && until > d.at) row.put("until_at", until)
-            if (rows.isNotEmpty()) row.put("supersedes", rows[0].id)
-            ops += op(w, "relationship.set", w.newId(), row)
+            ops += op(w, "relationship.set", w.newId(), newRow(w.template.id, d))
         } else if (change == Change.ORDER) {
             val lead = rows[0]
-            ops += op(w, "relationship.set", lead.id, JSONObject().put("ends", peers(listOf(d.ends[0]) + lead.ends.filter { it != d.ends[0] })))
+            ops += op(w, "relationship.set", lead.id, JSONObject().put("ends", reordered(lead, d)))
         }
         for (m in d.share?.members.orEmpty()) ops += op(w, "pref.set", null, Subsystems.payload(m, d.share!!.group))
         return ops

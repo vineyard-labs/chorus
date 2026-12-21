@@ -435,7 +435,8 @@ class Chorus private constructor(private val ctx: Context) {
             val p = projectionCache.takeUnless { rebuildPending.get() } ?: JSONObject(live.projection())
             val ops = plan(p, account, System.currentTimeMillis())
             if (ops.isEmpty()) return@withContext
-            val out = JSONObject(live.createBatch(JSONArray(ops.map { it.json(account) }).toString(), deviceNow()))
+            if (RelationMore.replaces(ops)) check(mayWriteCapability("ident4")) { RelationMore.OFFLINE }
+            val out = JSONObject(RelationMore.write(live, ops, account, deviceNow()))
             try {
                 store.save(live.takeRecordChanges())
             } catch (e: Exception) {

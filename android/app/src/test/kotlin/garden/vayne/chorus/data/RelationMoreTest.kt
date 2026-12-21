@@ -5,6 +5,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RelationMoreTest {
+    @Test fun reviewMustStillMatchAtSaveAndAtBatchTime() {
+        val first = listOf("old")
+        assertFalse(RelationMore.canCommit(false, first, first))
+        assertFalse(RelationMore.canCommit(true, first, listOf("changed")))
+        assertTrue(RelationMore.canCommit(true, first, first))
+        val live = JSONObject().put("since_at", 5L)
+        assertTrue(RelationMore.canRecord(live, 6, true))
+        assertFalse(RelationMore.canRecord(live, 5, true))
+        assertTrue(RelationMore.unchanged(JSONObject(), "present", JSONObject().put("access", "inherit")))
+        assertFalse(RelationMore.unchanged(JSONObject().put("act", JSONObject.NULL), "act", "inherit"))
+        assertEquals("both", RelationMore.direction(JSONObject().put("forward", true).put("back", true)))
+        assertEquals("custom", RelationMore.direction(JSONObject().put("forward", true).put("back", false)))
+        assertFalse(RelationMore.canRecord(live, 4, true))
+        assertFalse(RelationMore.canRecord(live, 5, false))
+        assertFalse(RelationMore.canRecord(JSONObject().put("until_at", 5), 5, true))
+        fun checkBatch(ok: Boolean, current: JSONObject?) = runCatching {
+            RelationMore.checkWrite(ok, live, current, null, null)
+        }.isSuccess
+        assertFalse(checkBatch(false, live))
+        assertFalse(checkBatch(true, JSONObject()))
+        assertTrue(checkBatch(true, live))
+        assertTrue(runCatching { RelationMore.lines(JSONObject("""{"blocking_rows":["x"]}""")) }.isFailure)
+        assertEquals(listOf("impossible"), RelationMore.lines(JSONObject("""{"banner":["impossible"]}""")))
+    }
+
+    @Test fun unsupportedConditionsStayWholeAndBodyHasNoExplicitFront() {
+        for (raw in listOf("""{"not":true}""", """{"any":[false]}""", """{"present":{"who":"anyone"}}"""))
+            assertNull(RelationMore.clauses(JSONObject(raw)))
+        val here = RelationMore.presence("member", "a", "", emptyList())
+        assertFalse(here.getJSONObject("present").has("front"))
+        assertEquals(1, RelationMore.clauses(here)!!.size)
+    }
     @Test fun mixedLegacyNoteAndDirectionEditsKeepVersionsSeparate() {
         val old = JSONObject("""{"from_member_id":"a","to_kind":"member","to_id":"b","type_id":"t",
             "present":{"reading":{"forward":true,"back":false},"access":"both"}}""")
@@ -38,6 +70,9 @@ class RelationMoreTest {
         val ops = plan(true)
         assertEquals(100L, ops.first().payload.getLong("until_at"))
         assertEquals("post.create", ops.last().kind)
+        assertEquals(3, ops.size)
+        assertEquals("v2", ops[1].payload.getString("form"))
+        assertEquals(2, ops[1].payload.getJSONArray("ends").length())
         val next = ops.first { it.payload.has("supersedes") }.payload
         assertEquals("r", next.getString("supersedes"))
         assertEquals(100L, next.getLong("since_at"))
@@ -46,7 +81,7 @@ class RelationMoreTest {
         assertFalse(next.getBoolean("inseparable"))
         assertEquals(4, next.getInt("priority"))
         assertNotEquals("r", ops[1].entity)
-        assertEquals(listOf("uncertain", "future", "unchecked", "display"),
+        assertEquals(listOf("uncertain", "Conditional or future changes", "future", "unchecked", "Display and lists", "display"),
             RelationMore.lines(JSONObject("""{"uncertain_warning":"uncertain","conditional":["future"],
                 "incomplete_warning":"unchecked","display":["display"]}""")))
     }

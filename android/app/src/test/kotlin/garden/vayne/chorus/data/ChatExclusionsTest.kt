@@ -1203,7 +1203,11 @@ class ChatExclusionsTest {
         fun violation(path: String, source: String): Boolean {
             // Exclude unrelated journal, handle, remap and layer fields, not whole files.
             val code = source.replace(Regex("""\b(?:model|page|counts)\.posts\b|import garden\.vayne\.chorus\.data\.listed"""), "")
-            return path !in setOf("data/IdentityDevice.kt", "data/RelationMore.kt", "ui/RelationMoreSheet.kt") && reads(when (path) {
+            return path != "data/IdentityDevice.kt" && reads(when (path) {
+                "data/RelationMore.kt" -> code.replace("key == \"present\" && v is JSONObject", "").replace(Regex("""val effects = linkedMapOf\([\s\S]*?\)"""), "")
+                    .replace("optJSONObject(\"present\")", "optJSONObject(\"conditionNode\")")
+                "ui/RelationMoreSheet.kt" -> code.replace(Regex("""private fun Overrides\([\s\S]*?\n}"""), "")
+                    .replace("optJSONObject(\"present\")", "optJSONObject(\"conditionNode\")")
                 "data/FriendsFeed.kt" -> code.replace("sources.flatMap { s -> s.posts.map", "")
                 "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
                 "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
@@ -1221,6 +1225,8 @@ class ChatExclusionsTest {
             })
         }
         assertTrue(violation("data/Other.kt", "s.posts"))
+        for (path in listOf("data/RelationMore.kt", "ui/RelationMoreSheet.kt"))
+            assertTrue(violation(path, "row.optString(\"see\")"))
         val offenders = sourceFiles().filter { (path, source) -> violation(path, source) }
         assertTrue(offenders.keys.toString(), offenders.isEmpty())
     }
