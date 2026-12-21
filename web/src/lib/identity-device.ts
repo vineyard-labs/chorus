@@ -2,7 +2,7 @@
 // The client caches per identity input set and reader; core owns every rule. Never use this
 // device view as a server authorization decision (IDENTITY §11.5, D-536).
 import { createSubscriber } from 'svelte/reactivity';
-import { core, type IdentityCfg, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json, type TypePreview } from './core';
+import { core, type IdentityCfg, type ImpactPreview, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json, type TypePreview } from './core';
 import { channels } from './data';
 import { remapRows, wakeAt } from './lineage';
 import { bodyPresence } from './front-view';
@@ -312,4 +312,33 @@ export function previewType(
     { at, presence: devicePresence(p, account), chats: deviceChats(p), names, terminology },
     change,
   );
+}
+
+/** A relationship as it would stand: every projected field, edits laid over the stored ones. */
+export interface ProposedRow { id: string; fields: Record<string, unknown> }
+export interface PreviewWords { names: Record<string, string>; terminology: Record<string, string> }
+
+/** Core's account of what `row` does and what saving it changes (IDENTITY_STEP2 §5). Nothing is
+ *  judged here: a v1 row only gets the ends its own columns name, as core reads it from storage.
+ *  `type` stands in for one this account has not written yet (a template). */
+export function previewRelation(
+  p: Projection, account: string, row: ProposedRow, words: PreviewWords,
+  type: ProposedRow | null = null, at = Date.now(),
+): ImpactPreview {
+  const base = identityProjection(p) as { rows: Record<string, Record<string, unknown>>; sets: unknown };
+  const types = (base.rows.relationship_type ?? {}) as Record<string, Row>;
+  const stored = type && !types[type.id]?.exists ? { ...types, [type.id]: { exists: true, fields: type.fields } } : types;
+  const f = row.fields;
+  const same = stored[f.type_id as string]?.fields.is_symmetric;
+  const role = (side: string) => (same === true || same === 1 ? 'peer' : side);
+  const ends = Array.isArray(f.ends) ? f.ends : [
+    { role: role('from'), kind: 'member', id: f.from_member_id }, { role: role('to'), kind: 'member', id: f.to_id }];
+  const change = {
+    id: row.id, type_id: f.type_id, ends, since_at: f.since_at ?? null, until_at: f.until_at ?? null,
+    certain: f.certain !== false, priority: f.priority ?? null, condition: f.condition ?? null, effects: f,
+    created_seq: f.created_seq ?? null, created_hlc: f.created_hlc ?? null,
+  };
+  return core.identityPreviewRelation(
+    { projection: { ...base, rows: { ...base.rows, relationship_type: stored } }, account },
+    { at, presence: devicePresence(p, account), chats: deviceChats(p), ...words }, change);
 }

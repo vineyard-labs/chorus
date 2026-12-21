@@ -212,6 +212,7 @@ fn op_strategy(pool: Vec<String>, account: String, space: String) -> impl Strate
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             }
         })
 }
@@ -297,6 +298,7 @@ fn rebuild_matches_live_snapshot_after_space_and_channel_ops() {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         },
         Op {
             id: new_id(NOW as u64 + 2, [0x42; 10]),
@@ -318,6 +320,7 @@ fn rebuild_matches_live_snapshot_after_space_and_channel_ops() {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         },
     ];
     for (i, o) in ops.into_iter().enumerate() {

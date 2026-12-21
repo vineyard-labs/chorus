@@ -951,6 +951,12 @@ impl CoreReplica {
         wrap(self.lock().create_batch(&ops_json, &device_now_json))
     }
 
+    /// [`create_batch`] for ops that must also arrive together (SYNC §6.5): one push batch, taken
+    /// by the server all or none.
+    pub fn create_unit(&self, ops_json: String, device_now_json: String) -> Result<String, CoreError> {
+        wrap(self.lock().create_unit(&ops_json, &device_now_json))
+    }
+
     /// `{"remaps": […]}`: the account's remaps in order, each with its companion ops (IDENTITY §4.7).
     pub fn remaps(&self, account_id: String) -> String {
         self.lock().remaps(&account_id)

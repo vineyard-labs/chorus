@@ -810,6 +810,13 @@ impl WebReplica {
         wrap(self.0.create_batch(ops_json, device_now_json))
     }
 
+    /// [`createBatch`] for ops that must also arrive together (SYNC §6.5): one push batch, taken by
+    /// the server all or none.
+    #[wasm_bindgen(js_name = createUnit)]
+    pub fn create_unit(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, JsError> {
+        wrap(self.0.create_unit(ops_json, device_now_json))
+    }
+
     /// Another tab's `local_ids` rows (saved-row JSON array) → wire strings to send.
     #[wasm_bindgen(js_name = adoptLocalRecords)]
     pub fn adopt_local_records(&mut self, rows_json: &str, now: f64) -> Result<String, JsError> {

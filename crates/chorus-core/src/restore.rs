@@ -84,6 +84,7 @@ mod tests {
             device_id: Some("dev".into()),
             occurred_at: Some(n as i64),
             received_at: Some(n as i64),
+            unit: Vec::new(),
         }
     }
 

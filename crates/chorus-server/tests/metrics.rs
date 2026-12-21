@@ -343,6 +343,7 @@ async fn counters_move_with_traffic_and_name_nobody() {
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             });
             for out in engine.pump(&store) {
                 ws.send(Message::Text(serde_json::to_string(&out).unwrap().into())).await.unwrap();
@@ -451,6 +452,7 @@ async fn a_held_op_is_counted_by_reason() {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     });
     let mut acked = false;
     while !acked {
@@ -518,6 +520,7 @@ async fn a_refused_op_is_counted_as_rejected_not_as_a_duplicate() {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     });
     let mut refusal = None;
     while refusal.is_none() {

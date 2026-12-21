@@ -56,6 +56,7 @@ fn op(n: u8, kind: &str, scope: &str, payload: Value, device_at: i64) -> Op {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

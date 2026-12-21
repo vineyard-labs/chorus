@@ -90,7 +90,8 @@ pub fn restore_open(conn: &Connection, now: i64) -> anyhow::Result<bool> {
     crate::reconcile::open(conn, now)
 }
 
-/// Accept one op inside the caller's transaction. Idempotent by id.
+/// Accept one op inside the caller's transaction. Idempotent by id. Counted in the metrics by its
+/// answer ([`Outcome`]).
 pub fn accept(
     conn: &Connection,
     s: &Session,
@@ -98,23 +99,64 @@ pub fn accept(
     now: i64,
     restore: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    let (result, new) = accept_op(conn, s, o, now, restore)?;
-    let m = crate::metrics::get();
-    // a `later` ack is a hold, not a refusal: counted separately and by why (D-076, D-167)
-    let held = result.error.as_ref().filter(|e| e.retry && e.retry_after_ms.is_some());
-    if new.is_some() {
-        m.ops_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    } else if let Some(e) = held {
-        m.hold(&e.code);
-    } else if result.error.is_some() {
-        // a permanent refusal: nothing stored, and not a hold. Counting it as a duplicate made the
-        // rejection counter miss every refusal the server actually made (D1 review, finding 1).
-        m.ops_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    } else {
-        // the id was already in the log: a duplicate, which is a success for the device
-        m.ops_duplicate.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    let (result, new) = accept_uncounted(conn, s, o, now, restore)?;
+    Outcome::of(&result, new.is_some()).count();
     Ok((result, new))
+}
+
+/// [`accept`] without counting it: for an op whose answer is not final yet (an op of a unit, D-547,
+/// counted once by its final answer after the unit is decided; Astra d547 r2).
+pub fn accept_uncounted(
+    conn: &Connection,
+    s: &Session,
+    o: Op,
+    now: i64,
+    restore: bool,
+) -> anyhow::Result<(AckResult, Option<Accepted>)> {
+    accept_op(conn, s, o, now, restore)
+}
+
+/// How an op's final answer counts in the metrics (`chorus_ops_total`): each op once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Stored now.
+    Accepted,
+    /// Already stored: a success for the device.
+    Duplicate,
+    /// Refused for good: nothing stored, and not a hold.
+    Rejected,
+    /// Held for a later retry, by why (D-076, D-167).
+    Held(String),
+}
+
+impl Outcome {
+    /// The outcome of `result`; `stored`: this answer stored the op now.
+    pub fn of(result: &AckResult, stored: bool) -> Outcome {
+        match &result.error {
+            _ if stored => Outcome::Accepted,
+            // a `later` ack is a hold, not a refusal: counted separately and by why
+            Some(e) if e.retry && e.retry_after_ms.is_some() => Outcome::Held(e.code.clone()),
+            // Counting a refusal as a duplicate made the rejection counter miss every refusal the
+            // server actually made (D1 review, finding 1).
+            Some(_) => Outcome::Rejected,
+            None => Outcome::Duplicate,
+        }
+    }
+
+    /// Count it, once. Counters only go up.
+    pub fn count(&self) {
+        let m = crate::metrics::get();
+        let one = |c: &std::sync::atomic::AtomicU64| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match self {
+            Outcome::Accepted => one(&m.ops_accepted),
+            Outcome::Duplicate => one(&m.ops_duplicate),
+            Outcome::Rejected => one(&m.ops_rejected),
+            Outcome::Held(code) => {
+                m.hold(code);
+                0
+            }
+        };
+    }
 }
 
 /// `ACCESS.md` §2.2's one place: a typed refusal or hold becomes the ack ingest returns. The hold
@@ -140,6 +182,19 @@ fn unprocessable(o: &Op, e: &anyhow::Error) -> AckResult {
     AckResult::err(o.id.clone(), "unprocessable", format!("{} can't be applied: {e:#}", o.kind), false)
 }
 
+/// Whether ordinary sync would hand this device `existing`, asked as a pull asks it: the account
+/// holds the stored op's scope ([`can_access`], `sync::pull_start` and `paged::stage`), then the
+/// version gate and the per-op access answer ([`crate::access::read::receives`], `paged::visible`).
+/// `receives` presumes the scope: alone it admits any account's private ops and a space's creation
+/// (Astra d547 r3).
+fn restore_copy_readable(conn: &Connection, s: &Session, existing: &Op) -> anyhow::Result<bool> {
+    if !can_access(conn, &s.account_id, &existing.scope)? {
+        return Ok(false);
+    }
+    let gated = matches!(crate::accounts::gate_of(conn, &s.account_id, &s.caps)?, crate::accounts::Gate::Seal);
+    crate::access::read::receives(conn, crate::access::read::Reader { account: &s.account_id, gated }, existing)
+}
+
 fn accept_op(
     conn: &Connection,
     s: &Session,
@@ -148,8 +203,22 @@ fn accept_op(
     restore: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     use crate::accounts::Gate;
+    // A duplicate is answered with its stored stamp only to its own account (a server-made op to
+    // the server), or to a restore copy of an op ordinary sync would hand this device
+    // (`restore_copy_readable`): the scope is the account's, and the per-op reader decision admits
+    // the op, as an aside or its thread narrows the scope (Astra d547 r2 H1, r3). The restore window has no say here: sync hands over that
+    // stamp anyway, and a device back after it closed must settle its copies. It governs only what
+    // is new (`restoring` below). Any other account's op is never told of (Astra d547 H1): the op is
+    // judged as one whose id is free, and refused where it would be stored (`id_taken`), with what
+    // `MemServer` answers.
+    let mut id_taken = false;
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
-        return Ok((AckResult::ok(&existing), None));
+        let own = existing.account_id.as_deref() == Some(s.account_id.as_str());
+        let by_server = s.device_id == SERVER_DEVICE || s.device_id.starts_with("token:");
+        if own || by_server || (restore && restore_copy_readable(conn, s, &existing)?) {
+            return Ok((AckResult::ok(&existing), None));
+        }
+        id_taken = true;
     }
     // D-167: a suspended account's devices read, export and sync down, but nothing they push is
     // stored. `later` keeps the op pending on an unmodified client — it is held for
@@ -202,7 +271,7 @@ fn accept_op(
         // in Sync issues for good, where this one is sent again after the update, behind the message.
         Gate::Level if !preserved => {
             if crate::accounts::below_level_may_push(&o, &s.device_id) {
-                let answer = judge(conn, s, o.clone(), now, restoring, preserved)?;
+                let answer = judge(conn, s, o.clone(), now, restoring, preserved, id_taken)?;
                 if answer.0.error.as_ref().is_none_or(|e| e.retry) {
                     return Ok(answer);
                 }
@@ -210,7 +279,7 @@ fn accept_op(
             let site = crate::perms::LiveSite::LevelGate;
             Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
         }
-        Gate::Level | Gate::Met => judge(conn, s, o, now, restoring, preserved),
+        Gate::Level | Gate::Met => judge(conn, s, o, now, restoring, preserved, id_taken),
     }
 }
 
@@ -223,6 +292,7 @@ fn judge(
     now: i64,
     restoring: bool,
     preserved: bool,
+    id_taken: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let checked =
         if restoring && (preserved || o.kind != "reltype.delete") { op::validate(&o) } else { op::validate_new(&o) };
@@ -504,6 +574,10 @@ fn judge(
         if o.received_at.is_none() {
             o.received_at = Some(now);
         }
+    }
+    if id_taken {
+        // every check passed, and another account's op has this id: nothing is stored
+        return Ok((unprocessable(&o, &anyhow::anyhow!(chorus_core::sync::ID_UNUSABLE)), None));
     }
     // Storing and projecting run in a savepoint: an op the projection can't apply (a payload of a
     // shape `op::validate` let through) is refused on its own. Failing here would roll back the
@@ -1105,6 +1179,7 @@ fn make_op(
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     })
 }
 
@@ -1324,6 +1399,7 @@ mod member_scope_tests {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 

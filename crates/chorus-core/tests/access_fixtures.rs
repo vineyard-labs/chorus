@@ -270,6 +270,7 @@ impl Builder {
             device_id: Some("dev1".into()),
             occurred_at: Some(at),
             received_at: Some(at),
+            unit: Vec::new(),
         }
     }
 
@@ -316,6 +317,7 @@ fn candidate_op(
         device_id: Some(format!("dev{node}")),
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

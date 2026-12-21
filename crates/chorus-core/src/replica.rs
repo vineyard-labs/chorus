@@ -399,13 +399,48 @@ impl Replica {
         d: &DeviceNow,
         egress: Egress,
     ) -> Result<(Vec<String>, Vec<Outgoing>), OpError> {
+        self.add_together(batch, d, egress, false)
+    }
+
+    /// [`Replica::create_batch_with`] for ops that must also *arrive* together (SYNC §6.5): each
+    /// names the whole unit (`Op::unit`), so they ride in one push batch, wherever the outbox is
+    /// handed (a reload, another tab), and the server takes all of them or none. A relationship's
+    /// recorded change (IDENTITY §5.5: the old row's end, the new row, its Journal note) is one. At
+    /// most [`crate::sync::MAX_UNIT`] ops; a single op needs no unit.
+    pub(crate) fn create_unit_with(
+        &mut self,
+        batch: Vec<(String, NewOp)>,
+        d: &DeviceNow,
+        egress: Egress,
+    ) -> Result<(Vec<String>, Vec<Outgoing>), OpError> {
+        if batch.len() > crate::sync::MAX_UNIT {
+            return Err(OpError::BadPayload(format!("at most {} changes go together", crate::sync::MAX_UNIT)));
+        }
+        self.add_together(batch, d, egress, true)
+    }
+
+    fn add_together(
+        &mut self,
+        batch: Vec<(String, NewOp)>,
+        d: &DeviceNow,
+        egress: Egress,
+        unit: bool,
+    ) -> Result<(Vec<String>, Vec<Outgoing>), OpError> {
         let mut ids = crate::map::Set::new();
+        let stamp: Vec<String> =
+            if unit && batch.len() > 1 { batch.iter().map(|(id, _)| id.clone()).collect() } else { Vec::new() };
         let mut ops = Vec::with_capacity(batch.len());
         for (id, n) in batch {
             if id.is_empty() || self.store.holds(&id) || !ids.insert(id.clone()) {
                 return Err(OpError::BadPayload("each change needs an id of its own".into()));
             }
-            ops.push(self.new_local(id, n, d)?);
+            ops.push(self.new_local_in(id, n, d, stamp.clone())?);
+        }
+        // a unit goes in one push: one too heavy for it is refused here, before anything is added
+        // (Astra d547 H3)
+        if unit && ops.iter().map(crate::sync::wire_bytes).fold(0, usize::saturating_add) > crate::sync::UNIT_MAX_BYTES
+        {
+            return Err(OpError::UnitTooLarge);
         }
         let ids = ops.iter().map(|o| o.id.clone()).collect();
         for o in ops {
@@ -423,6 +458,11 @@ impl Replica {
 
     /// A checked op of this device, not yet stored.
     fn new_local(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
+        self.new_local_in(id, n, d, Vec::new())
+    }
+
+    /// [`Replica::new_local`], as one op of the unit `unit` (empty: on its own).
+    fn new_local_in(&mut self, id: String, n: NewOp, d: &DeviceNow, unit: Vec<String>) -> Result<Op, OpError> {
         let hlc = self.clock.tick(d.now.max(0) as u64);
         let seen = self.store.cursor(&n.scope);
         let o = Op {
@@ -445,6 +485,7 @@ impl Replica {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit,
         };
         op::validate_new(&o)?;
         Ok(o)
@@ -593,6 +634,8 @@ impl Replica {
         // the outbox, so a tab that missed this removal cannot send its copy after taking over
         self.store.local_order.retain(|x| x != id);
         self.store.restoring.remove(id);
+        // nor a sync issue for it (a companion an older server refused alone: Helium r3 #4)
+        self.store.rejected.remove(id);
         self.store.dropped.insert(id.into());
         self.store.dirty.remove(id);
         self.store.touched.insert(id.into());
@@ -607,14 +650,31 @@ impl Replica {
     /// tombstone): if another tab of this browser sent it in the same instant, the server's copy
     /// turns the cancel into a delete ([`Replica::delete_cancelled_sends`]).
     pub fn cancel_held(&mut self, id: &str) -> bool {
-        if self.engine.held.remove(id).is_none() || self.store.ops.get(id).is_none_or(|o| o.seq.is_some()) {
+        if !self.engine.held.contains_key(id) || self.store.ops.get(id).is_none_or(|o| o.seq.is_some()) {
             return false;
         }
+        // an op of a unit (D-547) is given up with every op of its unit still here, held or not, so
+        // none is left naming one that is gone; while one of them is on its way, none is
+        let unit = self.store.ops.get(id).map(|o| o.unit.clone()).unwrap_or_default();
+        if unit.iter().any(|u| self.engine.is_in_flight(u)) {
+            return false;
+        }
+        for other in unit.iter().filter(|u| *u != id) {
+            self.engine.held.remove(other.as_str());
+            if self.store.ops.get(other).is_some_and(|o| o.seq.is_none()) {
+                self.cancel_one(other);
+            }
+        }
+        self.engine.held.remove(id);
+        self.cancel_one(id);
+        true
+    }
+
+    fn cancel_one(&mut self, id: &str) {
         if self.store.ops.get(id).is_some_and(|o| o.kind == "message.send" && o.entity_id.is_some()) {
             self.store.cancelled.insert(id.into());
         }
         self.drop_local_op(id);
-        true
     }
 
     /// D-482: every cancelled message whose server copy this replica now holds (another tab sent it
@@ -1088,6 +1148,135 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// R2d2b r2: ops written as one unit (SYNC §6.5) each name the whole unit, go out in one batch,
+    /// and a held unit is cancelled whole: cancelling one never leaves the rest to go alone.
+    #[test]
+    fn a_unit_is_stamped_sent_together_and_cancelled_whole() {
+        let scope = format!("space:{}", crate::id::new_id(1, [1; 10]));
+        let send = |n: u8| {
+            (
+                crate::id::new_id(9, [n; 10]),
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(crate::id::new_id(1, [n; 10])),
+                    payload: json!({"channel_id": crate::id::new_id(1, [2; 10]), "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+            )
+        };
+        let mut r = Replica::new("dev", 7);
+        r.engine.state = ClientState::Live;
+        let (ids, out) = r.create_unit_with(vec![send(10), send(11), send(12)], &now(1_000), Egress::Unsigned).unwrap();
+        for id in &ids {
+            assert_eq!(r.store.ops[id].unit, ids, "each op names the whole unit");
+        }
+        let pushes: Vec<(String, Vec<String>)> = out
+            .into_iter()
+            .filter_map(|o| match crate::sync::legacy(vec![o]).remove(0) {
+                Frame::Push { batch, ops, .. } => Some((batch, ops.iter().map(|o| o.id.clone()).collect())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pushes.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![ids.clone()]);
+        let results = ids
+            .iter()
+            .map(|id| crate::sync::AckResult::later(id.clone(), "slow_mode", "wait".into(), 30_000))
+            .collect();
+        r.on_frame(Frame::Ack { batch: pushes[0].0.clone(), results }, 2_000);
+        assert!(r.cancel_held(&ids[1]));
+        assert_eq!(r.pending_count(), 0, "the whole unit is given up");
+        assert!(ids.iter().all(|id| !r.store.ops.contains_key(id)));
+        // a unit is small: more than MAX_UNIT ops is refused before anything is added
+        let many = (0..=crate::sync::MAX_UNIT as u8).map(|n| send(20 + n)).collect();
+        assert!(r.create_unit_with(many, &now(3_000), Egress::Unsigned).is_err());
+        assert_eq!(r.pending_count(), 0);
+        // and a stamp that does not name the op itself, or names it twice, is refused
+        let (id, n) = send(90);
+        let mut bad = r.new_local(id.clone(), n, &now(4_000)).unwrap();
+        bad.unit = vec![crate::id::new_id(9, [91; 10]), crate::id::new_id(9, [92; 10])];
+        assert!(crate::op::validate_new(&bad).is_err());
+        bad.unit = vec![id.clone(), id.clone()];
+        assert!(crate::op::validate_new(&bad).is_err());
+        bad.unit = vec![id.clone(), crate::id::new_id(9, [91; 10])];
+        assert!(crate::op::validate_new(&bad).is_ok());
+    }
+
+    /// Helium r2 H4: cancelling a held op gives up every companion still in the outbox, held or not
+    /// (an older server may hold one op and answer another with a plain retry), so none is left
+    /// naming an op that is gone.
+    /// Astra d547 H3: a unit too heavy to send in one push is refused before anything is added,
+    /// with a sentence the person can read.
+    #[test]
+    fn a_unit_too_heavy_to_send_is_refused_before_anything_is_added() {
+        let scope = format!("account:{}", crate::id::new_id(1, [1; 10]));
+        let name = "x".repeat(220 * 1024);
+        let ops: Vec<(String, NewOp)> = (0..40u8)
+            .map(|n| {
+                (
+                    crate::id::new_id(9, [n; 10]),
+                    NewOp {
+                        kind: "member.set".into(),
+                        scope: scope.clone(),
+                        entity_id: Some(crate::id::new_id(2, [n; 10])),
+                        payload: json!({"name": name}),
+                        member_id: None,
+                        user_time: None,
+                    },
+                )
+            })
+            .collect();
+        let mut r = Replica::new("dev", 7);
+        r.engine.state = ClientState::Live;
+        let err = r.create_unit_with(ops, &now(1_000), Egress::Unsigned).unwrap_err();
+        assert_eq!(err.code(), "too_large");
+        let text = err.to_string();
+        assert!(text.starts_with("This change is too large") && text.ends_with('.'), "{text}");
+        assert_eq!(r.pending_count(), 0);
+        assert!(r.store.ops.is_empty(), "nothing was added");
+    }
+
+    #[test]
+    fn cancelling_a_held_op_gives_up_its_unheld_companions() {
+        let scope = format!("space:{}", crate::id::new_id(1, [1; 10]));
+        let send = |n: u8| {
+            (
+                crate::id::new_id(9, [n; 10]),
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(crate::id::new_id(1, [n; 10])),
+                    payload: json!({"channel_id": crate::id::new_id(1, [2; 10]), "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+            )
+        };
+        let mut r = Replica::new("dev", 7);
+        r.engine.state = ClientState::Live;
+        let (ids, out) = r.create_unit_with(vec![send(10), send(11), send(12)], &now(1_000), Egress::Unsigned).unwrap();
+        let batch = crate::sync::legacy(out)
+            .into_iter()
+            .find_map(|f| match f {
+                Frame::Push { batch, .. } => Some(batch),
+                _ => None,
+            })
+            .unwrap();
+        let results = vec![
+            crate::sync::AckResult::later(ids[0].clone(), "slow_mode", "wait".into(), 30_000),
+            crate::sync::AckResult::err(ids[1].clone(), "busy", "again".into(), true),
+            // an older server answers one by one: this one is refused already (Helium r3 #4)
+            crate::sync::AckResult::err(ids[2].clone(), "forbidden", "no".into(), false),
+        ];
+        r.on_frame(Frame::Ack { batch, results }, 2_000);
+        assert!(r.held().iter().any(|h| h.id == ids[0]) && r.held().iter().all(|h| h.id != ids[1]));
+        assert!(r.store.rejected.contains_key(&ids[2]));
+        assert!(r.cancel_held(&ids[0]));
+        assert_eq!(r.pending_count(), 0, "the unheld companion went with it");
+        assert!(r.store.rejected.is_empty(), "no sync issue is left for an op that is gone");
     }
 
     /// Slow mode (D-076): an op the server wants later is held, not rejected or re-sent at once;
@@ -2007,6 +2196,7 @@ mod tests {
             device_id: None,
             occurred_at: Some(900),
             received_at: Some(900),
+            unit: Vec::new(),
         };
         replica.store.put_remote(m1);
 

@@ -109,6 +109,7 @@ fn apply_at(conn: &Connection, author: u8, at: &str, kind: &str, entity: &str, p
         device_id: Some(id(200)),
         occurred_at: Some(clock as i64),
         received_at: Some(next),
+        unit: Vec::new(),
     };
     assert!(chorus_core::op::validate(&op).is_ok(), "{kind} must really be projectable");
     conn.execute_batch("SAVEPOINT cache_test_op").unwrap();
@@ -166,6 +167,7 @@ fn apply_unknown(conn: &Connection, author: u8, space: u8, clock: u64, n: u64) {
         device_id: Some(id(200)),
         occurred_at: Some(clock as i64),
         received_at: Some(next),
+        unit: Vec::new(),
     };
     conn.execute_batch("SAVEPOINT unknown_kind").unwrap();
     let op = Op { seq: Some(oplog::insert(conn, &op, false, false).unwrap()), ..op };
@@ -567,6 +569,7 @@ fn ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_r
             device_id: Some(id(200)),
             occurred_at: Some(90),
             received_at: Some(next),
+            unit: Vec::new(),
         };
         conn.execute_batch("SAVEPOINT unknown_kind").unwrap();
         let op = Op { seq: Some(oplog::insert(&conn, &op, false, false).unwrap()), ..op };
@@ -1260,6 +1263,7 @@ fn gated_and_capable_devices_of_one_account_interleave_with_appends() {
         device_id: Some("d1".into()),
         occurred_at: Some(1),
         received_at: Some(1),
+        unit: Vec::new(),
     };
     chorus_server::accounts::mark_sealed(&conn, &id(2), &key_root).unwrap();
     let envelope = || json!({"$s": 1, "k": "AAAAAAAAAAAAAAAAAAAAAA", "n": "AAAAAAAAAAAAAAAA", "c": "AAAA"});

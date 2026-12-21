@@ -148,7 +148,7 @@ const svelte = `${root}/node_modules/svelte/src`;
 let browser: Browser;
 let script: string;
 const mocks: Record<string, string> = {
-  client: `export const sync = { accountId: '${ME}', status: 'live', subscribe: () => () => {}, newId: () => 'new-' + window.saved.length, createBatch: (ops) => window.saved.push(ops), create: (...a) => window.saved.push(a) };`,
+  client: `export const sync = { accountId: '${ME}', status: 'live', mayWriteCapability: (c) => c === 'ident4', subscribe: () => () => {}, newId: () => 'new-' + window.saved.length, createBatch: (ops) => window.saved.push(ops), createUnit: (ops) => { (window.units ??= []).push(ops.map((o) => o.id)); window.saved.push(ops); }, create: (...a) => window.saved.push(a) };`,
   http: `export class ApiError extends Error {} export const apiFetch = () => Promise.resolve(new Response('{"items":[]}', { status: 200 }));`,
   lazy: `import DualSheet from '${root}/src/lib/ui/DualSheet.svelte';
     import DualEnded from '${root}/src/lib/ui/DualEnded.svelte';

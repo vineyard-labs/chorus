@@ -195,6 +195,7 @@ impl Device {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 
@@ -3752,6 +3753,7 @@ async fn a_suspended_device_is_told_its_push_is_held_but_can_still_pull() {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     let id = op.id.clone();
     let push = Frame::Push { batch: "b1".into(), ops: vec![op], restore: false };
@@ -4307,12 +4309,25 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     let repairs = laptop.engine.repairs;
     laptop.connect(&s).await;
     let counts = laptop.drain_counted(Q * 2).await;
+    // The restore window is closed here, as for a device back late: every copy this account still
+    // receives is settled by its stamp all the same (SYNC §1 invariant 2).
+    // Astra d547 r2 High 1: a copy of another account's op that this account no longer receives (the
+    // phone's `channel.create` of the channel it was just denied) is refused without a stamp, like
+    // any unusable id: it never comes back confirmed, so no digest differs and no repair runs. The
+    // device keeps it, refused: a copy is never dropped on a refusal that cannot say the server has it.
+    let refused: Vec<String> = laptop.store.restoring.iter().map(str::to_string).collect();
+    assert_eq!(refused.len(), 1, "only the copy it can no longer receive is refused: {refused:?}");
+    let refused = refused[0].clone();
+    assert_eq!(laptop.store.ops[&refused].kind, "channel.create");
+    assert!(laptop.store.ops[&refused].seq.is_none(), "never confirmed by a stamp it may not have");
+    let e = &laptop.store.rejected[&refused];
+    // judged as this account's own new channel, which it may not add: what an unused id would get
+    assert!(e.code == "forbidden" && !e.retry, "a stamp-free refusal: {e:?}");
     // D-467: nothing is compared while the copies are pending; when the last is answered each scope
-    // gets one check, and the scope whose digest differs (a copy acked by id that the account no
-    // longer sees) one repair. Repairs are the engine's (`ClientEngine::repairs`); every other pull,
-    // whatever its cursor, is an ordinary one.
+    // gets one check. Repairs are the engine's (`ClientEngine::repairs`); every other pull, whatever
+    // its cursor, is an ordinary one.
     let new_repairs = laptop.engine.repairs - repairs;
-    assert_eq!(new_repairs, 1, "one repair, after the restore window closed: {counts:?}");
+    assert_eq!(new_repairs, 0, "every digest agrees once the copies are answered: {counts:?}");
     assert_eq!(counts.pulls as u64, new_repairs, "every repair pull is one the engine recorded: {counts:?}");
     // Astra r7 #11 / Kimi r8–r10 finding 5, the empty visible scope: the `server` scope holds nothing
     // this account sees (on this test server, nothing at all), so its cursor is zero and its check
@@ -4324,7 +4339,7 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
         "repairs: {new_repairs}, repair pulls: {}, ordinary pulls: {} (from cursor zero: {:?})",
         counts.pulls, counts.checks, counts.zero_checks
     );
-    assert!(laptop.store.restoring.is_empty(), "every restore copy was re-sent and answered");
+    assert!(laptop.store.restoring.iter().all(|id| id == refused), "every other restore copy was re-sent and answered");
     // The sweep keeps what the account may still see, and never silently drops a copy the server
     // does not have: a copy it no longer shows goes only after the server acknowledged it.
     let (mut kept_copies, mut known) = (0, 0);
@@ -4604,6 +4619,7 @@ fn seed_history(s: &Server, scope: &str, channel: &str, author: &str, account: &
             device_id: Some(device.clone()),
             occurred_at: Some(seq * 10),
             received_at: Some(seq),
+            unit: Vec::new(),
         };
         chorus_server::oplog::insert(&conn, &op, false, false).unwrap();
     }

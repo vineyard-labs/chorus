@@ -159,6 +159,7 @@ fn push_as(
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     let s = ingest::Session {
         caps: caps.iter().map(|c| (*c).to_string()).collect(),

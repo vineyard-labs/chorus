@@ -1,0 +1,387 @@
+// A relationship's "More" on the screen (IDENTITY_STEP2 §6.4, slice R2d2b), mounted in a real browser
+// with the real core. What it writes is made by a real replica, so a payload the server would refuse
+// fails here.
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { chromium, type Browser, type Page } from '@playwright/test';
+import { rolldown } from 'rolldown';
+import { compile, compileModule } from 'svelte/compiler';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { loadCore } from '../core';
+import { WebReplica } from '../core/pkg/chorus_wasm.js';
+import type { Projection } from '../sync/client';
+import { dualOps, dualRow, typeOps } from '../testing/dual-fixture';
+import { accountOps, DAY, DEC1, ME, NOW, who, type Op } from '../testing/lineage-fixture';
+import { dateText } from '../lineage';
+
+const { wren, ember, kai, ash } = who;
+const uuid = (n: number) => `0192f8c2-0000-7000-a000-${n.toString(16).padStart(12, '0')}`;
+const TYPE = uuid(1), ROW = uuid(2);
+const wasm = readFileSync(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url));
+const root = fileURLToPath(new URL('../../../', import.meta.url)).replaceAll('\\', '/').replace(/\/$/, '');
+const svelte = `${root}/node_modules/svelte/src`;
+let browser: Browser;
+let script: string;
+const mocks: Record<string, string> = {
+  client: `let n = 0; const heard = new Set();
+    export const sync = { accountId: '${ME}', accountScope: 'account:${ME}', accountCaughtUp: true, status: 'live', device: { account_id: '${ME}' }, granted: true,
+      mayWriteCapability: (c) => c === 'ident4' && sync.granted, subscribe: (f) => { heard.add(f); return () => heard.delete(f); }, tell: () => heard.forEach((f) => f()),
+      newId: () => '0192f8c2-0000-7000-b000-' + (++n).toString(16).padStart(12, '0'), createBatch: (ops) => window.saved.push(ops),
+      createUnit: (ops) => { if (window.unitError) throw new Error(window.unitError); window.units.push(ops.map((o) => o.id)); window.saved.push(ops); },
+      create: (kind, scope, entity_id, payload) => window.saved.push([{ id: sync.newId(), kind, scope, entity_id, payload }]) };
+    window.sync = sync;`,
+  http: `export class ApiError extends Error {} export const apiFetch = () => Promise.resolve(new Response('{"items":[]}', { status: 200 }));`,
+  lazy: `import RelationMore from '${root}/src/lib/ui/RelationMore.svelte';
+    import DualSheet from '${root}/src/lib/ui/DualSheet.svelte';
+    export const screens = { relationMore: () => Promise.resolve({ default: RelationMore }), dual: () => Promise.resolve({ default: DualSheet }) };`,
+  entry: `import { s } from 'test:state.svelte.js';
+    import { flushSync, mount } from '${svelte}/index-client.js';
+    import { loadCore } from '${root}/src/lib/core/index.ts';
+    import ProfileRelationships from '${root}/src/lib/ui/ProfileRelationships.svelte';
+    window.saved = [];
+    window.units = [];
+    window.start = (bytes) => loadCore(Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)));
+    window.profile = (projection, id) => { s.projection = projection; mount(ProfileRelationships, { target: document.body, props: { get projection() { return s.projection; }, id, own: true } }); flushSync(); };
+    window.update = (projection) => { s.projection = projection; flushSync(); };`,
+  'state.svelte.js': 'let projection = $state.raw(null); export const s = { get projection() { return projection; }, set projection(p) { projection = p; } };',
+};
+beforeAll(async () => {
+  await loadCore(wasm);
+  const bundle = await rolldown({ input: 'test:entry', platform: 'browser', resolve: { conditionNames: ['browser', 'import', 'default'] }, onLog: () => {}, plugins: [{
+    name: 'mounted-relation-more',
+    resolveId(source) {
+      if (source.startsWith('test:')) return source;
+      if (source.endsWith('/sync/client')) return 'test:client';
+      if (source.endsWith('/http')) return 'test:http';
+      if (source.endsWith('/lazy-screens')) return 'test:lazy';
+      if (source === 'svelte') return `${svelte}/index-client.js`;
+      if (source === 'svelte/reactivity') return `${svelte}/reactivity/index-client.js`;
+      if (source.startsWith('svelte/internal/')) return `${svelte}/internal/${source.slice('svelte/internal/'.length)}${source === 'svelte/internal/client' ? '/index.js' : '.js'}`;
+    },
+    load(id) { if (id.startsWith('test:')) return mocks[id.slice(5)]; },
+    async transform(code, id) {
+      if (id.endsWith('.svelte.js')) return compileModule(code, { filename: id, generate: 'client' }).js.code;
+      if (id.endsWith('.svelte')) return compile(code, { filename: id, generate: 'client', css: 'injected' }).js.code;
+    },
+  }] });
+  try { script = (await bundle.generate({ format: 'iife' })).output[0].code; } finally { await bundle.close(); }
+  const chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+  browser = await chromium.launch({ headless: true, ...(existsSync(chrome) ? { executablePath: chrome } : {}) });
+}, 60_000);
+afterAll(async () => browser?.close(), 30_000);
+
+/** The account as its own replica holds it; `make` writes what the screen saved. */
+let replica: WebReplica;
+const projection = () => JSON.parse(replica.projection()) as Projection;
+const make = (ops: Saved) => replica.createBatch(JSON.stringify(ops), JSON.stringify({ now: NOW, tz_offset_min: 0 }));
+/** As the screen's client writes a unit (SYNC §6.5): every op stored names the whole unit. */
+const makeUnit = (ops: Saved) => {
+  replica.createUnit(JSON.stringify(ops), JSON.stringify({ now: NOW, tz_offset_min: 0 }));
+  const rows = JSON.parse(replica.takeChanges()) as { ops: { id: string; unit?: string[] }[] };
+  return ops.map((o) => rows.ops.find((r) => r.id === o.id)?.unit);
+};
+const V2 = ['see', 'act', 'certain', 'condition', 'since_at', 'until_at', 'directional'];
+function account(row: object = {}, more: Op[] = []) {
+  const ops = JSON.parse(accountOps([], [
+    [DEC1 - DAY, 'reltype.set', TYPE, { name: 'Guide', inverse_name: 'Guided', is_symmetric: false }], [DEC1 - DAY + 1, 'reltype.set', TYPE, { see: 'forward' }],
+    [DEC1, 'relationship.set', ROW, { from_member_id: wren, to_kind: 'member', to_id: ember, to_label: null, type_id: TYPE, note: null, visibility: { mode: 'private' } }],
+    ...(Object.keys(row).length ? [[DEC1 + 1, 'relationship.set', ROW, row] as Op] : []), ...more,
+  ])) as { payload: object; v: number }[];
+  for (const o of ops) if (Object.keys(o.payload).some((k) => V2.includes(k))) o.v = 2;
+  replica = new WebReplica('fixture', 1);
+  replica.absorb(JSON.stringify(ops), '[]');
+}
+beforeEach(() => account());
+
+type Saved = { id: string; kind: string; entity_id: string | null; payload: Record<string, unknown> }[];
+const saved = (page: Page) => page.evaluate(() => (window as any).saved as Saved[]);
+async function open(use: (page: Page) => Promise<void>, id: string = wren, more = true) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  try {
+    await page.clock.setFixedTime(NOW);
+    await page.setContent('<html><body></body></html>');
+    await page.addScriptTag({ content: script });
+    await page.evaluate((b) => (window as any).start(b), wasm.toString('base64'));
+    await page.evaluate(([p, m]) => (window as any).profile(p, m), [projection(), id] as const);
+    if (more) {
+      await page.getByRole('button', { name: 'Edit Ember' }).click();
+      await page.getByRole('button', { name: 'More', exact: true }).click();
+      await page.getByRole('dialog', { name: 'Wren and Ember' }).waitFor();
+    }
+    await use(page);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}
+const impact = (page: Page) => page.getByRole('region', { name: 'What this relationship does' });
+const save = (page: Page) => page.getByRole('button', { name: 'Save', exact: true });
+const choices = (page: Page, label: string) => page.getByLabel(label, { exact: true }).locator('option').allInnerTexts();
+
+it('web_row_more_conditions_v3_inherit_and_semantic_save', async () => {
+  account({ act: 'both', certain: false });
+  await open(async (page) => {
+    // D-261: the warning is core's, whole
+    await page.getByText("Marked uncertain, but it still changes who sees and speaks: Wren sees Ember's private chats while Wren is here.").waitFor();
+    expect(await save(page).isDisabled()).toBe(true);
+    await page.getByText('Chats & speaking', { exact: true }).click();
+    expect(await choices(page, 'Speak in private chats')).toEqual(['Follows "Guide"', 'Clear (defer to lower priority)', 'Off', 'Wren → Ember', 'Ember → Wren', 'Both ways']);
+
+    // back to following the type, and the preview says who loses what before anything is saved
+    await page.getByLabel('Speak in private chats', { exact: true }).selectOption('inherit');
+    await impact(page).getByText('Who loses access').waitFor();
+    await page.getByLabel('See private chats', { exact: true }).selectOption('defer');
+
+    // only while Kai is here, and at night
+    await page.getByRole('button', { name: 'Add who is here' }).click();
+    await save(page).click();
+    expect(await page.getByRole('alert').innerText()).toBe('Choose who has to be here.');
+    await page.getByLabel('Who', { exact: true }).selectOption({ label: 'Kai' });
+    await page.getByRole('button', { name: 'Add a time' }).click();
+    await page.getByLabel('Between', { exact: true }).fill('22:00');
+    await page.getByLabel('And', { exact: true }).fill('06:00');
+    for (const day of ['Mon', 'Tue', 'Wed', 'Thu', 'Sun']) await page.getByRole('checkbox', { name: day }).click();
+    await impact(page).getByText(/weren't fully checked \(1 relationship\)/).waitFor(); // D-545, never hidden
+    expect(await saved(page)).toEqual([]);
+    await save(page).click();
+
+    // the missing schedule first, then one batch with only what changed
+    const [rules, ops] = await saved(page);
+    expect(rules.map((o) => o.kind)).toEqual(['system.set']);
+    expect(ops.map((o) => [o.kind, o.entity_id, o.payload])).toEqual([['relationship.set', ROW, {
+      condition: { all: [{ present: { who: { member: kai } } }, { time: { from: '22:00', to: '06:00', days: [5, 6], zone: 'system' } }] },
+      see: null, act: 'inherit',
+    }]]);
+    make(rules); make(ops);
+    const p = projection();
+    expect(p.rows.system[ME].fields.time_rules).toBeTruthy();
+    expect(p.rows.relationship[ROW].fields).toMatchObject({ see: null, condition: ops[0].payload.condition });
+    expect(await page.getByRole('dialog').count()).toBe(0);
+  });
+
+  // a change from now, told in the Journal: one batch
+  account();
+  await open(async (page) => {
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    const ways = page.getByRole('radiogroup', { name: 'How to save' });
+    expect(await ways.getByRole('radio').allInnerTexts()).toEqual(['Update in place\nFixes a mistake. History reads as the updated relationship.',
+      'Record a change from now\nEnds the current relationship now and starts a new one, keeping earlier history as it was.']);
+    expect(await page.getByRole('switch', { name: 'Share a note to Journal' }).count()).toBe(0);
+    await ways.getByRole('radio', { name: /Record a change/ }).click();
+    const share = page.getByRole('switch', { name: 'Share a note to Journal' });
+    expect(await share.getAttribute('aria-checked')).toBe('false');
+    await share.click();
+    await page.getByText('Only us').waitFor();
+    await page.getByLabel('Note', { exact: true }).fill('Wren is less sure now.');
+    await save(page).click();
+    const [ops] = await saved(page);
+    expect(ops.map((o) => o.kind)).toEqual(['relationship.set', 'relationship.set', 'relationship.set', 'post.create']);
+    expect(ops[0]).toMatchObject({ entity_id: ROW, payload: { until_at: NOW } });
+    expect(ops[2].payload).toEqual({ certain: false, since_at: NOW, supersedes: ROW });
+    expect(ops[3].payload).toMatchObject({ text: 'Wren is less sure now.', visibility: { mode: 'private' }, authors: [wren] });
+    // one unit (Astra High 1): the old row's end, the new row and the note go in one batch or none
+    const ids = ops.map((o) => o.id);
+    expect(await page.evaluate(() => (window as any).units)).toEqual([ids]);
+    expect(makeUnit(ops)).toEqual(ids.map(() => ids));
+    // the profile lists the new one and keeps the old one as the record
+    await page.evaluate((p) => (window as any).update(p), projection());
+    expect(await page.getByRole('button', { name: 'Edit Ember' }).count()).toBe(1);
+    expect(await page.getByText('Uncertain', { exact: true }).count()).toBe(1);
+    await page.getByText('Ended', { exact: true }).click();
+    await page.getByText(`until ${dateText(NOW)}`).waitFor();
+  });
+}, 60_000);
+
+it('each purpose and place has its own choice, and a map names every purpose', () => open(async (page) => {
+  await page.getByText('Fronting & presence', { exact: true }).click();
+  await page.getByLabel('Count as present for…', { exact: true }).and(page.locator('select')).selectOption('own');
+  expect(await save(page).isDisabled()).toBe(true); // all five still follow the type
+  await page.getByLabel('@front mentions', { exact: true }).selectOption('forward');
+  await page.getByLabel('Read marks', { exact: true }).selectOption('off');
+  await page.getByLabel('Show only one at a time', { exact: true }).and(page.locator('select')).selectOption('own');
+  await page.getByRole('checkbox', { name: 'Our member lists' }).click();
+  await impact(page).getByText('When Ember counts for @front, Wren counts too.').waitFor();
+  await save(page).click();
+  const [[op]] = await saved(page);
+  expect(op.payload).toEqual({
+    present: { access: 'inherit', mentions: 'forward', reading: 'off', chat_alerts: 'inherit', authorship: 'inherit' }, one_shown: { scopes: ['fronts'] } });
+  make([op]);
+}), 30_000);
+
+it('a row changed elsewhere is not written over, and nothing is written without the grant', () => open(async (page) => {
+  await page.getByRole('switch', { name: 'Uncertain' }).click();
+  make([{ id: uuid(50), kind: 'relationship.set', scope: `account:${ME}`, entity_id: ROW, payload: { act: 'off' } } as never]);
+  await page.evaluate((p) => (window as any).update(p), projection());
+  await save(page).click();
+  expect(await page.getByRole('alert').innerText()).toBe('This relationship changed on another device. Open it again.');
+  await page.evaluate(() => { const s = (window as any).sync; s.granted = false; s.tell(); });
+  expect(await save(page).isDisabled()).toBe(true);
+  expect(await page.getByRole('switch', { name: 'Uncertain' }).isDisabled()).toBe(true);
+  expect(await saved(page)).toEqual([]);
+}), 30_000);
+
+it('a row that starts or ends while the sheet is open is not saved another way than shown (R2d2b r2)', async () => {
+  const MOVED = 'This relationship started or ended while this was open. Open it again.';
+  // shown in force, "Record a change from now" picked; it ends before Save
+  account({ until_at: NOW + 60_000 });
+  await open(async (page) => {
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    await page.getByRole('radiogroup', { name: 'How to save' }).getByRole('radio', { name: /Record a change/ }).click();
+    await page.clock.setFixedTime(NOW + 120_000);
+    await save(page).click();
+    expect(await page.getByRole('alert').innerText()).toBe(MOVED);
+    expect(await saved(page)).toEqual([]);
+  });
+  // shown as not started yet (in place is the only way); it starts before Save
+  account({ since_at: NOW + 60_000 });
+  await open(async (page) => {
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    expect(await page.getByRole('radiogroup', { name: 'How to save' }).count()).toBe(0);
+    await page.clock.setFixedTime(NOW + 120_000);
+    await save(page).click();
+    expect(await page.getByRole('alert').innerText()).toBe(MOVED);
+    expect(await saved(page)).toEqual([]);
+  });
+  // a clock that moves without crossing either date saves as shown
+  account({ until_at: NOW + 600_000 });
+  await open(async (page) => {
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    await page.getByRole('radiogroup', { name: 'How to save' }).getByRole('radio', { name: /Record a change/ }).click();
+    await page.clock.setFixedTime(NOW + 120_000);
+    await save(page).click();
+    const [ops] = await saved(page);
+    expect(ops[0].payload).toEqual({ until_at: NOW + 120_000 });
+    expect(ops.at(-1)!.payload).toMatchObject({ since_at: NOW + 120_000, until_at: NOW + 600_000, supersedes: ROW });
+  });
+}, 60_000);
+
+it('a condition with parts the sheet has no control for is kept until it is removed', async () => {
+  account({ condition: { not: { present: { who: { member: kai } } } } });
+  await open(async (page) => {
+    await page.getByText("This condition has parts that can't be changed here.", { exact: false }).waitFor();
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    await page.getByRole('button', { name: 'Remove condition' }).click();
+    await page.getByText('Always active.').waitFor();
+    await save(page).click();
+    expect((await saved(page))[0][0].payload).toEqual({ certain: false, condition: null });
+  });
+}, 30_000);
+
+it('only a relationship between our own members has More', async () => {
+  account({}, [[DEC1 + 2, 'relationship.set', uuid(3), { from_member_id: wren, to_kind: 'external', to_id: null, to_label: 'Robin', type_id: TYPE, note: null, visibility: { mode: 'private' } }]]);
+  await open(async (page) => {
+    await page.getByRole('tab', { name: /Friends/ }).click();
+    await page.getByRole('button', { name: 'Edit Robin' }).click();
+    await page.getByRole('button', { name: 'Remove' }).waitFor();
+    expect(await page.getByRole('button', { name: 'More', exact: true }).count()).toBe(0);
+  }, wren, false);
+}, 30_000);
+
+it('a change too large to send in one piece is refused with a plain sentence (Astra d547 H3)', async () => {
+  // the real core refuses a unit too heavy for one push before adding anything, in words
+  const name = 'x'.repeat(220 * 1024);
+  const heavy = Array.from({ length: 40 }, (_, n) => ({ id: uuid(100 + n), kind: 'member.set', scope: `account:${ME}`, entity_id: uuid(200 + n), payload: { name } }));
+  let message = '';
+  try { replica.createUnit(JSON.stringify(heavy), JSON.stringify({ now: NOW, tz_offset_min: 0 })); } catch (e) { message = (e as Error).message; }
+  expect(message).toBe('This change is too large to send in one piece. Make the text in it shorter and try again.');
+  // and the sheet shows that sentence as it is, keeping the sheet open
+  await open(async (page) => {
+    await page.evaluate((m) => { (window as any).unitError = m; }, message);
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    await page.getByRole('radiogroup', { name: 'How to save' }).getByRole('radio', { name: /Record a change/ }).click();
+    await save(page).click();
+    expect(await page.getByRole('alert').innerText()).toBe(message);
+    expect(await saved(page)).toEqual([]);
+    expect(await page.getByRole('dialog').count()).toBe(1);
+  });
+}, 60_000);
+
+it('a dual replacement is written as one unit (D-547)', async () => {
+  replica = new WebReplica('fixture', 1);
+  replica.absorb(dualOps([...typeOps(), dualRow(1, [wren, ember, ash], { since_at: DEC1 - DAY })]), '[]');
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    await page.getByRole('button', { name: 'Take Ash out of the dual' }).click();
+    await save(page).click();
+    const [ops] = await saved(page);
+    expect(ops.map((o) => [o.kind, Object.keys(o.payload).includes('until_at') && !('form' in o.payload)])).toEqual([['relationship.set', true], ['relationship.set', false]]);
+    // the old row's end and its successor go in one batch or none, never apart
+    const ids = ops.map((o) => o.id);
+    expect(await page.evaluate(() => (window as any).units)).toEqual([ids]);
+    expect(makeUnit(ops)).toEqual(ids.map(() => ids));
+  }, wren, false);
+}, 30_000);
+
+it('a dual replacement waits for the ident4 grant, as Android does (R2e2b parity)', async () => {
+  replica = new WebReplica('fixture', 1);
+  replica.absorb(dualOps([...typeOps(), dualRow(1, [wren, ember, ash], { since_at: DEC1 - DAY })]), '[]');
+  await open(async (page) => {
+    await page.evaluate(() => { const s = (window as any).sync; s.granted = false; s.tell(); });
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    await page.getByRole('button', { name: 'Take Ash out of the dual' }).click();
+    // a replacement carries the old row's condition and overrides: written only with the grant
+    await page.getByText("This can't be changed right now. Connect to your server and try again.").waitFor();
+    expect(await save(page).isDisabled()).toBe(true);
+    expect(await saved(page)).toEqual([]);
+    await page.evaluate(() => { const s = (window as any).sync; s.granted = true; s.tell(); });
+    expect(await save(page).isDisabled()).toBe(false);
+    await save(page).click();
+    expect((await saved(page)).length).toBe(1);
+  }, wren, false);
+}, 30_000);
+
+it("the dual sheet says what this account's Dual type does now, with or without one stored", async () => {
+  const says = (page: Page) => page.getByRole('dialog').locator('details', { hasText: 'What this dual does' });
+  const about = async (page: Page) => { await page.getByText('What this dual does').click(); await says(page).locator('li').first().waitFor(); return says(page).innerText(); };
+  const dual = (ends: string[], more: object = {}) => {
+    replica = new WebReplica('fixture', 1);
+    replica.absorb(dualOps([...typeOps(), dualRow(1, ends, more)]), '[]');
+  };
+  dual([wren, ember]);
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember' }).click();
+    const text = await about(page);
+    expect(text).toContain("Wren sees Ember's private chats while Wren is here.");
+    expect(text).toContain("Ember can speak in private chats kept to Wren.");
+    expect(text).toContain('Only one of them shows at a time');
+    expect(text).not.toContain('fully checked');
+    expect(await page.getByText('Coming in a later update').count()).toBe(0);
+  }, wren, false);
+  // its own override counts, and three read as three
+  dual([wren, ember, ash], { see: 'off' });
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    const text = await about(page);
+    expect(text).not.toContain('private chats while');
+    // only what core says (D-443): no line of the sheet's own about who else it holds for
+    expect(text).not.toContain('The same goes');
+    const lines = await says(page).locator('li').allInnerTexts();
+    expect(lines.length).toBeGreaterThan(0);
+    expect(text.split('\n').filter((l) => l.trim()).slice(0, lines.length + 1)).toEqual(['What this dual does', ...lines]);
+  }, wren, false);
+  // nothing on: core's own "name only" words, and no claim beside them
+  dual([wren, ember, ash], { see: 'off', act: 'off', one_shown: 'off', present: 'off', side: 'off' });
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    const text = await about(page);
+    expect(await says(page).locator('li').allInnerTexts()).toEqual([expect.stringMatching(/^Name only\./)]);
+    expect(text).not.toContain('The same goes');
+    expect(await says(page).getByRole('status').count()).toBe(0);
+  }, wren, false);
+  // a condition core can't check every case of: its warning, as core words it
+  dual([wren, ember, ash], { condition: { time: { from: '09:00', to: '17:00', zone: 'system' } } });
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    await about(page);
+    expect((await says(page).getByRole('status').innerText()).length).toBeGreaterThan(0);
+  }, wren, false);
+  account(); // no Dual type yet: the template
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Add relationship' }).click();
+    await page.getByRole('menuitem', { name: /Dual/ }).click();
+    await page.getByRole('dialog').getByText('Kai', { exact: true }).click();
+    await page.getByRole('button', { name: 'Next' }).click();
+    expect(await about(page)).toContain("Wren sees Kai's private chats while Wren is here.");
+  }, wren, false);
+}, 60_000);

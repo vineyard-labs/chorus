@@ -52,6 +52,7 @@ fn op(n: u64, kind: &str, scope: &str, entity: Option<String>, payload: Value) -
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

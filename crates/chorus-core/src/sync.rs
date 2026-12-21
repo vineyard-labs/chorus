@@ -212,6 +212,8 @@ impl Stamp {
         o.received_at = Some(self.received_at);
         o.account_id = Some(self.account_id.clone());
         o.device_id = Some(self.device_id.clone());
+        // a unit (D-547) is how a device sent it, never part of the stored op
+        o.unit.clear();
     }
 }
 
@@ -807,6 +809,17 @@ pub trait ClientStore {
     fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
         self.pending(skip, limit, restore).into_iter().map(Record::Unsigned).collect()
     }
+    /// Those of `ids` that are still unsent **new** ops, in the order of `ids`: the rest of a unit
+    /// the pump met in the outbox (SYNC §6.5). A store with an index answers by id.
+    fn pending_unit(&self, ids: &[String]) -> Vec<Record> {
+        let mut by_id: BTreeMap<String, Record> = self
+            .pending_record_page(&BTreeSet::new(), usize::MAX, false)
+            .into_iter()
+            .filter(|r| ids.contains(&r.id))
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        ids.iter().filter_map(|id| by_id.remove(id)).collect()
+    }
     /// The `(table, entity)` each unsent **new** op of this device brings into being, with its op id,
     /// in creation order: what the send-ordering rule needs to see without depending on the order of
     /// the outbox (`ClientEngine::pump`, SYNC §6.5). Read once per pump. The restore copies are not
@@ -1162,13 +1175,38 @@ impl Creators {
         taken: &BTreeSet<String>,
         store: &dyn ClientStore,
     ) -> Option<(Dep, bool)> {
+        self.blocker_outside(op, restore, taken, store, &BTreeSet::new())
+    }
+
+    /// [`Creators::blocker`], not counting what the ops in `unit` create: an op of a unit (SYNC
+    /// §6.5) rides in the same batch as the op of that unit that creates what it names, since the
+    /// server takes the unit whole or not at all.
+    fn blocker_outside(
+        &mut self,
+        op: &Op,
+        restore: bool,
+        taken: &BTreeSet<String>,
+        store: &dyn ClientStore,
+        unit: &BTreeSet<String>,
+    ) -> Option<(Dep, bool)> {
         let own = created_dep(op);
         let mut first: Option<(Dep, bool)> = None;
         for dep in deps(op) {
             if Some(&dep) == own.as_ref() {
                 continue;
             }
-            match self.waits_on(&dep, &op.id, restore, taken, store) {
+            let wait = if unit.is_empty() {
+                self.waits_on(&dep, &op.id, restore, taken, store)
+            } else {
+                let holders: Vec<(String, bool)> = self
+                    .holders(&dep, &op.id, restore, store)
+                    .into_iter()
+                    .filter(|(id, _)| !unit.contains(id))
+                    .collect();
+                (!holders.is_empty())
+                    .then(|| holders.iter().any(|(id, copy)| (*copy && !restore) || taken.contains(id)))
+            };
+            match wait {
                 Some(true) => return Some((dep, true)),
                 Some(false) if first.is_none() => first = Some((dep, false)),
                 _ => {}
@@ -1176,6 +1214,158 @@ impl Creators {
         }
         first
     }
+}
+
+/// The most ops one unit may hold (SYNC §6.5): far below [`BATCH_OPS`], so a unit always fits in a
+/// batch of its own.
+pub const MAX_UNIT: usize = 64;
+
+/// The largest sync message the server reads (its WebSocket cap): a push over it is never read.
+pub const MESSAGE_MAX_BYTES: usize = 8 << 20;
+
+/// What the pump puts in one push, in encoded ops (SYNC §4: ≤ 500 ops or 1 MB per batch). An op
+/// that would take a batch past it opens the next one; a unit heavier than it goes alone.
+pub const BATCH_BYTES: usize = 1 << 20;
+
+/// The most a unit may weigh, its ops encoded as they are sent (each naming the whole unit): it
+/// must go in one push, so it stays under [`MESSAGE_MAX_BYTES`] with 2 MiB to spare for the frame
+/// and a receipt per op. A heavier unit is refused when it is made, and one an older build queued
+/// is refused on the device (Astra d547 H3).
+pub const UNIT_MAX_BYTES: usize = 6 << 20;
+
+/// The encoded size of `v` as it is sent (JSON), counted without keeping the text.
+pub fn wire_bytes<T: Serialize + ?Sized>(v: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    match serde_json::to_writer(&mut c, v) {
+        Ok(()) => c.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// The text a unit too heavy to send is refused with, on the device and when it is made: a
+/// sentence the person reads as it is.
+pub const UNIT_TOO_LARGE_TEXT: &str =
+    "This change is too large to send in one piece. Make the text in it shorter and try again.";
+
+/// The code of an op held because an op of its unit has to wait ([`unit_answers`]).
+pub const UNIT_WAITING: &str = "unit_waiting";
+/// The code of an op refused because an op of its unit was refused for good ([`unit_answers`]).
+pub const UNIT_REFUSED: &str = "unit_refused";
+/// The code of a unit of the wrong shape, or a run naming an op twice ([`unit_refusal`]).
+pub const BAD_UNIT: &str = "bad_unit";
+/// The code of a unit that did not arrive whole ([`unit_refusal`]).
+pub const INCOMPLETE_UNIT: &str = "incomplete_unit";
+
+/// The answers to a unit's ops (D-547): `Ok` when every op was taken, else `Err` with every op of
+/// the unit answered as one (the one place that decides it, for the server and [`MemServer`]).
+///
+/// The first op refused for good decides, else the first held one. That op, and any other op
+/// refused for good on its own, keeps its own answer. Every other op is refused `unit_refused`, or
+/// held `unit_waiting` for the same wait: never the trigger's own code, since a device judges some
+/// codes per op (an `unknown_parent` hold expires by the op's own parents) and would refuse a
+/// companion apart from its unit. The one exception is [`UPGRADE_REQUIRED`], which every op of the
+/// unit is refused with, so the upgrade's recovery (D-528) brings the whole unit back; any other
+/// refusal for good decides before it, since the unit can never go then (Helium r3 #1).
+///
+/// `before` names the ops of the unit that were stored before this push (a duplicate answered
+/// with its stored stamp): a rollback cannot take them back, so they keep that answer (Astra d547
+/// M5).
+pub fn unit_answers(results: Vec<AckResult>, before: &BTreeSet<String>) -> Result<Vec<AckResult>, Vec<AckResult>> {
+    let first = |pick: &dyn Fn(&AckError) -> bool| {
+        results.iter().find_map(|r| r.error.as_ref().filter(|e| pick(e)).map(|e| (r.id.clone(), e.clone())))
+    };
+    let deciding = first(&|e| !e.retry && e.code != UPGRADE_REQUIRED)
+        .or_else(|| first(&|e| !e.retry))
+        .or_else(|| first(&|_| true));
+    let Some((by, error)) = deciding else {
+        return Ok(results);
+    };
+    Err(results
+        .into_iter()
+        .map(|r| {
+            if r.id == by || r.error.as_ref().is_some_and(|e| !e.retry) || before.contains(&r.id) {
+                return r;
+            }
+            if error.retry {
+                let wait = error.retry_after_ms.unwrap_or(30_000);
+                AckResult::later(
+                    r.id,
+                    UNIT_WAITING,
+                    format!("A change it goes with has to wait: {}", error.message),
+                    wait,
+                )
+            } else {
+                AckResult::err(
+                    r.id,
+                    if error.code == UPGRADE_REQUIRED { UPGRADE_REQUIRED } else { UNIT_REFUSED },
+                    format!("A change it goes with was refused: {}", error.message),
+                    false,
+                )
+            }
+        })
+        .collect())
+}
+
+/// Why a unit that arrived (`run`: its ops in this push, all naming the same unit) is refused before
+/// any op of it is tried (D-547), or `None`: the one check for the server and [`MemServer`] (D-443).
+/// Its shape first, before anything is looked up (Helium r2 M5): 2..=[`MAX_UNIT`] different ids,
+/// each op's own among them (`bad_unit`). Then each op it names that is not in `run` must be stored
+/// already, as `stored` says: only the pushing account's own ops count, so naming another account's
+/// op is answered as naming none (Helium r2 H1) (`incomplete_unit`). A run naming an op twice is
+/// `bad_unit` too, before any lookup.
+pub fn unit_refusal<E>(
+    run: &[Op],
+    mut stored: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<Option<Vec<AckResult>>, E> {
+    let refuse = |code: &str, message: String| {
+        run.iter().map(|o| AckResult::err(o.id.clone(), code, message.clone(), false)).collect::<Vec<_>>()
+    };
+    if let Some(e) = run.iter().find_map(|o| op::unit_shape(o).err()) {
+        return Ok(Some(refuse(BAD_UNIT, e.to_string())));
+    }
+    let Some(unit) = run.first().map(|o| &o.unit) else {
+        return Ok(None);
+    };
+    let here: BTreeSet<&str> = run.iter().map(|o| o.id.as_str()).collect();
+    if here.len() != run.len() {
+        // an op of it twice: a run is never longer than its unit (Astra d547 L6)
+        return Ok(Some(refuse(BAD_UNIT, "an op of this change came twice".into())));
+    }
+    for id in unit.iter().filter(|id| !here.contains(id.as_str())) {
+        if !stored(id)? {
+            return Ok(Some(refuse(INCOMPLETE_UNIT, "the rest of this change did not arrive with it".into())));
+        }
+    }
+    Ok(None)
+}
+
+/// The refusal of an op whose id another account's stored op already has (Astra d547 H1): what
+/// both servers answer once every other check has passed, where the op would be stored. It names
+/// no other op.
+pub fn id_unusable(kind: &str) -> String {
+    format!("{kind} can't be applied: {ID_UNUSABLE}")
+}
+
+/// Why [`id_unusable`] refuses, as the server's `unprocessable` ack words it after the kind.
+pub const ID_UNUSABLE: &str = "this id can't be used, make the change again";
+
+/// What the pump may do with a unit it met in the outbox ([`ClientEngine::fill_batch`]).
+enum UnitStep {
+    /// Every op of it may go now: these, in the order they were made.
+    Go(Vec<Record>),
+    /// One of them waits on an op outside the unit that is not accepted yet (`Some`), or is in
+    /// flight or held (`None`): none of them goes.
+    Wait(Option<(Dep, bool)>),
 }
 
 /// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4),
@@ -1270,6 +1460,9 @@ pub struct ClientEngine {
     /// cannot starve the outbox behind them; an entry goes when its blocker is no longer
     /// unaccepted. Bounded by the outbox (one entry per waiting op).
     blocked_pending: BTreeMap<String, (Dep, bool)>,
+    /// Ops of units the pump found too heavy to send in one push ([`UNIT_MAX_BYTES`], a unit an
+    /// older build queued): refused on the device at the next frame, never sent (Astra d547 H3).
+    too_heavy: BTreeSet<String>,
     /// Who still has to create what (both queues): see [`Creators`].
     creators: Creators,
     /// Candidate ops the last `pump` examined (tests: the walk's cost, see [`PUMP_SCAN`]).
@@ -1309,6 +1502,7 @@ impl ClientEngine {
             caps: Vec::new(),
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
+            too_heavy: BTreeSet::new(),
             creators: Creators::default(),
             #[cfg(test)]
             scanned: std::cell::Cell::new(0),
@@ -1380,6 +1574,11 @@ impl ClientEngine {
     /// [`RecordPush`] of whole records, frozen when it was filled.
     pub fn pump_records(&mut self, store: &dyn ClientStore) -> Vec<Outgoing> {
         self.pump_with(store, Egress::Records)
+    }
+
+    /// Whether op `id` is in a push batch that has not been answered yet.
+    pub(crate) fn is_in_flight(&self, id: &str) -> bool {
+        self.in_flight.values().any(|f| f.ids.iter().any(|(i, _)| i == id))
     }
 
     /// The records a batch in flight carries, as a record-aware pump froze them; `None` for a
@@ -1509,7 +1708,12 @@ impl ClientEngine {
         // Whether the walk reached the end of the outbox: a scan cut short by PUMP_SCAN has not met
         // the creator a dependent may name, so it cannot tell a chain from a cycle below.
         let mut exhausted_all = false;
-        while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN {
+        // ops of units this walk has already decided on (sent whole, or left to wait whole)
+        let mut met: BTreeSet<String> = BTreeSet::new();
+        let mut full = false;
+        // the encoded bytes of `chosen` ([`BATCH_BYTES`])
+        let mut bytes = 0usize;
+        while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN && !full {
             let want = BATCH_OPS - chosen.len();
             let page = pending_page(store, &skip, want, restore, egress);
             let n = page.len();
@@ -1520,12 +1724,62 @@ impl ClientEngine {
             }
             let exhausted = n < want;
             for op in page {
+                if met.contains(&op.id) {
+                    continue;
+                }
+                // A unit (SYNC §6.5) goes whole in one batch or waits whole: never the old row's end
+                // without the new row, nor a row without its dates. Restore copies carry no unit.
+                if !restore && !op.unit.is_empty() {
+                    let ids = op.unit.clone();
+                    met.extend(ids.iter().cloned());
+                    skip.extend(ids.iter().cloned());
+                    match self.unit_step(store, &ids, taken, creators) {
+                        UnitStep::Wait(Some((dep, out_of_hand))) => {
+                            for id in &ids {
+                                self.blocked_pending.insert(id.clone(), (dep.clone(), false));
+                            }
+                            hard_seen |= out_of_hand;
+                        }
+                        UnitStep::Wait(None) => {}
+                        UnitStep::Go(ops) => {
+                            let weight: usize = ops.iter().map(wire_bytes).fold(0, usize::saturating_add);
+                            if weight > UNIT_MAX_BYTES {
+                                // never fits in a push: refused on the device, not sent (Astra d547 H3)
+                                self.too_heavy.extend(ids.iter().cloned());
+                            } else if !chosen.is_empty()
+                                && (chosen.len() + ops.len() > BATCH_OPS || bytes + weight > BATCH_BYTES)
+                            {
+                                // no room left: this batch closes here, the unit opens the next one
+                                // (alone, if it is heavier than a batch)
+                                full = true;
+                                break;
+                            } else {
+                                bytes += weight;
+                                for o in ops {
+                                    self.blocked_pending.remove(&o.id);
+                                    chosen.push(o);
+                                }
+                            }
+                        }
+                    }
+                    if chosen.len() >= BATCH_OPS {
+                        break;
+                    }
+                    continue;
+                }
                 if let Some((dep, out_of_hand)) = creators.blocker(&op, restore, taken, store) {
                     self.blocked_pending.insert(op.id.clone(), (dep, restore));
                     skip.insert(op.id.clone());
                     hard_seen |= out_of_hand;
                     continue;
                 }
+                let weight = wire_bytes(&op);
+                if !chosen.is_empty() && bytes + weight > BATCH_BYTES {
+                    // it opens the next batch
+                    full = true;
+                    break;
+                }
+                bytes += weight;
                 self.blocked_pending.remove(&op.id);
                 skip.insert(op.id.clone());
                 chosen.push(op);
@@ -1548,12 +1802,53 @@ impl ClientEngine {
             && exhausted_all
             && let Some(op) = self.break_cycle(store, taken, creators, restore, egress)
         {
-            self.blocked_pending.remove(&op.id);
-            chosen.push(op);
+            // an op of a unit takes the rest of its unit along, as everywhere else, and none of it
+            // goes while one of it is in flight or held
+            let ops = if restore || op.unit.is_empty() {
+                vec![op]
+            } else if op.unit.iter().any(|id| taken.contains(id)) {
+                Vec::new()
+            } else {
+                // a unit `break_cycle` found nothing holds any more: whole, if it can go in a push
+                let ops = store.pending_unit(&op.unit);
+                if ops.iter().map(wire_bytes).fold(0, usize::saturating_add) > UNIT_MAX_BYTES {
+                    self.too_heavy.extend(op.unit.iter().cloned());
+                    Vec::new()
+                } else {
+                    ops
+                }
+            };
+            for o in ops {
+                self.blocked_pending.remove(&o.id);
+                chosen.push(o);
+            }
         }
         #[cfg(test)]
         self.scanned.set(self.scanned.get() + scanned);
         (chosen, !exhausted_all)
+    }
+
+    /// Whether the unit `ids` may go now (SYNC §6.5): only when none of its unsent ops is in flight
+    /// or held, and none waits on an op outside the unit that is not accepted yet. Its ops that were
+    /// answered already (a server before units answered them one by one) are left out.
+    fn unit_step(
+        &mut self,
+        store: &dyn ClientStore,
+        ids: &[String],
+        taken: &BTreeSet<String>,
+        creators: &mut Creators,
+    ) -> UnitStep {
+        if ids.iter().any(|id| taken.contains(id)) {
+            return UnitStep::Wait(None);
+        }
+        let ops = store.pending_unit(ids);
+        let inside: BTreeSet<String> = ops.iter().map(|o| o.id.clone()).collect();
+        for o in &ops {
+            if let Some(wait) = creators.blocker_outside(o, false, taken, store, &inside) {
+                return UnitStep::Wait(Some(wait));
+            }
+        }
+        UnitStep::Go(ops)
     }
 
     /// The op to send when every unsent op of the queue waits only on unsent ops of the same queue
@@ -1575,55 +1870,120 @@ impl ClientEngine {
         restore: bool,
         egress: Egress,
     ) -> Option<Record> {
-        let mut ops: BTreeMap<String, (usize, Record)> = BTreeMap::new();
-        let mut first: Option<String> = None;
-        let mut next: BTreeMap<String, String> = BTreeMap::new();
+        // the whole queue, in order
+        let mut queue: Vec<Record> = Vec::new();
         let mut skip = taken.clone();
         loop {
             let page = pending_page(store, &skip, BATCH_OPS, restore, egress);
             let n = page.len();
             for op in page {
                 skip.insert(op.id.clone());
-                match creators.blocker(&op, restore, taken, store) {
-                    // something it waits on is on its way: waiting, not cycling
-                    Some((_, true)) => return None,
-                    // nothing holds it any more (its blocker went since): it may go
-                    None => return Some(op),
-                    Some((dep, false)) => {
-                        let holder = creators.holders(&dep, &op.id, restore, store).into_iter().next()?.0;
-                        next.insert(op.id.clone(), holder);
-                    }
-                }
-                first.get_or_insert_with(|| op.id.clone());
-                let at = ops.len();
-                ops.insert(op.id.clone(), (at, op));
+                queue.push(op);
             }
             if n < BATCH_OPS {
                 break;
             }
         }
-        // follow the links from the first op until one repeats: that op is on a cycle
-        let mut at = first?;
+        // A unit (SYNC §6.5) is one node, named by its first id: it waits on what any op of it waits
+        // on outside it, and it is never what is sent to break a cycle, so no op of it goes ahead of
+        // an op outside it that it needs (Astra d547 H2). Restore copies carry no unit.
+        let unit_of = |o: &Record| (!restore && !o.unit.is_empty()).then(|| o.unit.clone());
+        let node_of: BTreeMap<String, String> =
+            queue.iter().map(|o| (o.id.clone(), unit_of(o).map_or_else(|| o.id.clone(), |u| u[0].clone()))).collect();
+        // each node's first place in the queue, the op to send for it (`None`: a unit) and the
+        // node it waits for
+        let mut place: BTreeMap<String, usize> = BTreeMap::new();
+        let mut send: BTreeMap<String, Option<Record>> = BTreeMap::new();
+        let mut next: BTreeMap<String, String> = BTreeMap::new();
+        let mut waiting_units: BTreeSet<String> = BTreeSet::new();
+        for (at, op) in queue.iter().enumerate() {
+            let node = node_of[&op.id].clone();
+            if place.contains_key(&node) || waiting_units.contains(&node) {
+                continue;
+            }
+            let holder = match unit_of(op) {
+                None => match creators.blocker(op, restore, taken, store) {
+                    // something it waits on is on its way: waiting, not cycling
+                    Some((_, true)) => return None,
+                    // nothing holds it any more (its blocker went since): it may go
+                    None => return Some(op.clone()),
+                    Some((dep, false)) => creators.holders(&dep, &op.id, restore, store).into_iter().next()?.0,
+                },
+                Some(unit) => {
+                    // an op of it held or in flight: the unit waits for that, apart from any cycle
+                    // (its tick or ack brings the next pump), and blocks nothing else here
+                    if unit.iter().any(|id| taken.contains(id)) {
+                        waiting_units.insert(node);
+                        continue;
+                    }
+                    let members = store.pending_unit(&unit);
+                    let inside: BTreeSet<String> = members.iter().map(|o| o.id.clone()).collect();
+                    let mut wait: Option<(Dep, String)> = None;
+                    for m in &members {
+                        match creators.blocker_outside(m, false, taken, store, &inside) {
+                            Some((_, true)) => return None,
+                            Some((dep, false)) if wait.is_none() => wait = Some((dep, m.id.clone())),
+                            _ => {}
+                        }
+                    }
+                    let Some((dep, me)) = wait else {
+                        // nothing outside holds it any more: it may go, whole
+                        return members.into_iter().next();
+                    };
+                    creators.holders(&dep, &me, restore, store).into_iter().find(|(h, _)| !inside.contains(h))?.0
+                }
+            };
+            place.insert(node.clone(), at);
+            send.insert(node.clone(), unit_of(op).is_none().then(|| op.clone()));
+            next.insert(node, node_of.get(&holder).cloned().unwrap_or(holder));
+        }
+        // Follow the links from each node, in queue order, until one repeats: that node is on a
+        // cycle. A walk that leaves the queue (a creator it does not list, a waiting unit) or joins
+        // one already made finds nothing new; another cycle of the queue may still be broken
+        // (Helium r3 #5).
+        let mut order: Vec<(usize, String)> = place.iter().map(|(n, at)| (*at, n.clone())).collect();
+        order.sort();
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        while seen.insert(at.clone()) {
-            at = next.get(&at)?.clone();
-            if !ops.contains_key(&at) {
-                return None; // a creator this queue does not list: leave the queue as it is
+        for (_, start) in order {
+            if seen.contains(&start) {
+                continue;
+            }
+            let mut at = start;
+            let mut path: BTreeSet<String> = BTreeSet::new();
+            let mut left = false;
+            while path.insert(at.clone()) {
+                if !seen.insert(at.clone()) {
+                    left = true;
+                    break;
+                }
+                match next.get(&at) {
+                    Some(n) if place.contains_key(n) => at = n.clone(),
+                    _ => {
+                        left = true;
+                        break;
+                    }
+                }
+            }
+            if left {
+                continue;
+            }
+            // `at` is on the cycle: walk it once and take its earliest op that is not a unit
+            let mut best: Option<String> = None;
+            let mut member = at.clone();
+            loop {
+                if send[&member].is_some() && best.as_ref().is_none_or(|b| place[&member] < place[b]) {
+                    best = Some(member.clone());
+                }
+                member = next[&member].clone();
+                if member == at {
+                    break;
+                }
+            }
+            if let Some(b) = best {
+                return send.remove(&b).flatten();
             }
         }
-        // `at` is on the cycle: walk it once and take its earliest member
-        let mut member = at.clone();
-        let mut best = at.clone();
-        loop {
-            member = next.get(&member)?.clone();
-            if member == at {
-                break;
-            }
-            if ops[&member].0 < ops[&best].0 {
-                best = member.clone();
-            }
-        }
-        ops.remove(&best).map(|(_, op)| op)
+        None
     }
 
     /// "Sync everything now" (CLIENTS.md §4.3): ask for every scope from where this device is.
@@ -1812,6 +2172,28 @@ impl ClientEngine {
     }
 
     pub(crate) fn on_frame_with(&mut self, store: &mut dyn ClientStore, frame: Frame, egress: Egress) -> Vec<Outgoing> {
+        let out = self.on_frame_inner(store, frame, egress);
+        self.refuse_too_heavy(store);
+        out
+    }
+
+    /// Refuse on the device every op of a unit the pump found too heavy for one push (Astra d547
+    /// H3): it shows in Sync issues as a change that was not sent, instead of waiting forever.
+    fn refuse_too_heavy(&mut self, store: &mut dyn ClientStore) {
+        for id in std::mem::take(&mut self.too_heavy) {
+            if store.unaccepted(&id) {
+                let error = AckError {
+                    code: "too_large".into(),
+                    message: UNIT_TOO_LARGE_TEXT.into(),
+                    retry: false,
+                    retry_after_ms: None,
+                };
+                store.reject(&id, error);
+            }
+        }
+    }
+
+    fn on_frame_inner(&mut self, store: &mut dyn ClientStore, frame: Frame, egress: Egress) -> Vec<Outgoing> {
         let mut out: Vec<Outgoing> = Vec::new();
         match frame {
             Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
@@ -2806,8 +3188,20 @@ impl ClientStore for MemStore {
         self.meta_dirty = true;
     }
     fn relist_upgraded(&mut self) {
-        let back: Vec<String> =
-            self.rejected.iter().filter(|(_, e)| e.code == UPGRADE_REQUIRED).map(|(id, _)| id.clone()).collect();
+        // an op of a unit comes back only with its whole unit: every op of it still here, and each
+        // refused only `upgrade_required` or not refused at all; a unit refused for good on any
+        // other ground stays refused, never a fragment sent alone (Astra d547 M4)
+        let eligible = |id: &str| match self.ops.get(id) {
+            None => false,
+            Some(_) => self.rejected.get(id).is_none_or(|e| e.code == UPGRADE_REQUIRED),
+        };
+        let back: Vec<String> = self
+            .rejected
+            .iter()
+            .filter(|(_, e)| e.code == UPGRADE_REQUIRED)
+            .filter(|(id, _)| self.ops.get(*id).is_none_or(|o| o.unit.iter().all(|u| eligible(u))))
+            .map(|(id, _)| id.clone())
+            .collect();
         if back.is_empty() {
             return;
         }
@@ -2852,6 +3246,16 @@ impl ClientStore for MemStore {
     fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
         self.pending_records(restore).filter(|record| !skip.contains(&record.id)).take(limit).cloned().collect()
     }
+    fn pending_unit(&self, ids: &[String]) -> Vec<Record> {
+        // an unsent new op: in the outbox, not a restore copy, not given up ([`MemStore::pending_records`])
+        ids.iter()
+            .filter_map(|id| self.ops.get(id))
+            .filter(|o| {
+                o.seq.is_none() && !self.is_restoring(&o.id) && self.wants(o) && self.local_order.contains(&o.id)
+            })
+            .cloned()
+            .collect()
+    }
     fn demote_for_restore(&mut self, scope: &str) {
         let mut ids: Vec<(i64, String)> = self
             .ops
@@ -2863,6 +3267,11 @@ impl ClientStore for MemStore {
         for (_, id) in ids {
             if let Some(o) = self.ops.get_mut(&id) {
                 o.set_local_seq(None);
+                // a restore copy goes alone: one saved with its unit (an older build) loses it; a copy
+                // with a receipt is the server's own, which never carries one
+                if let Record::Unsigned(op) = o {
+                    op.unit.clear();
+                }
             }
             // an awaiting copy of the last epoch is a restore copy of this one: same body, same
             // receipt, the restore queue's ceiling instead of the awaiting one
@@ -3160,12 +3569,26 @@ impl MemServer {
     /// `restore` marks a reconcile re-push (SYNC.md §7.3): the op was already accepted in an
     /// earlier epoch, so its original author and times are kept and only `seq` is new.
     fn accept(&mut self, device: &str, mut o: Op, now: i64, restore: bool) -> (AckResult, Option<Op>) {
+        // what is stored and sent on carries no unit, a restore copy's included (the server's
+        // `accept_held`; a unit was checked whole before its ops come here)
+        o.unit.clear();
         let conn = self.conns.get(device).cloned();
         let Some(conn) = conn else {
             return (AckResult::err(o.id, "unauthenticated", "no session".into(), true), None);
         };
+        // a duplicate is answered as stored only to its own account, or to a restore copy of an op
+        // the pusher may read; another account's op is never told of (Astra d547 H1): the op is
+        // judged as one whose id is free, and refused where it would be stored (the server's
+        // `ingest::accept_op`)
+        let mut id_taken = false;
         if let Some(&i) = self.by_id.get(&o.id) {
-            return (AckResult::ok(&self.log[i]), None);
+            let stored = &self.log[i];
+            if stored.account_id.as_deref() == Some(conn.account.as_str())
+                || (restore && conn.scopes.contains(&stored.scope))
+            {
+                return (AckResult::ok(stored), None);
+            }
+            id_taken = true;
         }
         if let Err(e) = op::validate_new(&o) {
             self.rejected.push((o.id.clone(), e.clone()));
@@ -3195,6 +3618,9 @@ impl MemServer {
                 ),
                 None,
             );
+        }
+        if id_taken {
+            return (AckResult::err(o.id, "unprocessable", id_unusable(&o.kind), false), None);
         }
         o.seq = Some(self.log.len() as i64 + 1);
         if !preserved {
@@ -3269,10 +3695,53 @@ impl MemServer {
                 }
                 let mut results = Vec::new();
                 let mut fresh: Vec<Op> = Vec::new();
-                for o in ops {
-                    let (r, new) = self.accept(device, o, now, restore);
-                    results.push(r);
-                    fresh.extend(new);
+                let mut ops = ops.into_iter().peekable();
+                while let Some(o) = ops.next() {
+                    if restore || o.unit.is_empty() {
+                        let (r, new) = self.accept(device, o, now, restore);
+                        results.push(r);
+                        fresh.extend(new);
+                        continue;
+                    }
+                    // a unit (D-547), all or none, as the server's `accept_unit`
+                    let mut run = vec![o];
+                    while let Some(next) = ops.next_if(|n| n.unit == run[0].unit) {
+                        run.push(next);
+                    }
+                    let account = self.conns[device].account.clone();
+                    let mine = |id: &str| {
+                        Ok::<_, std::convert::Infallible>(
+                            self.by_id.get(id).is_some_and(|&i| self.log[i].account_id.as_deref() == Some(&account)),
+                        )
+                    };
+                    let Ok(refused) = unit_refusal(&run, mine);
+                    if let Some(rs) = refused {
+                        results.extend(rs);
+                        continue;
+                    }
+                    let saved = self.clone();
+                    let mut rs = Vec::new();
+                    let mut news = Vec::new();
+                    // what was stored before this push: answered as stored, whatever the unit's fate
+                    let mut before = BTreeSet::new();
+                    for o in run {
+                        let (r, new) = self.accept(device, o, now, false);
+                        if r.error.is_none() && new.is_none() {
+                            before.insert(r.id.clone());
+                        }
+                        rs.push(r);
+                        news.extend(new);
+                    }
+                    match unit_answers(rs, &before) {
+                        Ok(rs) => {
+                            results.extend(rs);
+                            fresh.extend(news);
+                        }
+                        Err(rs) => {
+                            *self = saved;
+                            results.extend(rs);
+                        }
+                    }
                 }
                 out.push((device.into(), Frame::Ack { batch, results }));
                 // fan out to every other connected device that reads the scope
@@ -3333,6 +3802,7 @@ mod tests {
             device_id: Some("d".into()),
             occurred_at: Some(n),
             received_at: Some(n),
+            unit: Vec::new(),
         }
     }
 
@@ -3522,6 +3992,645 @@ mod tests {
         // the reaction goes once the send is accepted
         let after = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&send.id), 1));
         assert_eq!(pushed(&after), vec![react.id.clone()]);
+    }
+
+    /// Ops written as one unit (`Op::unit`, SYNC §6.5): every one of them names the same ids.
+    fn unit(ops: &mut [&mut Op]) {
+        let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+        for o in ops.iter_mut() {
+            o.unit = ids.clone();
+        }
+    }
+
+    /// R2d2b r2 (Astra High 1): a semantic save (the old row's end, the new row, the Journal note)
+    /// is one unit. With one or two places left in a batch, the pump closes the batch before it
+    /// rather than sending the old row's end (or the new row without its dates) on its own.
+    #[test]
+    fn a_unit_never_splits_across_batches() {
+        for left in [1usize, 2, 3] {
+            let mut store = MemStore::default();
+            let mut engine = live(&mut store);
+            for n in 0..(BATCH_OPS - left) as i64 {
+                let e = format!("k{n}");
+                store.add_local(local(
+                    1000 + n,
+                    "account:a",
+                    "pref.set",
+                    &e,
+                    serde_json::json!({"key": e, "value": 1}),
+                ));
+            }
+            let mut end = local(5000, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+            let mut new = local(5001, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+            let mut note = local(5002, "account:a", "post.create", "p", serde_json::json!({"kind": "note"}));
+            unit(&mut [&mut end, &mut new, &mut note]);
+            let ids = vec![end.id.clone(), new.id.clone(), note.id.clone()];
+            for o in [end, new, note] {
+                store.add_local(o);
+            }
+            let sent = batches(&engine.pump(&store));
+            let with: Vec<&Vec<String>> =
+                sent.iter().map(|(_, b)| b).filter(|b| ids.iter().any(|id| b.contains(id))).collect();
+            assert_eq!(with.len(), 1, "{left} left: the unit rides in exactly one batch");
+            assert_eq!(
+                with[0].iter().filter(|id| ids.contains(id)).cloned().collect::<Vec<_>>(),
+                ids,
+                "whole, in order"
+            );
+            assert!(sent.iter().all(|(_, b)| b.len() <= BATCH_OPS));
+            if left < 3 {
+                assert_eq!(sent[0].1.len(), BATCH_OPS - left, "{left} left: the first batch closes before the unit");
+            }
+        }
+    }
+
+    /// A unit goes when every one of its ops may go: one waiting on an op outside it (in flight)
+    /// holds them all, and one naming what another op of the same unit creates rides with it, since
+    /// the server takes a unit whole or not at all (SYNC §6.5).
+    #[test]
+    fn a_unit_waits_whole_and_carries_its_own_dependents() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let parent = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(parent.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first[0].1, vec![parent.id.clone()]);
+        let mut own = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c1", "text": "two"}));
+        let mut react = local(3, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+        unit(&mut [&mut own, &mut react]);
+        store.add_local(own.clone());
+        store.add_local(react.clone());
+        assert_eq!(pushed(&engine.pump(&store)), Vec::<String>::new(), "m2 does not go without the reaction");
+        let after = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&parent.id), 1));
+        assert_eq!(
+            batches(&after).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+            vec![vec![own.id.clone(), react.id.clone()]]
+        );
+        // inside one unit a dependent rides with the op that creates what it names
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut send = local(4, scope, "message.send", "m3", serde_json::json!({"channel_id": "c1", "text": "three"}));
+        let mut on = local(5, scope, "reaction.add", "m3", serde_json::json!({"target_id": "m3"}));
+        unit(&mut [&mut send, &mut on]);
+        store.add_local(send.clone());
+        store.add_local(on.clone());
+        assert_eq!(
+            batches(&engine.pump(&store)).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+            vec![vec![send.id.clone(), on.id.clone()]]
+        );
+    }
+
+    /// Astra d547 H2: a unit waiting on an op outside it, in flight or held, stays waiting however
+    /// often the pump runs: a second pump never treats it as a cycle to break.
+    #[test]
+    fn a_waiting_unit_stays_waiting_on_every_pump() {
+        let scope = "space:s";
+        for hold in [false, true] {
+            let mut store = MemStore::default();
+            let mut engine = live(&mut store);
+            let parent = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+            store.add_local(parent.clone());
+            let first = batches(&engine.pump(&store));
+            if hold {
+                engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&parent.id), 60_000));
+            }
+            // the independent op comes first in the unit, the dependent second
+            let mut own = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c1", "text": "two"}));
+            let mut react = local(3, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+            unit(&mut [&mut own, &mut react]);
+            store.add_local(own.clone());
+            store.add_local(react.clone());
+            for n in 1..=3 {
+                engine.now = n * 1_000; // a held parent's tick, before its time
+                assert_eq!(pushed(&engine.pump(&store)), Vec::<String>::new(), "pump {n}, held {hold}");
+            }
+        }
+    }
+
+    /// Astra d547 H2: a unit whose first op waits on nothing but whose other op is held does not
+    /// stop an unrelated cycle behind it from being broken.
+    #[test]
+    fn a_free_op_of_a_held_unit_does_not_block_an_unrelated_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut free = local(5, "account:a", "relationship.set", "r1", serde_json::json!({"until_at": 9}));
+        let mut sib = local(6, "account:a", "relationship.set", "r2", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut free, &mut sib]);
+        let thread = local(
+            20,
+            scope,
+            "channel.create",
+            "t2",
+            serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": "m2"}),
+        );
+        let msg = local(22, scope, "message.send", "m2", serde_json::json!({"channel_id": "t2", "text": "hi"}));
+        for o in [&free, &sib, &thread, &msg] {
+            store.add_local(o.clone());
+        }
+        engine.held.insert(sib.id.clone(), 60_000);
+        assert_eq!(pushed(&engine.pump(&store)), vec![thread.id.clone()]);
+    }
+
+    /// A local op whose payload weighs about `kib` KiB encoded.
+    fn heavy(n: i64, kib: usize) -> Op {
+        let name = "x".repeat(kib * 1024);
+        local(n, "account:a", "member.set", &format!("h{n}"), serde_json::json!({"name": name}))
+    }
+
+    /// Astra d547 H3: a push is filled up to [`BATCH_BYTES`] of encoded ops (SYNC §4: ≤ 500 ops or
+    /// 1 MB). A unit that does not fit in what is left opens the next push, and one heavier than a
+    /// batch goes alone in its own.
+    #[test]
+    fn a_unit_after_a_nearly_full_batch_opens_the_next_push() {
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let singles: Vec<Op> = (1..=4).map(|n| heavy(n, 200)).collect();
+        for o in &singles {
+            store.add_local(o.clone());
+        }
+        let (mut a, mut b) = (heavy(10, 200), heavy(11, 200));
+        unit(&mut [&mut a, &mut b]);
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        let big: Vec<Op> = {
+            let mut ops: Vec<Op> = (20..26).map(|n| heavy(n, 200)).collect();
+            let mut refs: Vec<&mut Op> = ops.iter_mut().collect();
+            unit(&mut refs);
+            ops
+        };
+        for o in &big {
+            store.add_local(o.clone());
+        }
+        let sent = batches(&engine.pump(&store)).into_iter().map(|(_, ids)| ids).collect::<Vec<_>>();
+        assert_eq!(
+            sent,
+            vec![
+                singles.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+                vec![a.id.clone(), b.id.clone()],
+                big.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+            ]
+        );
+    }
+
+    /// Astra d547 H3: a unit too heavy for one push (queued by an older build) is refused on the
+    /// device, as a change it can show, instead of being sent again forever.
+    #[test]
+    fn a_queued_unit_too_heavy_to_send_is_refused_on_the_device() {
+        let mut store = MemStore::default();
+        let mut ops: Vec<Op> = (1..=30).map(|n| heavy(n, 230)).collect();
+        {
+            let mut refs: Vec<&mut Op> = ops.iter_mut().collect();
+            unit(&mut refs);
+        }
+        for o in &ops {
+            store.add_local(o.clone());
+        }
+        let engine = live(&mut store);
+        assert!(engine.in_flight.is_empty(), "never sent");
+        assert_eq!(store.rejected.len(), 30);
+        assert!(store.rejected.values().all(|e| e.code == "too_large" && !e.retry));
+    }
+
+    /// The server answers a unit as one: held together, they go again together.
+    #[test]
+    fn a_held_unit_goes_again_whole() {
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut a, &mut b]);
+        let ids = vec![a.id.clone(), b.id.clone()];
+        store.add_local(a);
+        store.add_local(b);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first[0].1, ids);
+        engine.on_frame(&mut store, held(&first[0].0, &ids, 1000));
+        engine.now = 2000;
+        assert_eq!(batches(&engine.pump(&store)).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![ids]);
+    }
+
+    /// Helium r2 H2: a copy the server accepted carries no unit, so a restore re-push of it never
+    /// sends one, and it compares equal to the server's copy.
+    #[test]
+    fn a_stamped_copy_carries_no_unit() {
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut a, &mut b]);
+        let ids = vec![a.id.clone(), b.id.clone()];
+        store.add_local(a.clone());
+        store.add_local(b);
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, accepted(&first[0].0, &ids, 1));
+        assert!(ids.iter().all(|id| store.ops[id].seq.is_some() && store.ops[id].unit.is_empty()));
+        let stamp = Stamp { seq: 1, occurred_at: 1, received_at: 1, account_id: "a".into(), device_id: "d".into() };
+        stamp.apply(&mut a);
+        assert!(a.unit.is_empty());
+    }
+
+    fn answered(id: &str) -> AckResult {
+        AckResult {
+            id: id.into(),
+            seq: Some(1),
+            occurred_at: Some(1),
+            received_at: Some(1),
+            account_id: Some("a".into()),
+            device_id: Some("d".into()),
+            error: None,
+        }
+    }
+
+    /// Helium r2 H3: one answer for a whole unit (D-547). The op that failed keeps its own answer;
+    /// the others are held on `unit_waiting` (never the trigger's `unknown_parent`, whose expiry is
+    /// judged per op and would refuse a companion whose own parents are all here), or refused
+    /// `unit_refused` once any op of the unit is refused for good.
+    #[test]
+    fn a_unit_is_answered_whole_and_companions_wait_on_their_own_code() {
+        let later = |id: &str, code: &str| AckResult::later(id.into(), code, "not yet".into(), 30_000);
+        let code = |r: &AckResult| r.error.as_ref().map(|e| (e.code.clone(), e.retry, e.retry_after_ms));
+        assert_eq!(unit_answers(vec![answered("a"), answered("b")], &BTreeSet::new()).unwrap().len(), 2);
+        let held = unit_answers(vec![answered("a"), later("b", "unknown_parent"), answered("c")], &BTreeSet::new())
+            .unwrap_err();
+        assert_eq!(
+            held.iter().map(code).collect::<Vec<_>>(),
+            vec![
+                Some(("unit_waiting".into(), true, Some(30_000))),
+                Some(("unknown_parent".into(), true, Some(30_000))),
+                Some(("unit_waiting".into(), true, Some(30_000)))
+            ]
+        );
+        let refused = unit_answers(
+            vec![later("a", "slow_mode"), AckResult::err("b".into(), "forbidden", "no".into(), false), answered("c")],
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.iter().map(code).collect::<Vec<_>>(),
+            vec![
+                Some(("unit_refused".into(), false, None)),
+                Some(("forbidden".into(), false, None)),
+                Some(("unit_refused".into(), false, None))
+            ]
+        );
+        // on the device: the companion is held, not refused, though its own parents are all here
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "space:s", "reaction.add", "m9", serde_json::json!({"target_id": "m9"}));
+        unit(&mut [&mut a, &mut b]);
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        let first = batches(&engine.pump(&store));
+        let results =
+            unit_answers(vec![answered(&a.id), later(&b.id, "unknown_parent")], &BTreeSet::new()).unwrap_err();
+        engine.on_frame(&mut store, Frame::Ack { batch: first[0].0.clone(), results });
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        assert!(engine.held.contains_key(&a.id) && engine.held.contains_key(&b.id));
+    }
+
+    /// Helium r2 M6: a cycle broken through an op of a unit never sends a member that is held.
+    #[test]
+    fn a_broken_cycle_never_sends_a_held_unit_member() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut thread = local(
+            10,
+            scope,
+            "channel.create",
+            "t1",
+            serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": "m1"}),
+        );
+        let mut other = local(11, "account:a", "relationship.set", "r", serde_json::json!({"until_at": 9}));
+        unit(&mut [&mut thread, &mut other]);
+        let msg = local(12, scope, "message.send", "m1", serde_json::json!({"channel_id": "t1", "text": "hi"}));
+        for o in [&thread, &other, &msg] {
+            store.add_local(o.clone());
+        }
+        engine.held.insert(other.id.clone(), 60_000);
+        let sent = pushed(&engine.pump(&store));
+        assert!(!sent.contains(&other.id) && !sent.contains(&thread.id), "{sent:?}");
+    }
+
+    /// Helium r2 L7: the reference server takes a unit all or none, as the server does.
+    #[test]
+    fn the_reference_server_takes_a_unit_whole_or_not_at_all() {
+        let acct = "0192f8c2-0000-7000-8000-0000000000a1";
+        let mut server = MemServer::new("sim");
+        server.devices.insert("d".into(), acct.into());
+        server.grant(acct, &format!("account:{acct}"));
+        let clock = ClockReading { wall: 0, mono: None, boot_id: None };
+        let hello = ClientEngine::new("d").on_connect(&mut MemStore::default(), clock, "t");
+        server.on_frame("d", hello, 0);
+        let member = |n: u8, scope: String| {
+            let mut o = local(
+                n as i64,
+                &scope,
+                "member.create",
+                &crate::id::new_id(n as u64, [n; 10]),
+                serde_json::json!({"name": "x"}),
+            );
+            o.id = crate::id::new_id(100 + n as u64, [n; 10]);
+            o
+        };
+        let mut a = member(1, format!("account:{acct}"));
+        let mut b = member(2, "account:0192f8c2-0000-7000-8000-0000000000b2".into());
+        unit(&mut [&mut a, &mut b]);
+        let out = server.on_frame("d", Frame::Push { batch: "b1".into(), ops: vec![a, b], restore: false }, 1);
+        let Some((_, Frame::Ack { results, .. })) = out.into_iter().find(|(_, f)| matches!(f, Frame::Ack { .. }))
+        else {
+            panic!("an ack")
+        };
+        assert!(results.iter().all(|r| r.error.as_ref().is_some_and(|e| !e.retry)), "{results:?}");
+        assert!(server.log.is_empty(), "nothing of the unit was kept");
+    }
+
+    /// Helium r3 #1: a unit refused only because the device is below its account's gate is refused
+    /// `upgrade_required` whole, so D-528's recovery brings every op of it back after the upgrade and
+    /// they go again together. Another refusal for good ends the unit, and decides.
+    #[test]
+    fn an_upgrade_brings_back_the_whole_unit() {
+        let up = |id: &str| AckResult::err(id.into(), UPGRADE_REQUIRED, UPGRADE_LEVEL_TEXT.into(), false);
+        let code = |r: &AckResult| r.error.as_ref().map(|e| e.code.clone());
+        let rs = unit_answers(vec![answered("a"), up("b"), answered("c")], &BTreeSet::new()).unwrap_err();
+        assert_eq!(rs.iter().map(code).collect::<Vec<_>>(), vec![Some(UPGRADE_REQUIRED.to_string()); 3]);
+        let rs = unit_answers(
+            vec![up("a"), AckResult::err("b".into(), "forbidden", "no".into(), false), answered("c")],
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rs.iter().map(code).collect::<Vec<_>>(),
+            vec![Some(UPGRADE_REQUIRED.into()), Some("forbidden".into()), Some("unit_refused".into())]
+        );
+        // on the device: refused whole, then the upgraded build's welcome sends it again whole
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut a, &mut b]);
+        let ids = vec![a.id.clone(), b.id.clone()];
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        let first = batches(&engine.pump(&store));
+        let results = unit_answers(vec![answered(&a.id), up(&b.id)], &BTreeSet::new()).unwrap_err();
+        engine.on_frame(&mut store, Frame::Ack { batch: first[0].0.clone(), results });
+        assert_eq!(store.rejected.len(), 2);
+        // the welcome sends what it brought back
+        let upgraded = live(&mut store);
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        let again: Vec<Vec<String>> =
+            upgraded.in_flight.values().map(|f| f.ids.iter().map(|(id, _)| id.clone()).collect()).collect();
+        assert_eq!(again, vec![ids]);
+    }
+
+    /// Astra d547 M4: a unit any op of which was refused for good, for any other reason, stays
+    /// refused after the upgrade: nothing of it goes again alone.
+    #[test]
+    fn an_upgrade_brings_back_no_part_of_a_unit_refused_for_good() {
+        let up = |id: &str| AckResult::err(id.into(), UPGRADE_REQUIRED, UPGRADE_LEVEL_TEXT.into(), false);
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+        let mut c = local(3, "account:a", "relationship.set", "next", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut a, &mut b, &mut c]);
+        for o in [&a, &b, &c] {
+            store.add_local(o.clone());
+        }
+        let first = batches(&engine.pump(&store));
+        let results = unit_answers(
+            vec![up(&a.id), AckResult::err(b.id.clone(), "forbidden", "no".into(), false), answered(&c.id)],
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        engine.on_frame(&mut store, Frame::Ack { batch: first[0].0.clone(), results });
+        assert_eq!(store.rejected.len(), 3);
+        let upgraded = live(&mut store);
+        assert!(upgraded.in_flight.is_empty(), "nothing of a refused unit goes again");
+        assert_eq!(store.rejected.len(), 3, "{:?}", store.rejected);
+    }
+
+    /// Astra d547 M5: an op of a unit stored before this push keeps its stored answer when the unit
+    /// is refused: the rollback cannot take it back, so it is never reported as refused.
+    #[test]
+    fn an_op_stored_before_keeps_its_answer_when_its_unit_is_refused() {
+        let bad = AckResult::err("b".into(), "forbidden", "no".into(), false);
+        let before: BTreeSet<String> = ["a".to_string()].into_iter().collect();
+        let rs = unit_answers(vec![answered("a"), bad.clone()], &before).unwrap_err();
+        assert_eq!(rs[0], answered("a"));
+        assert_eq!(rs[1], bad);
+        // on the reference server: A alone, then [A, bad B] as a unit
+        let (mut server, acct) = two_account_server();
+        let mut a = server_member(1, acct);
+        let seeded = push_to(&mut server, "d", vec![a.clone()], false);
+        assert_eq!(seeded[0].error, None);
+        let mut b = server_member(2, acct);
+        b.scope = "space:nowhere".into();
+        unit(&mut [&mut a, &mut b]);
+        let rs = push_to(&mut server, "d", vec![a, b], false);
+        assert_eq!(rs[0], seeded[0], "A keeps its stored stamp");
+        assert!(rs[1].error.as_ref().is_some_and(|e| !e.retry && e.code != "unit_refused"), "{rs:?}");
+        assert_eq!(server.log.len(), 1);
+    }
+
+    /// Astra d547 L6: a run naming an op of its unit twice is refused before anything is looked up.
+    /// The server's half is in `a_unit_counts_each_op_once_by_its_final_answer` (Astra d547 r3).
+    #[test]
+    fn a_unit_is_whole_when_its_missing_op_is_stored_already() {
+        let (mut server, acct) = two_account_server();
+        let mut a = server_member(1, acct);
+        assert_eq!(push_to(&mut server, "d", vec![a.clone()], false)[0].error, None);
+        let mut b = server_member(2, acct);
+        unit(&mut [&mut a, &mut b]);
+        let rs = push_to(&mut server, "d", vec![b], false);
+        assert_eq!((rs.len(), rs[0].error.clone()), (1, None), "{rs:?}");
+        assert_eq!(server.log.len(), 2);
+    }
+
+    #[test]
+    fn a_unit_run_with_a_repeated_op_is_refused() {
+        let (mut server, acct) = two_account_server();
+        let mut a = server_member(1, acct);
+        let mut b = server_member(2, acct);
+        unit(&mut [&mut a, &mut b]);
+        let rs = push_to(&mut server, "d", vec![a.clone(), b.clone(), a, b], false);
+        assert!(rs.iter().all(|r| r.error.as_ref().is_some_and(|e| e.code == "bad_unit")), "{rs:?}");
+        assert!(server.log.is_empty());
+    }
+
+    /// Astra d547 H1: an op whose id another account's stored op has is answered as an op whose id
+    /// is free: no stamp of the stored op, nothing of its unit kept, the same refusal as a free id
+    /// for an op that may not be written. Readable restore copies are still answered as stored.
+    #[test]
+    fn another_accounts_stored_op_is_never_a_duplicate() {
+        let (mut server, acct) = two_account_server();
+        let other = "0192f8c2-0000-7000-8000-0000000000b2";
+        let theirs = server_member(1, other);
+        assert_eq!(push_to(&mut server, "e", vec![theirs.clone()], false)[0].error, None);
+        // the same id, in a scope the pusher may not write, against a free id in its place
+        let mut forged = theirs.clone();
+        forged.scope = "space:nowhere".into();
+        forged.account_id = None;
+        forged.seq = None;
+        let mut free = forged.clone();
+        free.id = crate::id::new_id(77, [7; 10]);
+        let rs = push_to(&mut server, "d", vec![forged.clone()], false);
+        let control = push_to(&mut server, "d", vec![free], false);
+        assert_eq!(rs[0].seq, None, "{rs:?}");
+        assert_eq!(rs[0].error, control[0].error);
+        // in a scope it may write: refused, never its stamp
+        let mut mine = forged.clone();
+        mine.scope = format!("account:{acct}");
+        let rs = push_to(&mut server, "d", vec![mine.clone()], false);
+        assert!(rs[0].seq.is_none() && rs[0].account_id.is_none() && rs[0].error.is_some(), "{rs:?}");
+        // in a unit: nothing of it is kept
+        let mut fresh = server_member(3, acct);
+        unit(&mut [&mut fresh, &mut mine]);
+        let rs = push_to(&mut server, "d", vec![fresh, mine], false);
+        assert!(rs.iter().all(|r| r.seq.is_none() && r.error.is_some()), "{rs:?}");
+        assert_eq!(server.log.len(), 1);
+    }
+
+    /// A server with two accounts, each with one connected device (`d` for `a1`, `e` for `b2`).
+    fn two_account_server() -> (MemServer, &'static str) {
+        let acct = "0192f8c2-0000-7000-8000-0000000000a1";
+        let other = "0192f8c2-0000-7000-8000-0000000000b2";
+        let mut server = MemServer::new("sim");
+        for (d, a) in [("d", acct), ("e", other)] {
+            server.devices.insert(d.into(), a.into());
+            server.grant(a, &format!("account:{a}"));
+            let clock = ClockReading { wall: 0, mono: None, boot_id: None };
+            let hello = ClientEngine::new(d).on_connect(&mut MemStore::default(), clock, "t");
+            server.on_frame(d, hello, 0);
+        }
+        (server, acct)
+    }
+
+    fn server_member(n: u8, account: &str) -> Op {
+        let mut o = local(
+            n as i64,
+            &format!("account:{account}"),
+            "member.create",
+            &crate::id::new_id(n as u64, [n; 10]),
+            serde_json::json!({"name": "x"}),
+        );
+        o.id = crate::id::new_id(100 + n as u64, [n; 10]);
+        o.account_id = None;
+        o
+    }
+
+    fn push_to(server: &mut MemServer, d: &str, ops: Vec<Op>, restore: bool) -> Vec<AckResult> {
+        let out = server.on_frame(d, Frame::Push { batch: "b".into(), ops, restore }, 1);
+        out.into_iter()
+            .find_map(|(_, f)| match f {
+                Frame::Ack { results, .. } => Some(results),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// Helium r3 #2: a copy demoted for a restore carries no unit (one saved by an older build may).
+    #[test]
+    fn a_copy_demoted_for_a_restore_carries_no_unit() {
+        let mut store = MemStore::default();
+        let mut o = confirmed(1, "space:s");
+        o.unit = vec![o.id.clone(), crate::id::new_id(9, [9; 10])];
+        let id = o.id.clone();
+        store.put_remote(o);
+        store.demote_for_restore("space:s");
+        assert!(store.ops[&id].seq.is_none() && store.ops[&id].unit.is_empty());
+    }
+
+    /// Helium r3 #2: the reference server refuses a unit of the wrong shape, or one not whole
+    /// (another account's op never completes it), and strips a unit from a restore copy, as the
+    /// server does.
+    #[test]
+    fn the_reference_server_checks_a_unit_as_the_server_does() {
+        let acct = "0192f8c2-0000-7000-8000-0000000000a1";
+        let other = "0192f8c2-0000-7000-8000-0000000000b2";
+        let mut server = MemServer::new("sim");
+        for (d, a) in [("d", acct), ("e", other)] {
+            server.devices.insert(d.into(), a.into());
+            server.grant(a, &format!("account:{a}"));
+            let clock = ClockReading { wall: 0, mono: None, boot_id: None };
+            let hello = ClientEngine::new(d).on_connect(&mut MemStore::default(), clock, "t");
+            server.on_frame(d, hello, 0);
+        }
+        let member = |n: u8, a: &str| {
+            let mut o = local(
+                n as i64,
+                &format!("account:{a}"),
+                "member.create",
+                &crate::id::new_id(n as u64, [n; 10]),
+                serde_json::json!({"name": "x"}),
+            );
+            o.id = crate::id::new_id(100 + n as u64, [n; 10]);
+            o
+        };
+        let push = |server: &mut MemServer, d: &str, ops: Vec<Op>, restore: bool| {
+            let out = server.on_frame(d, Frame::Push { batch: "b".into(), ops, restore }, 1);
+            out.into_iter()
+                .find_map(|(_, f)| match f {
+                    Frame::Ack { results, .. } => Some(results),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let codes = |rs: &[AckResult]| rs.iter().map(|r| r.error.as_ref().map(|e| e.code.clone())).collect::<Vec<_>>();
+        // another account's op, stored
+        let theirs = member(1, other);
+        assert_eq!(codes(&push(&mut server, "e", vec![theirs.clone()], false)), vec![None]);
+        // a unit of one op: the wrong shape
+        let mut lone = member(2, acct);
+        lone.unit = vec![lone.id.clone()];
+        assert_eq!(codes(&push(&mut server, "d", vec![lone], false)), vec![Some("bad_unit".into())]);
+        // a unit naming another account's op: not whole
+        let mut mine = member(3, acct);
+        mine.unit = vec![mine.id.clone(), theirs.id.clone()];
+        assert_eq!(codes(&push(&mut server, "d", vec![mine], false)), vec![Some("incomplete_unit".into())]);
+        assert_eq!(server.log.len(), 1);
+        // a restore copy is stored without its unit
+        server.restore_open = true;
+        let mut copy = member(4, acct);
+        copy.account_id = Some(acct.into());
+        copy.unit = vec![copy.id.clone(), crate::id::new_id(9, [9; 10])];
+        assert_eq!(codes(&push(&mut server, "d", vec![copy.clone()], true)), vec![None]);
+        assert!(server.log.iter().all(|o| o.unit.is_empty()));
+    }
+
+    /// Helium r3 #5: a cycle whose op to send waits on a held op of its unit does not keep another,
+    /// unrelated cycle of the queue from being broken.
+    #[test]
+    fn a_held_unit_does_not_block_an_unrelated_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let cycle = |n: i64, t: &str, m: &str| {
+            (
+                local(
+                    n,
+                    scope,
+                    "channel.create",
+                    t,
+                    serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": m}),
+                ),
+                local(n + 2, scope, "message.send", m, serde_json::json!({"channel_id": t, "text": "hi"})),
+            )
+        };
+        let (mut thread, msg) = cycle(10, "t1", "m1");
+        let mut other = local(11, "account:a", "relationship.set", "r", serde_json::json!({"until_at": 9}));
+        unit(&mut [&mut thread, &mut other]);
+        let (thread2, msg2) = cycle(20, "t2", "m2");
+        for o in [&thread, &other, &msg, &thread2, &msg2] {
+            store.add_local(o.clone());
+        }
+        engine.held.insert(other.id.clone(), 60_000);
+        let sent = pushed(&engine.pump(&store));
+        assert_eq!(sent, vec![thread2.id.clone()]);
     }
 
     fn pushed_of(batches: &[(String, Vec<String>)]) -> Vec<String> {
@@ -6261,6 +7370,7 @@ mod tests {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 

@@ -111,7 +111,8 @@ class Duals private constructor(private val input: String, private val rows: Lis
         val ends = twins(rows.flatMap { it.ends }.distinct().map { End(it, now(it)) })
         val lead = rows[0]
         return Dual(rows.map { it.held }, ends, members ?: ends.flatMap { it.now }.distinct(), lead.until,
-            KEPT.filter { !lead.fields.isNull(it) && lead.fields.has(it) }.associateWith { lead.fields.get(it) })
+            // an explicit null is a choice (D-537: "defer"), never the same as absent ("follows the type")
+            KEPT.filter { lead.fields.has(it) }.associateWith { lead.fields.get(it) })
     }
 
     /** The duals in force that name [id], as they are now. */
@@ -233,7 +234,7 @@ class Duals private constructor(private val input: String, private val rows: Lis
 
     companion object {
         /** §3.2's fields of a v2 row besides who is in it and when. */
-        private val KEPT = listOf("certain", "priority", "note", "to_label", "visibility", "see", "act", "side", "shown", "listed", "posts",
+        private val KEPT = listOf("certain", "priority", "condition", "note", "to_label", "visibility", "see", "act", "side", "shown", "listed", "posts",
             "see_messages", "inseparable", "one_shown", "present")
         /** The rows core's device reader wants beside the remaps, and nothing more (no messages). */
         private val TABLES = listOf("member", "member_group", "relationship_type", "relationship", "pref")

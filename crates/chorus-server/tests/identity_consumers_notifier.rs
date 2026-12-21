@@ -71,6 +71,7 @@ fn op(kind: &str, payload: Value) -> Op {
         device_id: Some("phone".into()),
         occurred_at: Some(0),
         received_at: Some(0),
+        unit: Vec::new(),
     }
 }
 

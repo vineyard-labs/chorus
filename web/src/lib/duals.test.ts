@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { core, loadCore } from './core';
 import { WebReplica } from './core/pkg/chorus_wasm.js';
-import { blockedBy, CHANGED, changedSince, changeOf, dateProblem, endDual, laterText, removeDual, replaceText, reviveDual, shareOne, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
+import { blockedBy, CHANGED, changedSince, changeOf, dateProblem, endDual, proposedDual, removeDual, replaceText, reviveDual, shareOne, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
 import { dualsOf, type Dual, type Duals } from './duals';
 import { counts } from './member-directory';
 import { rest, type Words } from './remap-preview';
@@ -176,6 +176,27 @@ describe('what the sheet writes', () => {
     expect([old.until_at, (old.ends as unknown[]).length]).toEqual([NOW, 2]); // its own ends are untouched
   });
 
+  it('a replacement keeps the condition and every explicit clear, and the preview reads the same row (R2d2b r2)', () => {
+    const condition = { present: { who: { member: wren } } };
+    const r = replicaOf([...typeOps(), dualRow(1, [wren, ember], { since_at: DAY0, condition, see: null, see_messages: null, one_shown: 'off' })]);
+    const from = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW)!.live;
+    const d = draft({ from, ends: [wren, ember, kai] });
+    const ops = writeDual(writer(true), d);
+    const fresh = ops[1].payload;
+    expect(fresh).toMatchObject({ condition, see: null, see_messages: null, one_shown: 'off' });
+    expect('see' in fresh && 'see_messages' in fresh).toBe(true); // a clear stays a clear, never "follows the type"
+    // a row that never overrode anything follows the type in its replacement too: no clear made up
+    const plain = replicaOf([...typeOps(), dualRow(1, [wren, ember], { since_at: DAY0 })]);
+    const plainFrom = dualsOf(JSON.parse(plain.projection()) as Projection, ME, NOW)!.live;
+    const plainNew = writeDual(writer(true), draft({ from: plainFrom, ends: [wren, ember, kai] }))[1].payload;
+    expect(['see', 'act', 'see_messages', 'one_shown', 'present', 'condition'].filter((k) => k in plainNew)).toEqual([]);
+    // what "What this dual does" reads is the row Save writes, field for field
+    const { row } = proposedDual(JSON.parse(r.projection()) as Projection, ME, d);
+    const { form: _form, ...written } = fresh;
+    expect(row.fields).toEqual(written);
+    apply(r, ops);
+  });
+
   it('a change to a combined dual covers every row, and taking it back takes them all', () => {
     const r = replicaOf([...typeOps(), dualRow(1, [wren, ember]), dualRow(2, [ember, ash])]);
     const from = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW)!.live;
@@ -240,7 +261,6 @@ describe('what the sheet writes', () => {
   it('says it plainly', () => {
     expect(sharesText(['San Tiago'], 'Foxglove')).toBe("San Tiago shares Foxglove's subsystem");
     expect(sharesText(['San Tiago', 'Kai'], 'Foxglove')).toBe("San Tiago and Kai share Foxglove's subsystem");
-    expect(laterText(['Foxglove', 'San Tiago'])).toBe("Foxglove and San Tiago share chats, speak in each other's chats, and count as each other for @front, reads and alerts.");
     expect(replaceText(['A', 'B', 'C'], null)).toBe('The dual as it was ends now, and one with A, B and C starts. The old one stays in their records.');
   });
 });

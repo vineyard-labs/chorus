@@ -336,6 +336,7 @@ fn a_v1_relink_after_an_unmarked_v2_ends_patch_leaves_no_stale_relation_ends() {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         let s = chorus_server::ingest::Session {
             caps: Vec::new(),

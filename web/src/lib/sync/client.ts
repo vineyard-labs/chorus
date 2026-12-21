@@ -1276,6 +1276,17 @@ export class SyncClient {
     this.changed(out.frames);
   }
 
+  /** Ops that must also *arrive* together (SYNC §6.5): one unit, sent in one batch and taken by the
+   * server all or none, wherever the outbox goes (a reload, another tab). A relationship's recorded
+   * change is one (IDENTITY §5.5). At most 64 ops; an error means none was added. */
+  createUnit(ops: { id: string; kind: string; scope: string; entity_id: string | null; payload: unknown }[]): void {
+    if (!this.replica) throw new Error('not set up');
+    this.writable();
+    const now = { now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() };
+    const out = JSON.parse(this.replica.createUnit(JSON.stringify(ops), JSON.stringify(now))) as { frames: string[] };
+    this.changed(out.frames);
+  }
+
   /** Our remaps in order, each with its companion ops (IDENTITY §4.7); [] while opening. */
   remaps(): RecordedRemap[] {
     if (!this.replica || this.opening) return [];

@@ -41,13 +41,20 @@
   const dualType = $derived(own ? core.dualTemplate(sync.accountId).id : '');
   const types = $derived(relationshipTypes(projection).filter((t) => t.id !== dualType));
   const all = $derived(relationships(projection));
-  const links = $derived(all.filter((r) => r.from_member_id === id || (r.to_kind === 'member' && r.to_id === id)));
+  const every = $derived(all.filter((r) => r.from_member_id === id || (r.to_kind === 'member' && r.to_id === id)));
+  // one that ended stays as the record, folded with the ended duals (IDENTITY §5.5)
+  const over = (r: (typeof every)[number]) => r.until_at !== null && r.until_at <= Date.now();
+  const links = $derived(every.filter((r) => !over(r)));
+  const gone = $derived(every.filter(over).sort((a, b) => b.until_at! - a.until_at!));
   const typeById = $derived(new Map(types.map((t) => [t.id, t])));
 
   let tab = $state<'inside' | 'friends'>('inside');
   let adding = $state(false);
   let typesOpen = $state(false);
   let editLink = $state('');
+  let moreLink = $state('');
+  /** Effects act between our own members only, so only those have "More" (IDENTITY §5.2). */
+  const hasMore = (r: (typeof links)[number]) => r.to_kind === 'member' && ownIds.has(r.from_member_id) && ownIds.has(r.to_id ?? '');
   const ownIds = $derived(new Set(people.map((m) => m.id)));
   const otherId = (r: (typeof links)[number]) => (r.from_member_id === id ? (r.to_kind === 'member' ? r.to_id ?? '' : '') : r.from_member_id);
   const isInside = (r: (typeof links)[number]) => { const o = otherId(r); return !!o && ownIds.has(o); };
@@ -121,14 +128,14 @@
     {#each tab === 'inside' ? inside : outside as link (link.id)}
       {@const other = otherId(link)}
       <li class="link">
-        <span class="who"><strong>{relatedName(link)}</strong><Pill tone="accent">{relatedType(link)}</Pill>{#if link.note}<small>{link.note}</small>{/if}</span>
+        <span class="who"><strong>{relatedName(link)}</strong><Pill tone="accent">{relatedType(link)}</Pill>{#if !link.certain}<small>Uncertain</small>{/if}{#if link.note}<small>{link.note}</small>{/if}</span>
         {#if tab === 'inside' && other && own}<button type="button" class="act" onclick={() => openMemberDm(projection, id, other)}>Message</button>
         {:else if tab === 'friends' && viewHref(link)}<a class="act" href={viewHref(link)}>View</a>{/if}
         {#if own}<button type="button" class="more" aria-label="Edit {relatedName(link)}" onclick={() => (editLink = link.id)}><Icon name="more" size={18} /></button>{/if}
       </li>
     {:else}{#if tab !== 'inside' || !mine.length}<EmptyState icon="members" label="No relationships yet" action={own ? 'Add relationship' : undefined} onaction={() => (menu = true)} />{/if}{/each}
   </ul>
-  {#if tab === 'inside' && ended.length}
+  {#if tab === 'inside' && (ended.length || gone.length)}
     <details>
       <summary>Ended</summary>
       <ul>{#each ended as p (p.dual?.rows[0].id ?? `${p.until}:${p.who.map((w) => w.end.id).join()}`)}
@@ -138,6 +145,8 @@
             {:else}{#each p.who as w (w.end.id)}<small>{endName(w.end, nameOf)}, {spanText(w.since, p.until)}</small>{/each}{/if}</span>
           {#if p.dual && !p.wentOn}<button type="button" class="more" aria-label="Edit the ended dual with {whoText(p.who)}" onclick={() => (past = p)}><Icon name="more" size={18} /></button>{/if}
         </li>
+      {/each}{#each gone as link (link.id)}
+        <li class="link"><span class="who"><strong>{relatedName(link)}</strong><Pill>{relatedType(link)}</Pill><small>{spanText(link.since_at, link.until_at!)}</small></span></li>
       {/each}</ul>
     </details>
   {/if}
@@ -185,10 +194,12 @@
   {#if link}
     <Sheet title={relatedName(link)} onclose={() => (editLink = '')}>
       <AudienceChip label="Relationship" value={audienceOf(link.visibility)} own buckets={sharing} onchange={(a) => sync.create('relationship.set', sync.accountScope, link.id, { visibility: a ?? { mode: 'private' } })} />
+      {#if hasMore(link)}<Button variant="quiet" block type="button" onclick={() => { moreLink = link.id; editLink = ''; }}>More</Button>{/if}
       <Button variant="danger-soft" type="button" class="danger" onclick={() => { sync.create('relationship.delete', sync.accountScope, link.id, {}); editLink = ''; }}>Remove</Button>
     </Sheet>
   {/if}
 {/if}
+{#if moreLink}<Lazy load={screens.relationMore} {projection} id={moreLink} onclose={() => (moreLink = '')} />{/if}
 
 <style>
   .who { flex: 1; min-width: 0; display: grid; gap: 2px; }

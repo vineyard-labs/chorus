@@ -22,7 +22,17 @@ while phones keep working.
 1. **No lost writes.** An op created on any device is eventually stored on the server, unless the
    server rejects it for permission/validation, in which case the device shows it in *Sync issues*.
 2. **Idempotent.** Delivering the same op any number of times, in any order, has the same effect as
-   once. The op `id` is the idempotency key.
+   once. The op `id` is the idempotency key, within an account: the server answers a duplicate with
+   its stored stamp only to the account that wrote it, or to a restore copy of an op ordinary
+   sync would hand this device: the account holds the stored op's scope (`ingest::can_access`) and
+   `access::read::receives` admits the op, so an aside or its thread stays hidden from a member of
+   its space, and everything from an account outside the scope (Astra d547 r2 H1, r3). The restore window (§7.3)
+   does not matter here: ordinary sync hands over that stamp anyway. `MemServer` models only scope
+   visibility here. An op whose id another account's op already has is judged as if the id were free and
+   refused `unprocessable` where it would be stored, never told of the other op (`ingest::accept_op`,
+   `MemServer::accept`; Astra d547 H1). Ids are random UUIDv7s, so only one who already knows an id
+   can meet it; a fully valid op reusing a known id is refused where a fresh one is taken, which a
+   shared id space cannot hide (PluralKit import ids are derived, NOTES).
 3. **Order-independent projection.** Projected state is a deterministic function of the *set* of
    ops, not of arrival order. (This is what makes resync boring.)
 4. **Convergence.** Two replicas holding the same set of ops for a scope have byte-identical
@@ -293,7 +303,8 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
  "enabled_caps":["ident2","ident4","seal1"]}   // optional: sorted exact names the release enables (D-536);
                                                 // absent on an older server means [] (never a release fallback)
 
-// C→S: outbox, in creation order, ≤ 500 ops or 1 MB per batch
+// C→S: outbox, in creation order, ≤ 500 ops (BATCH_OPS) or 1 MiB of encoded ops (BATCH_BYTES) per
+// batch; a unit (§6.5) heavier than that goes alone; nothing over MESSAGE_MAX_BYTES (8 MiB) is read
 {"t":"push","batch":"b-17","ops":[{…op envelope…}]}          // "restore":true for reconcile pushes
 
 // S→C
@@ -516,6 +527,85 @@ pre-connect divergence still uses the normal digest repair protocol; pending res
 is preserved because staging never removes/re-adds a scope as a reset.
 
 ### 6.5 Client engine
+
+**Units (D-547).** Some changes are several ops that must never
+arrive apart: a relationship's recorded change (IDENTITY §5.5) ends the old row, starts a new one
+(on a v1 row, a v1 patch and a v2 patch) and may post a Journal note; the old row's end alone, or
+the new row without its dates and overrides, would change history and could grant access neither
+state grants. A device writes them as one **unit** (`Replica::create_unit_with`, `createUnit` on the
+web and Android): every op of it carries the optional envelope field `unit`, the ids of all its ops
+in the order they were made (2 to `MAX_UNIT` = 64, this op's own among them; `op::validate_new`
+refuses any other shape). The field is on the op itself, so it survives every place the outbox goes:
+the saved rows, a reload, another tab's handoff (`adopt_local`).
+- **The pump** (`fill_batch`) puts a unit in one batch or none: met in the outbox, it takes every
+  still-unsent op of the unit, in unit order, or closes the batch before it when it does not fit
+  (the unit opens the next one). It waits whole: while one of its ops is in flight or held, or
+  waits on an op outside the unit that is not accepted yet (the dependency rule below, with the
+  unit's own creations not counted: inside a unit a dependent rides with its parent). Restore
+  copies carry no unit (the server never stores it, and a device clears it when a copy is stamped
+  as accepted, `Stamp::apply`, or demoted for a restore, `demote_for_restore`). When the pump has
+  to break a cycle (`break_cycle`) a unit is one node: it waits on what any op of it waits on outside
+  it, a unit with an op in flight or held is left out (its ack or tick brings the next pump), and a
+  unit is never what is sent to break a cycle, so a second pump, or a held parent's tick, never
+  releases a unit ahead of an op it needs; another cycle of the queue is still broken.
+  `cancel_held` gives up every op of the unit still in the outbox, held or not (and any sync
+  issue an older server left for one), and refuses while one of them is in flight.
+  **Known limit:** a cycle made only of units (each waiting, through an op outside it, on another
+  unit) has no op the pump may send to break it, so it waits until something outside changes. No
+  flow writes such a queue (a relationship change, a dual replacement and their notes name nothing
+  outside themselves that waits on them); it is a limit of recovering a malformed queue only, and
+  an op that is not of a unit on the same cycle is still sent to break it.
+  **Size.** A unit goes in one push, so its ops encoded as sent (each naming the whole unit) may
+  weigh at most `UNIT_MAX_BYTES` (6 MiB, under the server's 8 MiB `MESSAGE_MAX_BYTES`). `createUnit`
+  refuses a heavier one before adding anything (`too_large`, "This change is too large to send in
+  one piece. …", shown as it is); one an older build queued is refused on the device at the next
+  frame, as a change in Sync issues, never sent again. A unit that does not fit in what is left of
+  a batch (`BATCH_BYTES`, `BATCH_OPS`) opens the next push, alone if it is heavier than a batch.
+  Tests: `a_unit_never_splits_across_batches` (one, two and three places left in a batch),
+  `a_unit_waits_whole_and_carries_its_own_dependents`, `a_held_unit_goes_again_whole`,
+  `a_unit_is_stamped_sent_together_and_cancelled_whole`, `a_waiting_unit_stays_waiting_on_every_pump`,
+  `a_free_op_of_a_held_unit_does_not_block_an_unrelated_cycle`,
+  `a_unit_after_a_nearly_full_batch_opens_the_next_push`,
+  `a_queued_unit_too_heavy_to_send_is_refused_on_the_device`,
+  `a_unit_too_heavy_to_send_is_refused_before_anything_is_added`.
+- **The server** (`app/sync.rs`, `accept_unit`) first asks `sync::unit_refusal` (the one check,
+  shared with `MemServer`): each op's unit shape (`op::unit_shape`; else `bad_unit`, before any
+  lookup) and no op of it twice in the run (`bad_unit`), then whether it arrived whole (below). Then it judges a run of ops naming the same unit in one
+  savepoint, in order. Any op refused or held rolls the whole unit back, and `sync::unit_answers`
+  (the one place, shared with `MemServer`) answers it: the deciding op (the first refused for good
+  other than `upgrade_required`, else the first refused for good, else the first held) keeps its
+  answer, the others are refused `unit_refused` (`A change it goes with was refused: …`) or held
+  `unit_waiting` for the same wait, so the device sends them again together. A unit refused only
+  `upgrade_required` is refused so whole, so the upgrade's recovery (D-528, `relist_upgraded`)
+  sends every op of it again together; a unit any op of which was refused for good on another
+  ground stays refused, nothing of it relisted. An op of the unit stored before this push (a
+  duplicate) keeps its stored answer: the rollback cannot take it back. Companions never get the trigger's code: a device judges `unknown_parent` expiry per op
+  and would refuse a companion apart from its unit. A unit that did not arrive whole (an op of it
+  neither in the run nor stored before **by the same account**: another account's op id is never
+  looked at) is refused `incomplete_unit`. Each op of a unit is counted in the metrics once, by its
+  final answer after the unit is decided (`ingest::Outcome`): a held unit is all held, a refused one
+  all refused, an op stored before a duplicate; nothing is counted on a storage error, and the
+  accepted counter never goes down (Astra d547 r2). The stored op and what is sent on carry no `unit`, a restore
+  re-push included. The answer codes are core's (`UNIT_WAITING`, `UNIT_REFUSED`, `BAD_UNIT`,
+  `INCOMPLETE_UNIT`): `tests/unit_choke_point.rs` fails if any other source spells them, if any
+  server source uses a decision constant (only `UNIT_WAITING`, in `accept_unit`'s held chain), if
+  `accept_unit` builds an answer itself, if `unit_refusal` and `unit_answers` are not called inside
+  `accept_unit` and `MemServer`'s push, or if the
+  accepted counter is ever decremented (D-443); it checks itself against a local
+  completeness answer, one built by a helper in another module, and a call moved elsewhere. Also `a_unit_counts_each_op_once_by_its_final_answer`,
+  `a_restore_push_never_gets_the_stamp_of_an_op_it_cannot_receive`. Tests: `a_unit_is_taken_whole_or_not_at_all`,
+  `a_unit_meets_foreign_ids_stored_ops_repeats_and_holds` (a real slow-mode hold, held whole, taken
+  whole later), `another_accounts_stored_op_is_never_a_duplicate`,
+  `an_op_stored_before_keeps_its_answer_when_its_unit_is_refused`, `a_unit_run_with_a_repeated_op_is_refused`,
+  `an_upgrade_brings_back_no_part_of_a_unit_refused_for_good`,
+  `a_unit_is_answered_whole_and_companions_wait_on_their_own_code`,
+  `the_reference_server_takes_a_unit_whole_or_not_at_all`, `a_stamped_copy_carries_no_unit`,
+  `a_broken_cycle_never_sends_a_held_unit_member`, `cancelling_a_held_op_gives_up_its_unheld_companions`,
+  `an_upgrade_brings_back_the_whole_unit`, `a_copy_demoted_for_a_restore_carries_no_unit`,
+  `the_reference_server_checks_a_unit_as_the_server_does`, `a_held_unit_does_not_block_an_unrelated_cycle`.
+  A server from before units ignores the field and judges the ops one by one; they still arrive in
+  one batch. The web journal (`journal.ts`) keeps one key per row by design: a tab lost mid-write can
+  leave part of a unit, which a server with units refuses `incomplete_unit` (nothing applied).
 
 **Held ops (D-076).** An ack error with `retry: true` and `retry_after_ms` holds that op: `pump`
 skips it until then, `tick(now)` sends it once the time has come, `held()` lists them for the UI
@@ -900,7 +990,7 @@ user action
   `welcome`) is forgotten (`ClientStore::forget`): its confirmed ops *and* the copies it was
   restoring to a restored server go; only the device's own unsent ops stay, to be refused with a
   reason. An ack for a batch whose scope went away while it was in flight forgets that scope
-  again: the server acks an op it already has by id before asking about access, which would
+  again: the server acks an op its account already has by id before asking about access, which would
   otherwise confirm it on a device that no longer reads the scope (found by the simulator, §9.2).
 - **Nothing is swept while a restore is pending (D-467).** While a restore copy (§7.3) is pending
   — held ones included — a `caught` moves the cursor and nothing else: no comparison, repair,
@@ -1000,10 +1090,13 @@ user action
    restore until an admin closes it with `chorus-server reconcile-close`, after
    `reconcile-status` shows every device back, or 7 days after the restore at the latest, D-067),
    the server keeps a restore-pushed op's original
-   author, device and times and only assigns a new `seq`; known ids are no-ops that return the
-   stored stamp. Outside the window, unseen restore pushes are treated as fresh ops from the pusher,
+   author, device and times and only assigns a new `seq`; known ids are no-ops.
+   Outside the window, unseen restore pushes are treated as fresh ops from the pusher,
    including `validate_new` and its current value rules. An old shape that no longer passes those
-   rules gets a non-retryable `bad_request`; an already-known id still returns its stored stamp.
+   rules gets a non-retryable `bad_request`. Who gets the stored stamp of an already-known id is §1
+   invariant 2's rule, the same in and out of the window. A copy of an op this device no longer
+   receives is refused; the device keeps it, refused and unconfirmed, because the refusal cannot
+   say whether the server has the op and dropping it could lose the only copy.
    The claimed
    author still passes the ownership checks (scope, payload references, speaker, private asides;
    D-123); only the checks that depend on current state are skipped.

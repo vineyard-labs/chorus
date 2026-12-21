@@ -710,6 +710,7 @@ impl Device {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 
@@ -834,6 +835,7 @@ impl Device {
                     device_id: None,
                     occurred_at: None,
                     received_at: None,
+                    unit: Vec::new(),
                 };
                 if self.world.track.load(Relaxed) {
                     self.world.sent.lock().unwrap().insert(id.clone(), Instant::now());

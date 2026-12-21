@@ -98,6 +98,10 @@ export interface RelationshipRow {
   type_id: string;
   note?: string;
   visibility: { mode: string };
+  /** In force from `since_at` until `until_at`; null: always. */
+  since_at: number | null;
+  until_at: number | null;
+  certain: boolean;
 }
 
 export interface MemberListRow {
@@ -157,8 +161,17 @@ export function relationships(p: Projection): RelationshipRow[] {
       type_id: str(row.fields.type_id) ?? '', note: str(row.fields.note),
       visibility: row.fields.visibility && typeof row.fields.visibility === 'object' && !Array.isArray(row.fields.visibility)
         ? row.fields.visibility as { mode: string } : { mode: 'private' },
+      since_at: typeof row.fields.since_at === 'number' ? row.fields.since_at : null,
+      until_at: typeof row.fields.until_at === 'number' ? row.fields.until_at : null,
+      certain: row.fields.certain !== false && row.fields.certain !== 0,
     }))
     .filter((row) => row.type_id && (row.to_kind === 'group' || (row.from_member_id && (row.to_id || row.to_label))));
+}
+
+/** One stored relationship as projected, for the editor that writes it back (relation-edit.ts). */
+export function storedRelationship(p: Projection, id: string): { id: string; fields: Record<string, unknown> } | null {
+  const row = (p.rows.relationship as Rows | undefined)?.[id];
+  return row?.exists ? { id, fields: row.fields } : null;
 }
 
 export function buckets(p: Projection): BucketRow[] {

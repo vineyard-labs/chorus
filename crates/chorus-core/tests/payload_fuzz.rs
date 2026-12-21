@@ -142,6 +142,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
                 device_id: Some("d".into()),
                 occurred_at: Some(at as i64),
                 received_at: Some(at as i64),
+                unit: Vec::new(),
             }
         })
 }

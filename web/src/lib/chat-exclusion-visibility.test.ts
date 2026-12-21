@@ -508,16 +508,20 @@ describe('D-443 device adapter and action choke points', () => {
     walk(root);
     const rel = (f: string) => f.slice(root.length).replaceAll('\\', '/');
     const resolve = /\bidentityResolve\s*\(/;
+    const preview = /\bidentityPreview\w*\s*\(/;
     const deviceView = /\bdeviceView\b/;
     const rawAccess = /\bchatAccess\b|\bmaySpeak\b/;
     const excludeKey = /chat_exclude/;
     const readers = (re: RegExp) => files.filter((f) => re.test(readFileSync(f, 'utf8'))).map(rel).sort();
     expect(readers(resolve)).toEqual(['core/index.ts', 'identity-device.ts']);
+    // what a relationship does is said by core's preview, asked only through the device bridge (R2d2b)
+    expect(readers(preview)).toEqual(['core/index.ts', 'identity-device.ts']);
     expect(readers(deviceView)).toEqual(['core/index.ts', 'identity-device.ts']);
     expect(readers(rawAccess)).toEqual(['chat-visible.ts', 'core/index.ts']);
     expect(readers(excludeKey)).toEqual(['chat-list.ts']);
     // planted bypasses must be caught by the same guards
     for (const bad of ['core.identityResolve(cfg, moment)', 'wasm.identityResolve({}, {})']) expect(resolve.test(bad), bad).toBe(true);
+    for (const bad of ['core.identityPreviewRelation(cfg, moment, change)', 'wasm.identityPreviewRemap ({}, {})']) expect(preview.test(bad), bad).toBe(true);
     for (const bad of ['{ deviceView: true }', 'query.deviceView = true']) expect(deviceView.test(bad), bad).toBe(true);
     for (const bad of ['dto.chatAccess.visible', 'return dto.maySpeak === true']) expect(rawAccess.test(bad), bad).toBe(true);
     for (const bad of ["'chat_exclude:' + id", "prefs['chat_exclude:ch']"]) expect(excludeKey.test(bad), bad).toBe(true);

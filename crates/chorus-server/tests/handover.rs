@@ -75,6 +75,7 @@ impl World {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         let s = ingest::Session {
             caps: Vec::new(),

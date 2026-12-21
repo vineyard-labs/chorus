@@ -94,6 +94,7 @@ impl World {
                     device_id: Some("phone".into()),
                     occurred_at: Some(at),
                     received_at: Some(at),
+                    unit: Vec::new(),
                 };
                 oplog::insert(&c, &o, false, false).unwrap();
             }
@@ -128,6 +129,7 @@ impl World {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         let s = ingest::Session {
             caps: Vec::new(),

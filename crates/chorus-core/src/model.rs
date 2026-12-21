@@ -663,6 +663,7 @@ mod tests {
             device_id: Some("dev".into()),
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 

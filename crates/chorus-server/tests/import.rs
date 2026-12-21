@@ -357,6 +357,7 @@ fn key_root(fx: &serde_json::Value, account: &str, n: u8, kid: &str, now: i64) -
         device_id: Some("dev_alpha".into()),
         occurred_at: Some(now),
         received_at: Some(now),
+        unit: Vec::new(),
     }
 }
 

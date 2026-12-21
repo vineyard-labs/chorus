@@ -466,6 +466,7 @@ fn post_reactions_require_an_owned_member_and_a_readable_existing_post() {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     // A post the reactor may not read takes the account-scoped `unknown_parent` hold, the same
     // answer a post id the log never saw gets (round 7, ACCESS.md §2.3): an offline reaction waits
@@ -517,6 +518,7 @@ async fn cross_account_replies_require_a_readable_parent_and_reach_its_author() 
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     // A private or deleted parent is one `unknown_parent` hold, exactly as a post id the log never
     // saw (round 7, ACCESS.md §2.3): the reply waits, and neither answer says which it was.

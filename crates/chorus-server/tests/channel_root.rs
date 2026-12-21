@@ -45,6 +45,7 @@ fn op(n: usize, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
         device_id: Some("d".into()),
         occurred_at: Some(at),
         received_at: Some(at),
+        unit: Vec::new(),
     }
 }
 

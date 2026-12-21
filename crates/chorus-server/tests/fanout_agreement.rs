@@ -77,6 +77,7 @@ fn say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, extra
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     let s = ingest::Session {
         caps: Vec::new(),
@@ -118,6 +119,7 @@ fn try_thread(w: &mut World, who: &str, space: &str, parent: &str) -> Option<Str
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     let s = ingest::Session {
         caps: Vec::new(),

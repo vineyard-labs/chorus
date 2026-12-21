@@ -236,6 +236,23 @@ class DualsTest {
         assertEquals(listOf(ember to day0), out.with(out.live[0], wren).map { it.end.id to it.since })
     }
 
+    /** R2d2b r2 (web parity): a replacement keeps the condition and every explicit clear (D-537), so
+     *  adding someone never brings back an effect the old row had cleared. */
+    @Test fun aReplacementKeepsTheConditionAndEveryExplicitClear() {
+        val condition = JSONObject().put("present", JSONObject().put("who", JSONObject().put("member", wren)))
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) {
+            put("since_at", day0); put("condition", condition); put("see", JSONObject.NULL); put("see_messages", JSONObject.NULL); put("one_shown", "off")
+        })
+        val fresh = DualEdit.write(writer(true), draft(latest(r)!!.live, listOf(wren, ember, kai), at = DEC1))[1].payload
+        assertEquals(condition.toString(), fresh.getJSONObject("condition").toString())
+        assertEquals(listOf(true, true, "off"), listOf(fresh.has("see") && fresh.isNull("see"), fresh.has("see_messages") && fresh.isNull("see_messages"), fresh.getString("one_shown")))
+        // a row that never overrode anything follows the type in its replacement too: no clear made up
+        val plain = replica(typeOps() + dualRow(1, listOf(wren, ember)) { put("since_at", day0) })
+        val plainNew = DualEdit.write(writer(true), draft(latest(plain)!!.live, listOf(wren, ember, kai), at = DEC1))[1].payload
+        assertEquals(emptyList<String>(), listOf("see", "act", "see_messages", "one_shown", "present", "condition").filter { plainNew.has(it) })
+        apply(r, DualEdit.write(writer(true), draft(latest(r)!!.live, listOf(wren, ember, kai), at = DEC1)), DEC1)
+    }
+
     @Test fun aChangeToACombinedDualCoversEveryRowAndRemoveTakesOnlyItsOwnRows() {
         val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) + dualRow(2, listOf(ember, ash)))
         val from = latest(r)!!.live
