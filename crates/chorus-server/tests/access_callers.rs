@@ -340,6 +340,11 @@ fn search_hit(f: &Fixture, v: &str, m: &str) -> bool {
 /// drives them.
 const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
     (
+        "ingest.rs",
+        "restore_copy_readable",
+        "a restore push's foreign duplicate (D-547, Astra d547 r3): the stamp only where pull would hand it over (can_access on the stored scope, then receives): `app::sync::tests::a_restore_push_never_gets_the_stamp_of_an_op_it_cannot_receive`",
+    ),
+    (
         "app/paged.rs",
         "handoff",
         "the paged catch-up's digest: `sync_e2e::a_hidden_confirmed_op_is_evicted_by_the_digest_repair`, `incremental_digests`",
