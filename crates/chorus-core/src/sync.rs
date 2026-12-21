@@ -1795,37 +1795,78 @@ impl ClientEngine {
         restore: bool,
         egress: Egress,
     ) -> Option<Record> {
-        let mut ops: BTreeMap<String, (usize, Record)> = BTreeMap::new();
-        let mut next: BTreeMap<String, String> = BTreeMap::new();
+        // the whole queue, in order
+        let mut queue: Vec<Record> = Vec::new();
         let mut skip = taken.clone();
         loop {
             let page = pending_page(store, &skip, BATCH_OPS, restore, egress);
             let n = page.len();
             for op in page {
                 skip.insert(op.id.clone());
-                match creators.blocker(&op, restore, taken, store) {
-                    // something it waits on is on its way: waiting, not cycling
-                    Some((_, true)) => return None,
-                    // nothing holds it any more (its blocker went since): it may go
-                    None => return Some(op),
-                    Some((dep, false)) => {
-                        let holder = creators.holders(&dep, &op.id, restore, store).into_iter().next()?.0;
-                        next.insert(op.id.clone(), holder);
-                    }
-                }
-                let at = ops.len();
-                ops.insert(op.id.clone(), (at, op));
+                queue.push(op);
             }
             if n < BATCH_OPS {
                 break;
             }
         }
-        // follow the links from the first op until one repeats: that op is on a cycle
-        // a cycle whose op to send is of a unit with an op held cannot be broken now (its unit
-        // waits); another cycle of the queue may, so the walk goes on from the next op it has not
-        // been through (Helium r3 #5)
-        let unit_held = |op: &Record| !restore && op.unit.iter().any(|id| taken.contains(id));
-        let mut order: Vec<(usize, String)> = ops.iter().map(|(id, (at, _))| (*at, id.clone())).collect();
+        // A unit (SYNC §6.5) is one node, named by its first id: it waits on what any op of it waits
+        // on outside it, and it is never what is sent to break a cycle, so no op of it goes ahead of
+        // an op outside it that it needs (Astra d547 H2). Restore copies carry no unit.
+        let unit_of = |o: &Record| (!restore && !o.unit.is_empty()).then(|| o.unit.clone());
+        let node_of: BTreeMap<String, String> =
+            queue.iter().map(|o| (o.id.clone(), unit_of(o).map_or_else(|| o.id.clone(), |u| u[0].clone()))).collect();
+        // each node's first place in the queue, the op to send for it (`None`: a unit) and the
+        // node it waits for
+        let mut place: BTreeMap<String, usize> = BTreeMap::new();
+        let mut send: BTreeMap<String, Option<Record>> = BTreeMap::new();
+        let mut next: BTreeMap<String, String> = BTreeMap::new();
+        let mut waiting_units: BTreeSet<String> = BTreeSet::new();
+        for (at, op) in queue.iter().enumerate() {
+            let node = node_of[&op.id].clone();
+            if place.contains_key(&node) || waiting_units.contains(&node) {
+                continue;
+            }
+            let holder = match unit_of(op) {
+                None => match creators.blocker(op, restore, taken, store) {
+                    // something it waits on is on its way: waiting, not cycling
+                    Some((_, true)) => return None,
+                    // nothing holds it any more (its blocker went since): it may go
+                    None => return Some(op.clone()),
+                    Some((dep, false)) => creators.holders(&dep, &op.id, restore, store).into_iter().next()?.0,
+                },
+                Some(unit) => {
+                    // an op of it held or in flight: the unit waits for that, apart from any cycle
+                    // (its tick or ack brings the next pump), and blocks nothing else here
+                    if unit.iter().any(|id| taken.contains(id)) {
+                        waiting_units.insert(node);
+                        continue;
+                    }
+                    let members = store.pending_unit(&unit);
+                    let inside: BTreeSet<String> = members.iter().map(|o| o.id.clone()).collect();
+                    let mut wait: Option<(Dep, String)> = None;
+                    for m in &members {
+                        match creators.blocker_outside(m, false, taken, store, &inside) {
+                            Some((_, true)) => return None,
+                            Some((dep, false)) if wait.is_none() => wait = Some((dep, m.id.clone())),
+                            _ => {}
+                        }
+                    }
+                    let Some((dep, me)) = wait else {
+                        // nothing outside holds it any more: it may go, whole
+                        return members.into_iter().next();
+                    };
+                    creators.holders(&dep, &me, restore, store).into_iter().find(|(h, _)| !inside.contains(h))?.0
+                }
+            };
+            place.insert(node.clone(), at);
+            send.insert(node.clone(), unit_of(op).is_none().then(|| op.clone()));
+            next.insert(node, node_of.get(&holder).cloned().unwrap_or(holder));
+        }
+        // Follow the links from each node, in queue order, until one repeats: that node is on a
+        // cycle. A walk that leaves the queue (a creator it does not list, a waiting unit) or joins
+        // one already made finds nothing new; another cycle of the queue may still be broken
+        // (Helium r3 #5).
+        let mut order: Vec<(usize, String)> = place.iter().map(|(n, at)| (*at, n.clone())).collect();
         order.sort();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for (_, start) in order {
@@ -1837,35 +1878,35 @@ impl ClientEngine {
             let mut left = false;
             while path.insert(at.clone()) {
                 if !seen.insert(at.clone()) {
-                    // joined a walk already made: nothing new on it
                     left = true;
                     break;
                 }
-                at = next.get(&at)?.clone();
-                if !ops.contains_key(&at) {
-                    left = true; // a creator this queue does not list: no cycle from here
-                    break;
+                match next.get(&at) {
+                    Some(n) if place.contains_key(n) => at = n.clone(),
+                    _ => {
+                        left = true;
+                        break;
+                    }
                 }
             }
             if left {
                 continue;
             }
-            // `at` is on the cycle: walk it once and take its earliest member
+            // `at` is on the cycle: walk it once and take its earliest op that is not a unit
+            let mut best: Option<String> = None;
             let mut member = at.clone();
-            let mut best = at.clone();
             loop {
-                member = next.get(&member)?.clone();
+                if send[&member].is_some() && best.as_ref().is_none_or(|b| place[&member] < place[b]) {
+                    best = Some(member.clone());
+                }
+                member = next[&member].clone();
                 if member == at {
                     break;
                 }
-                if ops[&member].0 < ops[&best].0 {
-                    best = member.clone();
-                }
             }
-            if unit_held(&ops[&best].1) {
-                continue;
+            if let Some(b) = best {
+                return send.remove(&b).flatten();
             }
-            return ops.remove(&best).map(|(_, op)| op);
         }
         None
     }
@@ -3941,6 +3982,58 @@ mod tests {
             batches(&engine.pump(&store)).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
             vec![vec![send.id.clone(), on.id.clone()]]
         );
+    }
+
+    /// Astra d547 H2: a unit waiting on an op outside it, in flight or held, stays waiting however
+    /// often the pump runs: a second pump never treats it as a cycle to break.
+    #[test]
+    fn a_waiting_unit_stays_waiting_on_every_pump() {
+        let scope = "space:s";
+        for hold in [false, true] {
+            let mut store = MemStore::default();
+            let mut engine = live(&mut store);
+            let parent = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+            store.add_local(parent.clone());
+            let first = batches(&engine.pump(&store));
+            if hold {
+                engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&parent.id), 60_000));
+            }
+            // the independent op comes first in the unit, the dependent second
+            let mut own = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c1", "text": "two"}));
+            let mut react = local(3, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+            unit(&mut [&mut own, &mut react]);
+            store.add_local(own.clone());
+            store.add_local(react.clone());
+            for n in 1..=3 {
+                engine.now = n * 1_000; // a held parent's tick, before its time
+                assert_eq!(pushed(&engine.pump(&store)), Vec::<String>::new(), "pump {n}, held {hold}");
+            }
+        }
+    }
+
+    /// Astra d547 H2: a unit whose first op waits on nothing but whose other op is held does not
+    /// stop an unrelated cycle behind it from being broken.
+    #[test]
+    fn a_free_op_of_a_held_unit_does_not_block_an_unrelated_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut free = local(5, "account:a", "relationship.set", "r1", serde_json::json!({"until_at": 9}));
+        let mut sib = local(6, "account:a", "relationship.set", "r2", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut free, &mut sib]);
+        let thread = local(
+            20,
+            scope,
+            "channel.create",
+            "t2",
+            serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": "m2"}),
+        );
+        let msg = local(22, scope, "message.send", "m2", serde_json::json!({"channel_id": "t2", "text": "hi"}));
+        for o in [&free, &sib, &thread, &msg] {
+            store.add_local(o.clone());
+        }
+        engine.held.insert(sib.id.clone(), 60_000);
+        assert_eq!(pushed(&engine.pump(&store)), vec![thread.id.clone()]);
     }
 
     /// The server answers a unit as one: held together, they go again together.
