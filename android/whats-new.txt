@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-Make your own relationship types, and choose what each one does
-Set when a relationship starts or ends, and more, from its row
-You'll be told when an older device will be read-only until it updates
+Relationships can now include groups, including one group to another
+Each group's card has a Relationships button to see and add them
+One-way relationships with several people show who is on which side
