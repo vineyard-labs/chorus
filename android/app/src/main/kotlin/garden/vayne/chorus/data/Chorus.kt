@@ -411,7 +411,7 @@ class Chorus private constructor(private val ctx: Context) {
         }
         val plan = draft.plan(current, mayWriteCapability("ident4"), reviewed, advanced) { model.previewType(account, it) }
         if (plan is TypePlan.Write && plan.patches.isNotEmpty()) {
-            if (plan.patches.any(draft::advancedPatch) && !mayWriteCapability("ident4")) return@withContext TypePlan.Refused
+            if (plan.needsIdent4 && !mayWriteCapability("ident4")) return@withContext TypePlan.Refused
             commitEditorBatch(plan.patches.map { RemapOp(newId(), "reltype.set", draft.id, it) })
         }
         plan

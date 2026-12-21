@@ -8,6 +8,66 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TypeEditorTest {
+    @Test fun peerDirectionSupportsTwoNamesAndRoundTripsThroughOneWay() {
+        val fields = JSONObject("""{"name":"Teacher","inverse_name":"Student","is_symmetric":false,
+            "directional":false,"ends":{"peer":["member"]}}""")
+        val peer = TypeDraft("t", fields, fields)
+        assertFalse(peer.same)
+        assertFalse(peer.directional)
+        assertTrue(peer.valid)
+        assertEquals(listOf("peer"), peer.roles)
+        val one = peer.withDirection(true)
+        assertTrue(one.directional)
+        assertFalse(one.same)
+        assertEquals(listOf("member"), one.kinds("from"))
+        assertEquals(listOf("member"), one.kinds("to"))
+        assertTrue(one.withDirection(false).patches().isEmpty())
+        val named = one.withDirection(false)
+        assertEquals("Student", named.text("inverse_name"))
+        assertFalse(named.same)
+        assertFalse(named.symmetric(true, basic = false).symmetric(false, basic = false).directional)
+        assertFalse(named.symmetric(true).withDirection(true).same)
+        val legacy = TypeDraft("l").set("name", "Guide")
+        assertTrue(legacy.directional)
+        assertFalse(legacy.symmetric(true).directional)
+        assertFalse(legacy.symmetric(true).patches().single().has("directional"))
+        assertFalse(legacy.withDirection(false).same)
+    }
+
+    @Test fun starterWriteGateMatchesCoreNeeds() {
+        val f = LineageFixture
+        for ((key, template) in typeTemplates(f.ME)) {
+            val draft = template.draft(key)
+            val ops = draft.patches().mapIndexed { i, patch ->
+                LineageFixture.Op(f.NOW + i, "reltype.set", template.id, patch)
+            }
+            val needs = uniffi.chorus_ffi.needsForOps("[]", f.ops(emptyList(), ops), """["ident4"]""")
+            assertEquals(key, key != "contains", "ident4" in needs)
+            val plan = draft.plan(JSONObject(), false, null) { TypeImpact(JSONObject()) }
+            assertEquals(key, "ident4" in needs, plan is TypePlan.Refused)
+            // A partial projection with v2 fields is not a fresh starter.
+            val partial = JSONObject().put("priority", 123)
+            assertTrue(template.draft(key, partial).plan(partial, false, null) {
+                TypeImpact(JSONObject())
+            } is TypePlan.Refused)
+            assertTrue(draft.set("priority", 123).plan(JSONObject(), false, null) { error("not writable") } is TypePlan.Refused)
+        }
+    }
+
+    @Test fun symmetryKeepsRoleExclusivityAndLeavesOneWayEffectsForCore() {
+        for (role in listOf("from", "to")) {
+            val fields = JSONObject("""{"name":"Guide","exclusive":"$role","reciprocal":true,"see":"forward"}""")
+            val same = TypeDraft("t", fields, fields).symmetric(true)
+            assertTrue(same.fields.getBoolean("exclusive"))
+            assertFalse(same.fields.getBoolean("reciprocal"))
+            val result = same.plan(fields, true, null, advanced = false) {
+                assertEquals("forward", it.change().getJSONObject("effects").getString("see"))
+                TypeImpact(JSONObject("""{"blocking_rows":["r"]}"""))
+            }
+            assertTrue(result is TypePlan.Blocked)
+        }
+    }
+
     @Test fun basicRetryNeverReopensNarrowedEnds() {
         val old = JSONObject("""{"name":"Guide","is_symmetric":false}""")
         val live = JSONObject("""{"name":"Guide","directional":true,"ends":{"from":["member"],"to":["member","group"]}}""")
@@ -41,7 +101,7 @@ class TypeEditorTest {
             assertEquals("Guide", result.resume.text("name"))
             assertTrue(result.resume.same)
             assertEquals(listOf("member"), result.resume.kinds("peer"))
-            val restored = result.resume.symmetric(false)
+            val restored = result.resume.withDirection(true)
             if (edit.text("inverse_name") == "Student") assertEquals("Student", restored.text("inverse_name"))
             else assertEquals(edit.kinds("from"), restored.kinds("from"))
             assertTrue(restored.change().getBoolean("directional"))
@@ -221,7 +281,7 @@ class TypeEditorTest {
         assertEquals("forward", advanced.change().getJSONObject("effects").getString("see"))
         assertEquals(20, advanced.patches().last().getInt("priority"))
         assertFalse(advanced.set("priority", 1001).valid)
-        assertFalse(advanced.symmetric(true).valid)
+        assertTrue(advanced.symmetric(true).valid)
         assertTrue(advanced.symmetric(true).set("see", "both").valid)
         val preview = TypeImpact(JSONObject("""{"total_rows":2,"blocking_rows":[],"banner":["two"],
             "conditional":["later"],"incomplete_warning":"verbatim","display":["lists"]}"""))

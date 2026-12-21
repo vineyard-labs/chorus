@@ -45,7 +45,7 @@ internal fun TypeRules(d: TypeDraft, enabled: Boolean, update: (TypeDraft) -> Un
     }
     val ways = buildMap {
         put("off", "Off")
-        if (!d.same) {
+        if (d.directional) {
             put("forward", "From → To")
             put("back", "To → From")
         }
@@ -59,9 +59,9 @@ internal fun TypeRules(d: TypeDraft, enabled: Boolean, update: (TypeDraft) -> Un
     choices("Who it connects", mapOf("pair" to "Pair (two ends)", "group" to "Group (two or more)"),
         d.text("arity").ifEmpty { "group" }) { update(d.set("arity", it)) }
     choices("Direction", mapOf("same" to "Same both ways", "one" to "One way (from → to)"),
-        if (d.same) "same" else "one") { update(d.symmetric(it == "same")) }
+        if (d.directional) "one" else "same") { update(d.withDirection(it == "one")) }
     for (role in d.roles) {
-        heading(if (d.same) "Allowed ends" else "Allowed ends · " + role.replaceFirstChar { it.uppercase() })
+        heading(if (d.directional) "Allowed ends · " + role.replaceFirstChar { it.uppercase() } else "Allowed ends")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for ((kind, title) in mapOf("member" to "Members", "group" to "Groups")) {
                 val kinds = d.kinds(role)
@@ -69,17 +69,17 @@ internal fun TypeRules(d: TypeDraft, enabled: Boolean, update: (TypeDraft) -> Un
                     val ends = JSONObject()
                     for (r in d.roles) ends.put(r, JSONArray(d.kinds(r)))
                     ends.put(role, JSONArray(if (kind in kinds) kinds - kind else kinds + kind))
-                    update(d.set("ends", ends).set("directional", !d.same))
+                    update(d.set("ends", ends).set("directional", d.directional))
                 }
             }
         }
     }
     flag("transitive", "Applies along chains", "If A connects to B and B to C, A also reaches C.")
-    if (!d.same) flag("reciprocal", "Both sides must list each other", "Only acts when a relationship exists in both directions.")
+    if (d.directional) flag("reciprocal", "Both sides must list each other", "Only acts when a relationship exists in both directions.")
     choices("One per member", buildMap {
         put("false", "Off")
         put("true", "Every end")
-        if (!d.same) {
+        if (d.directional) {
             put("from", "From end only")
             put("to", "To end only")
         }

@@ -88,15 +88,14 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     var pendingConflict by remember(id, inputs, draft) { mutableStateOf(false) }
     LaunchedEffect(id, inputs, draft) {
         try {
-            val live = checkNotNull(chorus.typeEditorModel(model, account))
+            val live = chorus.typeEditorModel(model, account) ?: return@LaunchedEffect
             val fields = live.typeFields(id)
             val current = draft
             if (current == null) {
                 draft = template?.let { it.value.draft(it.key, fields) } ?: TypeDraft(id, fields, fields)
             } else if (current.original.toString() != fields.toString()) {
-                if (current.original.has("name") && !fields.has("name"))
-                    error = "Could not save that. Try again."
-                else if (current.conflict(fields) == null) draft = current.rebase(fields)
+                if (current.original.has("name") && !fields.has("name")) return@LaunchedEffect
+                if (current.conflict(fields) == null) draft = current.rebase(fields)
                 else {
                     // Keep the opening shape until Save acknowledges the conflict. Auto-rebasing
                     // here would let the first tap overwrite the other device's changes.
@@ -107,16 +106,20 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
                 impact = withContext(Dispatchers.Default) { live.previewType(account, current) }
             }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { error = "Could not save that. Try again." }
+        catch (_: Exception) {
+            // No write was attempted. Keep Save disabled until a fresh preview succeeds.
+            impact = null
+        }
     }
     val d = draft
     val preview = impact
     val state = TypeEditorState(advanced, writable, preview, model.relationships.count { it.typeId == id })
     val patches = d?.patches().orEmpty()
     val canSave = !busy && !needsAdvanced && (pendingConflict || (preview?.allowed == true && patches.isNotEmpty() &&
-        (writable || patches.none { d?.advancedPatch(it) == true })))
+        (writable || d?.requiresIdent4(patches) == false)))
     fun save(delete: Boolean = false) {
         if (d == null || busy || (preview == null && !pendingConflict)) return
+        error = null
         busy = true
         scope.launch {
             try {
@@ -169,7 +172,7 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
         }
         if (d.builtin) Text("Built-in template. You can change how it works, but it can't be deleted.", color = p.ink3)
         field("name", "Name", "e.g. Caretaker, Sibling, Co-host")
-        RuleSwitch("Same both ways", d.same) { update(d.symmetric(it)) }
+        RuleSwitch("Same both ways", d.same) { update(d.symmetric(it, basic = !advanced)) }
         if (!d.same) {
             Text("Use different names each way, like Mentor and Apprentice.", color = p.ink3)
             field("inverse_name", "Inverse name", "e.g. Apprentice")
