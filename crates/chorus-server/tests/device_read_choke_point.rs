@@ -51,6 +51,8 @@ const ENGINE: &[&str] = &[
     "import_with",
     "drop_local_op",
     "cancel_held",
+    // `cancel_held`'s per-op body: it gives one copy up (D-547 cancels a unit whole) and shows nothing
+    "cancel_one",
     // a cancel that raced a sent copy becomes a delete op in the outbox (D-482): it shows nothing
     "delete_cancelled_sends",
     "dismiss_issue",

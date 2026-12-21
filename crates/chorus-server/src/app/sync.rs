@@ -1660,6 +1660,19 @@ fn accept_held(
     Ok((r, new))
 }
 
+/// A unit `chorus_core::sync::unit_answers` refused: carried out of `db::savepoint` as an error so
+/// the savepoint rolls the whole unit back, then answered as these acks.
+#[derive(Debug)]
+struct UnitRefused(Vec<chorus_core::sync::AckResult>);
+
+impl std::fmt::Display for UnitRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the unit was refused")
+    }
+}
+
+impl std::error::Error for UnitRefused {}
+
 /// The ops of one unit (SYNC §6.5, `Op::unit`), taken all or none: each is judged in order inside a
 /// savepoint (a later one sees what an earlier one stored); if any is refused or held, the savepoint
 /// is rolled back and every op of the unit gets that answer — refused for good, or held for the
@@ -1689,41 +1702,44 @@ fn accept_unit(
     }
     let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
     let held_before = held.len();
-    t.execute_batch("SAVEPOINT push_unit")?;
-    let mut results = Vec::with_capacity(run.len());
-    let mut fresh = Vec::new();
-    // stored before this push: a rollback cannot take them back, so they keep their answer (Astra
-    // d547 M5)
-    let mut before = BTreeSet::new();
-    for o in run {
-        // counted once, by the final answer, below
-        match accept_held(t, sess, o, now, false, held, false) {
-            Ok((r, new)) => {
-                if r.error.is_none() && new.is_none() {
-                    before.insert(r.id.clone());
-                }
-                results.push(r);
-                fresh.extend(new);
+    // one savepoint for the whole unit, through the one place a write transaction begins (D-519):
+    // a refused unit leaves as an error, so `db::savepoint` rolls all of it back
+    let decided = crate::db::savepoint(t, "push_unit", || {
+        let mut results = Vec::with_capacity(run.len());
+        let mut fresh = Vec::new();
+        // stored before this push: a rollback cannot take them back, so they keep their answer (Astra
+        // d547 M5)
+        let mut before = BTreeSet::new();
+        for o in run {
+            // counted once, by the final answer, below
+            let (r, new) = accept_held(t, sess, o, now, false, held, false)?;
+            if r.error.is_none() && new.is_none() {
+                before.insert(r.id.clone());
             }
-            Err(e) => {
-                let _ = t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit");
-                // nothing of it was kept (nothing of it was counted either)
-                held.truncate(held_before);
-                return Err(e);
-            }
+            results.push(r);
+            fresh.extend(new);
         }
-    }
-    // one answer for the whole unit, decided where the reference server decides it (D-443)
-    let answers = match chorus_core::sync::unit_answers(results, &before) {
-        Ok(results) => {
-            t.execute_batch("RELEASE push_unit")?;
+        // one answer for the whole unit, decided where the reference server decides it (D-443)
+        match chorus_core::sync::unit_answers(results, &before) {
+            Ok(results) => Ok((results, fresh)),
+            Err(answers) => Err(anyhow::Error::new(UnitRefused(answers))),
+        }
+    });
+    let answers = match decided {
+        Ok((results, fresh)) => {
             let taken: BTreeSet<&str> = fresh.iter().map(|a| a.op.id.as_str()).collect();
             let outcomes = results.iter().map(|r| Outcome::of(r, taken.contains(r.id.as_str()))).collect();
             return Ok((results, fresh, outcomes));
         }
-        Err(answers) => answers,
+        Err(e) => match e.downcast::<UnitRefused>() {
+            Ok(UnitRefused(answers)) => answers,
+            Err(e) => {
+                // nothing of it was kept (nothing of it was counted either)
+                held.truncate(held_before);
+                return Err(e);
+            }
+        },
     };
-    t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit")?;
     // nothing of it was kept: the holds its ops added go too
     held.truncate(held_before);
     if let Some(e) = answers.iter().filter_map(|r| r.error.as_ref()).find(|e| e.retry) {
