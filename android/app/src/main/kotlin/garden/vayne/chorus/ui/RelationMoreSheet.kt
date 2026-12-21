@@ -50,11 +50,11 @@ internal fun AdvancedRelationships(rows: List<RelationMore.PairRow>, edit: (Stri
     if (more.isNotEmpty()) {
         var open by remember { mutableStateOf(false) }
         DrawerButton("Advanced", { open = !open }, ButtonKind.Quiet)
-        if (open) for (row in more) FormValueRow("${row.type} · ${Lineage.andNames(row.names)}", "More") { edit(row.id) }
+        if (open) for (row in more) FormValueRow("${row.type} · ${row.title}", "More") { edit(row.id) }
     }
     if (ended.isNotEmpty()) {
         Text("Ended")
-        for (row in ended) Text(listOfNotNull(row.type, Lineage.andNames(row.names),
+        for (row in ended) Text(listOfNotNull(row.type, row.title,
             row.since?.let { remapDate(it) }, row.until?.let { remapDate(it) }).joinToString(" · "))
     }
 }
@@ -90,10 +90,10 @@ private fun Choice(label: String, current: String, choices: Map<String, String>,
 }
 
 @Composable
-private fun Overrides(f: JSONObject, type: String, directional: Boolean, names: List<String>, words: Words, put: (String, Any) -> Unit) {
+private fun Overrides(f: JSONObject, type: String, sides: List<String>?, words: Words, put: (String, Any) -> Unit) {
     val common = linkedMapOf("inherit" to "Follows \"$type\"", "null" to "Clear (defer to lower priority)", "off" to "Off")
-    val directions = if (directional) mapOf("forward" to "${names.first()} → ${names.last()}",
-        "back" to "${names.last()} → ${names.first()}") else emptyMap()
+    val directions = if (sides != null) mapOf("forward" to "${sides[0]} → ${sides[1]}",
+        "back" to "${sides[1]} → ${sides[0]}") else emptyMap()
     val scopes = mapOf("fronts" to "Our ${words.front} card and switcher", "lists" to "Our member lists", "others" to "Friends and shared spaces")
     for ((key, name) in RelationMore.effects) {
         when (key) {
@@ -212,9 +212,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
     val scope = rememberCoroutineScope()
     val original = remember(id) { RelationMore.fields(model.identityProjection, id) } ?: return
     val typeId = original.getString("type_id")
-    val type = model.relationshipTypes.find { it.id == typeId }
     val typeFields = RelationMore.fields(model.identityProjection, typeId, "relationship_type")
-    val directional = typeFields?.optBoolean("directional", type?.symmetric != true) ?: true
     var draft by remember { mutableStateOf(JSONObject().apply {
         if (pendingNote != null) put("note", pendingNote.trim().ifEmpty { null } ?: JSONObject.NULL)
     }) }
@@ -225,7 +223,6 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         Drawer(close, RelationMore.CHANGED) { DrawerButton("Cancel", close) }
         return
     }
-    val title = Lineage.andNames(pair.names)
     var nodes by remember { mutableStateOf(RelationMore.clauses(original.opt("condition"))) }
     val problem = RelationMore.problem(nodes)
     fun put(key: String, value: Any) {
@@ -242,9 +239,11 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
     val current = dirty && remember(original) { RelationMore.canRecord(original, System.currentTimeMillis(), true) }
     var fresh by remember(current) { mutableStateOf(false) }
     val record = fresh && current
+    val authors = MemberDirectory.frontingIds(model).filter { it in model.ownMemberIds }
+        .ifEmpty { listOf(pair.firstId).filter { it in model.ownMemberIds } }
     var share by remember { mutableStateOf(false) }
     var audience by remember { mutableStateOf(Audience.PRIVATE) }
-    var note by remember { mutableStateOf("$title's relationship changed: ${pair.type}.") }
+    var note by remember { mutableStateOf("${pair.everyone}'s relationship changed: ${pair.type}.") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val caps by chorus.capabilities.collectAsState()
@@ -263,8 +262,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         catch (e: Exception) { error = if (e.message == RelationMore.BLOCKED) RelationMore.BLOCKED else RelationMore.FAILED }
     }
     fun plannedOps(at: Long): List<DualOp> {
-        val authors = MemberDirectory.frontingIds(model).filter { it in model.ownMemberIds }.ifEmpty { listOf(pair.firstId) }
-        val journal = if (record && share && note.isNotBlank()) PostCompose.payload(model, account, "note",
+        val journal = if (record && share && authors.isNotEmpty() && note.isNotBlank()) PostCompose.payload(model, account, "note",
             authors.first(), note, "", "", audience.mode, "", "",
             bucketIds = audience.buckets, authorIds = authors) else null
         return RelationMore.plan(id, original, revision, record, at, journal, chorus::newId)
@@ -294,7 +292,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
             finally { busy = false }
         }
     }
-    Drawer(close, title, pair.type, dismissible = !busy, footer = {
+    Drawer(close, pair.title, pair.type, dismissible = !busy, footer = {
         (if (!allowed) RelationMore.OFFLINE else problem ?: error)?.let { Text(it, color = p.danger) }
         DrawerButton("Save", ::submit, enabled = allowed && !busy && dirty && review != null && problem == null, busy = busy)
         DrawerButton("Cancel", close, ButtonKind.Quiet, enabled = !busy)
@@ -309,18 +307,20 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
             })
         }
         Text("Effect overrides for this relationship", color = p.ink)
-        Overrides(f, pair.type, directional, pair.names, model.words, ::put)
+        Overrides(f, pair.type, pair.sides, model.words, ::put)
         if (dirty) RelationshipWarnings(chorus, reviewDevices, revision, record, model.identityProjection, share, note, audience) {
             plannedOps(System.currentTimeMillis())
         }
-        for (line in review.orEmpty()) Text(line, color = p.ink)
+        for (line in review.orEmpty()) {
+            Text(line, color = p.ink)
+        }
         if (current) {
             ToggleRow("Update in place", !record, "Fixes a mistake. History reads as the updated relationship.") { fresh = false }
             ToggleRow("Record a change from now", record,
                 "Ends the current relationship now and starts a new one, keeping earlier history as it was.") { fresh = true }
         }
         if (record) {
-            ToggleRow("Share a note to Journal", share) { share = it }
+            if (authors.isNotEmpty()) ToggleRow("Share a note to Journal", share) { share = it }
             if (share) {
                 ChorusField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Note") })
                 AudienceChip("Note", audience, true, model.sharingBuckets, { audience = it ?: Audience.PRIVATE }, looks = model.bucketLooks)

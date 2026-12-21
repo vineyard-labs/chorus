@@ -28,7 +28,7 @@
     toggleScope, withBool, withDir, withDirectional, withPurpose, withSame, type Exclusive, type SavePlan, type StarterKey, type TypeForm, type TypeOp,
   } from '../type-editor';
 
-  let { projection, typeId = null, template: starter = null, advanced = false, open = false, onclose }: {
+  let { projection, typeId = null, template: starter = null, advanced = false, open = false, layer = 0, onclose }: {
     projection: Projection;
     /** null: a new custom type */
     typeId?: string | null;
@@ -38,6 +38,7 @@
     advanced?: boolean;
     /** "Effects and rules" starts open */
     open?: boolean;
+    layer?: number;
     onclose: () => void;
   } = $props();
 
@@ -112,7 +113,7 @@
   }
 </script>
 
-<Sheet title={exists ? TITLE_EDIT : TITLE_NEW} subtitle={exists || template ? null : SUBTITLE_NEW} {onclose}>
+<Sheet title={exists ? TITLE_EDIT : TITLE_NEW} subtitle={exists || template ? null : SUBTITLE_NEW} {layer} {onclose}>
   <form class="editor" onsubmit={save}>
     {#if builtIn}<FormNote quiet text={BUILT_IN_NOTE} />{/if}
     <label>Name <TextField bind:value={form.name} required maxlength={60} placeholder={NAME_PLACEHOLDER} /></label>

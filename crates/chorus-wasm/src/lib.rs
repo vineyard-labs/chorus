@@ -221,6 +221,16 @@ pub fn dual_template(account_id: &str) -> String {
     api::dual_template(account_id)
 }
 
+#[wasm_bindgen(js_name = relationshipPicker)]
+pub fn relationship_picker(input: &str) -> String {
+    api::relationship_picker(input)
+}
+
+#[wasm_bindgen(js_name = relationshipRows)]
+pub fn relationship_rows(input: &str) -> String {
+    api::relationship_rows(input)
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (see `chorus_core::api::note_tags`).
 #[wasm_bindgen(js_name = noteTags)]
 pub fn note_tags(messages_json: &str) -> Result<String, JsError> {

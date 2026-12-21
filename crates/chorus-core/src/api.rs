@@ -556,6 +556,16 @@ pub fn dual_template(account_id: &str) -> String {
     js(&serde_json::json!({"id": id, "patches": patches}))
 }
 
+/// The Advanced relationship picker's choices and patches ([`crate::relationship_view::picker`]).
+pub fn relationship_picker(input: &str) -> String {
+    crate::relationship_view::picker(&serde_json::from_str(input).unwrap_or_default()).to_string()
+}
+
+/// Stored relationships as read from one of their ends ([`crate::relationship_view::rows`]).
+pub fn relationship_rows(input: &str) -> String {
+    crate::relationship_view::rows(&serde_json::from_str(input).unwrap_or_default()).to_string()
+}
+
 /// Notes' tag chips (D-132, `text::hashtags`): `[{text, entities}]` → `{tags: [[tag]] per
 /// message, chips: [{tag, count}]}`, chips most used first, then by tag.
 pub fn note_tags(messages_json: &str) -> Result<String, String> {

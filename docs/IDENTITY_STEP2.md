@@ -264,6 +264,20 @@ urgency; terminology substitutions apply everywhere).
 
 #### 6.2.1 Editor wording the catalogue left open (web `R2d2a`, `web/src/lib/type-editor.ts`; Android matches)
 
+- **Group ends.** Choose `Advanced` in a member's `Add relationship` drawer, or open
+  `Members › Groups`, a group's card, `Relationships` and choose `Add relationship`. Pick a type and one or more
+  members or groups. The current member or group counts towards the limit of 32.
+  Directional types show `From` or `To` and offer `Swap direction` when both work.
+  Only direct ends list the relationship. `Ended` keeps its history.
+  “Friends can see a group here only if they can see the group and everyone in it.” shows only
+  where the type takes a group (adding) or a group is an end (editing).
+  A row reads from the end it is opened from: the opposite side, then who is beside you, as
+  `Dawn (with Hill)`. `More` is titled `A and B`, or `A → B and C` for a directional row of more
+  than two. Members read as who they are now (§4.4); one whose lineage ended keeps their name.
+  Two members make an ordinary pair, with `Message`, however the row was stored.
+  Only writes that need `ident4` wait for it: `Remove`, edits of a first-form row and group rows
+  of a type without effects do not.
+
 - **Where:** `Members › Advanced` row `Relationships` (sub: `Types, effects and rules`); the page lists
   `Starter templates` (the four above, name + description) and `Your types`, then `New relationship type`.
   The Basic Types sheet (profile › Add relationship › Types) lists each type with `Edit` and ends with

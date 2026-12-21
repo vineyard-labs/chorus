@@ -238,6 +238,16 @@ pub fn dual_template(account_id: String) -> String {
     api::dual_template(&account_id)
 }
 
+#[uniffi::export]
+pub fn relationship_picker(input: String) -> String {
+    api::relationship_picker(&input)
+}
+
+#[uniffi::export]
+pub fn relationship_rows(input: String) -> String {
+    api::relationship_rows(&input)
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (`chorus_core::api::note_tags`).
 #[uniffi::export]
 pub fn note_tags(messages_json: String) -> Result<String, CoreError> {

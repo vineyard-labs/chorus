@@ -1341,6 +1341,28 @@ mod relation_tests {
             put("relationship.set", &row, json!({"since_at":5,"until_at":10}), 7);
             assert!(check(json!({"until_at":4}), false).is_some());
             assert!(check(json!({"until_at":4}), true).is_none());
+            for (n, directional) in [(10, false), (20, true)] {
+                let ty = id(n);
+                let row = id(n + 1);
+                let (a, b) = if directional { ("from", "to") } else { ("peer", "peer") };
+                let kinds =
+                    if directional { json!({"from":["group"],"to":["group"]}) } else { json!({"peer":["group"]}) };
+                put("reltype.set", &ty, json!({"name":"Neighbors","is_symmetric":!directional}), 10);
+                put("reltype.set", &ty, json!({"arity":"pair","directional":directional,"ends":kinds}), 11);
+                let payload = json!({"form":"v2","type_id":ty,"ends":[
+                    {"role":a,"kind":"group","id":id(30)},{"role":b,"kind":"group","id":id(31)}]});
+                let op = make_op(&c, "relationship.set", &scope, Some(&row), payload.clone(), now + 12, None).unwrap();
+                assert!(foreign_reference(&c, &acct, &op, false).unwrap().is_none());
+                put("relationship.set", &row, payload, 12);
+                put("relationship.set", &row, json!({"form":"v2","note":"Nearby"}), 13);
+                assert_eq!(
+                    c.query_row("SELECT note FROM relationship WHERE id=?1 AND from_member_id IS NULL", [&row], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap(),
+                    "Nearby"
+                );
+            }
             assert!(check(json!({"since_at":null,"until_at":4}), false).is_none());
             put("reltype.set", &ty, json!({"ends":{"peer":["group"]}}), 8);
             assert!(check(json!({"until_at":9}), false).is_none());
