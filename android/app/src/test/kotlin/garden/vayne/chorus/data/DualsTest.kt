@@ -186,7 +186,7 @@ class DualsTest {
     }
     private fun kinds(ops: List<DualOp>) = ops.map { it.kind to it.payload.keys().asSequence().sorted().joinToString(",") }
 
-    @Test fun pairHistoryAndLegacySuccessorUseOneCompleteRow() {
+    @Test fun legacySuccessorStaysListedAndRemovableInsideOneUnit() {
         val type = rowId(500)
         val id = rowId(501)
         val r = replica(listOf(Op(day0, "reltype.set", type, JSONObject().put("name", "Friend").put("is_symmetric", true)),
@@ -196,17 +196,54 @@ class DualsTest {
         val original = RelationMore.fields(before.identityProjection, id)!!
         val patch = JSONObject().put("certain", false).put("see", JSONObject.NULL)
         var n = 810
-        val ops = RelationMore.plan(id, original, patch, true, NOW, null, symmetric = true) { rowId(n++) }
-        assertEquals(2, ops.size)
+        val ops = RelationMore.plan(id, original, patch, true, NOW, null) { rowId(n++) }
+        assertEquals(3, ops.size)
+        assertEquals(ops[1].entity, ops[2].entity)
         RelationMore.write(r, ops, ME, JSONObject().put("now", NOW).put("tz_offset_min", 0).toString())
         val after = Model.parse(JSONObject(r.projection()), ME, now = NOW + 1)
         val pairs = RelationMore.pairs(after, wren, NOW + 1)
         assertEquals(id, pairs.single { it.ended }.id)
         assertEquals(ops.last().entity, pairs.single { !it.ended && it.uncertain }.id)
+        assertEquals(1, ProfilePresentation.counts(after, wren).relationships)
         val next = RelationMore.fields(after.identityProjection, ops.last().entity!!)!!
         assertTrue(next.has("see") && next.isNull("see"))
         assertEquals(NOW, next.getLong("since_at"))
-        assertEquals("peer", next.getJSONArray("ends").getJSONObject(0).getString("role"))
+        val successor = ops.last().entity!!
+        val stored = JSONObject(r.takeRecordChanges()).getJSONArray("ops")
+        val unit = JSONArray(ops.map { it.id }).toString()
+        for (i in 0 until stored.length()) {
+            val item = stored.getJSONObject(i)
+            if (ops.any { it.id == item.getString("id") })
+                assertEquals(unit, JSONObject(item.getString("json")).getJSONArray("unit").toString())
+        }
+        for (member in listOf(wren, kai)) {
+            assertEquals(successor, LocalRelationships.rows(after, member).single().id)
+            assertEquals(successor, LocalRelationships.forMember(after, member).single().id)
+        }
+        apply(r, listOf(DualOp(rowId(n++), "relationship.delete", successor, JSONObject())), NOW + 2)
+        assertTrue(LocalRelationships.rows(Model.parse(JSONObject(r.projection()), ME, now = NOW + 3), wren).isEmpty())
+    }
+
+    @Test fun refusedRelationshipUnitDoesNotChangeTheReplica() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, kai)))
+        val before = r.projection()
+        val ops = listOf(DualOp(rowId(880), "relationship.set", rowId(1), JSONObject().put("until_at", NOW)),
+            DualOp(rowId(881), "relationship.set", rowId(2), JSONObject().put("supersedes", rowId(1)).put("priority", 3000)))
+        val failure = runCatching {
+            RelationMore.write(r, ops, ME, JSONObject().put("now", NOW).put("tz_offset_min", 0).toString())
+        }.exceptionOrNull()
+        assertEquals("Could not save that. Try again.", failure?.message)
+        assertEquals(before, r.projection())
+    }
+
+    @Test fun advancedAndProfileShareLineageAndEndedRows() {
+        val id = rowId(510)
+        val m = model(listOf(Op(day0 + 3, "relationship.set", id, JSONObject().put("from_member_id", wren)
+            .put("to_kind", "member").put("to_id", kai).put("type_id", template.id))),
+            listOf(remap("replaced", wren, ember)))
+        assertEquals(listOf(id), LocalRelationships.rows(m, ember).map { it.id })
+        assertEquals(listOf(id), RelationMore.pairs(m, ember, NOW).map { it.id })
+        assertTrue(LocalRelationships.rows(m, wren).isEmpty())
     }
 
     @Test fun replacementSharesItsConditionalAndClearedFieldsWithTheSummary() {

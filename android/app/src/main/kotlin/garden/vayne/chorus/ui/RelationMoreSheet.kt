@@ -252,8 +252,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
                     val journal = if (record && share && note.isNotBlank()) PostCompose.payload(model, account, "note",
                         authors.first(), note, "", "", audience.mode, "", "",
                         bucketIds = audience.buckets, authorIds = authors) else null
-                    RelationMore.plan(id, original, revision, record, at, journal, symmetric = type?.symmetric == true,
-                        newId = chorus::newId)
+                    RelationMore.plan(id, original, revision, record, at, journal, chorus::newId)
                 }
                 saved()
             } catch (e: CancellationException) { throw e }

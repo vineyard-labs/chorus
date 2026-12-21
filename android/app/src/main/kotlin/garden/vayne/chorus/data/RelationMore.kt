@@ -69,30 +69,8 @@ internal object RelationMore {
     data class PairRow(val id: String, val names: List<String>, val type: String, val firstId: String, val since: Long?, val until: Long?,
                        val ended: Boolean, val explicit: Boolean, val uncertain: Boolean)
 
-    /** One list for both entry points. Only local member pairs can open More. */
-    fun pairs(model: Model, member: String, now: Long): List<PairRow> {
-        val snapshot = model.identityProjection
-        val rows = model.relationships.mapNotNull { link -> fields(snapshot, link.id)?.let { link.id to it } }
-        val replaced = rows.mapNotNull { (_, f) -> f.optString("supersedes").takeIf { it.isNotBlank() } }.toSet()
-        val own = model.ownMemberIds
-        return rows.mapNotNull { (id, f) ->
-            val ends = f.optJSONArray("ends")
-            val ids = if (ends != null) {
-                if (ends.length() != 2 || (0..1).any { ends.getJSONObject(it).optString("kind") != "member" }) return@mapNotNull null
-                (0..1).map { ends.getJSONObject(it).getString("id") }
-            } else {
-                if (f.optString("to_kind") != "member") return@mapNotNull null
-                listOf(f.optString("from_member_id"), f.optString("to_id"))
-            }
-            val current = ids.map { model.lineage?.current(it) ?: listOf(it) }
-            if (ids.any { it !in own } || current.none { member in it }) return@mapNotNull null
-            val until = f.optLong("until_at").takeUnless { f.isNull("until_at") }
-            PairRow(id, current.map { Lineage.andNames(it.map(model::memberName)) },
-                model.relationshipTypes.find { it.id == f.optString("type_id") }?.name ?: "Relationship",
-                ids.first(), f.optLong("since_at").takeUnless { f.isNull("since_at") }, until,
-                id in replaced || (until != null && until <= now), ends != null, !f.optBoolean("certain", true))
-        }
-    }
+    fun pairs(model: Model, member: String, now: Long): List<PairRow> =
+        LocalRelationships.view(model, member, now).pairs
 
     fun problem(nodes: List<JSONObject>?): String? {
         val clock = Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -152,12 +130,16 @@ internal object RelationMore {
     /** D-547. Replacement and any Journal companion share the same acceptance decision. */
     fun write(live: uniffi.chorus_ffi.CoreReplica, ops: List<DualOp>, account: String, now: String): String {
         val json = JSONArray(ops.map { it.json(account) }).toString()
-        return if (replaces(ops)) live.createUnit(json, now)
-            else live.createBatch(json, now)
+        if (!replaces(ops)) return live.createBatch(json, now)
+        return try {
+            live.createUnit(json, now)
+        } catch (e: uniffi.chorus_ffi.CoreException) {
+            throw IllegalStateException("Could not save that. Try again.", e)
+        }
     }
 
     fun plan(id: String, fields: JSONObject, patch: JSONObject, record: Boolean, now: Long,
-             journal: JSONObject?, symmetric: Boolean = false, newId: () -> String): List<DualOp> = buildList {
+             journal: JSONObject?, newId: () -> String): List<DualOp> = buildList {
         fun set(row: String, payload: JSONObject) { add(DualOp(newId(), "relationship.set", row, payload)) }
         if (!record) {
             if (patch.has("note") && fields.optJSONArray("ends") == null) {
@@ -173,7 +155,15 @@ internal object RelationMore {
         val fresh = newId()
         val common = JSONObject()
         for (k in listOf("type_id", "note", "visibility", "to_label")) if (next.has(k)) common.put(k, next.get(k))
-        val body = common.put("form", "v2").put("ends", ends(next, symmetric))
+        // Keep v1 profile links removable. The v1 identity and v2/v3 fields share the
+        // same fresh id and D-547 acceptance unit with the old end and optional post.
+        val body = if (next.optString("form") == "v2") {
+            common.put("form", "v2").put("ends", next.getJSONArray("ends"))
+        } else {
+            for (k in listOf("from_member_id", "to_kind", "to_id")) common.put(k, next.get(k))
+            set(fresh, common)
+            JSONObject().apply { next.optJSONArray("ends")?.let { put("ends", it) } }
+        }
         for (k in effects.keys + listOf("certain", "priority", "condition", "until_at"))
             if (next.has(k)) body.put(k, next.get(k))
         set(fresh, body.put("since_at", now).put("supersedes", id))

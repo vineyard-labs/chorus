@@ -81,9 +81,8 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
                 row.optString("display_name").takeUnless { row.isNull("display_name") || it.isBlank() }.orEmpty().ifBlank { row.optString("name") } } }.toMap()
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { }
     }
-    val rows = LocalRelationships.rows(model, member.id, remote)
-    val pairs = RelationMore.pairs(model, member.id, System.currentTimeMillis())
-    val inside = rows.filter { row -> row.inside && pairs.none { it.id == row.id && it.ended } }
+    val (rows, pairs) = LocalRelationships.view(model, member.id, System.currentTimeMillis(), remote)
+    val inside = rows.filter { it.inside }
     val outside = rows.filter { !it.inside }
     val shown = if (tab == 0) inside else outside
     fun write(kind: String, id: String, payload: JSONObject, after: () -> Unit = {}) {

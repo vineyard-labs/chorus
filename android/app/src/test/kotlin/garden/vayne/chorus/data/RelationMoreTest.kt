@@ -70,9 +70,9 @@ class RelationMoreTest {
         val ops = plan(true)
         assertEquals(100L, ops.first().payload.getLong("until_at"))
         assertEquals("post.create", ops.last().kind)
-        assertEquals(3, ops.size)
-        assertEquals("v2", ops[1].payload.getString("form"))
-        assertEquals(2, ops[1].payload.getJSONArray("ends").length())
+        assertEquals(4, ops.size)
+        assertEquals("a", ops[1].payload.getString("from_member_id"))
+        assertEquals(ops[1].entity, ops[2].entity)
         val next = ops.first { it.payload.has("supersedes") }.payload
         assertEquals("r", next.getString("supersedes"))
         assertEquals(100L, next.getLong("since_at"))

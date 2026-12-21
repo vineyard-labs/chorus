@@ -42,37 +42,60 @@ object LocalRelationships {
         MemberRelationship(id, from, kind, toId, toLabel, type, f.string("note"), f.optJSONObject("visibility")?.toString() ?: "{\"mode\":\"private\"}")
     }
 
-    /** [memberId]'s links, ours first; [others] names members of other accounts by id (the server's targets). */
-    fun rows(model: Model, memberId: String, others: Map<String, String> = emptyMap()): List<RelationshipRow> {
+    internal data class View(val rows: List<RelationshipRow>, val pairs: List<RelationMore.PairRow>)
+
+    /** Resolve membership once for the profile, the ordinary editor and Advanced. Only
+     * local pairs have a More sheet. Explicit ends stay out of the plain profile list. */
+    internal fun view(model: Model, memberId: String, now: Long, others: Map<String, String> = emptyMap()): View {
         val types = model.relationshipTypes.associateBy { it.id }
-        return model.relationships.mapNotNull { link ->
-            val outgoing = link.fromMemberId == memberId
-            if (!outgoing && !(link.toKind == "member" && link.toId == memberId)) return@mapNotNull null
+        val fields = model.relationships.associate { it.id to RelationMore.fields(model.identityProjection, it.id) }
+        val replaced = fields.values.mapNotNullTo(hashSetOf()) { it?.string("supersedes") }
+        val pairs = mutableListOf<RelationMore.PairRow>()
+        val plain = mutableListOf<RelationshipRow>()
+        fun current(id: String): List<String> = model.lineage?.current(id) ?: listOf(id)
+        for (link in model.relationships) {
+            val f = fields[link.id]
+            val ends = f?.optJSONArray("ends")
+            val first: String
+            val second: String?
+            if (ends != null) {
+                if (ends.length() != 2 || (0..1).any { ends.optJSONObject(it)?.optString("kind") != "member" }) continue
+                first = ends.getJSONObject(0).getString("id")
+                second = ends.getJSONObject(1).getString("id")
+            } else {
+                first = link.fromMemberId
+                second = link.toId.takeIf { link.toKind == "member" }
+            }
+            val from = current(first)
+            val to = second?.let(::current).orEmpty()
+            val outgoing = memberId in from
+            if (!outgoing && memberId !in to) continue
             val type = types[link.typeId]
+            val until = f?.optLong("until_at")?.takeUnless { f.isNull("until_at") }
+            val ended = link.id in replaced || (until != null && until <= now)
+            if (f != null && first in model.ownMemberIds && second != null && second in model.ownMemberIds) {
+                pairs += RelationMore.PairRow(link.id, listOf(from, to).map { Lineage.andNames(it.map(model::memberName)) },
+                    type?.name ?: "Relationship", first, f.optLong("since_at").takeUnless { f.isNull("since_at") },
+                    until, ended, ends != null, !f.optBoolean("certain", true))
+            }
+            if (ended || ends != null) continue
             val typeName = if (outgoing || type?.symmetric == true) type?.name ?: "Relationship"
                 else type?.inverseName ?: "${type?.name ?: "Relationship"} (incoming)"
-            val otherId = if (outgoing) link.toId.takeIf { link.toKind == "member" } else link.fromMemberId
-            val mine = otherId?.let { model.member(it) }
-            RelationshipRow(link.id, otherId, mine?.shownName ?: otherId?.let { others[it] } ?: link.toLabel ?: "Someone",
-                mine != null, typeName, link.note, outgoing)
-        }.sortedWith(compareByDescending<RelationshipRow> { it.inside }.thenBy { it.name.lowercase() }.thenBy { it.id })
+            val other = if (outgoing) to else from
+            val local = other.mapNotNull(model::member)
+            val name = if (local.isNotEmpty()) Lineage.andNames(local.map { it.shownName })
+                else other.firstOrNull()?.let { others[it] } ?: link.toLabel ?: "Someone"
+            plain += RelationshipRow(link.id, other.singleOrNull(), name, local.isNotEmpty(), typeName, link.note, outgoing)
+        }
+        return View(plain.sortedWith(compareByDescending<RelationshipRow> { it.inside }
+            .thenBy { it.name.lowercase() }.thenBy { it.id }), pairs)
     }
 
-    fun forMember(model: Model, memberId: String): List<ProfileLink> {
-        val types = model.relationshipTypes.associateBy { it.id }
-        return model.relationships.mapNotNull { link ->
-            val outgoing = link.fromMemberId == memberId
-            if (!outgoing && !(link.toKind == "member" && link.toId == memberId)) return@mapNotNull null
-            val type = types[link.typeId]
-            val name = if (outgoing || type?.symmetric == true) type?.name ?: "Relationship"
-                else type?.inverseName ?: "${type?.name ?: "Relationship"} (incoming)"
-            val target = if (outgoing) {
-                if (link.toKind == "member") model.member(link.toId.orEmpty())?.shownName ?: "Member"
-                else link.toLabel ?: link.toId ?: "Someone"
-            } else model.member(link.fromMemberId)?.shownName ?: "Member"
-            ProfileLink(link.id, name, target, link.note)
-        }
-    }
+    fun rows(model: Model, memberId: String, others: Map<String, String> = emptyMap()): List<RelationshipRow> =
+        view(model, memberId, System.currentTimeMillis(), others).rows
+
+    fun forMember(model: Model, memberId: String): List<ProfileLink> =
+        rows(model, memberId).map { ProfileLink(it.id, it.type, it.name, it.note) }
 
     private fun JSONObject.string(key: String): String? =
         optString(key).takeIf { has(key) && !isNull(key) && it.isNotBlank() && it != "null" }

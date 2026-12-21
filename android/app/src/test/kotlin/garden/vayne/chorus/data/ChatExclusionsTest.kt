@@ -1205,9 +1205,11 @@ class ChatExclusionsTest {
             val code = source.replace(Regex("""\b(?:model|page|counts)\.posts\b|import garden\.vayne\.chorus\.data\.listed"""), "")
             return path != "data/IdentityDevice.kt" && reads(when (path) {
                 "data/RelationMore.kt" -> code.replace("key == \"present\" && v is JSONObject", "").replace(Regex("""val effects = linkedMapOf\([\s\S]*?\)"""), "")
-                    .replace("optJSONObject(\"present\")", "optJSONObject(\"conditionNode\")")
+                    // Only a condition node may use the presence operator outside the effect form.
+                    .replace("node.optJSONObject(\"present\")", "node.optJSONObject(\"conditionNode\")")
                 "ui/RelationMoreSheet.kt" -> code.replace(Regex("""private fun Overrides\([\s\S]*?\n}"""), "")
-                    .replace("optJSONObject(\"present\")", "optJSONObject(\"conditionNode\")")
+                    // Only a condition node may use the presence operator outside the effect form.
+                    .replace("node.optJSONObject(\"present\")", "node.optJSONObject(\"conditionNode\")")
                 "data/FriendsFeed.kt" -> code.replace("sources.flatMap { s -> s.posts.map", "")
                 "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
                 "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
@@ -1226,8 +1228,25 @@ class ChatExclusionsTest {
         }
         assertTrue(violation("data/Other.kt", "s.posts"))
         for (path in listOf("data/RelationMore.kt", "ui/RelationMoreSheet.kt"))
-            assertTrue(violation(path, "row.optString(\"see\")"))
+            for (bad in listOf("row.optString(\"see\")", "f.optJSONObject(\"present\")"))
+                assertTrue(violation(path, bad))
         val offenders = sourceFiles().filter { (path, source) -> violation(path, source) }
+        assertTrue(offenders.keys.toString(), offenders.isEmpty())
+    }
+
+    @Test fun onlyTheProfileReaderSelectsRelationshipsForAMember() {
+        // Remap review displays the two recorded ends of an already-selected row.
+        val selection = Regex("""\.fromMemberId\b|model\.relationships\.(?:mapNotNull|count)\b""")
+        fun bypass(path: String, source: String) = path != "data/LocalRelationships.kt" &&
+            selection.containsMatchIn(when (path) {
+                "data/Remap.kt" -> source.replace("end(\"from\", r.fromMemberId)", "")
+                "ui/RemapReview.kt" -> source.replace("if (link.fromMemberId == via) link.toId.orEmpty() else link.fromMemberId", "")
+                    .replace("name(link.fromMemberId)", "")
+                else -> source
+            })
+        for (bad in listOf("link.fromMemberId == memberId", "model.relationships.mapNotNull { it.id }"))
+            assertTrue(bypass("data/RelationMore.kt", bad))
+        val offenders = sourceFiles().filter { (path, source) -> bypass(path, source) }
         assertTrue(offenders.keys.toString(), offenders.isEmpty())
     }
 
