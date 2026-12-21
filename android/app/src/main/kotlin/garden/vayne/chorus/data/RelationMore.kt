@@ -149,7 +149,9 @@ internal object RelationMore {
              journal: JSONObject?, newId: () -> String): List<DualOp> = buildList {
         fun set(row: String, payload: JSONObject) { add(DualOp(newId(), "relationship.set", row, payload)) }
         if (!record) {
-            if (patch.has("note") && fields.optJSONArray("ends") == null) {
+            if (patch.has("note") && fields.optString("form") == "v2") {
+                set(id, JSONObject(patch.toString()).put("form", "v2"))
+            } else if (patch.has("note")) {
                 set(id, JSONObject().put("note", patch.get("note")))
                 val advanced = JSONObject(patch.toString()).apply { remove("note") }
                 if (advanced.length() > 0) set(id, advanced)

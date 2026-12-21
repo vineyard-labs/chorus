@@ -215,6 +215,8 @@ export const core = {
   /** The shipped Dual type (IDENTITY §5.4.1): its stable id, and the `reltype.set` payloads that
    *  write it, in order, when the account has none yet. */
   dualTemplate: (accountId: string): { id: string; patches: Record<string, unknown>[] } => JSON.parse(wasm.dualTemplate(accountId)),
+  relationshipPicker: (input: unknown): { forward: string[]; reverse: string[]; many: boolean; patches?: Record<string, unknown>[] } =>
+    JSON.parse(wasm.relationshipPicker(JSON.stringify(input))),
   /** Which of our alternates rest in lists and on each front, and the groups they form (IDENTITY
    *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
   identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),

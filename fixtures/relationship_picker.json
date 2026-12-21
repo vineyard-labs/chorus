@@ -1,0 +1,4 @@
+[
+  {"input":{"type":{"ends":{"from":["member"],"to":["group"]}},"kind":"group"},"output":{"forward":[],"reverse":["member"],"many":false}},
+  {"input":{"type":{"arity":"group","is_symmetric":true,"ends":{"peer":["group","member"]}},"kind":"member"},"output":{"forward":["member","group"],"reverse":[],"many":true}}
+]

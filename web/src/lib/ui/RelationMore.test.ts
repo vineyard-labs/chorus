@@ -95,6 +95,45 @@ function account(row: object = {}, more: Op[] = []) {
 }
 beforeEach(() => account());
 
+for (const mode of ['directional', 'symmetric', 'many', 'member']) it('adds and edits group ends ' + mode, async () => {
+  const group = uuid(91), other = uuid(92);
+  account({}, [
+    [DEC1+2, 'group.create', group, {name:'Garden',kind:'group'}],
+    [DEC1+3, 'group.create', other, {name:'Hill',kind:'group'}],
+    [DEC1+4, 'reltype.set', TYPE, {is_symmetric: mode === 'symmetric'}],
+    [DEC1+5, 'reltype.set', TYPE, {directional:mode !== 'symmetric', arity:mode === 'many'?'group':'pair'}],
+  ]);
+  const source = mode === 'member' ? wren : group;
+  await open(async page => {
+    await page.getByRole('button',{name:'Add relationship'}).first().click();
+    if (source === wren) {
+      await page.getByText('Relationship',{exact:true}).click();
+      await page.getByText('Advanced',{exact:true}).click();
+    }
+    await page.getByLabel('Type',{exact:true}).selectOption(TYPE);
+    if (mode === 'directional') await page.getByText('Swap direction').click();
+    await page.getByLabel('Hill',{exact:true}).check();
+    if (mode === 'many') await page.getByLabel('Wren',{exact:true}).check();
+    await page.getByRole('dialog').getByRole('button',{name:'Add relationship'}).click();
+    const [ops] = await saved(page);
+    expect(ops[0].payload.form).toBe('v2');
+    if (mode === 'directional') expect(ops[0].payload.ends).toMatchObject([{id:other,role:'from'},{id:group,role:'to'}]);
+    expect(ops[0].payload.ends).toHaveLength(mode === 'many'?3:2);
+    make(ops);
+  }, source, false);
+  await open(async page => {
+    await page.getByRole('button',{name:/Edit Hill/}).click();
+    await page.getByLabel('Note',{exact:true}).fill('Nearby');
+    await save(page).click();
+    const [ops] = await saved(page);
+    expect(ops[0].payload).toMatchObject({form:'v2',note:'Nearby'});
+    make(ops);
+    await page.getByRole('button',{name:/Edit Hill/}).click();
+    await page.getByRole('button',{name:'More',exact:true}).click();
+    await impact(page).waitFor();
+  }, source, false);
+}, 20000);
+
 type Saved = { id: string; kind: string; entity_id: string | null; payload: Record<string, unknown> }[];
 const saved = (page: Page) => page.evaluate(() => (window as any).saved as Saved[]);
 async function open(use: (page: Page) => Promise<void>, id: string = wren, more = true) {

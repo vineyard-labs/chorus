@@ -1,5 +1,12 @@
 # Notes
 
+- Group relationships (2026-12-21). `form: "v2"` also belongs on sparse note and visibility
+  writes for v2-only rows. Without it, the replica picks v1 and ingest rejects a form conflict.
+  A group end alone sets no ident4 bit. Functional types and advanced row fields can set it,
+  and non-bridge Contains needs ident1. Use the existing device review with the planned ops.
+  On Android the first relationship can predate the chat snapshot. Read its type from
+  `authorshipProjection` when `identityProjection` is absent.
+
 Non-obvious findings: library traps, platform limits, reasons a design had to change. Grouped by
 area; add new findings to the right section (one or two lines, date + agent if useful). Keep the
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full

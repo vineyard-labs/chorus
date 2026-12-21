@@ -148,10 +148,18 @@ internal fun GroupMembersDrawer(chorus: Chorus, model: Model, group: Group, onDi
     val scope = rememberCoroutineScope()
     var query by rememberSaveable(group.id) { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var relationships by rememberSaveable(group.id) { mutableStateOf(false) }
+    if (relationships) {
+        androidx.compose.ui.window.Dialog({ relationships = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+            RelationshipsScreen(chorus, model, null, { relationships = false }, null, {}, group)
+        }
+    }
     val all = MemberDirectory.candidates(model, group, chorus.device?.accountId)
     val shown = if (query.isBlank()) all else all.filter { fuzzy(query, listOfNotNull(it.member.name, it.member.displayName).joinToString(" ")) != null }
     Drawer(onDismiss, model.groupPath(group), MemberDirectory.line(model, group), leading = { GroupTile(group, 40.dp) },
         footer = { DrawerButton("Done", onDismiss) }) {
+        DrawerButton("Relationships", { relationships = true }, ButtonKind.Neutral)
         if (all.size > 8) ChorusField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Search members") })
         FormCard {
             shown.forEachIndexed { i, c ->

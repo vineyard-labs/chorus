@@ -47,8 +47,7 @@ object LocalRelationships {
 
     internal data class View(val rows: List<RelationshipRow>, val pairs: List<RelationMore.PairRow>)
 
-    /** Resolve membership once for the profile, the ordinary editor and Advanced. Only
-     * local pairs have a More sheet. Explicit ends stay out of the plain profile list. */
+    /** Resolve membership once for the profile, the ordinary editor and Advanced. Only direct ends appear here. */
     internal fun view(model: Model, memberId: String, now: Long, others: Map<String, String> = emptyMap()): View {
         val types = model.relationshipTypes.associateBy { it.id }
         val fields = model.relationships.associate { it.id to RelationMore.fields(model.identityProjection, it.id) }
@@ -61,6 +60,31 @@ object LocalRelationships {
             val ends = f?.optJSONArray("ends")
             val first: String
             val second: String?
+            if (ends != null && (ends.length() > 2 || f.has("from_member_id") || (0 until ends.length()).any { ends.optJSONObject(it)?.optString("kind") == "group" })) {
+                if (RelationMore.fields(model.identityProjection, link.typeId, "relationship_type")?.optString("template") == "dual") continue
+                val direct = (0 until ends.length()).mapNotNull { ends.optJSONObject(it) }
+                val here = direct.find { it.optString("id") == memberId } ?: continue
+                val type = types[link.typeId]
+                val outgoing = here.optString("role") != "to"
+                val label = if (outgoing) type?.name ?: "Relationship" else type?.inverseName ?: "${type?.name ?: "Relationship"} (incoming)"
+                fun name(end: JSONObject): String {
+                    val id = end.optString("id")
+                    return if (end.optString("kind") == "group") model.groups.find { it.id == id }?.name ?: "Group"
+                        else model.memberName(id)
+                }
+                val until = f.optLong("until_at").takeUnless { f.isNull("until_at") }
+                val ended = link.id in replaced || (until != null && until <= now)
+                val author = direct.firstOrNull { it.optString("kind") == "member" }?.optString("id").orEmpty()
+                val sides = direct.groupBy { it.optString("role") }
+                val names = if ("from" in sides && "to" in sides)
+                    listOf("from", "to").map { Lineage.andNames(sides.getValue(it).map(::name)) }
+                    else direct.map(::name)
+                pairs += RelationMore.PairRow(link.id, names, type?.name ?: "Relationship", author,
+                    f.optLong("since_at").takeUnless { f.isNull("since_at") }, until, ended, false, !f.optBoolean("certain", true))
+                if (!ended) plain += RelationshipRow(link.id, null, Lineage.andNames(direct.filter { it !== here }.map(::name)),
+                    true, label, link.note, outgoing)
+                continue
+            }
             if (ends != null) {
                 if (ends.length() != 2 || (0..1).any { ends.optJSONObject(it)?.optString("kind") != "member" }) continue
                 first = ends.getJSONObject(0).getString("id")

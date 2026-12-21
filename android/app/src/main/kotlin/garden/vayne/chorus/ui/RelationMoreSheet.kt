@@ -242,6 +242,8 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
     val current = dirty && remember(original) { RelationMore.canRecord(original, System.currentTimeMillis(), true) }
     var fresh by remember(current) { mutableStateOf(false) }
     val record = fresh && current
+    val authors = MemberDirectory.frontingIds(model).filter { it in model.ownMemberIds }
+        .ifEmpty { listOf(pair.firstId).filter { it in model.ownMemberIds } }
     var share by remember { mutableStateOf(false) }
     var audience by remember { mutableStateOf(Audience.PRIVATE) }
     var note by remember { mutableStateOf("$title's relationship changed: ${pair.type}.") }
@@ -263,8 +265,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         catch (e: Exception) { error = if (e.message == RelationMore.BLOCKED) RelationMore.BLOCKED else RelationMore.FAILED }
     }
     fun plannedOps(at: Long): List<DualOp> {
-        val authors = MemberDirectory.frontingIds(model).filter { it in model.ownMemberIds }.ifEmpty { listOf(pair.firstId) }
-        val journal = if (record && share && note.isNotBlank()) PostCompose.payload(model, account, "note",
+        val journal = if (record && share && authors.isNotEmpty() && note.isNotBlank()) PostCompose.payload(model, account, "note",
             authors.first(), note, "", "", audience.mode, "", "",
             bucketIds = audience.buckets, authorIds = authors) else null
         return RelationMore.plan(id, original, revision, record, at, journal, chorus::newId)
@@ -313,14 +314,16 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         if (dirty) RelationshipWarnings(chorus, reviewDevices, revision, record, model.identityProjection, share, note, audience) {
             plannedOps(System.currentTimeMillis())
         }
-        for (line in review.orEmpty()) Text(line, color = p.ink)
+        for (line in review.orEmpty()) {
+            Text(line, color = p.ink)
+        }
         if (current) {
             ToggleRow("Update in place", !record, "Fixes a mistake. History reads as the updated relationship.") { fresh = false }
             ToggleRow("Record a change from now", record,
                 "Ends the current relationship now and starts a new one, keeping earlier history as it was.") { fresh = true }
         }
         if (record) {
-            ToggleRow("Share a note to Journal", share) { share = it }
+            if (authors.isNotEmpty()) ToggleRow("Share a note to Journal", share) { share = it }
             if (share) {
                 ChorusField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Note") })
                 AudienceChip("Note", audience, true, model.sharingBuckets, { audience = it ?: Audience.PRIVATE }, looks = model.bucketLooks)

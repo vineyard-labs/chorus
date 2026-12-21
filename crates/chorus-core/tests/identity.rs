@@ -966,6 +966,44 @@ fn pair_arity_is_checked_against_the_type_whatever_arrived_first() {
         bridge_op(45, base + 5, 1, "group.add_member", 1, Some(&g1), json!({"member_id": p1})),
         bridge_op(46, base + 6, 1, "group.add_member", 1, Some(&g2), json!({"member_id": p2})),
     ];
+    // Group-only pairs expand on both sides, with no member mirror. The group ids alone
+    // do not require ident4. The type's see effect does.
+    for directional in [true, false] {
+        let ty = id(31);
+        let draft = json!({"type":{"directional":directional,"is_symmetric":!directional},
+            "kind":"group","id":g1,"targets":[{"kind":"group","id":g2}],
+            "type_id":ty,"visibility":{"mode":"private"}});
+        let plan: Value = serde_json::from_str(&chorus_core::api::relationship_picker(&draft.to_string())).unwrap();
+        let link = bridge_op(52, base + 9, 1, "relationship.set", 2, Some(&row), plan["patches"][0].clone());
+        let release = &["ident4"];
+        assert!(chorus_core::sync::needs_for([&link], release).is_empty());
+        let ops = [
+            bridge_op(
+                50,
+                base + 7,
+                1,
+                "reltype.set",
+                1,
+                Some(&ty),
+                json!({"name":"Neighbors","is_symmetric":!directional}),
+            ),
+            bridge_op(
+                51,
+                base + 8,
+                1,
+                "reltype.set",
+                2,
+                Some(&ty),
+                json!({"directional":directional,
+                "see":if directional {"forward"} else {"both"}}),
+            ),
+            link,
+        ];
+        let refs: Vec<_> = world.iter().chain(&ops).collect();
+        assert_eq!(chorus_core::sync::needs_for(refs.iter().copied(), release), ["ident4"]);
+        assert!(contained_by(&refs, &p2, &p1));
+        assert_eq!(contained_by(&refs, &p1, &p2), !directional);
+    }
     // the control: the same Contains type with a two-end row at another id acts
     {
         let (ty, [v1, v2]) = identity::template_patches(&acct, "contains").unwrap();
@@ -1040,6 +1078,26 @@ fn pair_arity_is_checked_against_the_type_whatever_arrived_first() {
 #[test]
 fn ends_fit_type_is_the_one_shape_rule() {
     use identity::{End, EndKind, EndRole};
+    for directional in [true, false] {
+        let ty = RelType {
+            id: "neighbors".into(),
+            arity: Some("pair".into()),
+            is_symmetric: !directional,
+            directional,
+            ends: if directional { json!({"from":["group"],"to":["group"]}) } else { json!({"peer":["group"]}) },
+            ..RelType::default()
+        };
+        let input = json!({"type":ty,"type_id":ty.id,"id":"garden","kind":"group",
+            "targets":[{"kind":"group","id":"hill"}]});
+        let output: Value = serde_json::from_str(&chorus_core::api::relationship_picker(&input.to_string())).unwrap();
+        let patch = &output["patches"][0];
+        assert_eq!(patch["form"], "v2");
+        assert!(patch.get("from_member_id").is_none());
+        let ends: Vec<End> = serde_json::from_value(patch["ends"].clone()).unwrap();
+        assert!(identity::ends_fit_type(&ty, &ends));
+        assert_eq!(ends[0].role, if directional { EndRole::From } else { EndRole::Peer });
+        assert_eq!(ends[1].role, if directional { EndRole::To } else { EndRole::Peer });
+    }
     let end = |role, kind, id: &str| End { role, kind, id: id.into() };
     let contains = RelType::contains();
     let pair = [end(EndRole::From, EndKind::Member, "m"), end(EndRole::To, EndKind::Group, "g")];

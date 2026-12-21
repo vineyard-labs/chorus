@@ -264,6 +264,13 @@ urgency; terminology substitutions apply everywhere).
 
 #### 6.2.1 Editor wording the catalogue left open (web `R2d2a`, `web/src/lib/type-editor.ts`; Android matches)
 
+- **Group ends.** Choose `Advanced` in a member's `Add relationship` drawer, or open
+  `Relationships` from a group and choose `Add relationship`. Pick a type and one or more
+  members or groups. The current member or group counts towards the limit of 32.
+  Directional types show `From` or `To` and offer `Swap direction` when both work.
+  Only direct ends list the relationship. `Ended` keeps its history.
+  “Friends can see a group here only if they can see the group and everyone in it.”
+
 - **Where:** `Members › Advanced` row `Relationships` (sub: `Types, effects and rules`); the page lists
   `Starter templates` (the four above, name + description) and `Your types`, then `New relationship type`.
   The Basic Types sheet (profile › Add relationship › Types) lists each type with `Edit` and ends with

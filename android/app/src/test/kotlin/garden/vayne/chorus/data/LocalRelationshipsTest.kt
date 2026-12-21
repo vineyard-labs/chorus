@@ -5,6 +5,46 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class LocalRelationshipsTest {
+    @Test fun groupPickerBuildsBothPairShapesAndMixedRows() {
+        for (symmetric in listOf(true, false)) {
+            val draft = JSONObject("""{"type":{"is_symmetric":$symmetric,"arity":"pair"},"kind":"group","id":"g",
+                "type_id":"t","targets":[{"kind":"group","id":"h"}]}""")
+            fun payload() = JSONObject(uniffi.chorus_ffi.relationshipPicker(draft.toString())).getJSONArray("patches").getJSONObject(0)
+            assertEquals("v2", payload().getString("form"))
+            assertEquals(if (symmetric) "peer" else "from", payload().getJSONArray("ends").getJSONObject(0).getString("role"))
+            assertEquals(if (symmetric) "peer" else "to", payload().getJSONArray("ends").getJSONObject(1).getString("role"))
+            draft.put("kind","member")
+            assertEquals("group", payload().getJSONArray("ends").getJSONObject(1).getString("kind"))
+            draft.getJSONObject("type").put("arity","group")
+            draft.getJSONArray("targets").put(JSONObject("""{"kind":"member","id":"m"}"""))
+            assertEquals(3, payload().getJSONArray("ends").length())
+        }
+    }
+
+    @Test fun directGroupsHaveNamesAndEditableRows() {
+        for ((a, b) in listOf("peer" to "peer", "from" to "to")) {
+            val p = JSONObject("""{"rows":{
+              "member":{"m":{"exists":true,"fields":{"name":"May"}}},
+              "member_group":{"g":{"exists":true,"fields":{"name":"Garden","kind":"group"}},
+                              "h":{"exists":true,"fields":{"name":"Hill","kind":"group"}}},
+              "relationship_type":{"t":{"exists":true,"fields":{"name":"Guide","inverse_name":"Guided"}}},
+              "relationship":{"r":{"exists":true,"fields":{"type_id":"t","form":"v2","ends":[
+                {"kind":"group","id":"g","role":"$a"},{"kind":"group","id":"h","role":"$b"}]}}}}}""")
+            fun view(id: String) = LocalRelationships.view(Model.parse(p, "acct"), id, 10)
+            assertEquals("Hill", view("g").rows.single().name)
+            assertEquals(if (b == "to") "Guided" else "Guide", view("h").rows.single().type)
+            assertEquals(emptyList<RelationshipRow>(), view("m").rows)
+            val fields = RelationMore.fields(p, "r")!!
+            val ends = fields.getJSONArray("ends")
+            ends.put(JSONObject("""{"kind":"member","id":"m","role":"$a"}"""))
+            assertEquals("Garden and Hill", view("m").rows.single().name)
+            ends.remove(1)
+            assertEquals("Garden", view("m").rows.single().name)
+            assertEquals("v2", RelationMore.plan("r", fields, JSONObject().put("note","Hi"), false, 10, null) { "op" }.single().payload.getString("form"))
+            fields.put("until_at", 5)
+            assertEquals(true, view("g").pairs.single().ended)
+        }
+    }
     @Test fun projectionFiltersDeletedLinksAndUsesInverseLabels() {
         val p = JSONObject("""{"rows":{
             "member":{"kai":{"exists":true,"fields":{"name":"Kai"}},"rin":{"exists":true,"fields":{"name":"Rin"}}},

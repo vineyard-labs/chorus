@@ -60,11 +60,21 @@
   const type = $derived(relationshipTypes(projection).find((t) => t.id === start.fields.type_id));
   const typeName = $derived(type?.name ?? 'Relationship');
   const endIds = Array.isArray(start.fields.ends) ? (start.fields.ends as { id: string }[]).map((e) => e.id) : [start.fields.from_member_id as string, start.fields.to_id as string];
+  import { andNames } from '../lineage';
+  const title = $derived(andNames(endIds.map(nameOf)));
+  function side(role: string, fallbackId: string) {
+    const ids = Array.isArray(start.fields.ends) ? (start.fields.ends as {role:string;id:string}[]).filter(e => e.role === role).map(e => e.id) : [];
+    return ids.length ? andNames(ids.map(nameOf)) : nameOf(fallbackId);
+  }
+  const authors = $derived.by(() => {
+    const fronting = bodyAuthors(projection, account).filter(id => own.some(m => m.id === id));
+    return fronting.length ? fronting : endIds.filter(id => own.some(m => m.id === id)).slice(0, 1);
+  });
   const oneWay = $derived.by(() => {
     const set = projection.rows.relationship_type?.[start.fields.type_id as string]?.fields.directional;
     return set == null ? !type?.is_symmetric : !!set;
   });
-  const ends = $derived(oneWay ? { from: nameOf(endIds[0]), to: nameOf(endIds.at(-1)!) } : null);
+  const ends = $derived(oneWay ? { from: side('from', endIds[0]), to: side('to', endIds.at(-1)!) } : null);
 
   // ── the draft ──
   let draft = $state(untrack(() => draftOf(start, account)));
@@ -107,13 +117,12 @@
 
   function startNote(on: boolean) {
     share = on;
-    if (on && !noteText) noteText = `${nameOf(endIds[0])} and ${nameOf(endIds.at(-1)!)}'s relationship changed: ${typeName}.`;
+    if (on && !noteText) noteText = `${title}'s relationship changed: ${typeName}.`;
   }
 
   function plannedOps(at = Date.now()) {
     const w = { account, newId: () => sync.newId() };
-    const fronting = bodyAuthors(projection, account).filter((m) => own.some((o) => o.id === m));
-    const note = share ? { text: noteText, authors: fronting.length ? fronting : [endIds[0]], audience: $state.snapshot(audience) as Audience } : null;
+    const note = share && authors.length ? { text: noteText, authors, audience: $state.snapshot(audience) as Audience } : null;
     return semantic ? recordChange(w, start, changes, at, note) : updateInPlace(w, start, changes);
   }
   function save() {
@@ -146,7 +155,7 @@
   </label>
 {/snippet}
 
-<Sheet title="{nameOf(endIds[0])} and {nameOf(endIds.at(-1)!)}" subtitle={typeName} {onclose}>
+<Sheet {title} subtitle={typeName} {onclose}>
   {#if preview?.uncertain_warning}<p class="warn" role="status">{preview.uncertain_warning}</p>{/if}
   <FormCard><Switch label="Uncertain" disabled={!canWrite} bind:checked={() => !draft.certain, (on) => { draft.certain = !on; }} /></FormCard>
 
@@ -239,7 +248,7 @@
       {/each}
     </div>
     {#if semantic}
-      <FormCard><Switch label="Share a note to Journal" bind:checked={() => share, startNote} /></FormCard>
+      <FormCard><Switch label="Share a note to Journal" disabled={!authors.length} bind:checked={() => share, startNote} /></FormCard>
       {#if share}
         <TextField multiline rows={2} bind:value={noteText} maxlength={500} aria-label="Note" />
         <AudienceChip label="Note" value={audience} own buckets={buckets(projection)} up onchange={(a) => (audience = a ?? PRIVATE)} />
