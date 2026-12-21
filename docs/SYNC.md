@@ -23,8 +23,10 @@ while phones keep working.
    server rejects it for permission/validation, in which case the device shows it in *Sync issues*.
 2. **Idempotent.** Delivering the same op any number of times, in any order, has the same effect as
    once. The op `id` is the idempotency key, within an account: the server answers a duplicate with
-   its stored stamp only to the account that wrote it (or a restore copy of an op the pusher may
-   read). An op whose id another account's op already has is judged as if the id were free and
+   its stored stamp only to the account that wrote it, or, while the restore window is open, to a
+   restore copy of an op this device receives (`access::read::receives`, the per-op reader
+   decision live sync asks, so an aside or its thread stays hidden from a member of its space;
+   Astra d547 r2 H1). `MemServer` models only scope visibility here. An op whose id another account's op already has is judged as if the id were free and
    refused `unprocessable` where it would be stored, never told of the other op (`ingest::accept_op`,
    `MemServer::accept`; Astra d547 H1). Ids are random UUIDv7s, so only one who already knows an id
    can meet it; a fully valid op reusing a known id is refused where a fresh one is taken, which a
@@ -546,6 +548,11 @@ the saved rows, a reload, another tab's handoff (`adopt_local`).
   releases a unit ahead of an op it needs; another cycle of the queue is still broken.
   `cancel_held` gives up every op of the unit still in the outbox, held or not (and any sync
   issue an older server left for one), and refuses while one of them is in flight.
+  **Known limit:** a cycle made only of units (each waiting, through an op outside it, on another
+  unit) has no op the pump may send to break it, so it waits until something outside changes. No
+  flow writes such a queue (a relationship change, a dual replacement and their notes name nothing
+  outside themselves that waits on them); it is a limit of recovering a malformed queue only, and
+  an op that is not of a unit on the same cycle is still sent to break it.
   **Size.** A unit goes in one push, so its ops encoded as sent (each naming the whole unit) may
   weigh at most `UNIT_MAX_BYTES` (6 MiB, under the server's 8 MiB `MESSAGE_MAX_BYTES`). `createUnit`
   refuses a heavier one before adding anything (`too_large`, "This change is too large to send in
@@ -573,11 +580,17 @@ the saved rows, a reload, another tab's handoff (`adopt_local`).
   duplicate) keeps its stored answer: the rollback cannot take it back. Companions never get the trigger's code: a device judges `unknown_parent` expiry per op
   and would refuse a companion apart from its unit. A unit that did not arrive whole (an op of it
   neither in the run nor stored before **by the same account**: another account's op id is never
-  looked at) is refused `incomplete_unit`. Accepted counts are taken back whenever a unit rolls
-  back, on a storage error too. The stored op and what is sent on carry no `unit`, a restore
+  looked at) is refused `incomplete_unit`. Each op of a unit is counted in the metrics once, by its
+  final answer after the unit is decided (`ingest::Outcome`): a held unit is all held, a refused one
+  all refused, an op stored before a duplicate; nothing is counted on a storage error, and the
+  accepted counter never goes down (Astra d547 r2). The stored op and what is sent on carry no `unit`, a restore
   re-push included. The answer codes are core's (`UNIT_WAITING`, `UNIT_REFUSED`, `BAD_UNIT`,
-  `INCOMPLETE_UNIT`): `tests/unit_choke_point.rs` fails if any other source spells them or a server
-  stops calling `unit_refusal` and `unit_answers` (D-443). Tests: `a_unit_is_taken_whole_or_not_at_all`,
+  `INCOMPLETE_UNIT`): `tests/unit_choke_point.rs` fails if any other source spells them, if the
+  server uses a decision constant (only `UNIT_WAITING`, in its held chain) or builds an answer in
+  `accept_unit` itself, if a server stops calling `unit_refusal` and `unit_answers`, or if the
+  accepted counter is ever decremented (D-443); it checks itself against a local completeness
+  answer. Also `a_unit_counts_each_op_once_by_its_final_answer`,
+  `a_restore_push_never_gets_the_stamp_of_an_op_it_cannot_receive`. Tests: `a_unit_is_taken_whole_or_not_at_all`,
   `a_unit_meets_foreign_ids_stored_ops_repeats_and_holds` (a real slow-mode hold, held whole, taken
   whole later), `another_accounts_stored_op_is_never_a_duplicate`,
   `an_op_stored_before_keeps_its_answer_when_its_unit_is_refused`, `a_unit_run_with_a_repeated_op_is_refused`,
@@ -1077,7 +1090,13 @@ user action
    author, device and times and only assigns a new `seq`; known ids are no-ops that return the
    stored stamp. Outside the window, unseen restore pushes are treated as fresh ops from the pusher,
    including `validate_new` and its current value rules. An old shape that no longer passes those
-   rules gets a non-retryable `bad_request`; an already-known id still returns its stored stamp.
+   rules gets a non-retryable `bad_request`; an already-known id still returns its stored stamp to
+   the account that wrote it. Another account's op answers a restore push with its stamp only
+   inside the window and only when this device receives it (§1 invariant 2); otherwise the push is
+   judged as an op with a free id and refused stamp-free (`unprocessable` where it would be stored).
+   The device keeps such a copy, refused and unconfirmed: the refusal cannot say whether the server
+   has the op, so dropping it could lose the only copy (known limit: a device back after the window
+   closed keeps every other account's copy this way, until a later decision says how to clear them).
    The claimed
    author still passes the ownership checks (scope, payload references, speaker, private asides;
    D-123); only the checks that depend on current state are skipped.

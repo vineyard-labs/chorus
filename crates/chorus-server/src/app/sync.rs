@@ -1574,7 +1574,7 @@ fn push(
     let mut ops = ops.into_iter().peekable();
     while let Some(o) = ops.next() {
         if restore || o.unit.is_empty() {
-            let (r, new) = accept_held(&t, sess, o, now, restore, &mut held)?;
+            let (r, new) = accept_held(&t, sess, o, now, restore, &mut held, true)?;
             results.push(r);
             fresh.extend(new);
             continue;
@@ -1584,7 +1584,11 @@ fn push(
         while let Some(next) = ops.next_if(|n| n.unit == run[0].unit) {
             run.push(next);
         }
-        let (rs, new) = accept_unit(&t, sess, run, now, &mut held)?;
+        let (rs, new, outcomes) = accept_unit(&t, sess, run, now, &mut held)?;
+        // counted once, by the unit's final answers (Astra d547 r2)
+        for o in &outcomes {
+            o.count();
+        }
         results.extend(rs);
         fresh.extend(new);
     }
@@ -1614,6 +1618,7 @@ fn accept_held(
     now: i64,
     restore: bool,
     held: &mut Held,
+    count: bool,
 ) -> anyhow::Result<(chorus_core::sync::AckResult, Option<ingest::Accepted>)> {
     // a unit (D-547) is how a device sent it: never stored or sent on, a restore re-push included
     // (Helium r2 H2)
@@ -1640,7 +1645,11 @@ fn accept_held(
         }
     }
     let held_info = held_entity(&o);
-    let (r, new) = ingest::accept(t, sess, o, now, restore)?;
+    let (r, new) = if count {
+        ingest::accept(t, sess, o, now, restore)?
+    } else {
+        ingest::accept_uncounted(t, sess, o, now, restore)?
+    };
     if let Some(error) = &r.error
         && error.retry
         && let Some((table, entity)) = held_info
@@ -1663,7 +1672,8 @@ fn accept_unit(
     run: Vec<Op>,
     now: i64,
     held: &mut Held,
-) -> anyhow::Result<(Vec<chorus_core::sync::AckResult>, Vec<ingest::Accepted>)> {
+) -> anyhow::Result<(Vec<chorus_core::sync::AckResult>, Vec<ingest::Accepted>, Vec<ingest::Outcome>)> {
+    use ingest::Outcome;
     // the shape, then whether it arrived whole: the one check, the reference server's too (D-443);
     // only this account's own ops complete its unit (Helium r2 M5, H1)
     let stored = |id: &str| {
@@ -1674,7 +1684,8 @@ fn accept_unit(
         )
     };
     if let Some(refused) = chorus_core::sync::unit_refusal(&run, stored)? {
-        return Ok((refused, Vec::new()));
+        let outcomes = refused.iter().map(|r| Outcome::of(r, false)).collect();
+        return Ok((refused, Vec::new(), outcomes));
     }
     let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
     let held_before = held.len();
@@ -1685,7 +1696,8 @@ fn accept_unit(
     // d547 M5)
     let mut before = BTreeSet::new();
     for o in run {
-        match accept_held(t, sess, o, now, false, held) {
+        // counted once, by the final answer, below
+        match accept_held(t, sess, o, now, false, held, false) {
             Ok((r, new)) => {
                 if r.error.is_none() && new.is_none() {
                     before.insert(r.id.clone());
@@ -1695,8 +1707,8 @@ fn accept_unit(
             }
             Err(e) => {
                 let _ = t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit");
-                // nothing of it was kept: neither is what ingest counted (Helium r3 #3)
-                untake(&fresh, held, held_before);
+                // nothing of it was kept (nothing of it was counted either)
+                held.truncate(held_before);
                 return Err(e);
             }
         }
@@ -1705,13 +1717,15 @@ fn accept_unit(
     let answers = match chorus_core::sync::unit_answers(results, &before) {
         Ok(results) => {
             t.execute_batch("RELEASE push_unit")?;
-            return Ok((results, fresh));
+            let taken: BTreeSet<&str> = fresh.iter().map(|a| a.op.id.as_str()).collect();
+            let outcomes = results.iter().map(|r| Outcome::of(r, taken.contains(r.id.as_str()))).collect();
+            return Ok((results, fresh, outcomes));
         }
         Err(answers) => answers,
     };
     t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit")?;
-    // what ingest counted as taken was not kept (Helium r2 L7)
-    untake(&fresh, held, held_before);
+    // nothing of it was kept: the holds its ops added go too
+    held.truncate(held_before);
     if let Some(e) = answers.iter().filter_map(|r| r.error.as_ref()).find(|e| e.retry) {
         // nothing of it is stored: what it would create is held, for the ops after it in the batch
         let wait = e.retry_after_ms.unwrap_or(30_000);
@@ -1721,14 +1735,8 @@ fn accept_unit(
             }
         }
     }
-    Ok((answers, Vec::new()))
-}
-
-/// Undo what a unit's rolled-back savepoint had counted and held: the ops ingest counted as taken,
-/// and the holds its ops added (every way out of [`accept_unit`] after a rollback comes here).
-fn untake(fresh: &[ingest::Accepted], held: &mut Held, held_before: usize) {
-    crate::metrics::get().ops_accepted.fetch_sub(fresh.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    held.truncate(held_before);
+    let outcomes = answers.iter().map(|r| Outcome::of(r, false)).collect();
+    Ok((answers, Vec::new(), outcomes))
 }
 
 /// The `(table, entity)` a creating op would make, for holding later dependents in the same batch
@@ -2589,6 +2597,184 @@ mod tests {
         let rs = send((9, 4), vec![m, r]);
         assert!(rs.iter().all(|r| r.error.is_none()), "{rs:?}");
         assert_eq!(stored(), after + 2);
+    }
+
+    /// Astra d547 r2 Low (metrics): a unit's ops are counted once, by their final answers, after
+    /// the unit is decided: a held unit is all held, a refused one all refused, nothing of either
+    /// counted as accepted, and an op stored before is a duplicate. Read from what `accept_unit`
+    /// returns, not the process-wide counters other tests move.
+    #[test]
+    fn a_unit_counts_each_op_once_by_its_final_answer() {
+        use ingest::Outcome;
+        let fixture = Fixture::new(&[1, 9], &[(1, 2), (9, 4)]);
+        let s = &fixture.s;
+        let sess = ingest::Session {
+            caps: Vec::new(),
+            account_id: id(9),
+            device_id: id(4),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let make = |n: u64, scope: String, kind: &str, payload: serde_json::Value| Op {
+            id: new_id(n, [7; 10]),
+            kind: kind.into(),
+            v: 1,
+            scope,
+            entity_id: Some(new_id(n, [8; 10])),
+            hlc: Hlc::new(n, 0, 1),
+            device_at: n as i64,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+            unit: Vec::new(),
+        };
+        let member = |n: u64| make(n, format!("account:{}", id(9)), "member.create", json!({"name": "x"}));
+        let unit = |mut ops: Vec<Op>| {
+            let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+            for o in &mut ops {
+                o.unit = ids.clone();
+            }
+            ops
+        };
+        let (x, ch) = (new_id(2, [60; 10]), new_id(2, [61; 10]));
+        let sx = format!("space:{x}");
+        let now = crate::now_ms();
+        let conn = s.db.write(Class::Ingest);
+        for who in [1, 9] {
+            crate::access::scope::grant(&conn, &id(who), &sx).unwrap();
+        }
+        let owner = id(1);
+        ingest::server_op(&conn, &owner, "space.create", &sx, Some(&x), json!({"kind": "shared", "name": "X"}), 0)
+            .unwrap();
+        for who in [1, 9] {
+            ingest::server_op(&conn, &owner, "space.join", &sx, Some(&x), json!({"account_id": id(who)}), 0).unwrap();
+        }
+        ingest::server_op(&conn, &owner, "channel.create", &sx, Some(&ch), json!({"space_id": x, "name": "slow"}), 0)
+            .unwrap();
+        ingest::server_op(&conn, &owner, "channel.set", &sx, Some(&ch), json!({"settings": {"slow_mode_s": 30}}), 0)
+            .unwrap();
+        let text = |n: u64| make(n, sx.clone(), "message.send", json!({"channel_id": ch, "text": "hi", "authors": []}));
+        assert_eq!(ingest::accept(&conn, &sess, text(50), now, false).unwrap().0.error, None);
+        let mut held = Vec::new();
+        let mut decide = |run: Vec<Op>| accept_unit(&conn, &sess, run, now, &mut held).unwrap().2;
+        // [fresh, slow]: two held
+        let outcomes = decide(unit(vec![member(51), text(52)]));
+        assert_eq!(outcomes, vec![Outcome::Held("unit_waiting".into()), Outcome::Held("slow_mode".into())]);
+        // [fresh, forbidden]: two refused
+        let mut bad = member(54);
+        bad.scope = scope(99);
+        assert_eq!(decide(unit(vec![member(53), bad.clone()])), vec![Outcome::Rejected, Outcome::Rejected]);
+        // [stored, refused]: the stored one is a duplicate
+        let stored = member(55);
+        assert!(ingest::accept(&conn, &sess, stored.clone(), now, false).unwrap().1.is_some());
+        assert_eq!(decide(unit(vec![stored, bad])), vec![Outcome::Duplicate, Outcome::Rejected]);
+        // a whole unit taken: each accepted once
+        assert_eq!(decide(unit(vec![member(56), member(57)])), vec![Outcome::Accepted, Outcome::Accepted]);
+    }
+
+    /// Astra d547 r2 High 1: a restore push of an op id this account cannot receive (an aside of
+    /// another account) gets no stamp, inside or outside the restore window: the same stamp-free
+    /// failure as the same submission under a free id. The per-op reader decision
+    /// (`access::read::receives`) decides, not scope membership, and only while the window is
+    /// open. Readable replay inside the window and the account's own retries, after the window
+    /// too, still get the stored stamp.
+    #[test]
+    fn a_restore_push_never_gets_the_stamp_of_an_op_it_cannot_receive() {
+        let fixture = Fixture::new(&[1, 2], &[(1, 11), (2, 21)]);
+        let s = &fixture.s;
+        let chat = id(20);
+        let (public, aside) = {
+            let conn = s.db.write(Class::Ingest);
+            for a in [1, 2] {
+                crate::access::scope::grant(&conn, &id(a), &scope(10)).unwrap();
+            }
+            apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
+            apply(&conn, 1, 10, "channel.create", &chat, json!({"space_id": id(10), "kind": "text", "name": "chat"}));
+            apply(&conn, 1, 10, "space.join", &id(10), json!({"account_id": id(2)}));
+            let public = apply(
+                &conn,
+                1,
+                10,
+                "message.send",
+                &id(40),
+                json!({"channel_id": chat, "text": "hello", "entities": []}),
+            )
+            .op;
+            let aside = apply(
+                &conn,
+                1,
+                10,
+                "message.send",
+                &id(41),
+                json!({"channel_id": chat, "text": "an aside", "visibility": {"mode": "system_only"}, "entities": []}),
+            )
+            .op;
+            assert!(crate::access::read::op_visible_to(&conn, &id(2), &public).unwrap());
+            assert!(!crate::access::read::op_visible_to(&conn, &id(2), &aside).unwrap());
+            (public, aside)
+        };
+        let session = |account: u8, device: u8| ingest::Session {
+            caps: Vec::new(),
+            account_id: id(account),
+            device_id: id(device),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let send = |who: (u8, u8), op: Op, restore: bool| {
+            let (queue, mut rx) = queue::Queue::new(0, 0);
+            push(s, &queue, &session(who.0, who.1), "b".into(), vec![op], restore, None).unwrap();
+            let counters = queue.counters();
+            let (item, written) = rx.try_recv().expect("one ack").take(&counters);
+            written();
+            let Outgoing::Sync(frame) = item else { panic!("an ack frame") };
+            let Frame::Ack { mut results, .. } = *frame else { panic!("an ack frame") };
+            results.remove(0)
+        };
+        let stampless = |r: &chorus_core::sync::AckResult| {
+            r.seq.is_none() && r.account_id.is_none() && r.device_id.is_none() && r.occurred_at.is_none()
+        };
+        // the hidden id in an otherwise invalid submission, against the same under a free id
+        let mut forged = aside.clone();
+        forged.scope = scope(99);
+        let mut free = forged.clone();
+        free.id = new_id(77, [7; 10]);
+        let window = |open: bool| {
+            let conn = s.db.write(Class::Ingest);
+            if open {
+                crate::reconcile::start(&conn, crate::now_ms()).unwrap();
+            } else {
+                crate::reconcile::close(&conn).unwrap();
+            }
+        };
+        for open in [false, true] {
+            window(open);
+            let hidden = send((2, 21), forged.clone(), true);
+            let control = send((2, 21), free.clone(), true);
+            assert!(stampless(&hidden) && hidden.error.is_some(), "window open {open}: {hidden:?}");
+            assert_eq!(hidden.error, control.error, "window open {open}");
+            // its own scope, as stored: still no stamp
+            let as_stored = send((2, 21), aside.clone(), true);
+            assert!(stampless(&as_stored) && as_stored.error.is_some(), "window open {open}: {as_stored:?}");
+        }
+        // readable replay inside the window: the stored stamp
+        window(true);
+        let replay = send((2, 21), public.clone(), true);
+        assert_eq!((replay.error.clone(), replay.seq, replay.account_id.clone()), (None, public.seq, Some(id(1))));
+        // the author's own retries, inside the window and after it
+        assert_eq!(send((1, 11), aside.clone(), true).seq, aside.seq);
+        window(false);
+        assert_eq!(send((1, 11), aside.clone(), true).seq, aside.seq);
+        assert_eq!(send((1, 11), aside.clone(), false).seq, aside.seq);
+        // outside the window another account's copy is no restore copy: no stamp
+        let late = send((2, 21), public.clone(), true);
+        assert!(stampless(&late) && late.error.is_some(), "{late:?}");
     }
 
     fn apply(

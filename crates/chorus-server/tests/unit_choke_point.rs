@@ -35,6 +35,37 @@ fn shipped(text: &str) -> &str {
     text.find("\n#[cfg(test)]\nmod ").map_or(text, |at| &text[..at])
 }
 
+/// What the server's own source decides about a unit instead of asking core: any use of a
+/// decision constant but the one hold code its held chain carries, and any answer `accept_unit`
+/// builds itself (its answers come only from `unit_refusal`, `unit_answers` and each op's own
+/// judgement).
+fn server_decides_locally(server: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in ["UNIT_REFUSED", "BAD_UNIT", "INCOMPLETE_UNIT"] {
+        if server.contains(name) {
+            out.push(format!("uses {name}"));
+        }
+    }
+    let waiting: Vec<&str> = server.lines().filter(|l| l.contains("UNIT_WAITING")).collect();
+    if waiting.len() != 1 || !waiting[0].contains("held.push(") {
+        out.push(format!("UNIT_WAITING outside the held chain: {waiting:?}"));
+    }
+    let body = server
+        .find("fn accept_unit(")
+        .map(|at| {
+            let rest = &server[at..];
+            &rest[..rest[1..].find("\nfn ").map_or(rest.len(), |n| n + 1)]
+        })
+        .unwrap_or_default();
+    if body.is_empty() {
+        out.push("no accept_unit".into());
+    }
+    if body.contains("AckResult::") || body.contains("AckResult {") {
+        out.push("accept_unit builds an answer of its own".into());
+    }
+    out
+}
+
 #[test]
 fn a_units_answer_is_decided_only_in_core_sync() {
     let root = root();
@@ -57,9 +88,30 @@ fn a_units_answer_is_decided_only_in_core_sync() {
         }
     }
     assert!(leaks.is_empty(), "a unit's answer is spelled outside core sync (D-443): {leaks:#?}");
-    // both servers ask the one place
+    // both servers ask the one place, and the server decides nothing of a unit by itself
     let server = std::fs::read_to_string(root.join("crates/chorus-server/src/app/sync.rs")).unwrap();
     let core = std::fs::read_to_string(root.join(HOME)).unwrap();
+    let local = server_decides_locally(shipped(&server));
+    assert!(local.is_empty(), "the server decides a unit outside core sync (D-443): {local:#?}");
+    // the mutation Astra d547 r2 describes: an early completeness answer of the server's own
+    let mutated = shipped(&server).replacen(
+        "    if let Some(refused) = chorus_core::sync::unit_refusal(",
+        "    if run.len() < run[0].unit.len() {\n        return Ok((run.iter().map(|o| chorus_core::sync::AckResult::err(o.id.clone(), chorus_core::sync::INCOMPLETE_UNIT, String::new(), false)).collect(), Vec::new(), Vec::new()));\n    }\n    if let Some(refused) = chorus_core::sync::unit_refusal(",
+        1,
+    );
+    assert_ne!(mutated, shipped(&server), "the mutation applies");
+    assert!(!server_decides_locally(&mutated).is_empty(), "the guard catches a local completeness answer");
+    // the accepted counter only goes up (Astra d547 r2: a unit is counted once, by its final answers)
+    let mut downs = Vec::new();
+    let mut server_files = Vec::new();
+    walk(&root.join("crates/chorus-server/src"), &mut server_files);
+    for f in &server_files {
+        let text = std::fs::read_to_string(f).unwrap_or_default();
+        if text.contains("ops_accepted.fetch_sub") {
+            downs.push(f.display().to_string());
+        }
+    }
+    assert!(downs.is_empty(), "ops_accepted goes down in {downs:?}");
     for (name, text) in [("server", shipped(&server)), ("reference server", shipped(&core))] {
         for call in ["unit_refusal(", "unit_answers("] {
             // a call, not the definition
