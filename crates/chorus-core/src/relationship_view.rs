@@ -230,7 +230,9 @@ pub fn rows(d: &Value) -> Value {
         let sides = ["from", "to"].map(|r| and_names(&named(&|i| ends[i].0 == r)));
         let directional = ty.directional && sides.iter().all(|s| !s.is_empty());
         let mut text = and_names(&named(&opposite));
-        if !with.is_empty() {
+        if text.is_empty() {
+            text = and_names(&with); // a row its type refuses, with nobody opposite
+        } else if !with.is_empty() {
             text = format!("{text} (with {})", and_names(&with));
         }
         let v2 = f["form"] == "v2";
