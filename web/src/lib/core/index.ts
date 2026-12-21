@@ -177,6 +177,17 @@ export function loadCore(bytes?: BufferSource): Promise<void> {
   return ready;
 }
 
+/** `relationship_view::picker` in core. */
+export interface RelationshipPick {
+  kinds: string[]; swappable: boolean; role: 'from' | 'to' | 'peer' | null; many: boolean; left: number; groups: boolean;
+  needs: boolean; patches?: Record<string, unknown>[];
+}
+/** `relationship_view::rows` in core. */
+export interface RelationshipView {
+  id: string; role: string; outgoing: boolean; label: string; name: string; others: { kind: string; id: string }[]; other_id: string | null;
+  title: string; everyone: string; sides: [string, string] | null; members: string[]; groups: boolean; needs: boolean;
+}
+
 export const core = {
   version: (): string => wasm.coreVersion(),
   parseMarkup: (src: string, names: Json = {}): Rich => JSON.parse(wasm.parseMarkup(src, JSON.stringify(names))),
@@ -215,8 +226,10 @@ export const core = {
   /** The shipped Dual type (IDENTITY §5.4.1): its stable id, and the `reltype.set` payloads that
    *  write it, in order, when the account has none yet. */
   dualTemplate: (accountId: string): { id: string; patches: Record<string, unknown>[] } => JSON.parse(wasm.dualTemplate(accountId)),
-  relationshipPicker: (input: unknown): { forward: string[]; reverse: string[]; many: boolean; patches?: Record<string, unknown>[] } =>
-    JSON.parse(wasm.relationshipPicker(JSON.stringify(input))),
+  /** The Advanced relationship picker: what may be picked, and what the draft writes. */
+  relationshipPicker: (input: unknown): RelationshipPick => JSON.parse(wasm.relationshipPicker(JSON.stringify(input))),
+  /** Stored relationships as read from one end. Only `lib/relationship-rows.ts` asks. */
+  relationshipRows: (input: unknown): RelationshipView[] => JSON.parse(wasm.relationshipRows(JSON.stringify(input))),
   /** Which of our alternates rest in lists and on each front, and the groups they form (IDENTITY
    *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
   identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),

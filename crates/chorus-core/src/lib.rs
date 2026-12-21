@@ -30,6 +30,7 @@ pub mod perms;
 pub mod poll;
 pub mod projector;
 pub mod reading;
+pub mod relationship_view;
 pub mod replica;
 pub mod restore;
 pub mod revisions;

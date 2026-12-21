@@ -556,84 +556,14 @@ pub fn dual_template(account_id: &str) -> String {
     js(&serde_json::json!({"id": id, "patches": patches}))
 }
 
-/// Options and patches for the Advanced relationship picker. Use admission's shape rule for
-/// both orientations. The caller passes projected type fields and an ordered set of targets.
+/// The Advanced relationship picker's choices and patches ([`crate::relationship_view::picker`]).
 pub fn relationship_picker(input: &str) -> String {
-    use crate::identity::{End, EndKind, EndRole, RelType, directional_or_default, ends_fit_type};
-    use serde_json::json;
-    let d: Value = serde_json::from_str(input).unwrap_or_default();
-    let f = &d["type"];
-    let flag = |v: &Value| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0));
-    let symmetric = flag(&f["is_symmetric"]).unwrap_or(false);
-    let ty = RelType {
-        ends: f["ends"].clone(),
-        arity: f["arity"].as_str().map(str::to_owned),
-        is_symmetric: symmetric,
-        directional: directional_or_default(flag(&f["directional"]), symmetric),
-        ..Default::default()
-    };
-    let many = ty.arity.as_deref() == Some("group");
-    let kind = if d["kind"] == "group" { EndKind::Group } else { EndKind::Member };
-    let roles = |reverse| {
-        if !ty.directional {
-            (EndRole::Peer, EndRole::Peer)
-        } else if reverse {
-            (EndRole::To, EndRole::From)
-        } else {
-            (EndRole::From, EndRole::To)
-        }
-    };
-    let choices = |reverse| {
-        let (role, other) = roles(reverse);
-        [EndKind::Member, EndKind::Group]
-            .into_iter()
-            .filter(|&target| {
-                (!reverse || ty.directional)
-                    && ends_fit_type(
-                        &ty,
-                        &[End { role, kind, id: String::new() }, End { role: other, kind: target, id: String::new() }],
-                    )
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut out = json!({"forward":choices(false),"reverse":choices(true),"many":many});
-    let reverse = d["swap"] == true || choices(false).is_empty();
-    let (role, other) = roles(reverse);
-    let mut ends = vec![End { role, kind, id: d["id"].as_str().unwrap_or_default().into() }];
-    for target in d["targets"].as_array().into_iter().flatten() {
-        let Ok(kind) = serde_json::from_value(target["kind"].clone()) else { return out.to_string() };
-        let id = target["id"].as_str().unwrap_or_default();
-        if !choices(reverse).contains(&kind) || ends.iter().any(|e| e.kind == kind && e.id == id) {
-            return out.to_string();
-        }
-        ends.push(End { role: other, kind, id: id.into() });
-    }
-    if (2..=if many { 32 } else { 2 }).contains(&ends.len()) && ends.iter().all(|e| !e.id.is_empty()) {
-        if reverse {
-            ends.rotate_left(1);
-        }
-        let mut common = json!({"type_id":d["type_id"],"note":d["note"],"visibility":d["visibility"]});
-        out["patches"] = if ends.len() == 2 && ends.iter().all(|e| e.kind == EndKind::Member) {
-            common["from_member_id"] = json!(ends[0].id);
-            common["to_kind"] = json!("member");
-            common["to_id"] = json!(ends[1].id);
-            json!([common,{"ends":ends}])
-        } else {
-            common["form"] = json!("v2");
-            common["ends"] = json!(ends);
-            json!([common])
-        };
-    }
-    out.to_string()
+    crate::relationship_view::picker(&serde_json::from_str(input).unwrap_or_default()).to_string()
 }
 
-#[test]
-fn relationship_picker_obeys_roles_and_arity() {
-    for case in serde_json::from_str::<Vec<Value>>(include_str!("../../../fixtures/relationship_picker.json")).unwrap()
-    {
-        let out: Value = serde_json::from_str(&relationship_picker(&case["input"].to_string())).unwrap();
-        assert_eq!(out, case["output"]);
-    }
+/// Stored relationships as read from one of their ends ([`crate::relationship_view::rows`]).
+pub fn relationship_rows(input: &str) -> String {
+    crate::relationship_view::rows(&serde_json::from_str(input).unwrap_or_default()).to_string()
 }
 
 /// Notes' tag chips (D-132, `text::hashtags`): `[{text, entities}]` → `{tags: [[tag]] per
