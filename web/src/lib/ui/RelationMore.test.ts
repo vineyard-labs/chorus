@@ -33,13 +33,16 @@ const mocks: Record<string, string> = {
   http: `export class ApiError extends Error {} export const apiFetch = () => Promise.resolve(new Response('{"items":[]}', { status: 200 }));`,
   lazy: `import RelationMore from '${root}/src/lib/ui/RelationMore.svelte';
     import DualSheet from '${root}/src/lib/ui/DualSheet.svelte';
-    export const screens = { relationMore: () => Promise.resolve({ default: RelationMore }), dual: () => Promise.resolve({ default: DualSheet }) };`,
+    import ProfileRelationships from '${root}/src/lib/ui/ProfileRelationships.svelte';
+    export const screens = { relationships: () => Promise.resolve({ default: ProfileRelationships }), relationMore: () => Promise.resolve({ default: RelationMore }), dual: () => Promise.resolve({ default: DualSheet }) };`,
   entry: `import { s } from 'test:state.svelte.js';
     import { flushSync, mount } from '${svelte}/index-client.js';
     import { WebReplica } from '${root}/src/lib/core/pkg/chorus_wasm.js';
     window.reviewReplica = () => new WebReplica('here', 1);
     import { loadCore } from '${root}/src/lib/core/index.ts';
     import ProfileRelationships from '${root}/src/lib/ui/ProfileRelationships.svelte';
+    import MemberGroups from '${root}/src/lib/ui/MemberGroups.svelte';
+    window.groups = (projection) => { document.body.replaceChildren(); mount(MemberGroups, { target: document.body, props: { projection, dark: false } }); flushSync(); };
     window.saved = [];
     window.units = [];
     window.start = (bytes) => loadCore(Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)));
@@ -146,6 +149,27 @@ for (const mode of ['directional', 'symmetric', 'many', 'member']) it('adds and 
     await page.getByRole('button',{name:'More',exact:true}).click();
     await impact(page).waitFor();
   }, source, false);
+}, 20000);
+
+it('opens the relationships of a group from its card, and another group can be picked there', async () => {
+  const garden = uuid(91), hill = uuid(92);
+  account({}, [
+    [DEC1 + 2, 'group.create', garden, { name: 'Garden', kind: 'group' }],
+    [DEC1 + 3, 'group.create', hill, { name: 'Hill', kind: 'group' }],
+  ]);
+  await open(async (page) => {
+    await page.evaluate((p) => (window as any).groups(p), projection());
+    await page.getByRole('button', { name: /^Garden/ }).click();
+    await page.getByRole('button', { name: 'Relationships of Garden' }).click();
+    const sheet = page.getByRole('dialog', { name: 'Garden' });
+    await sheet.getByRole('button', { name: 'Add relationship' }).click();
+    await page.getByLabel('Type', { exact: true }).selectOption(TYPE);
+    await page.getByLabel('Hill', { exact: true }).check();
+    await page.getByRole('dialog', { name: 'Add relationship' }).getByRole('button', { name: 'Add relationship' }).click();
+    const [ops] = await saved(page);
+    expect(ops[0].payload.ends).toEqual([{ role: 'from', kind: 'group', id: garden }, { role: 'to', kind: 'group', id: hill }]);
+    make(ops);
+  }, wren, false);
 }, 20000);
 
 type Saved = { id: string; kind: string; entity_id: string | null; payload: Record<string, unknown> }[];

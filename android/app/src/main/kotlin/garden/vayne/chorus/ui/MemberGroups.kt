@@ -28,6 +28,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import garden.vayne.chorus.data.BucketControls
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.CustomState
@@ -79,6 +81,7 @@ internal fun GroupsTab(chorus: Chorus, model: Model, query: String, creating: Bo
     var open by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var adding by rememberSaveable { mutableStateOf<String?>(null) }
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    var relating by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val q = query.trim().lowercase()
     val shown = model.groups.filter { q.isEmpty() || model.groupPath(it).lowercase().contains(q) }
@@ -87,7 +90,7 @@ internal fun GroupsTab(chorus: Chorus, model: Model, query: String, creating: Bo
         if (shown.isEmpty()) item(key = "empty") { EmptyState(R.drawable.ic_users, if (q.isEmpty()) "No groups yet" else "No matches") }
         items(shown, key = { it.id }) { g ->
             GroupCard(chorus, model, g, g.id in open, onToggle = { open = if (g.id in open) open - g.id else open + g.id },
-                onOpen = onOpen, onAdd = { adding = g.id }, onEdit = { editing = g.id },
+                onOpen = onOpen, onAdd = { adding = g.id }, onEdit = { editing = g.id }, onRelate = { relating = g.id },
                 onRemove = { m -> chorus.send(scope, { error = it }, "Could not take ${m.shownName} out. Try again.") {
                     create("group.remove_member", g.id, JSONObject().put("member_id", m.id)) } })
         }
@@ -95,12 +98,19 @@ internal fun GroupsTab(chorus: Chorus, model: Model, query: String, creating: Bo
     }
     if (creating) NewGroupDrawer(chorus, model, onDismiss = { onCreating(false) }) { id -> onCreating(false); open = open + id; adding = id }
     adding?.let { id -> model.group(id)?.let { GroupMembersDrawer(chorus, model, it) { adding = null } } ?: run { adding = null } }
+    relating?.let { id ->
+        val g = model.group(id)
+        if (g == null) relating = null
+        else Dialog({ relating = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            RelationshipsScreen(chorus, model, null, { relating = null }, null, {}, g)
+        }
+    }
     editing?.let { id -> model.group(id)?.let { EditGroupDrawer(chorus, model, it) { editing = null } } ?: run { editing = null } }
 }
 
 @Composable
 private fun GroupCard(chorus: Chorus, model: Model, g: Group, open: Boolean, onToggle: () -> Unit, onOpen: (String) -> Unit,
-    onAdd: () -> Unit, onEdit: () -> Unit, onRemove: (Member) -> Unit) {
+    onAdd: () -> Unit, onEdit: () -> Unit, onRelate: () -> Unit, onRemove: (Member) -> Unit) {
     val p = LocalChorusPalette.current
     // one of each dual, with "⇄" to the others (IDENTITY §5.4.1)
     val inside = model.listed(MemberDirectory.members(model, g.id))
@@ -134,6 +144,11 @@ private fun GroupCard(chorus: Chorus, model: Model, g: Group, open: Boolean, onT
                     Glyph(R.drawable.ic_user_plus, p.accent, 18.dp)
                     Text(if (inside.isEmpty()) "Add members" else "Add or remove", color = p.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
+                Row(Modifier.clip(RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClickLabel = "Relationships of ${g.name}", onClick = onRelate)
+                    .padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Glyph(R.drawable.ic_users, p.accent, 18.dp)
+                    Text("Relationships", color = p.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
                 Spacer(Modifier.weight(1f))
                 BarIcon(R.drawable.ic_pencil, "Edit ${g.name}", p.ink2, 18.dp, onClick = onEdit)
             }
@@ -148,18 +163,10 @@ internal fun GroupMembersDrawer(chorus: Chorus, model: Model, group: Group, onDi
     val scope = rememberCoroutineScope()
     var query by rememberSaveable(group.id) { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    var relationships by rememberSaveable(group.id) { mutableStateOf(false) }
-    if (relationships) {
-        androidx.compose.ui.window.Dialog({ relationships = false },
-            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
-            RelationshipsScreen(chorus, model, null, { relationships = false }, null, {}, group)
-        }
-    }
     val all = MemberDirectory.candidates(model, group, chorus.device?.accountId)
     val shown = if (query.isBlank()) all else all.filter { fuzzy(query, listOfNotNull(it.member.name, it.member.displayName).joinToString(" ")) != null }
     Drawer(onDismiss, model.groupPath(group), MemberDirectory.line(model, group), leading = { GroupTile(group, 40.dp) },
         footer = { DrawerButton("Done", onDismiss) }) {
-        DrawerButton("Relationships", { relationships = true }, ButtonKind.Neutral)
         if (all.size > 8) ChorusField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Search members") })
         FormCard {
             shown.forEachIndexed { i, c ->

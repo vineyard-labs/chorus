@@ -14,7 +14,6 @@
   import { quoteView } from '../post-threads';
   import { savedPosts, socialIndex } from '../journal-social';
   import { router } from '../router.svelte';
-
   import { listedBeside, shownBody } from '../identity-device';
   import ProfileHeader from './ProfileHeader.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';

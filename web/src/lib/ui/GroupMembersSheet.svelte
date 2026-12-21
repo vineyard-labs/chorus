@@ -2,8 +2,6 @@
   // Who is in a group: tap to put someone in or take them out. One op per tap, so it works offline.
   import TextField from './kit/TextField.svelte';
   import Button from './kit/Button.svelte';
-  import Lazy from './Lazy.svelte';
-  import { screens } from '../lazy-screens';
   import { fuzzy, groupPath, groups } from '../data';
   import { sync, type Projection } from '../sync/client';
   import { candidates, groupLine, groupMembers, membershipOp } from '../member-directory';
@@ -28,8 +26,6 @@
         <MemberPickRow member={c.member} {dark} on={c.inside} disabled={c.loops} sub={c.loops ? 'Inside them already' : null} onclick={() => toggle(c.member.id, c.inside)} />
       {/each}
     </FormCard>
-    <h3>Relationships</h3>
-    <Lazy load={screens.relationships} {projection} id={groupId} own {dark} />
     {#snippet footer()}<Button variant="primary" grow class="go" onclick={onclose}>Done</Button>{/snippet}
   </Sheet>
 {/if}

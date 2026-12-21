@@ -17,13 +17,14 @@
   import { core } from '../core';
   import { dualsOf, endName, type Dual, type Past, type With } from '../duals';
   import { andNames, dateText } from '../lineage';
+  import { canWriteExclusions } from '../chat-exclusions';
+  import { directionalOf, formOf } from '../type-editor';
   import { screens } from '../lazy-screens';
   import Lazy from './Lazy.svelte';
   import MenuRow from './kit/MenuRow.svelte';
   import MenuSheet from './kit/MenuSheet.svelte';
 
   let { projection, id, own, dark = false }: { projection: Projection; id: string; own: boolean; dark?: boolean } = $props();
-  import { canWriteExclusions } from '../chat-exclusions';
   const gs = $derived(groups(projection).filter(g => !g.deleted));
   const group = $derived(gs.some(g => g.id === id));
   const kind = $derived(group ? 'group' : 'member');
@@ -56,7 +57,7 @@
     const ends = Array.isArray(f.ends) ? f.ends as End[] : [];
     return {...r, ends, v2:f.form === 'v2', here:ends.find(e => e.kind === kind && e.id === id)};
   }));
-  const every = $derived(all.filter(r => r.ends.length ? own && r.here : !group && (r.from_member_id === id || (r.to_kind === 'member' && r.to_id === id))));
+  const every = $derived(all.filter(r => own && r.ends.length ? r.here : !group && (r.from_member_id === id || (r.to_kind === 'member' && r.to_id === id))));
   // one that ended stays as the record, folded with the ended duals (IDENTITY §5.5)
   const over = (r: (typeof every)[number]) => r.until_at !== null && r.until_at <= Date.now();
   const links = $derived(every.filter((r) => !over(r)));
@@ -108,7 +109,6 @@
   const picking = $derived(group || advanced);
   const picker = $derived(core.relationshipPicker({type:projection.rows.relationship_type?.[selectedType]?.fields,
     type_id:selectedType, kind, id, targets, swap, note:note.trim() || null, visibility:audience}));
-  import { directionalOf, formOf } from '../type-editor';
   const shape = $derived(formOf(projection, selectedType));
   const reversed = $derived(swap || !picker.forward.length);
   const allowed = $derived(reversed ? picker.reverse : picker.forward);
@@ -263,7 +263,7 @@
   {@const link = links.find((l) => l.id === editLink)}
   {#if link}
     <Sheet title={relatedName(link)} onclose={() => (editLink = '')}>
-      {#if link.here}<small>{hint}</small>{/if}
+      {#if link.ends.some(e => e.kind === 'group')}<small>{hint}</small>{/if}
       {#if link.here && !writable}<p role="status">{offline}</p>{/if}
       <label>Note <input bind:value={editedNote} maxlength="300" /></label>
       <Button type="button" disabled={!!link.here && !writable} onclick={() => { patch(link,{note:editedNote.trim() || null}); editLink = ''; }}>Save</Button>
