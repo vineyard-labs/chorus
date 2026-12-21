@@ -2676,6 +2676,12 @@ mod tests {
         let stored = member(55);
         assert!(ingest::accept(&conn, &sess, stored.clone(), now, false).unwrap().1.is_some());
         assert_eq!(decide(unit(vec![stored, bad])), vec![Outcome::Duplicate, Outcome::Rejected]);
+        // the rest of a unit whose other op this account stored before and did not send again: whole
+        // (a `stored` that never finds it would refuse this `incomplete_unit`; Astra d547 r3)
+        let kept = member(58);
+        assert!(ingest::accept(&conn, &sess, kept.clone(), now, false).unwrap().1.is_some());
+        let rest = unit(vec![kept, member(59)]).remove(1);
+        assert_eq!(decide(vec![rest]), vec![Outcome::Accepted]);
         // a whole unit taken: each accepted once
         assert_eq!(decide(unit(vec![member(56), member(57)])), vec![Outcome::Accepted, Outcome::Accepted]);
     }
@@ -2688,15 +2694,17 @@ mod tests {
     /// too, still get the stored stamp.
     #[test]
     fn a_restore_push_never_gets_the_stamp_of_an_op_it_cannot_receive() {
-        let fixture = Fixture::new(&[1, 2], &[(1, 11), (2, 21)]);
+        let fixture = Fixture::new(&[1, 2, 3], &[(1, 11), (2, 21), (3, 31)]);
         let s = &fixture.s;
         let chat = id(20);
-        let (public, aside) = {
+        let (created, private, public, aside) = {
             let conn = s.db.write(Class::Ingest);
             for a in [1, 2] {
                 crate::access::scope::grant(&conn, &id(a), &scope(10)).unwrap();
             }
-            apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
+            let private =
+                apply_at(&conn, 1, &format!("account:{}", id(1)), "member.create", &id(30), json!({"name": "Ash"})).op;
+            let created = apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"})).op;
             apply(&conn, 1, 10, "channel.create", &chat, json!({"space_id": id(10), "kind": "text", "name": "chat"}));
             apply(&conn, 1, 10, "space.join", &id(10), json!({"account_id": id(2)}));
             let public = apply(
@@ -2719,7 +2727,7 @@ mod tests {
             .op;
             assert!(crate::access::read::op_visible_to(&conn, &id(2), &public).unwrap());
             assert!(!crate::access::read::op_visible_to(&conn, &id(2), &aside).unwrap());
-            (public, aside)
+            (created, private, public, aside)
         };
         let session = |account: u8, device: u8| ingest::Session {
             caps: Vec::new(),
@@ -2778,6 +2786,37 @@ mod tests {
         assert_eq!((late.error.clone(), late.seq, late.account_id.clone()), (None, public.seq, Some(id(1))));
         let late = send((2, 21), aside.clone(), true);
         assert!(stampless(&late) && late.error.is_some(), "{late:?}");
+
+        // Astra d547 r3: the per-op reader presumes the scope check ordinary sync makes first. An
+        // account outside the stored op's scope gets nothing for a known id, whatever its kind.
+        let outsider_gets_nothing = |who: (u8, u8), stored: &Op, case: &str| {
+            for open in [false, true] {
+                window(open);
+                // under a scope nobody has, and as stored
+                for at in [scope(99), stored.scope.clone()] {
+                    let mut known = stored.clone();
+                    known.scope = at;
+                    let mut free = known.clone();
+                    free.id = new_id(78, [7; 10]);
+                    let (known, free) = (send(who, known, true), send(who, free, true));
+                    assert!(stampless(&known) && known.error.is_some(), "{case}, window open {open}: {known:?}");
+                    assert_eq!(known.error, free.error, "{case}, window open {open}");
+                }
+            }
+        };
+        // never granted the scope
+        outsider_gets_nothing((3, 31), &created, "a space's creation, to an account never in it");
+        outsider_gets_nothing((3, 31), &public, "a public message, to an account never in its space");
+        // a private account-scope op
+        outsider_gets_nothing((3, 31), &private, "another account's own op");
+        outsider_gets_nothing((2, 21), &private, "another account's own op, to a co-member");
+        // a member that had them by sync, before and after losing the scope
+        assert_eq!(send((2, 21), created.clone(), true).seq, created.seq);
+        crate::access::scope::revoke(&s.db.write(Class::Ingest), &id(2), &scope(10)).unwrap();
+        outsider_gets_nothing((2, 21), &created, "a space's creation, after revocation");
+        outsider_gets_nothing((2, 21), &public, "a public message, after revocation");
+        // its author still settles its own
+        assert_eq!(send((1, 11), created.clone(), true).seq, created.seq);
     }
 
     fn apply(

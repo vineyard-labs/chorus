@@ -182,9 +182,15 @@ fn unprocessable(o: &Op, e: &anyhow::Error) -> AckResult {
     AckResult::err(o.id.clone(), "unprocessable", format!("{} can't be applied: {e:#}", o.kind), false)
 }
 
-/// Whether this device receives `existing` through sync: the version gate and the access answer
-/// ([`crate::access::read::receives`]), the one rule every sync reader asks.
+/// Whether ordinary sync would hand this device `existing`, asked as a pull asks it: the account
+/// holds the stored op's scope ([`can_access`], `sync::pull_start` and `paged::stage`), then the
+/// version gate and the per-op access answer ([`crate::access::read::receives`], `paged::visible`).
+/// `receives` presumes the scope: alone it admits any account's private ops and a space's creation
+/// (Astra d547 r3).
 fn restore_copy_readable(conn: &Connection, s: &Session, existing: &Op) -> anyhow::Result<bool> {
+    if !can_access(conn, &s.account_id, &existing.scope)? {
+        return Ok(false);
+    }
     let gated = matches!(crate::accounts::gate_of(conn, &s.account_id, &s.caps)?, crate::accounts::Gate::Seal);
     crate::access::read::receives(conn, crate::access::read::Reader { account: &s.account_id, gated }, existing)
 }
@@ -198,9 +204,9 @@ fn accept_op(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     use crate::accounts::Gate;
     // A duplicate is answered with its stored stamp only to its own account (a server-made op to
-    // the server), or to a restore copy of an op this device receives: the per-op reader decision
-    // live sync asks (`access::read::receives`, D-443), not scope membership, which an aside or its
-    // thread narrows (Astra d547 r2 H1). The restore window has no say here: sync hands over that
+    // the server), or to a restore copy of an op ordinary sync would hand this device
+    // (`restore_copy_readable`): the scope is the account's, and the per-op reader decision admits
+    // the op, as an aside or its thread narrows the scope (Astra d547 r2 H1, r3). The restore window has no say here: sync hands over that
     // stamp anyway, and a device back after it closed must settle its copies. It governs only what
     // is new (`restoring` below). Any other account's op is never told of (Astra d547 H1): the op is
     // judged as one whose id is free, and refused where it would be stored (`id_taken`), with what

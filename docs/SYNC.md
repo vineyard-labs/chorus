@@ -23,9 +23,10 @@ while phones keep working.
    server rejects it for permission/validation, in which case the device shows it in *Sync issues*.
 2. **Idempotent.** Delivering the same op any number of times, in any order, has the same effect as
    once. The op `id` is the idempotency key, within an account: the server answers a duplicate with
-   its stored stamp only to the account that wrote it, or to a restore copy of an op this device
-   receives (`access::read::receives`, the per-op reader decision live sync asks, so an aside or
-   its thread stays hidden from a member of its space; Astra d547 r2 H1). The restore window (§7.3)
+   its stored stamp only to the account that wrote it, or to a restore copy of an op ordinary
+   sync would hand this device: the account holds the stored op's scope (`ingest::can_access`) and
+   `access::read::receives` admits the op, so an aside or its thread stays hidden from a member of
+   its space, and everything from an account outside the scope (Astra d547 r2 H1, r3). The restore window (§7.3)
    does not matter here: ordinary sync hands over that stamp anyway. `MemServer` models only scope
    visibility here. An op whose id another account's op already has is judged as if the id were free and
    refused `unprocessable` where it would be stored, never told of the other op (`ingest::accept_op`,
@@ -586,11 +587,12 @@ the saved rows, a reload, another tab's handoff (`adopt_local`).
   all refused, an op stored before a duplicate; nothing is counted on a storage error, and the
   accepted counter never goes down (Astra d547 r2). The stored op and what is sent on carry no `unit`, a restore
   re-push included. The answer codes are core's (`UNIT_WAITING`, `UNIT_REFUSED`, `BAD_UNIT`,
-  `INCOMPLETE_UNIT`): `tests/unit_choke_point.rs` fails if any other source spells them, if the
-  server uses a decision constant (only `UNIT_WAITING`, in its held chain) or builds an answer in
-  `accept_unit` itself, if a server stops calling `unit_refusal` and `unit_answers`, or if the
-  accepted counter is ever decremented (D-443); it checks itself against a local completeness
-  answer. Also `a_unit_counts_each_op_once_by_its_final_answer`,
+  `INCOMPLETE_UNIT`): `tests/unit_choke_point.rs` fails if any other source spells them, if any
+  server source uses a decision constant (only `UNIT_WAITING`, in `accept_unit`'s held chain), if
+  `accept_unit` builds an answer itself, if `unit_refusal` and `unit_answers` are not called inside
+  `accept_unit` and `MemServer`'s push, or if the
+  accepted counter is ever decremented (D-443); it checks itself against a local
+  completeness answer, one built by a helper in another module, and a call moved elsewhere. Also `a_unit_counts_each_op_once_by_its_final_answer`,
   `a_restore_push_never_gets_the_stamp_of_an_op_it_cannot_receive`. Tests: `a_unit_is_taken_whole_or_not_at_all`,
   `a_unit_meets_foreign_ids_stored_ops_repeats_and_holds` (a real slow-mode hold, held whole, taken
   whole later), `another_accounts_stored_op_is_never_a_duplicate`,

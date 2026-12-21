@@ -4438,6 +4438,19 @@ mod tests {
     }
 
     /// Astra d547 L6: a run naming an op of its unit twice is refused before anything is looked up.
+    /// The server's half is in `a_unit_counts_each_op_once_by_its_final_answer` (Astra d547 r3).
+    #[test]
+    fn a_unit_is_whole_when_its_missing_op_is_stored_already() {
+        let (mut server, acct) = two_account_server();
+        let mut a = server_member(1, acct);
+        assert_eq!(push_to(&mut server, "d", vec![a.clone()], false)[0].error, None);
+        let mut b = server_member(2, acct);
+        unit(&mut [&mut a, &mut b]);
+        let rs = push_to(&mut server, "d", vec![b], false);
+        assert_eq!((rs.len(), rs[0].error.clone()), (1, None), "{rs:?}");
+        assert_eq!(server.log.len(), 2);
+    }
+
     #[test]
     fn a_unit_run_with_a_repeated_op_is_refused() {
         let (mut server, acct) = two_account_server();
