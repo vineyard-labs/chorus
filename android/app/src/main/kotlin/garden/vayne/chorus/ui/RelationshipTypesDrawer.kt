@@ -112,6 +112,7 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
         }
     }
     val d = draft
+    val reviewDevices = rememberReviewDevices(chorus)
     val preview = impact
     val state = TypeEditorState(advanced, writable, preview, LocalRelationships.usesOfType(model.relationships, id))
     val patches = d?.patches().orEmpty()
@@ -146,12 +147,14 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
             finally { busy = false }
         }
     }
+    val warningOps = { patches.map { DualOp(chorus.newId(), "reltype.set", id, it) } }
     if (confirming && state.canReview && preview != null) {
         Drawer({ confirming = false }, preview.title, footer = {
             DrawerButton(state.applyLabel, { save() }, enabled = canSave)
             DrawerButton("Back", { confirming = false }, ButtonKind.Quiet)
         }) {
             ImpactLines(preview)
+            RelationshipWarnings(chorus, reviewDevices, inputs, draft, plan = warningOps)
             error?.let { Text(it, color = p.warn) }
         }
         return
@@ -198,6 +201,7 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(preview.title, color = p.ink, fontWeight = FontWeight.Bold)
                 ImpactLines(preview)
+                RelationshipWarnings(chorus, reviewDevices, inputs, draft, plan = warningOps)
             }
         }
         if (existing && !d.builtin) {

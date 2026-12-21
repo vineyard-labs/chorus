@@ -34,6 +34,30 @@ class TypeEditorTest {
         assertFalse(legacy.withDirection(false).same)
     }
 
+    @Test fun onlyLaggingPeersOnFirstIdent4Edit() {
+        val f = LineageFixture
+        val input = JSONObject("""{"me":{"account":{"id":"${f.ME}"},"needs":[],"devices":[
+            {"id":"here","name":"Here"},{"id":"old","name":"Phone","caps":[]},
+            {"id":"other","name":"Tablet","caps":["ident4m"]},{"id":"new","name":"Laptop","caps":["ident4"]}]},
+            "device":"here","snapshot":"sheet","enabled":["ident4"],"now":${f.NOW}}""")
+        val op = DualOp(f.kai, "reltype.set", f.ash, JSONObject().put("see", "forward")).json(f.ME)
+        val ops = org.json.JSONArray().put(op)
+        input.put("ops", ops)
+        uniffi.chorus_ffi.CoreReplica("here", 1u).use { replica ->
+            fun lines() = replica.relationshipWarnings(input.toString())
+            assertEquals("""["Phone will be read-only until it updates Chorus.","Tablet will be read-only until it updates Chorus."]""", lines())
+            val needs = input.getJSONObject("me").getJSONArray("needs")
+            needs.put("ident4")
+            assertEquals("[]", lines())
+            needs.remove(0)
+            op.put("payload", JSONObject().put("name", "Guide"))
+            assertEquals("[]", lines())
+            op.put("payload", JSONObject().put("see", "forward"))
+            replica.createBatch(ops.toString(), """{"now":${f.NOW}}""")
+            assertEquals("[]", lines())
+        }
+    }
+
     @Test fun starterWriteGateMatchesCoreNeeds() {
         val f = LineageFixture
         for ((key, template) in typeTemplates(f.ME)) {

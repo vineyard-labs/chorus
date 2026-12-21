@@ -945,6 +945,10 @@ impl CoreReplica {
         wrap(self.lock().create_records(&new_op_json, &device_now_json, &random))
     }
 
+    pub fn relationship_warnings(&self, input: String) -> Result<String, CoreError> {
+        wrap(self.lock().relationship_warnings(&input))
+    }
+
     /// Ops that stand or fall together (`[{id, kind, scope, entity_id, payload}]`) →
     /// `{"ids": […], "frames": [wire string, …]}`; an error means none was added.
     pub fn create_batch(&self, ops_json: String, device_now_json: String) -> Result<String, CoreError> {

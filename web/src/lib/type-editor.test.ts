@@ -65,6 +65,31 @@ const needs = (ops: { kind: string; scope: string; entity_id: string; payload: R
   hlc: `${(NOW + i).toString(16).padStart(12, '0')}-0000-00000001`,
 })), ['ident4']);
 
+it('warns only lagging peers on the first ident4 edit, including pending local history', () => {
+  const replica = new WebReplica('here', 1);
+  const devices = [{ id: 'here', name: 'Here' }, { id: 'old', name: 'Phone', caps: [] },
+    { id: 'other', name: 'Tablet', caps: ['ident4m'] }, { id: 'new', name: 'Laptop', caps: ['ident4'] }];
+  const ops = [{ id: ROW(901), scope: `account:${ME}`, kind: 'reltype.set', entity_id: GUIDE, payload: { see: 'forward' } }];
+  const lines = (needs: string[], batch: unknown[] = ops) => JSON.parse(replica.relationshipWarnings(JSON.stringify({
+    me: { account: { id: ME }, needs, devices }, ops: batch, snapshot: 'sheet', device: 'here', now: NOW, enabled: ['ident4'],
+  })));
+  try {
+    expect(lines([])).toEqual(['Phone will be read-only until it updates Chorus.', 'Tablet will be read-only until it updates Chorus.']);
+    expect(lines(['ident4'])).toEqual([]);
+    expect(lines([], [{ ...ops[0], payload: { name: 'Guide' } }])).toEqual([]);
+    // A sparse Contains effect still needs the stored type after warming the cache.
+    const row = { id: ROW(902), scope: `account:${ME}`, kind: 'relationship.set', entity_id: ROW(903) };
+    replica.createBatch(JSON.stringify([{ ...row, payload: {
+      form: 'v2', type_id: core.relationTemplates(ME).contains.id,
+      ends: [{ role: 'from', kind: 'member', id: who.kai }, { role: 'to', kind: 'group', id: ROW(904) }],
+    } }]), JSON.stringify({ now: NOW }));
+    expect(lines([])).toHaveLength(2);
+    expect(lines([], [{ ...row, id: ROW(905), payload: { form: 'v2', see: 'forward' } }])).toEqual([]);
+    replica.createBatch(JSON.stringify(ops), JSON.stringify({ now: NOW }));
+    expect(lines([])).toEqual([]);
+  } finally { replica.free(); }
+});
+
 it('web_type_editor_basic_advanced_and_d535_preview', () => {
   // ── Basic (§6.1, D-534): a name-only type is one v1 patch and sets no capability.
   const basic = withSame(named(newForm(), 'Sibling'), true);

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RelationshipWarnings from './RelationshipWarnings.svelte';
   import { untrack } from 'svelte';
   // New / Edit relationship type (IDENTITY_STEP2 §6.1–§6.3; D-534, D-535, D-540). Basic is a
   // name-only type: name, Same both ways or an inverse name, colour and icon. "Effects and rules"
@@ -90,6 +91,11 @@
     review = null;
     write(plan.ops);
   }
+  function plannedOps() {
+    const { o, f } = plain();
+    const plan = planSave(projection, account, id, o, f, template, canWrite, advanced);
+    return plan.kind === 'write' || plan.kind === 'review' ? plan.ops.map((op) => ({ ...op, id: sync.newId() })) : [];
+  }
   function save(e?: SubmitEvent) {
     e?.preventDefault();
     const { o, f } = plain();
@@ -179,6 +185,7 @@
         {/if}
       {/if}
     {/if}
+    {#if !review && advanced}<RelationshipWarnings plan={plannedOps} />{/if}
     {#if conflict}<p class="error" role="alert">{conflict}</p>{/if}
     {#if exists && !builtIn}
       <Button variant="danger-soft" type="button" disabled={!!blocked} onclick={remove}>Delete</Button>
@@ -191,7 +198,7 @@
   {/snippet}
 </Sheet>
 {#if review}
-  <TypeChangeReview preview={review} onback={() => (review = null)} onapply={apply} />
+  <TypeChangeReview plan={plannedOps} preview={review} onback={() => (review = null)} onapply={apply} />
 {/if}
 
 <style>

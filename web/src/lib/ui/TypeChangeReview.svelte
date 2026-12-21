@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RelationshipWarnings from './RelationshipWarnings.svelte';
   // "Review changes to <Type>" (IDENTITY_STEP2 §6.3, D-535): core's preview of a change to a type
   // that relationships use, shown line for line as core worded it. Its warning is never hidden and
   // no line is derived here (D-545).
@@ -8,7 +9,8 @@
   import Sheet from './Sheet.svelte';
   import type { TypePreview } from '../core';
 
-  let { preview, onapply, onback, layer = 1 }: {
+  let { plan, preview, onapply, onback, layer = 1 }: {
+    plan?: () => unknown[];
     preview: Pick<TypePreview, 'title' | 'banner' | 'gains' | 'losses' | 'conditional' | 'display' | 'incomplete_warning' | 'no_access_change' | 'footer' | 'total_rows'>;
     onapply: () => void; onback: () => void; layer?: number;
   } = $props();
@@ -33,6 +35,7 @@
       <ul>{#each [...preview.display] as line (line)}<li>{line}</li>{/each}</ul>
     {/if}
     {#if preview.no_access_change}<p>{preview.no_access_change}</p>{/if}
+    {#if plan}<RelationshipWarnings {plan} />{/if}
     <p class="footer">{preview.footer}</p>
   </div>
   {#snippet footer()}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RelationshipWarnings from './RelationshipWarnings.svelte';
   // One relationship's "More" (IDENTITY §5.2, §5.5; IDENTITY_STEP2 §6.4, slice R2d2b): when it is
   // active, which effects it changes for itself, what that does, and whether saving corrects it or
   // records a change from now. Nothing is written before Save, which writes one batch (relation-edit.ts).
@@ -109,6 +110,12 @@
     if (on && !noteText) noteText = `${nameOf(endIds[0])} and ${nameOf(endIds.at(-1)!)}'s relationship changed: ${typeName}.`;
   }
 
+  function plannedOps(at = Date.now()) {
+    const w = { account, newId: () => sync.newId() };
+    const fronting = bodyAuthors(projection, account).filter((m) => own.some((o) => o.id === m));
+    const note = share ? { text: noteText, authors: fronting.length ? fronting : [endIds[0]], audience: $state.snapshot(audience) as Audience } : null;
+    return semantic ? recordChange(w, start, changes, at, note) : updateInPlace(w, start, changes);
+  }
   function save() {
     if (!mayWrite(sync)) { canWrite = false; return; }
     error = unfinished ?? '';
@@ -118,16 +125,13 @@
     // the way to save was chosen against the row as it stood when the screen last looked: if it has
     // started or ended since, either way would now write something other than what was shown
     if (inForce(start, at) !== current) { error = MOVED; return; }
-    const w = { account, newId: () => sync.newId() };
-    const fronting = bodyAuthors(projection, account).filter((m) => own.some((o) => o.id === m));
-    const note = share ? { text: noteText, authors: fronting.length ? fronting : [endIds[0]], audience: $state.snapshot(audience) as Audience } : null;
     try {
       // hours count in the system's own time zone: its schedule is written first when there is none
       if (usesTime(writeCondition(plain.condition, account)) && !projection.rows.system?.[account]?.fields.time_rules) maybeRenewTimeRules(sync, projection, at, true);
       // a recorded change is one unit: the old row's end, the new row and its note arrive together
       // or not at all, never split across sync batches (SYNC §6.5)
-      if (semantic) sync.createUnit(recordChange(w, start, changes, at, note));
-      else sync.createBatch(updateInPlace(w, start, changes));
+      if (semantic) sync.createUnit(plannedOps(at));
+      else sync.createBatch(plannedOps(at));
       onclose();
     } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
@@ -220,6 +224,7 @@
     </details>
   {/each}
 
+  {#if dirty && preview && fits}<RelationshipWarnings plan={plannedOps} />{/if}
   {#if preview && fits}<RelationImpact {preview} />
   {:else if preview}<p class="warn" role="status">This relationship doesn't fit its type, so it does nothing. Change the type first.</p>
   {:else if seen}<p class="error" role="alert">Couldn't work out what this changes, so it can't be saved yet. Close this and try again.</p>{/if}

@@ -457,7 +457,7 @@ impl Replica {
     }
 
     /// A checked op of this device, not yet stored.
-    fn new_local(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
+    pub(crate) fn new_local(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
         self.new_local_in(id, n, d, Vec::new())
     }
 

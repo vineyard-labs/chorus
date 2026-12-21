@@ -791,7 +791,17 @@ fn decode_legacy_frame(raw: &str) -> serde_json::Result<Frame> {
 ///   `on_frame_records`, …): saved rows are whole records in Rust-written text, the change packet
 ///   carries them opaque ([`JsonReplica::take_record_changes`]), and every frame list is a JSON
 ///   array of strings, each one complete wire frame written once in Rust.
-pub struct JsonReplica(pub crate::replica::Replica, Stream);
+pub struct JsonReplica(pub crate::replica::Replica, Stream, std::cell::RefCell<Option<ReviewPrefix>>);
+
+/// One open relationship review. Retain only row op IDs, never payloads. A new /me
+/// snapshot or clock advance invalidates the cache. Recheck visibility when using IDs.
+struct ReviewPrefix {
+    snapshot: String,
+    scope: String,
+    clock: Hlc,
+    already_needed: bool,
+    rows: BTreeMap<String, Vec<String>>,
+}
 
 /// The record-aware contract's socket state.
 struct Stream {
@@ -936,7 +946,7 @@ fn rand10(bytes: &[u8]) -> Result<[u8; 10], String> {
 
 impl JsonReplica {
     fn wrap(replica: crate::replica::Replica) -> JsonReplica {
-        JsonReplica(replica, Stream::default())
+        JsonReplica(replica, Stream::default(), Default::default())
     }
 
     pub fn new(device_id: &str, node: u32) -> JsonReplica {
@@ -1091,6 +1101,93 @@ impl JsonReplica {
     /// IDENTITY §5.5). At most `MAX_UNIT` ops.
     pub fn create_unit(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, String> {
         self.create_together(ops_json, device_now_json, true)
+    }
+
+    /// §6.3. Preview the same NewOps as create_batch, without advancing the real clock,
+    /// enqueueing edits or copying the replica's history across the bindings.
+    pub fn relationship_warnings(&self, input: &str) -> Result<String, String> {
+        let v: Value = parse("relationship review", input)?;
+        let me = &v["me"];
+        let account = me["account"]["id"].as_str().ok_or("missing account")?;
+        let device = v["device"].as_str().ok_or("missing device")?;
+        let scope = format!("account:{account}");
+        let cap = crate::sync::CAP_IDENT4;
+        let has = |list: &Value| list.as_array().is_some_and(|a| a.iter().any(|c| c == cap));
+        if !has(&v["enabled"]) || has(&me["needs"]) || !me["needs"].is_array() {
+            return Ok("[]".into());
+        }
+        let mut seen = crate::map::Set::new();
+        let lagging: Vec<_> = me["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["id"] != device && d["seal_blocked"] != true && !has(&d["caps"]))
+            .filter_map(|d| d["name"].as_str())
+            .filter(|name| seen.insert(*name))
+            .collect();
+        if lagging.is_empty() {
+            return Ok("[]".into());
+        }
+        let mut scratch = crate::replica::Replica::new(device, 0);
+        scratch.clock = self.0.clock;
+        let now = parse("device now", &js(&v))?;
+        let mut planned = Vec::new();
+        for row in v["ops"].as_array().ok_or("missing batch")? {
+            let op: crate::replica::NewOp = parse("new op", &js(row))?;
+            if op.scope != scope {
+                return Err("wrong account".into());
+            }
+            let id = row["id"].as_str().ok_or("missing op id")?;
+            planned.push(scratch.new_local(id.into(), op, &now).map_err(|e| e.to_string())?);
+        }
+        if planned.is_empty() {
+            return Ok("[]".into());
+        }
+        let enabled = &[cap];
+        let snapshot = v["snapshot"].as_str();
+        let mut cache = self.2.borrow_mut();
+        let clock = self.0.clock.last;
+        if !cache
+            .as_ref()
+            .is_some_and(|c| Some(c.snapshot.as_str()) == snapshot && c.scope == scope && c.clock == clock)
+        {
+            let prefix: Vec<_> = self.0.store.visible().filter(|o| o.scope == scope).collect();
+            let already_needed = !crate::sync::needs_for(prefix.iter().copied(), enabled).is_empty();
+            let mut rows = BTreeMap::<String, Vec<String>>::new();
+            if !already_needed {
+                for o in prefix {
+                    if o.kind == "relationship.set"
+                        && let Some(id) = o.entity()
+                    {
+                        rows.entry(id.to_owned()).or_default().push(o.id.clone());
+                    }
+                }
+            }
+            *cache = Some(ReviewPrefix {
+                snapshot: snapshot.unwrap_or_default().into(),
+                scope,
+                clock,
+                already_needed,
+                rows,
+            });
+        }
+        let cached = cache.as_ref().expect("review initialized");
+        if cached.already_needed {
+            return Ok("[]".into());
+        }
+        // needs_for's sparse patches need their own row history. A functional custom
+        // type in the prefix would itself have raised ident4, handled above.
+        let touched: crate::map::Set<_> =
+            planned.iter().filter(|o| o.kind == "relationship.set").filter_map(Op::entity).collect();
+        let context =
+            touched.into_iter().filter_map(|id| cached.rows.get(id)).flatten().filter_map(|id| self.0.store.shown(id));
+        if needs_for_ops_with_prefix(context, &planned, enabled).is_empty() {
+            return Ok("[]".into());
+        }
+        Ok(js(&lagging
+            .iter()
+            .map(|name| format!("{name} will be read-only until it updates Chorus."))
+            .collect::<Vec<_>>()))
     }
 
     fn create_together(&mut self, ops_json: &str, device_now_json: &str, unit: bool) -> Result<String, String> {
@@ -3049,8 +3146,11 @@ pub fn needs_for_ops(prefix_json: &str, ops_json: &str, enabled_caps_json: &str)
     let ops = parse_ops(ops_json)?;
     let enabled: Vec<String> = parse("enabled caps", enabled_caps_json)?;
     let enabled: Vec<&str> = enabled.iter().map(String::as_str).collect();
-    let needed = crate::sync::needs_for(prefix.iter().chain(ops.iter()), &enabled);
-    Ok(js(&needed))
+    Ok(js(&needs_for_ops_with_prefix(prefix.iter(), &ops, &enabled)))
+}
+
+fn needs_for_ops_with_prefix<'a>(prefix: impl Iterator<Item = &'a Op>, ops: &'a [Op], enabled: &[&str]) -> Vec<String> {
+    crate::sync::needs_for(prefix.chain(ops.iter()), enabled)
 }
 
 #[cfg(test)]
@@ -3058,6 +3158,81 @@ mod tests {
     use super::*;
     use crate::replica::Replica;
     use crate::sync::{AckError, ClientStore, Digest, Read, Stamp};
+
+    #[test]
+    fn relationship_warnings_review_matrix() {
+        use serde_json::json;
+        let account = "0190a000-0000-7000-8000-00000000acc1";
+        let scope = format!("account:{account}");
+        let id = |n| crate::id::new_id(1000, [n; 10]);
+        let op = |n, kind, payload: Value| json!({"id":id(n), "scope":scope, "kind":kind, "entity_id":id(9), "payload":payload});
+        let effect = op(1, "reltype.set", json!({"see":"forward"}));
+        let mut input = json!({"now":2000, "snapshot":"a", "enabled":["ident4"], "device":"here",
+            "me":{"account":{"id":account},"needs":[],"devices":[{"id":"here","name":"Here"},
+            {"id":"old","name":"Phone"},{"id":"other","name":"Phone","caps":[]},
+            {"id":"locked","name":"Locked","seal_blocked":true}]}, "ops":[effect]});
+        let mut replica = JsonReplica::new("here", 1);
+        let warn = |r: &JsonReplica, v: &Value| r.relationship_warnings(&v.to_string());
+        let line = r#"["Phone will be read-only until it updates Chorus."]"#;
+        assert_eq!(warn(&replica, &input).unwrap(), line);
+        input["ops"][0]["scope"] = json!("account:elsewhere");
+        assert_eq!(warn(&replica, &input).unwrap_err(), "wrong account");
+        let successor = op(
+            2,
+            "relationship.set",
+            json!({"from_member_id":id(5), "to_kind":"member",
+            "to_id":id(6), "type_id":id(7), "visibility":{"mode":"private"}}),
+        );
+        let patch = op(3, "relationship.set", json!({"since_at":1000,"supersedes":id(8)}));
+        input["ops"] = json!([successor, patch]);
+        assert_eq!(warn(&replica, &input).unwrap(), line);
+        let mut history = effect;
+        history["hlc"] = json!("000000000001-0000-00000002");
+        history["device_at"] = json!(1);
+        history["device_id"] = json!("other");
+        history["v"] = json!(2);
+        replica.absorb(&json!([history]).to_string(), "[]").unwrap();
+        input["snapshot"] = json!("b");
+        assert_eq!(warn(&replica, &input).unwrap(), "[]");
+        history["payload"] = json!({"purged":true});
+        let mut restored = JsonReplica::new("here", 1);
+        restored.absorb(&json!([history]).to_string(), "[]").unwrap();
+        assert_eq!(warn(&restored, &input).unwrap(), line);
+        input["me"]["needs"] = json!(["ident4"]);
+        assert_eq!(warn(&restored, &input).unwrap(), "[]");
+    }
+
+    #[test]
+    #[ignore = "manual timing of open vs repeated edits on a 50k-op account"]
+    fn relationship_warnings_large_account() {
+        use serde_json::json;
+        let mut replica = JsonReplica::new("here", 1);
+        let account = "0190a000-0000-7000-8000-00000000acc1";
+        let scope = format!("account:{account}");
+        let mut row = json!({"id":"a","kind":"post.create","scope":scope,"v":1,"device_at":1,
+            "hlc":"000000000001-0000-00000002","payload":{}});
+        let history: Vec<Op> = (0..50_000)
+            .map(|n| {
+                row["id"] = json!(crate::id::new_id(n, [0; 10]));
+                serde_json::from_value(row.clone()).unwrap()
+            })
+            .collect();
+        replica.0.absorb(history, vec![]);
+        let input = json!({"now":100000,"device":"here","snapshot":"sheet","enabled":["ident4"],
+            "me":{"account":{"id":account},"needs":[],"devices":[{"id":"old","name":"Phone"}]},
+            "ops":[{"id":crate::id::new_id(100000,[1;10]), "scope":scope, "kind":"reltype.set",
+            "entity_id":crate::id::new_id(100000,[2;10]),"payload":{"see":"forward"}}]})
+        .to_string();
+        let start = std::time::Instant::now();
+        let first = replica.relationship_warnings(&input).unwrap();
+        assert!(first.contains("Phone"));
+        let open = start.elapsed();
+        let edits = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(replica.relationship_warnings(&input).unwrap(), first);
+        }
+        eprintln!("50k open {open:?}, 100 warm edits {:?}", edits.elapsed());
+    }
 
     const OPS_SCOPE: &str = "space:0193a123-4567-7000-8000-000000000003";
     const UNSIGNED_WIRE_OP: &str = r#"{
