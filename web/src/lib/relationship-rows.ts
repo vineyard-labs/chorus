@@ -2,7 +2,7 @@
 // whether changing them needs `ident4`. Core answers all of it (D-443, `relationship_view`); this
 // gathers what it reads: the rows, their types, who each member is now (IDENTITY §4.4), and names.
 import { core, type RelationshipView } from './core';
-import { groups, members } from './data';
+import { groups, members, storedRelationship } from './data';
 import { lineageOf } from './lineage';
 import type { Projection } from './sync/client';
 
@@ -18,7 +18,7 @@ export function relationshipRows(p: Projection, account: string, ids: string[], 
   const current: Record<string, string[]> = {};
   const lineage = lineageOf(p, account);
   for (const id of ids) {
-    const f = p.rows.relationship?.[id]?.fields;
+    const f = storedRelationship(p, id)?.fields;
     if (!f) continue;
     rows[id] = pick(f, ROW);
     const type = f.type_id as string;
