@@ -12,14 +12,33 @@ internal class Schedule(private val read: (String) -> String?, private val save:
     private val attempts = mutableMapOf<String, JSONObject>()
     private val day = 86_400_000L
 
-    fun check(account: String, ready: Boolean, fields: JSONObject?, now: Long, write: (JSONObject) -> Unit): Long {
+    /** Build a missing schedule before a timed row, including on an immediate retry
+     * after core refused the previous unit. Never cache an attempt before it commits. */
+    fun forRelationships(key: String, account: String, ready: Boolean, fields: JSONObject?, now: Long,
+                         ops: List<DualOp>, projection: JSONObject? = null, newId: () -> String): List<DualOp> {
+        fun timed(op: DualOp): Boolean {
+            if (op.kind != "relationship.set") return false
+            val source = if (op.payload.has("condition")) op.payload
+                else op.entity?.let { RelationMore.fields(projection, it) }
+            return source?.optJSONObject("condition")?.toString()?.contains("\"time\":") == true
+        }
+        if (fields?.optJSONObject("time_rules") != null || ops.none(::timed)) return ops
+        check(ready) { RelationMore.OFFLINE }
+        var first: DualOp? = null
+        check(key, ready, fields, now, required = true) {
+            first = DualOp(newId(), "system.set", account, it)
+        }
+        return listOf(checkNotNull(first) { RelationMore.OFFLINE }) + ops
+    }
+
+    fun check(account: String, ready: Boolean, fields: JSONObject?, now: Long, required: Boolean = false, write: (JSONObject) -> Unit): Long {
         if (!ready) return day
         val key = "schedule:$account"
         val zone = fields?.opt("timezone") as? String ?: "Etc/UTC"
         val old = fields?.optJSONObject("time_rules")
         val clock = old?.opt("tz_clock") as? String
         val last = attempts[key] ?: runCatching { read(key)?.let { JSONObject(it) } }.getOrNull()
-        if (last != null && last.optString("zone") == zone && last.opt("clock") == clock) {
+        if (!required && last != null && last.optString("zone") == zone && last.opt("clock") == clock) {
             val retry = last.optLong("retry") - now
             if (last.has("until") && old?.optString("tz") == zone && old.optLong("covered_until") >= last.getLong("until")) {
                 attempts.remove(key)
@@ -27,6 +46,7 @@ internal class Schedule(private val read: (String) -> String?, private val save:
             } else if (retry > 0) return minOf(day, retry)
         }
         fun remember(until: Long? = null) {
+            if (required) return
             val attempt = JSONObject().put("zone", zone).put("clock", clock).put("retry", now + day).put("until", until)
             attempts[key] = attempt
             runCatching { save(key, attempt.toString()) }

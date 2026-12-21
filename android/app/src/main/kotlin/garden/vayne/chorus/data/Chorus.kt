@@ -429,12 +429,16 @@ class Chorus private constructor(private val ctx: Context) {
     internal suspend fun saveRelationshipBatch(plan: (JSONObject, String, Long) -> List<DualOp>) =
         withContext(dispatcher) {
             check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
-            val account = checkNotNull(device).accountId
+            val dev = checkNotNull(device)
+            val account = dev.accountId
             val live = checkNotNull(replica)
             // the rows as they are this moment, also when the model has not caught up yet
             val p = projectionCache.takeUnless { rebuildPending.get() } ?: JSONObject(live.projection())
-            val ops = plan(p, account, System.currentTimeMillis())
-            if (ops.isEmpty()) return@withContext
+            val at = System.currentTimeMillis()
+            val planned = plan(p, account, at)
+            if (planned.isEmpty()) return@withContext
+            val system = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(account)?.optJSONObject("fields")
+            val ops = schedule.forRelationships("${dev.base}|$account", account, scheduleReady(), system, at, planned, p, ::newId)
             if (RelationMore.replaces(ops)) check(mayWriteCapability("ident4")) { RelationMore.OFFLINE }
             val out = JSONObject(RelationMore.write(live, ops, account, deviceNow()))
             try {
@@ -672,16 +676,20 @@ class Chorus private constructor(private val ctx: Context) {
         frontHistories.lastLeaves(account, _frontHistoryRevision.value) { r.lastLeaves(account) }
     }
 
+    private fun scheduleReady(): Boolean {
+        val socket = scheduleGate.socket ?: return false
+        return current(socket) && scheduleGate.ready(socket, mayWriteCapability("ident4"))
+    }
+
     private fun maintainSchedule() {
         scheduleTimer?.cancel()
-        val socket = scheduleGate.socket ?: return
+        if (scheduleGate.socket == null) return
         val dev = device ?: return
         val p = projectionCache ?: return
         if (rebuildPending.get()) return
         val fields = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(dev.accountId)?.optJSONObject("fields")
-        fun writable() = current(socket) && scheduleGate.ready(socket, mayWriteCapability("ident4"))
-        val wait = schedule.check("${dev.base}|${dev.accountId}", writable(), fields, System.currentTimeMillis()) {
-            check(writable())
+        val wait = schedule.check("${dev.base}|${dev.accountId}", scheduleReady(), fields, System.currentTimeMillis()) {
+            check(scheduleReady())
             createOnDispatcher("system.set", dev.accountId, it, accountScope, null, null, null)
         }
         scheduleTimer = scope.launch {
