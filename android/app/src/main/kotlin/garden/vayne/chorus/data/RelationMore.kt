@@ -67,7 +67,8 @@ internal object RelationMore {
         p?.optJSONObject("rows")?.optJSONObject(table)?.optJSONObject(id)?.takeIf { it.optBoolean("exists") }
             ?.optJSONObject("fields")?.takeIf { it.isNull("deleted_at") }
 
-    data class PairRow(val id: String, val names: List<String>, val type: String, val firstId: String, val since: Long?, val until: Long?,
+    /** [title], [everyone] and [sides] are core's words (`relationship_view`); [sides] is null when the type has no direction. */
+    data class PairRow(val id: String, val title: String, val everyone: String, val sides: List<String>?, val type: String, val firstId: String, val since: Long?, val until: Long?,
                        val ended: Boolean, val explicit: Boolean, val uncertain: Boolean)
 
     fun pairs(model: Model, member: String, now: Long): List<PairRow> =

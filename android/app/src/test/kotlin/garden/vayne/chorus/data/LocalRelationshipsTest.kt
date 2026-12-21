@@ -1,23 +1,23 @@
 package garden.vayne.chorus.data
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LocalRelationshipsTest {
-    @Test fun groupPickerBuildsBothPairShapesAndMixedRows() {
-        for (symmetric in listOf(true, false)) {
-            val draft = JSONObject("""{"type":{"is_symmetric":$symmetric,"arity":"pair"},"kind":"group","id":"g",
-                "type_id":"t","targets":[{"kind":"group","id":"h"}]}""")
-            fun payload() = JSONObject(uniffi.chorus_ffi.relationshipPicker(draft.toString())).getJSONArray("patches").getJSONObject(0)
-            assertEquals("v2", payload().getString("form"))
-            assertEquals(if (symmetric) "peer" else "from", payload().getJSONArray("ends").getJSONObject(0).getString("role"))
-            assertEquals(if (symmetric) "peer" else "to", payload().getJSONArray("ends").getJSONObject(1).getString("role"))
-            draft.put("kind","member")
-            assertEquals("group", payload().getJSONArray("ends").getJSONObject(1).getString("kind"))
-            draft.getJSONObject("type").put("arity","group")
-            draft.getJSONArray("targets").put(JSONObject("""{"kind":"member","id":"m"}"""))
-            assertEquals(3, payload().getJSONArray("ends").length())
+    /** What web's identity.test.ts and core's own test run: every picker draft and every row as read from an end. */
+    @Test fun everySharedRelationshipCase() {
+        val cases = JSONArray(java.io.File(System.getProperty("chorus.fixtures"), "relationship_picker.json").readText())
+        assertTrue(cases.length() > 30)
+        for (i in 0 until cases.length()) {
+            val case = cases.getJSONObject(i)
+            val input = case.getJSONObject("input").toString()
+            if (case.optString("call") == "rows")
+                assertTrue(case.getString("name"), case.getJSONArray("output").similar(JSONArray(uniffi.chorus_ffi.relationshipRows(input))))
+            else assertTrue(case.getString("name"), case.getJSONObject("output").similar(JSONObject(uniffi.chorus_ffi.relationshipPicker(input))))
         }
     }
 
@@ -37,7 +37,7 @@ class LocalRelationshipsTest {
             val fields = RelationMore.fields(p, "r")!!
             val ends = fields.getJSONArray("ends")
             ends.put(JSONObject("""{"kind":"member","id":"m","role":"$a"}"""))
-            assertEquals("Garden and Hill", view("m").rows.single().name)
+            assertEquals(if (a == "from") "Hill (with Garden)" else "Garden and Hill", view("m").rows.single().name)
             ends.remove(1)
             assertEquals("Garden", view("m").rows.single().name)
             assertEquals("v2", RelationMore.plan("r", fields, JSONObject().put("note","Hi"), false, 10, null) { "op" }.single().payload.getString("form"))
@@ -56,6 +56,58 @@ class LocalRelationshipsTest {
         assertEquals("Garden", LocalRelationships.rows(m, f.ember).single().name)
         assertEquals("Ember", LocalRelationships.rows(m, garden).single().name)
         assertEquals(emptyList<RelationshipRow>(), LocalRelationships.rows(m, f.wren))
+    }
+
+    private val f = LineageFixture
+    private val type = f.recordId(1)
+    private val effect = f.recordId(2)
+    private val garden = f.recordId(3)
+    private val hill = f.recordId(4)
+    private val row = f.recordId(5)
+
+    /** Garden, Hill, a type that only describes, one with an effect, and one row between [ends]. */
+    private fun grouped(of: String, vararg ends: Triple<String, String, String>, remap: LineageFixture.Remap? = null) = f.model(*listOfNotNull(remap).toTypedArray(), more = listOf(
+        LineageFixture.Op(f.BEFORE, "group.create", garden, JSONObject().put("name", "Garden").put("kind", "group")),
+        LineageFixture.Op(f.BEFORE, "group.create", hill, JSONObject().put("name", "Hill").put("kind", "group")),
+        LineageFixture.Op(f.BEFORE, "reltype.set", type, JSONObject().put("name", "Oversees").put("inverse_name", "Overseen by").put("is_symmetric", false)),
+        LineageFixture.Op(f.BEFORE + 1, "reltype.set", type, JSONObject().put("arity", "group").put("directional", true)),
+        LineageFixture.Op(f.BEFORE, "reltype.set", effect, JSONObject().put("name", "Guide").put("is_symmetric", false)),
+        LineageFixture.Op(f.BEFORE + 1, "reltype.set", effect, JSONObject().put("see", "forward")),
+        LineageFixture.Op(f.BEFORE + 2, "relationship.set", row, JSONObject().put("form", "v2").put("type_id", of).put("ends",
+            JSONArray(ends.map { (role, kind, id) -> JSONObject().put("role", role).put("kind", kind).put("id", id) })))))
+
+    @Test fun someoneBesideYouIsNotOnTheOtherSide() { // H1
+        val m = grouped(type, Triple("from", "group", garden), Triple("from", "group", hill), Triple("to", "member", f.wren))
+        val here = LocalRelationships.view(m, garden, f.NOW)
+        assertEquals("Wren (with Hill)" to "Oversees", here.rows.single().let { it.name to it.type })
+        val pair = here.pairs.single()
+        assertEquals("Garden and Hill → Wren", pair.title)
+        assertEquals("Garden, Hill and Wren", pair.everyone)
+        assertEquals(listOf("Garden and Hill", "Wren"), pair.sides)
+        assertEquals("Garden and Hill" to "Overseen by", LocalRelationships.rows(m, f.wren).single().let { it.name to it.type })
+    }
+
+    @Test fun anEndedMemberKeepsTheirNameInAGroupRow() { // M1
+        val m = grouped(type, Triple("from", "group", garden), Triple("to", "member", f.wren), remap = f.remap("ended", f.wren))
+        val line = LocalRelationships.rows(m, garden).single()
+        assertEquals("Wren", line.name)
+        assertNull(line.otherId)
+    }
+
+    @Test fun twoMembersAreAnOrdinaryPairHoweverTheRowWasStored() { // M2
+        val m = grouped(type, Triple("from", "member", f.wren), Triple("to", "member", f.ember))
+        val view = LocalRelationships.view(m, f.wren, f.NOW)
+        assertEquals(f.ember, view.rows.single().otherId)
+        assertEquals(true, view.rows.single().inside)
+        assertEquals(false, view.pairs.single().explicit) // in the main list, so not again under Advanced
+    }
+
+    @Test fun onlyARowOfATypeWithAnEffectWaitsForTheGrant() { // M3, L1
+        fun line(of: String, vararg ends: Triple<String, String, String>) = LocalRelationships.rows(grouped(of, *ends), ends[0].third).single()
+        val group = arrayOf(Triple("from", "member", f.wren), Triple("to", "group", garden))
+        assertEquals(true to false, line(type, *group).let { it.groups to it.needs })
+        assertEquals(true to true, line(effect, *group).let { it.groups to it.needs })
+        assertEquals(false, line(type, Triple("from", "member", f.wren), Triple("to", "member", f.ember)).groups)
     }
 
     @Test fun projectionFiltersDeletedLinksAndUsesInverseLabels() {

@@ -36,7 +36,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.collectAsState
 import garden.vayne.chorus.data.DualOp
 import garden.vayne.chorus.data.Group
-import garden.vayne.chorus.data.TypeDraft
 import garden.vayne.chorus.data.memberName
 import org.json.JSONArray
 import garden.vayne.chorus.data.Api
@@ -93,7 +92,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
                 row.optString("display_name").takeUnless { row.isNull("display_name") || it.isBlank() }.orEmpty().ifBlank { row.optString("name") } } }.toMap()
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { }
     }
-    val (rows, pairs) = LocalRelationships.view(model, source, System.currentTimeMillis(), remote)
+    val (rows, pairs) = remember(model, source, remote) { LocalRelationships.view(model, source, System.currentTimeMillis(), remote) }
     val inside = rows.filter { it.inside }
     val outside = rows.filter { !it.inside }
     val shown = if (tab == 0) inside else outside
@@ -107,6 +106,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
             finally { busy = false }
         }
     }
+    fun add() { error = null; if (group == null) addMenu = true else adding = true }
     fun message(other: String) {
         val speaker = member?.takeIf { !it.archived } ?: return
         actions.launch {
@@ -120,19 +120,21 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
             ChatIconButton(R.drawable.ic_back, "Back", onClose)
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text("Relationships", color = p.ink, style = MaterialTheme.typography.titleMedium)
-                Text("${member?.shownName ?: group?.name} · ${inside.size + mine.size} inside, ${outside.size} ${if (outside.size == 1) "friend" else "friends"}",
+                Text("${member?.shownName ?: group?.name} · ${inside.size + mine.size} inside" +
+                    if (group != null) "" else ", ${outside.size} ${if (outside.size == 1) "friend" else "friends"}",
                     color = p.ink3, style = MaterialTheme.typography.bodySmall, maxLines = 1)
             }
-            ChatIconButton(R.drawable.ic_plus_circle, "Add relationship") { if (group == null) addMenu = true else adding = true }
+            ChatIconButton(R.drawable.ic_plus_circle, "Add relationship", ::add)
         }
-        UnderlineTabs(listOf("Inside our system" to 0, "Friends" to 0), tab) { tab = it }
+        // a group is only ever related to our own
+        if (group == null) UnderlineTabs(listOf("Inside our system" to 0, "Friends" to 0), tab) { tab = it }
         if (error != null) Text(error.orEmpty(), color = p.danger, modifier = Modifier.padding(16.dp))
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             if (tab == 0 && member != null && model.duals != null) item(key = "duals") { Column { DualLines(chorus, model, member) { dualOpen = it to 0 } } }
             if (tab == 0) item { AdvancedRelationships(pairs) { advancedRow = it } }
-            if (shown.isEmpty() && (tab != 0 || mine.isEmpty())) item { EmptyState(R.drawable.ic_users, "No relationships yet", action = "Add relationship", onAction = { if (group == null) addMenu = true else adding = true }) }
+            if (shown.isEmpty() && (tab != 0 || mine.isEmpty())) item { EmptyState(R.drawable.ic_users, "No relationships yet", action = "Add relationship", onAction = ::add) }
             items(shown, key = { it.id }) { row ->
-                Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Edit") { editing = row.id }.padding(horizontal = 16.dp, vertical = 12.dp),
+                Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Edit") { error = null; editing = row.id }.padding(horizontal = 16.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val other = row.otherId?.let { model.member(it) }
                     if (other != null) ChatAvatar(other, 48.dp)
@@ -159,7 +161,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
             }
             item {
                 Row(Modifier.fillMaxWidth().padding(16.dp).clip(RoundedCornerShape(14.dp)).border(1.dp, p.line, RoundedCornerShape(14.dp))
-                    .clickable(role = Role.Button) { if (group == null) addMenu = true else adding = true }.padding(vertical = 16.dp),
+                    .clickable(role = Role.Button, onClick = ::add).padding(vertical = 16.dp),
                     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     Glyph(R.drawable.ic_user_plus, p.accent, 20.dp)
                     Text("Add relationship", color = p.accent, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 8.dp))
@@ -172,18 +174,18 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
         MenuRow("Relationship", R.drawable.ic_users, "Someone here, a friend, or someone outside Chorus") { addMenu = false; adding = true }
     }
     dualOpen?.let { (d, _) -> DualSheet(chorus, model, source, d) { dualOpen = null } }
-    if (adding) AddRelationshipDrawer(chorus, model, source, group != null, remote, busy, writable,
-        onAdvanced = { ops ->
-            busy = true
+    if (adding) AddRelationshipDrawer(chorus, model, source, group != null, remote, busy, error, writable,
+        onAdvanced = { ops, needs ->
+            busy = true; error = null
             actions.launch {
                 try {
                     chorus.saveRelationshipBatch { _, _, _ ->
-                        check(chorus.mayWriteCapability("ident4")) { RelationMore.OFFLINE }
+                        check(!needs || chorus.mayWriteCapability("ident4")) { RelationMore.OFFLINE }
                         ops
                     }
                     adding = false
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (e: Exception) { error = e.message }
+                catch (e: Exception) { error = e.message ?: "Could not update relationships." }
                 finally { busy = false }
             }
         }, onDismiss = { adding = false }, onTypes = { typesOpen = true }) { id, payload ->
@@ -195,17 +197,18 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
         if (raw == null || row == null) { editing = null; return@let }
         val stored = RelationMore.fields(model.identityProjection, id)
         val v2 = stored?.optString("form") == "v2"
-        val groupEnd = stored?.optJSONArray("ends")?.let { a -> (0 until a.length()).any { a.optJSONObject(it)?.optString("kind") == "group" } } == true
-        val locked = raw.toKind == "group" && !writable
+        // only what needs ident4 waits for it (core says which): never Remove, never a plain edit
+        val locked = row.needs && !writable
         fun patch(key: String, value: Any) = JSONObject().put(key, value).apply { if (v2) put("form", "v2") }
         var note by remember(id) { mutableStateOf(raw.note.orEmpty()) }
         var confirm by remember(id) { mutableStateOf(false) }
         Drawer({ editing = null }, row.name, row.type, footer = {
             DrawerButton("Save", { write("relationship.set", id, patch("note", note.trim().ifBlank { null } ?: JSONObject.NULL)) { editing = null } }, enabled = !locked, busy = busy)
-            DrawerButton("Remove relationship", { confirm = true }, ButtonKind.Quiet, enabled = !locked)
+            DrawerButton("Remove relationship", { confirm = true }, ButtonKind.Quiet)
         }) {
+            error?.let { Text(it, color = p.danger) }
             if (locked) Text(RelationMore.OFFLINE)
-            if (groupEnd) Text(GROUP_VISIBILITY)
+            if (row.groups) Text(GROUP_VISIBILITY)
             ChorusField(note, { note = it.take(300) }, label = { Text("Note") }, modifier = Modifier.fillMaxWidth())
             if (pairs.any { it.id == id && !it.ended }) DrawerButton("More", {
                 pendingNote = note.takeIf { it != raw.note.orEmpty() }
@@ -233,7 +236,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, group: Boolean, remote: Map<String, String>, busy: Boolean,
-    writable: Boolean, onAdvanced: (List<DualOp>) -> Unit,
+    error: String?, writable: Boolean, onAdvanced: (List<DualOp>, Boolean) -> Unit,
     onDismiss: () -> Unit, onTypes: () -> Unit, onSave: (String, JSONObject) -> Unit) {
     val p = LocalChorusPalette.current
     // a dual is made in its own sheet, never as a plain pair
@@ -253,11 +256,14 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
                 .padding(horizontal = 14.dp, vertical = 8.dp))
     }
     var advanced by remember { mutableStateOf(group) }
+    // the devices are asked for once, the first time Advanced opens, and kept while this drawer is up
+    var reviewed by remember { mutableStateOf(group) }
+    val devices = if (reviewed) rememberReviewDevices(chorus) else null
     var reverse by remember(typeId) { mutableStateOf(false) }
     var selected by remember(typeId, reverse) { mutableStateOf(emptyList<Pair<String, String>>()) }
     val fields = RelationMore.fields(model.identityProjection ?: model.authorshipProjection, typeId, "relationship_type")
     val result = if (!advanced || typeId.isBlank()) JSONObject() else {
-        val input = JSONObject().put("type", fields)
+        val input = JSONObject().put("account", account.orEmpty()).put("type", fields)
             .put("type_id", typeId).put("kind", if (group) "group" else "member").put("id", source)
             .put("swap", reverse).put("visibility", audience.toJson()).put("note", note.trim().ifBlank { null } ?: JSONObject.NULL)
             .put("targets", JSONArray().apply { selected.forEach { (kind, id) -> put(JSONObject().put("kind", kind).put("id", id)) } })
@@ -268,16 +274,19 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
         val patches = result.getJSONArray("patches")
         return (0 until patches.length()).map { DualOp(chorus.newId(), "relationship.set", entity, patches.getJSONObject(it)) }
     }
-    val ready = if (advanced) writable && result.has("patches") else typeId.isNotBlank() && (if (external) label.isNotBlank() else target.isNotBlank())
+    val needs = result.optBoolean("needs")
+    val blocked = advanced && needs && !writable
+    val ready = if (advanced) !blocked && result.has("patches") else typeId.isNotBlank() && (if (external) label.isNotBlank() else target.isNotBlank())
     Drawer(onDismiss, "Add relationship", footer = {
         DrawerButton("Add relationship", {
-            if (advanced) onAdvanced(plan()) else {
+            if (advanced) onAdvanced(plan(), needs) else {
                 val to = if (external) null else target
                 onSave(chorus.newId(), LocalRelationships.linkPayload(source, typeId, to, label.trim().takeIf { external && it.isNotBlank() },
                     note.trim().ifBlank { null }, audience))
             }
         }, enabled = ready, busy = busy)
     }) {
+        if (error != null) Text(error, color = p.danger)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             for (type in types) Chip(type.name, type.id == typeId) { typeId = type.id }
             Row(Modifier.clip(CircleShape).border(1.dp, p.line, CircleShape).clickable(role = Role.Button, onClick = onTypes)
@@ -287,27 +296,26 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!group) Chip("Advanced", advanced) { advanced = !advanced }
+            if (!group) Chip("Advanced", advanced) { advanced = !advanced; reviewed = true }
             if (advanced) {
-                val forward = result.optJSONArray("forward") ?: JSONArray()
-                val backward = result.optJSONArray("reverse") ?: JSONArray()
-                val swapped = reverse || forward.length() == 0
-                val kinds = if (swapped) backward else forward
-                if (fields != null && TypeDraft(typeId, fields).directional) {
-                    val name = model.group(source)?.name ?: model.memberName(source)
-                    Text(if (swapped) "To · $name" else "From · $name")
+                val kinds = result.optJSONArray("kinds") ?: JSONArray()
+                val name = model.group(source)?.name ?: model.memberName(source)
+                when (result.optString("role")) {
+                    "from" -> Text("From · $name")
+                    "to" -> Text("To · $name")
                 }
-                if (forward.length() > 0 && backward.length() > 0) Chip("Swap direction", reverse) { reverse = !reverse }
+                if (result.optBoolean("swappable")) Chip("Swap direction", reverse) { reverse = !reverse }
                 val choices = people.filter { it.first in model.ownMemberIds }.map { Triple("member", it.first, it.second) } +
                     model.groups.filter { it.id != source }.map { Triple("group", it.id, it.name) }
-                for ((kind, id, name) in choices) {
-                    if ((0 until kinds.length()).none { kinds.getString(it) == kind }) continue
+                val open = choices.filter { (kind) -> (0 until kinds.length()).any { kinds.getString(it) == kind } }
+                if (open.isEmpty() && typeId.isNotBlank()) Text("No matching members or groups.")
+                for ((kind, id, name) in open) {
                     val item = kind to id
                     Chip(name, item in selected) {
                         selected = when {
                             item in selected -> selected - item
                             !result.optBoolean("many") -> listOf(item)
-                            selected.size < 31 -> selected + item
+                            result.optInt("left") > 0 -> selected + item
                             else -> selected
                         }
                     }
@@ -317,9 +325,9 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
                 Chip("Outside Chorus", external) { external = true }
             }
         }
-        if (advanced) Text(GROUP_VISIBILITY)
-        if (advanced && ready) RelationshipWarnings(chorus, rememberReviewDevices(chorus), result.toString(), model.identityProjection) { plan() }
-        if (advanced && !writable) Text(RelationMore.OFFLINE)
+        if (advanced && result.optBoolean("groups")) Text(GROUP_VISIBILITY)
+        if (advanced && ready) RelationshipWarnings(chorus, devices, result.toString(), model.identityProjection) { plan() }
+        if (blocked) Text(RelationMore.OFFLINE)
         if (!advanced && external) ChorusField(label, { label = it.take(100) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         ChorusField(note, { note = it.take(300) }, label = { Text("Note") }, modifier = Modifier.fillMaxWidth())
         Row(verticalAlignment = Alignment.CenterVertically) {
