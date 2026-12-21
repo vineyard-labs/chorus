@@ -224,6 +224,27 @@ class DualsTest {
         assertTrue(LocalRelationships.rows(Model.parse(JSONObject(r.projection()), ME, now = NOW + 3), wren).isEmpty())
     }
 
+    @Test fun oversizedRelationshipUnitsShowTheCatalogueSentenceAndLeaveTheReplicaUntouched() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, kai)))
+        val before = r.projection()
+        val clock = JSONObject().put("now", NOW).put("tz_offset_min", 0).toString()
+        // Exercise both too_large errors through UniFFI: one oversized payload and
+        // a group of individually valid payloads that cannot travel together.
+        for ((count, kib) in listOf(1 to 300, 32 to 220)) {
+            val note = "x".repeat(kib * 1024)
+            val ops = listOf(DualOp(rowId(880), "relationship.set", rowId(1), JSONObject().put("until_at", NOW))) +
+                List(count) { i ->
+                    val payload = dualRow(2, listOf(wren, kai)).payload
+                        .put("supersedes", rowId(1)).put("note", note)
+                    DualOp(rowId(881 + i), "relationship.set", rowId(100 + i), payload)
+                }
+            val failure = runCatching { RelationMore.write(r, ops, ME, clock) }.exceptionOrNull()
+            assertEquals("This change is too large to send in one piece. Make the text in it shorter and try again.",
+                failure?.message)
+            assertEquals(before, r.projection())
+        }
+    }
+
     @Test fun refusedRelationshipUnitDoesNotChangeTheReplica() {
         val r = replica(typeOps() + dualRow(1, listOf(wren, kai)))
         val before = r.projection()

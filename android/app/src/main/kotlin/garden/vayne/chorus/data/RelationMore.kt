@@ -11,6 +11,7 @@ internal object RelationMore {
     const val CHANGED = "This relationship changed on another device. Open it again."
     const val FAILED = "Couldn't work out what this changes, so it can't be saved yet. Close this and try again."
     const val BLOCKED = "This relationship doesn't fit its type, so it does nothing. Change the type first."
+    private const val TOO_LARGE = "This change is too large to send in one piece. Make the text in it shorter and try again."
 
     fun canCommit(allowed: Boolean, displayed: List<String>?, latest: List<String>) = allowed && displayed == latest
 
@@ -134,7 +135,13 @@ internal object RelationMore {
         return try {
             live.createUnit(json, now)
         } catch (e: uniffi.chorus_ffi.CoreException) {
-            throw IllegalStateException("Could not save that. Try again.", e)
+            // UniFFI carries OpError's display text, not its code. Both size errors
+            // map to too_large. Never pass arbitrary core diagnostics to the sheet.
+            val message = when ((e as? uniffi.chorus_ffi.CoreException.Invalid)?.reason) {
+                TOO_LARGE, "payload too large" -> TOO_LARGE
+                else -> "Could not save that. Try again."
+            }
+            throw IllegalStateException(message, e)
         }
     }
 
