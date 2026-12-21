@@ -405,7 +405,7 @@ class Chorus private constructor(private val ctx: Context) {
         val model = (if (pending) Model.parse(p, account) else _model.value).forExclusionEditor(p, account)
         val current = model.typeFields(draft.id)
         if (delete) {
-            check(current.has("name") && draft.canDelete(model.relationships.count { it.typeId == draft.id }))
+            check(current.has("name") && draft.canDelete(LocalRelationships.usesOfType(model.relationships, draft.id)))
             commitEditorBatch(listOf(RemapOp(newId(), "reltype.delete", draft.id)))
             return@withContext TypePlan.Write(emptyList())
         }

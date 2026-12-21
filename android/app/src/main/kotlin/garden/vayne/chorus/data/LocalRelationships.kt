@@ -11,6 +11,9 @@ data class RelationshipRow(val id: String, val otherId: String?, val name: Strin
 
 /** Account-local relationship rows and their profile labels. */
 object LocalRelationships {
+    /** How many stored rows use type [typeId] (the type editor's Delete guard). Per type, never per member. */
+    fun usesOfType(rows: List<MemberRelationship>, typeId: String): Int = rows.count { it.typeId == typeId }
+
     fun typePayload(name: String, inverseName: String?, symmetric: Boolean): JSONObject = JSONObject()
         .put("name", name).put("inverse_name", if (symmetric) name else inverseName ?: JSONObject.NULL)
         .put("is_symmetric", symmetric)

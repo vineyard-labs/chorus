@@ -113,7 +113,7 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     }
     val d = draft
     val preview = impact
-    val state = TypeEditorState(advanced, writable, preview, model.relationships.count { it.typeId == id })
+    val state = TypeEditorState(advanced, writable, preview, LocalRelationships.usesOfType(model.relationships, id))
     val patches = d?.patches().orEmpty()
     val canSave = !busy && !needsAdvanced && (pendingConflict || (preview?.allowed == true && patches.isNotEmpty() &&
         (writable || d?.requiresIdent4(patches) == false)))
