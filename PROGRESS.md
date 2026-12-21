@@ -22,6 +22,8 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
+- [~] identity-device-caps (Codex, 2026-12-21) — expose latest hello caps and warn in both clients’ relationship previews.
+
 - **In progress:** I-S2
 - **Owner:** Codex orchestrator, 2026-12-18
 - **Next concrete step:** I-S2. Finish R2c Android chat exclusions and recheck both clients against docs/IDENTITY_STEP2.md row 8. I2a2a held projection has migration 0048 reserved. R2f2a must persist per-reader schedules and planned-entry provenance for D-531. Recheck the 560 KB gz ceiling for every binding change. Keep ident4 out of client hello until R2d1 and R2e1 are ready together.
