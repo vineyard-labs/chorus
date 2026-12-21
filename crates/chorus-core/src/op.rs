@@ -769,13 +769,17 @@ pub enum OpError {
     AdminOnly,
     #[error("invalid payload: {0}")]
     BadPayload(String),
+    /// A unit too heavy to send in one push (`sync::UNIT_MAX_BYTES`): the text is a sentence the
+    /// person reads as it is.
+    #[error("{}", crate::sync::UNIT_TOO_LARGE_TEXT)]
+    UnitTooLarge,
 }
 
 impl OpError {
     /// API error code (API.md §1).
     pub fn code(&self) -> &'static str {
         match self {
-            OpError::PayloadTooLarge => "too_large",
+            OpError::PayloadTooLarge | OpError::UnitTooLarge => "too_large",
             OpError::AdminOnly => "forbidden",
             _ => "bad_request",
         }

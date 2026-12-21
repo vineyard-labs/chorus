@@ -84,7 +84,7 @@ pub(super) async fn sync_ws(
         let message = "too many sync connections from this address that haven't signed in".to_string();
         return ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_connections", message).into_response();
     };
-    ws.max_message_size(8 << 20).on_upgrade(move |socket| run_socket(s, socket, slot))
+    ws.max_message_size(chorus_core::sync::MESSAGE_MAX_BYTES).on_upgrade(move |socket| run_socket(s, socket, slot))
 }
 
 /// A sync socket that hasn't signed in yet, counted against its address until it does (or goes).

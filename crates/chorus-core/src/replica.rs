@@ -436,6 +436,12 @@ impl Replica {
             }
             ops.push(self.new_local_in(id, n, d, stamp.clone())?);
         }
+        // a unit goes in one push: one too heavy for it is refused here, before anything is added
+        // (Astra d547 H3)
+        if unit && ops.iter().map(crate::sync::wire_bytes).fold(0, usize::saturating_add) > crate::sync::UNIT_MAX_BYTES
+        {
+            return Err(OpError::UnitTooLarge);
+        }
         let ids = ops.iter().map(|o| o.id.clone()).collect();
         for o in ops {
             self.store.add_local(o);
@@ -1202,6 +1208,37 @@ mod tests {
     /// Helium r2 H4: cancelling a held op gives up every companion still in the outbox, held or not
     /// (an older server may hold one op and answer another with a plain retry), so none is left
     /// naming an op that is gone.
+    /// Astra d547 H3: a unit too heavy to send in one push is refused before anything is added,
+    /// with a sentence the person can read.
+    #[test]
+    fn a_unit_too_heavy_to_send_is_refused_before_anything_is_added() {
+        let scope = format!("account:{}", crate::id::new_id(1, [1; 10]));
+        let name = "x".repeat(220 * 1024);
+        let ops: Vec<(String, NewOp)> = (0..40u8)
+            .map(|n| {
+                (
+                    crate::id::new_id(9, [n; 10]),
+                    NewOp {
+                        kind: "member.set".into(),
+                        scope: scope.clone(),
+                        entity_id: Some(crate::id::new_id(2, [n; 10])),
+                        payload: json!({"name": name}),
+                        member_id: None,
+                        user_time: None,
+                    },
+                )
+            })
+            .collect();
+        let mut r = Replica::new("dev", 7);
+        r.engine.state = ClientState::Live;
+        let err = r.create_unit_with(ops, &now(1_000), Egress::Unsigned).unwrap_err();
+        assert_eq!(err.code(), "too_large");
+        let text = err.to_string();
+        assert!(text.starts_with("This change is too large") && text.ends_with('.'), "{text}");
+        assert_eq!(r.pending_count(), 0);
+        assert!(r.store.ops.is_empty(), "nothing was added");
+    }
+
     #[test]
     fn cancelling_a_held_op_gives_up_its_unheld_companions() {
         let scope = format!("space:{}", crate::id::new_id(1, [1; 10]));

@@ -1220,6 +1220,43 @@ impl Creators {
 /// batch of its own.
 pub const MAX_UNIT: usize = 64;
 
+/// The largest sync message the server reads (its WebSocket cap): a push over it is never read.
+pub const MESSAGE_MAX_BYTES: usize = 8 << 20;
+
+/// What the pump puts in one push, in encoded ops (SYNC §4: ≤ 500 ops or 1 MB per batch). An op
+/// that would take a batch past it opens the next one; a unit heavier than it goes alone.
+pub const BATCH_BYTES: usize = 1 << 20;
+
+/// The most a unit may weigh, its ops encoded as they are sent (each naming the whole unit): it
+/// must go in one push, so it stays under [`MESSAGE_MAX_BYTES`] with 2 MiB to spare for the frame
+/// and a receipt per op. A heavier unit is refused when it is made, and one an older build queued
+/// is refused on the device (Astra d547 H3).
+pub const UNIT_MAX_BYTES: usize = 6 << 20;
+
+/// The encoded size of `v` as it is sent (JSON), counted without keeping the text.
+pub fn wire_bytes<T: Serialize + ?Sized>(v: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    match serde_json::to_writer(&mut c, v) {
+        Ok(()) => c.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// The text a unit too heavy to send is refused with, on the device and when it is made: a
+/// sentence the person reads as it is.
+pub const UNIT_TOO_LARGE_TEXT: &str =
+    "This change is too large to send in one piece. Make the text in it shorter and try again.";
+
 /// The answers to a unit's ops (D-547): `Ok` when every op was taken, else `Err` with every op of
 /// the unit answered as one (the one place that decides it, for the server and [`MemServer`]).
 ///
@@ -1414,6 +1451,9 @@ pub struct ClientEngine {
     /// cannot starve the outbox behind them; an entry goes when its blocker is no longer
     /// unaccepted. Bounded by the outbox (one entry per waiting op).
     blocked_pending: BTreeMap<String, (Dep, bool)>,
+    /// Ops of units the pump found too heavy to send in one push ([`UNIT_MAX_BYTES`], a unit an
+    /// older build queued): refused on the device at the next frame, never sent (Astra d547 H3).
+    too_heavy: BTreeSet<String>,
     /// Who still has to create what (both queues): see [`Creators`].
     creators: Creators,
     /// Candidate ops the last `pump` examined (tests: the walk's cost, see [`PUMP_SCAN`]).
@@ -1453,6 +1493,7 @@ impl ClientEngine {
             caps: Vec::new(),
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
+            too_heavy: BTreeSet::new(),
             creators: Creators::default(),
             #[cfg(test)]
             scanned: std::cell::Cell::new(0),
@@ -1661,6 +1702,8 @@ impl ClientEngine {
         // ops of units this walk has already decided on (sent whole, or left to wait whole)
         let mut met: BTreeSet<String> = BTreeSet::new();
         let mut full = false;
+        // the encoded bytes of `chosen` ([`BATCH_BYTES`])
+        let mut bytes = 0usize;
         while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN && !full {
             let want = BATCH_OPS - chosen.len();
             let page = pending_page(store, &skip, want, restore, egress);
@@ -1689,15 +1732,24 @@ impl ClientEngine {
                             hard_seen |= out_of_hand;
                         }
                         UnitStep::Wait(None) => {}
-                        UnitStep::Go(ops) if !chosen.is_empty() && chosen.len() + ops.len() > BATCH_OPS => {
-                            // no room left: this batch closes here, the unit opens the next one
-                            full = true;
-                            break;
-                        }
                         UnitStep::Go(ops) => {
-                            for o in ops {
-                                self.blocked_pending.remove(&o.id);
-                                chosen.push(o);
+                            let weight: usize = ops.iter().map(wire_bytes).fold(0, usize::saturating_add);
+                            if weight > UNIT_MAX_BYTES {
+                                // never fits in a push: refused on the device, not sent (Astra d547 H3)
+                                self.too_heavy.extend(ids.iter().cloned());
+                            } else if !chosen.is_empty()
+                                && (chosen.len() + ops.len() > BATCH_OPS || bytes + weight > BATCH_BYTES)
+                            {
+                                // no room left: this batch closes here, the unit opens the next one
+                                // (alone, if it is heavier than a batch)
+                                full = true;
+                                break;
+                            } else {
+                                bytes += weight;
+                                for o in ops {
+                                    self.blocked_pending.remove(&o.id);
+                                    chosen.push(o);
+                                }
                             }
                         }
                     }
@@ -1712,6 +1764,13 @@ impl ClientEngine {
                     hard_seen |= out_of_hand;
                     continue;
                 }
+                let weight = wire_bytes(&op);
+                if !chosen.is_empty() && bytes + weight > BATCH_BYTES {
+                    // it opens the next batch
+                    full = true;
+                    break;
+                }
+                bytes += weight;
                 self.blocked_pending.remove(&op.id);
                 skip.insert(op.id.clone());
                 chosen.push(op);
@@ -1741,7 +1800,14 @@ impl ClientEngine {
             } else if op.unit.iter().any(|id| taken.contains(id)) {
                 Vec::new()
             } else {
-                store.pending_unit(&op.unit)
+                // a unit `break_cycle` found nothing holds any more: whole, if it can go in a push
+                let ops = store.pending_unit(&op.unit);
+                if ops.iter().map(wire_bytes).fold(0, usize::saturating_add) > UNIT_MAX_BYTES {
+                    self.too_heavy.extend(op.unit.iter().cloned());
+                    Vec::new()
+                } else {
+                    ops
+                }
             };
             for o in ops {
                 self.blocked_pending.remove(&o.id);
@@ -2097,6 +2163,28 @@ impl ClientEngine {
     }
 
     pub(crate) fn on_frame_with(&mut self, store: &mut dyn ClientStore, frame: Frame, egress: Egress) -> Vec<Outgoing> {
+        let out = self.on_frame_inner(store, frame, egress);
+        self.refuse_too_heavy(store);
+        out
+    }
+
+    /// Refuse on the device every op of a unit the pump found too heavy for one push (Astra d547
+    /// H3): it shows in Sync issues as a change that was not sent, instead of waiting forever.
+    fn refuse_too_heavy(&mut self, store: &mut dyn ClientStore) {
+        for id in std::mem::take(&mut self.too_heavy) {
+            if store.unaccepted(&id) {
+                let error = AckError {
+                    code: "too_large".into(),
+                    message: UNIT_TOO_LARGE_TEXT.into(),
+                    retry: false,
+                    retry_after_ms: None,
+                };
+                store.reject(&id, error);
+            }
+        }
+    }
+
+    fn on_frame_inner(&mut self, store: &mut dyn ClientStore, frame: Frame, egress: Egress) -> Vec<Outgoing> {
         let mut out: Vec<Outgoing> = Vec::new();
         match frame {
             Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
@@ -4034,6 +4122,66 @@ mod tests {
         }
         engine.held.insert(sib.id.clone(), 60_000);
         assert_eq!(pushed(&engine.pump(&store)), vec![thread.id.clone()]);
+    }
+
+    /// A local op whose payload weighs about `kib` KiB encoded.
+    fn heavy(n: i64, kib: usize) -> Op {
+        let name = "x".repeat(kib * 1024);
+        local(n, "account:a", "member.set", &format!("h{n}"), serde_json::json!({"name": name}))
+    }
+
+    /// Astra d547 H3: a push is filled up to [`BATCH_BYTES`] of encoded ops (SYNC §4: ≤ 500 ops or
+    /// 1 MB). A unit that does not fit in what is left opens the next push, and one heavier than a
+    /// batch goes alone in its own.
+    #[test]
+    fn a_unit_after_a_nearly_full_batch_opens_the_next_push() {
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let singles: Vec<Op> = (1..=4).map(|n| heavy(n, 200)).collect();
+        for o in &singles {
+            store.add_local(o.clone());
+        }
+        let (mut a, mut b) = (heavy(10, 200), heavy(11, 200));
+        unit(&mut [&mut a, &mut b]);
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        let big: Vec<Op> = {
+            let mut ops: Vec<Op> = (20..26).map(|n| heavy(n, 200)).collect();
+            let mut refs: Vec<&mut Op> = ops.iter_mut().collect();
+            unit(&mut refs);
+            ops
+        };
+        for o in &big {
+            store.add_local(o.clone());
+        }
+        let sent = batches(&engine.pump(&store)).into_iter().map(|(_, ids)| ids).collect::<Vec<_>>();
+        assert_eq!(
+            sent,
+            vec![
+                singles.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+                vec![a.id.clone(), b.id.clone()],
+                big.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+            ]
+        );
+    }
+
+    /// Astra d547 H3: a unit too heavy for one push (queued by an older build) is refused on the
+    /// device, as a change it can show, instead of being sent again forever.
+    #[test]
+    fn a_queued_unit_too_heavy_to_send_is_refused_on_the_device() {
+        let mut store = MemStore::default();
+        let mut ops: Vec<Op> = (1..=30).map(|n| heavy(n, 230)).collect();
+        {
+            let mut refs: Vec<&mut Op> = ops.iter_mut().collect();
+            unit(&mut refs);
+        }
+        for o in &ops {
+            store.add_local(o.clone());
+        }
+        let engine = live(&mut store);
+        assert!(engine.in_flight.is_empty(), "never sent");
+        assert_eq!(store.rejected.len(), 30);
+        assert!(store.rejected.values().all(|e| e.code == "too_large" && !e.retry));
     }
 
     /// The server answers a unit as one: held together, they go again together.

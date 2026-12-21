@@ -27,7 +27,7 @@ const mocks: Record<string, string> = {
     export const sync = { accountId: '${ME}', accountScope: 'account:${ME}', accountCaughtUp: true, status: 'live', device: { account_id: '${ME}' }, granted: true,
       mayWriteCapability: (c) => c === 'ident4' && sync.granted, subscribe: (f) => { heard.add(f); return () => heard.delete(f); }, tell: () => heard.forEach((f) => f()),
       newId: () => '0192f8c2-0000-7000-b000-' + (++n).toString(16).padStart(12, '0'), createBatch: (ops) => window.saved.push(ops),
-      createUnit: (ops) => { window.units.push(ops.map((o) => o.id)); window.saved.push(ops); },
+      createUnit: (ops) => { if (window.unitError) throw new Error(window.unitError); window.units.push(ops.map((o) => o.id)); window.saved.push(ops); },
       create: (kind, scope, entity_id, payload) => window.saved.push([{ id: sync.newId(), kind, scope, entity_id, payload }]) };
     window.sync = sync;`,
   http: `export class ApiError extends Error {} export const apiFetch = () => Promise.resolve(new Response('{"items":[]}', { status: 200 }));`,
@@ -277,6 +277,25 @@ it('only a relationship between our own members has More', async () => {
     expect(await page.getByRole('button', { name: 'More', exact: true }).count()).toBe(0);
   }, wren, false);
 }, 30_000);
+
+it('a change too large to send in one piece is refused with a plain sentence (Astra d547 H3)', async () => {
+  // the real core refuses a unit too heavy for one push before adding anything, in words
+  const name = 'x'.repeat(220 * 1024);
+  const heavy = Array.from({ length: 40 }, (_, n) => ({ id: uuid(100 + n), kind: 'member.set', scope: `account:${ME}`, entity_id: uuid(200 + n), payload: { name } }));
+  let message = '';
+  try { replica.createUnit(JSON.stringify(heavy), JSON.stringify({ now: NOW, tz_offset_min: 0 })); } catch (e) { message = (e as Error).message; }
+  expect(message).toBe('This change is too large to send in one piece. Make the text in it shorter and try again.');
+  // and the sheet shows that sentence as it is, keeping the sheet open
+  await open(async (page) => {
+    await page.evaluate((m) => { (window as any).unitError = m; }, message);
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    await page.getByRole('radiogroup', { name: 'How to save' }).getByRole('radio', { name: /Record a change/ }).click();
+    await save(page).click();
+    expect(await page.getByRole('alert').innerText()).toBe(message);
+    expect(await saved(page)).toEqual([]);
+    expect(await page.getByRole('dialog').count()).toBe(1);
+  });
+}, 60_000);
 
 it('a dual replacement is written as one unit (D-547)', async () => {
   replica = new WebReplica('fixture', 1);
