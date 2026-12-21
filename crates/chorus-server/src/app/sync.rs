@@ -1681,9 +1681,15 @@ fn accept_unit(
     t.execute_batch("SAVEPOINT push_unit")?;
     let mut results = Vec::with_capacity(run.len());
     let mut fresh = Vec::new();
+    // stored before this push: a rollback cannot take them back, so they keep their answer (Astra
+    // d547 M5)
+    let mut before = BTreeSet::new();
     for o in run {
         match accept_held(t, sess, o, now, false, held) {
             Ok((r, new)) => {
+                if r.error.is_none() && new.is_none() {
+                    before.insert(r.id.clone());
+                }
                 results.push(r);
                 fresh.extend(new);
             }
@@ -1696,7 +1702,7 @@ fn accept_unit(
         }
     }
     // one answer for the whole unit, decided where the reference server decides it (D-443)
-    let answers = match chorus_core::sync::unit_answers(results) {
+    let answers = match chorus_core::sync::unit_answers(results, &before) {
         Ok(results) => {
             t.execute_batch("RELEASE push_unit")?;
             return Ok((results, fresh));
@@ -2427,6 +2433,162 @@ mod tests {
             seen.push(serde_json::to_string(&item).unwrap());
         }
         assert!(seen.iter().all(|t| !t.contains("\"unit\"")), "{results:?} {seen:?}");
+    }
+
+    /// Astra d547: another account's stored op is never a duplicate (H1, single ops and units), an op
+    /// stored before keeps its answer when its unit is refused (M5), a run naming an op twice is
+    /// refused (L6), and a unit held in a real hold (slow mode) is held whole and taken whole later.
+    #[test]
+    fn a_unit_meets_foreign_ids_stored_ops_repeats_and_holds() {
+        let fixture = Fixture::new(&[1, 9], &[(1, 2), (9, 4)]);
+        let s = &fixture.s;
+        let session = |account: u8, device: u8| ingest::Session {
+            caps: Vec::new(),
+            account_id: id(account),
+            device_id: id(device),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let make = |n: u64, scope: String, kind: &str, payload: serde_json::Value| Op {
+            id: new_id(n, [7; 10]),
+            kind: kind.into(),
+            v: 1,
+            scope,
+            entity_id: Some(new_id(n, [8; 10])),
+            hlc: Hlc::new(n, 0, 1),
+            device_at: n as i64,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+            unit: Vec::new(),
+        };
+        let member =
+            |n: u64, account: u8| make(n, format!("account:{}", id(account)), "member.create", json!({"name": "x"}));
+        let unit = |ops: &mut [&mut Op]| {
+            let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+            for o in ops.iter_mut() {
+                o.unit = ids.clone();
+            }
+        };
+        let send = |who: (u8, u8), ops: Vec<Op>| {
+            let (queue, mut rx) = queue::Queue::new(0, 0);
+            push(s, &queue, &session(who.0, who.1), "b".into(), ops, false, None).unwrap();
+            let counters = queue.counters();
+            let (item, written) = rx.try_recv().expect("one ack").take(&counters);
+            written();
+            let Outgoing::Sync(frame) = item else { panic!("an ack frame") };
+            let Frame::Ack { results, .. } = *frame else { panic!("an ack frame") };
+            results
+        };
+        let stored =
+            || -> i64 { s.db.read(Class::Other).query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap() };
+        // H1: account 9's op, then account 1 pushing an op with its id
+        let theirs = member(40, 9);
+        assert_eq!(send((9, 4), vec![theirs.clone()])[0].error, None);
+        assert_eq!(stored(), 1);
+        let mut forged = theirs.clone();
+        forged.scope = scope(99); // a space account 1 may not write
+        let mut free = forged.clone();
+        free.id = new_id(41, [7; 10]);
+        let named = send((1, 2), vec![forged]);
+        let control = send((1, 2), vec![free]);
+        assert_eq!(named[0].seq, None, "{named:?}");
+        assert_eq!(named[0].error, control[0].error, "a taken id is answered as a free one");
+        let mut mine = theirs.clone();
+        mine.scope = format!("account:{}", id(1));
+        mine.entity_id = Some(new_id(47, [8; 10])); // a member of its own
+        let rs = send((1, 2), vec![mine.clone()]);
+        assert!(rs[0].seq.is_none() && rs[0].account_id.is_none(), "{rs:?}");
+        assert_eq!(rs[0].error.as_ref().map(|e| e.code.as_str()), Some("unprocessable"));
+        let mut fresh = member(42, 1);
+        unit(&mut [&mut fresh, &mut mine]);
+        let rs = send((1, 2), vec![fresh, mine]);
+        assert!(rs.iter().all(|r| r.seq.is_none() && r.error.is_some()), "{rs:?}");
+        assert_eq!(stored(), 1, "nothing of the unit was kept");
+        // M5: A stored alone, then [A, bad B] as a unit: A keeps its stamp
+        let mut a = member(43, 1);
+        let seeded = send((1, 2), vec![a.clone()]);
+        assert_eq!(seeded[0].error, None);
+        let mut b = member(44, 1);
+        b.scope = scope(99);
+        unit(&mut [&mut a, &mut b]);
+        let rs = send((1, 2), vec![a, b]);
+        assert_eq!(rs[0], seeded[0], "{rs:?}");
+        assert!(rs[1].error.as_ref().is_some_and(|e| !e.retry && e.code != "unit_refused"), "{rs:?}");
+        assert_eq!(stored(), 2);
+        // L6: a run naming an op twice
+        let (mut c, mut d) = (member(45, 1), member(46, 1));
+        unit(&mut [&mut c, &mut d]);
+        let rs = send((1, 2), vec![c.clone(), d.clone(), c, d]);
+        assert!(rs.iter().all(|r| r.error.as_ref().is_some_and(|e| e.code == "bad_unit")), "{rs:?}");
+        assert_eq!(stored(), 2);
+        // a real hold: account 9 in a slow-mode channel of account 1's space
+        let (x, ch) = (new_id(2, [60; 10]), new_id(2, [61; 10]));
+        let sx = format!("space:{x}");
+        {
+            let conn = s.db.write(Class::Ingest);
+            for who in [1, 9] {
+                crate::access::scope::grant(&conn, &id(who), &sx).unwrap();
+            }
+            let owner = id(1);
+            ingest::server_op(&conn, &owner, "space.create", &sx, Some(&x), json!({"kind": "shared", "name": "X"}), 0)
+                .unwrap();
+            for who in [1, 9] {
+                ingest::server_op(&conn, &owner, "space.join", &sx, Some(&x), json!({"account_id": id(who)}), 0)
+                    .unwrap();
+            }
+            ingest::server_op(
+                &conn,
+                &owner,
+                "channel.create",
+                &sx,
+                Some(&ch),
+                json!({"space_id": x, "name": "slow"}),
+                0,
+            )
+            .unwrap();
+            ingest::server_op(
+                &conn,
+                &owner,
+                "channel.set",
+                &sx,
+                Some(&ch),
+                json!({"settings": {"slow_mode_s": 30}}),
+                0,
+            )
+            .unwrap();
+        }
+        let text = |n: u64| make(n, sx.clone(), "message.send", json!({"channel_id": ch, "text": "hi", "authors": []}));
+        assert_eq!(send((9, 4), vec![text(50)])[0].error, None);
+        let before = stored();
+        let (mut m, mut r) = (text(51), member(52, 9));
+        unit(&mut [&mut m, &mut r]);
+        let rs = send((9, 4), vec![m.clone(), r.clone()]);
+        let held: Vec<_> = rs.iter().map(|r| r.error.clone().map(|e| (e.code, e.retry, e.retry_after_ms))).collect();
+        assert_eq!(held[0].as_ref().map(|h| (h.0.as_str(), h.1)), Some(("slow_mode", true)), "{rs:?}");
+        assert_eq!(
+            held[1].as_ref().map(|h| (h.0.as_str(), h.1, h.2)),
+            Some(("unit_waiting", true, held[0].as_ref().unwrap().2))
+        );
+        assert_eq!(stored(), before, "nothing of a held unit is stored");
+        // the wait over (slow mode off), the same unit is taken whole
+        {
+            let conn = s.db.write(Class::Ingest);
+            ingest::server_op(&conn, &id(1), "channel.set", &sx, Some(&ch), json!({"settings": {"slow_mode_s": 0}}), 0)
+                .unwrap();
+        }
+        let after = stored();
+        let rs = send((9, 4), vec![m, r]);
+        assert!(rs.iter().all(|r| r.error.is_none()), "{rs:?}");
+        assert_eq!(stored(), after + 2);
     }
 
     fn apply(

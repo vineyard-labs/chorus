@@ -148,8 +148,18 @@ fn accept_op(
     restore: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     use crate::accounts::Gate;
+    // A duplicate is answered with its stored stamp only to its own account (a server-made op to
+    // the server), or to a restore copy of an op the pusher may read. Another account's op is never
+    // told of (Astra d547 H1): the op is judged as one whose id is free, and refused where it would
+    // be stored (`id_taken`), with what `MemServer` answers.
+    let mut id_taken = false;
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
-        return Ok((AckResult::ok(&existing), None));
+        let own = existing.account_id.as_deref() == Some(s.account_id.as_str());
+        let by_server = s.device_id == SERVER_DEVICE || s.device_id.starts_with("token:");
+        if own || by_server || (restore && can_access(conn, &s.account_id, &existing.scope)?) {
+            return Ok((AckResult::ok(&existing), None));
+        }
+        id_taken = true;
     }
     // D-167: a suspended account's devices read, export and sync down, but nothing they push is
     // stored. `later` keeps the op pending on an unmodified client — it is held for
@@ -202,7 +212,7 @@ fn accept_op(
         // in Sync issues for good, where this one is sent again after the update, behind the message.
         Gate::Level if !preserved => {
             if crate::accounts::below_level_may_push(&o, &s.device_id) {
-                let answer = judge(conn, s, o.clone(), now, restoring, preserved)?;
+                let answer = judge(conn, s, o.clone(), now, restoring, preserved, id_taken)?;
                 if answer.0.error.as_ref().is_none_or(|e| e.retry) {
                     return Ok(answer);
                 }
@@ -210,7 +220,7 @@ fn accept_op(
             let site = crate::perms::LiveSite::LevelGate;
             Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
         }
-        Gate::Level | Gate::Met => judge(conn, s, o, now, restoring, preserved),
+        Gate::Level | Gate::Met => judge(conn, s, o, now, restoring, preserved, id_taken),
     }
 }
 
@@ -223,6 +233,7 @@ fn judge(
     now: i64,
     restoring: bool,
     preserved: bool,
+    id_taken: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let checked =
         if restoring && (preserved || o.kind != "reltype.delete") { op::validate(&o) } else { op::validate_new(&o) };
@@ -504,6 +515,10 @@ fn judge(
         if o.received_at.is_none() {
             o.received_at = Some(now);
         }
+    }
+    if id_taken {
+        // every check passed, and another account's op has this id: nothing is stored
+        return Ok((unprocessable(&o, &anyhow::anyhow!(chorus_core::sync::ID_UNUSABLE)), None));
     }
     // Storing and projecting run in a savepoint: an op the projection can't apply (a payload of a
     // shape `op::validate` let through) is refused on its own. Failing here would roll back the
