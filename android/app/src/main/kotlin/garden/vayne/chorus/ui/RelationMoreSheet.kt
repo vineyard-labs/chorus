@@ -13,6 +13,27 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Fetch once per open sheet. Offline and incomplete drafts never prevent saving. */
+@Composable
+internal fun RelationshipWarnings(chorus: Chorus, vararg keys: Any?, plan: () -> List<DualOp>) {
+    val enabled by chorus.enabledCaps.collectAsState()
+    val device = chorus.device?.deviceId ?: return
+    if ("ident4" !in enabled) return
+    val me by produceState<JSONObject?>(null, device) {
+        try { value = chorus.authedCall("GET", "/me") }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { value = null }
+    }
+    val snapshot = me ?: return
+    var lines by remember(snapshot, *keys) { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(snapshot, *keys) {
+        try { lines = chorus.relationshipWarnings(snapshot, plan()) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { lines = emptyList() }
+    }
+    for (line in lines) Text(line, color = LocalChorusPalette.current.warn)
+}
+
 @Composable
 internal fun AdvancedRelationships(rows: List<RelationMore.PairRow>, edit: (String) -> Unit) {
     val ended = rows.filter { it.ended }
@@ -231,6 +252,13 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = if (e.message == RelationMore.BLOCKED) RelationMore.BLOCKED else RelationMore.FAILED }
     }
+    fun plannedOps(at: Long): List<DualOp> {
+        val authors = MemberDirectory.frontingIds(model).filter { it in model.ownMemberIds }.ifEmpty { listOf(pair.firstId) }
+        val journal = if (record && share && note.isNotBlank()) PostCompose.payload(model, account, "note",
+            authors.first(), note, "", "", audience.mode, "", "",
+            bucketIds = audience.buckets, authorIds = authors) else null
+        return RelationMore.plan(id, original, revision, record, at, journal, chorus::newId)
+    }
     fun submit() {
         if (busy || !chorus.mayWriteCapability("ident4") || !dirty || review == null) return
         busy = true
@@ -248,11 +276,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
                     RelationMore.checkWrite(chorus.mayWriteCapability("ident4"), original, RelationMore.fields(live, id),
                         typeFields, RelationMore.fields(live, typeId, "relationship_type"))
                     check(current == RelationMore.canRecord(original, at, dirty)) { RelationMore.MOVED }
-                    val authors = MemberDirectory.frontingIds(model).filter { it in model.ownMemberIds }.ifEmpty { listOf(pair.firstId) }
-                    val journal = if (record && share && note.isNotBlank()) PostCompose.payload(model, account, "note",
-                        authors.first(), note, "", "", audience.mode, "", "",
-                        bucketIds = audience.buckets, authorIds = authors) else null
-                    RelationMore.plan(id, original, revision, record, at, journal, chorus::newId)
+                    plannedOps(at)
                 }
                 saved()
             } catch (e: CancellationException) { throw e }
@@ -276,6 +300,9 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         }
         Text("Effect overrides for this relationship", color = p.ink)
         Overrides(f, pair.type, directional, pair.names, model.words, ::put)
+        if (dirty && review != null) RelationshipWarnings(chorus, revision, record, model.identityProjection, share, note, audience) {
+            plannedOps(System.currentTimeMillis())
+        }
         for (line in review.orEmpty()) Text(line, color = p.ink)
         if (current) {
             ToggleRow("Update in place", !record, "Fixes a mistake. History reads as the updated relationship.") { fresh = false }

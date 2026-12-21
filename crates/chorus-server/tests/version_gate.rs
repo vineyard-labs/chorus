@@ -438,6 +438,20 @@ async fn a_hello_leaves_only_the_caps_the_server_knows() {
     let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
     let account = a["account_id"].as_str().unwrap().to_string();
     let device = a["device_id"].as_str().unwrap().to_string();
+    let me = || async {
+        reqwest::Client::new()
+            .get(format!("http://{}/api/v1/me", s.base))
+            .bearer_auth(a["session"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let initial = me().await;
+    assert_eq!(initial["needs"], json!([]));
+    assert_eq!(initial["devices"][0]["caps"], json!([]));
     let stored = || -> String {
         s.state
             .db
@@ -453,10 +467,12 @@ async fn a_hello_leaves_only_the_caps_the_server_knows() {
     stated.extend(["seal1", "SEAL1", "seal1"]);
     let mut capable = connect(&s, &a, &stated).await;
     assert_eq!(stored(), r#"["seal1"]"#);
+    assert_eq!(me().await["devices"][0]["caps"], json!(["seal1"]));
     register_seal(&s, &device);
     let root = || op("key.root", &format!("account:{account}"), None, setup_root(&account, &device));
     assert!(push(&mut capable, vec![root()]).await[0].error.is_none());
     let mut old = connect(&s, &a, &stated[..100_001]).await;
+    assert_eq!(me().await["devices"][0]["caps"], json!([]));
     let refused = push(&mut old, vec![root()]).await;
     assert_eq!(refused[0].error.as_ref().map(|e| e.code.as_str()), Some("upgrade_required"));
 }

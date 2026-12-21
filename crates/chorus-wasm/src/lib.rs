@@ -803,6 +803,11 @@ impl WebReplica {
         wrap(self.0.create_records(new_op_json, device_now_json, random))
     }
 
+    #[wasm_bindgen(js_name = relationshipWarnings)]
+    pub fn relationship_warnings(&self, input: &str) -> Result<String, JsError> {
+        wrap(self.0.relationship_warnings(input))
+    }
+
     /// Ops that stand or fall together (`[{id, kind, scope, entity_id, payload}]`) →
     /// `{ids, frames: [wire string, …]}`; an error means none was added.
     #[wasm_bindgen(js_name = createBatch)]

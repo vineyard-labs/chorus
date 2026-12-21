@@ -24,7 +24,7 @@ pub fn me(conn: &Connection, p: &Principal) -> Result<Value, DataError> {
     )?;
     let devices = if p.is_device() {
         let mut st = conn.prepare(
-            "SELECT id, name, platform, created_at, last_seen_at, seal_key, seal_alg, approve FROM device
+            "SELECT id, name, platform, created_at, last_seen_at, seal_key, seal_alg, approve, caps FROM device
              WHERE account_id = ?1 AND revoked_at IS NULL AND platform != 'token' ORDER BY created_at",
         )?;
         let rows = st.query_map([&p.account_id], |r| {
@@ -39,13 +39,16 @@ pub fn me(conn: &Connection, p: &Principal) -> Result<Value, DataError> {
                 "seal_key": r.get::<_, Option<String>>(5)?,
                 "seal_alg": r.get::<_, Option<String>>(6)?,
                 "approve": r.get::<_, Option<String>>(7)?,
+                "caps": parse(r.get(8)?),
             }))
         })?;
         Some(rows.collect::<Result<Vec<_>, _>>()?)
     } else {
         None
     };
+    let needs = p.is_device().then(|| crate::accounts::needs(conn, &p.account_id)).transpose()?;
     Ok(json!({
+        "needs": needs,
         "account": account,
         "via": if p.is_device() { "device" } else { "token" },
         "scopes": p.scopes(),

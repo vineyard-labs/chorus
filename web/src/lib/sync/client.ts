@@ -1347,6 +1347,18 @@ export class SyncClient {
     });
   }
 
+  async relationshipDevices(): Promise<unknown> {
+    const r = await apiFetch(`${apiBase()}/me`, { headers: { authorization: `Bearer ${this.device?.session ?? ''}` } });
+    return r.ok ? r.json() : null;
+  }
+
+  relationshipWarnings(me: unknown, ops: unknown[]): string[] {
+    if (!this.replica || !this.device || !ops.length) return [];
+    return JSON.parse(this.replica.relationshipWarnings(JSON.stringify({
+      me, ops, device: this.device.device_id, enabled: this.enabledCaps, now: Date.now(),
+    })));
+  }
+
   newId(): string {
     return newId(Date.now(), randomBytes());
   }

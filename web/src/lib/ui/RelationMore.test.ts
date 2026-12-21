@@ -36,6 +36,8 @@ const mocks: Record<string, string> = {
     export const screens = { relationMore: () => Promise.resolve({ default: RelationMore }), dual: () => Promise.resolve({ default: DualSheet }) };`,
   entry: `import { s } from 'test:state.svelte.js';
     import { flushSync, mount } from '${svelte}/index-client.js';
+    import { WebReplica } from '${root}/src/lib/core/pkg/chorus_wasm.js';
+    window.reviewReplica = () => new WebReplica('here', 1);
     import { loadCore } from '${root}/src/lib/core/index.ts';
     import ProfileRelationships from '${root}/src/lib/ui/ProfileRelationships.svelte';
     window.saved = [];
@@ -118,6 +120,26 @@ async function open(use: (page: Page) => Promise<void>, id: string = wren, more 
 const impact = (page: Page) => page.getByRole('region', { name: 'What this relationship does' });
 const save = (page: Page) => page.getByRole('button', { name: 'Save', exact: true });
 const choices = (page: Page, label: string) => page.getByLabel(label, { exact: true }).locator('option').allInnerTexts();
+
+it('shows the device line on More before Save without blocking the edit', async () => {
+  await open(async (page) => {
+    await page.evaluate((account) => {
+      const host = window as any;
+      const replica = host.reviewReplica();
+      host.sync.enabledCaps = ['ident4'];
+      host.sync.relationshipDevices = async () => ({ account: { id: account }, needs: [],
+        devices: [{ id: 'here', name: 'Here' }, { id: 'old', name: 'Phone', caps: [] }] });
+      host.sync.relationshipWarnings = (me: unknown, ops: unknown[]) => JSON.parse(replica.relationshipWarnings(
+        JSON.stringify({ me, ops, device: 'here', now: Date.now(), enabled: ['ident4'] })));
+    }, ME);
+    await page.getByText('Chats & speaking', { exact: true }).click();
+    await page.getByLabel('Speak in private chats', { exact: true }).selectOption({ label: 'Both ways' });
+    await page.getByText('Phone will be read-only until it updates Chorus.', { exact: true }).waitFor();
+    expect(await page.getByText(/Here will be read-only/).count()).toBe(0);
+    await save(page).click();
+    expect(await saved(page)).toHaveLength(1);
+  });
+}, 30_000);
 
 it('web_row_more_conditions_v3_inherit_and_semantic_save', async () => {
   account({ act: 'both', certain: false });

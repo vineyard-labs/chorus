@@ -332,6 +332,42 @@ fn android_files(root: &Path) -> Vec<(String, String)> {
     kt.iter().map(|f| (rel_path(root, f), std::fs::read_to_string(f).unwrap())).collect()
 }
 
+/// IDENTITY_STEP2 §6.3: only core interprets a peer's hello. Both editors and the Dual
+/// sheet must keep using the shared preview, including the separate web confirmation.
+#[test]
+fn relationship_device_warnings_have_one_owner() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect(&root.join("web/src"), &[".ts", ".svelte"], &mut files);
+    collect(&root.join("android/app/src/main"), &[".kt"], &mut files);
+    collect_rs_files(&root.join("crates/chorus-core/src"), &mut files);
+    let mut owners = Vec::new();
+    for file in files {
+        let src = std::fs::read_to_string(&file).unwrap();
+        if src.contains("will be read-only until it updates Chorus.") {
+            owners.push(rel_path(&root, &file));
+        }
+    }
+    assert_eq!(owners, ["crates/chorus-core/src/api.rs"]);
+    for (dir, names, call) in [
+        (
+            "web/src/lib/ui",
+            &["RelationshipTypeEditor.svelte", "TypeChangeReview.svelte", "RelationMore.svelte", "DualSheet.svelte"][..],
+            "<RelationshipWarnings ",
+        ),
+        (
+            "android/app/src/main/kotlin/garden/vayne/chorus/ui",
+            &["RelationshipTypesDrawer.kt", "RelationMoreSheet.kt", "DualSheet.kt"][..],
+            "RelationshipWarnings(chorus,",
+        ),
+    ] {
+        for name in names {
+            let src = std::fs::read_to_string(root.join(dir).join(name)).unwrap();
+            assert!(src.contains(call), "{name} lost the shared warning");
+        }
+    }
+}
+
 #[test]
 fn every_reader_of_stored_ops_goes_through_the_one_read_rule() {
     let root = repo_root();

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RelationshipWarnings from './RelationshipWarnings.svelte';
   // Making, changing and ending a dual (IDENTITY §5.4.1, slice D1b): who the alternates are, who is
   // usually shown, one subsystem for all of them. Nothing is written before Save, End or Remove, and
   // each writes one batch (dual-edit.ts). The words are shared with Android.
@@ -140,6 +141,13 @@
   function write(ops: DualOp[], unit = false) {
     try { if (ops.length) (unit ? sync.createUnit(ops) : sync.createBatch(ops)); onclose(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
+  function plannedOps(now = Date.now()) {
+    const draft: Draft = {
+      from, ends: ordered.map((e) => e.id), since: given, at: given ?? now,
+      share: offer?.kind === 'share' && share && offer.members.length ? { group: offer.group, members: offer.members } : null,
+    };
+    return writeDual(writerOf(projection, account, () => sync.newId()), draft);
+  }
   function save() {
     if (half()) return;
     if (ordered.length < 2) { error = PICK_ONE; return; }
@@ -147,12 +155,8 @@
     const wrong = changedSince(duals, from, active) ?? (given === null ? null : dateProblem(given, change === 'replace' ? from : [], now));
     if (wrong) { error = wrong; return; }
     if (change === 'replace' && !mayWrite(sync)) { canWrite = false; return; }
-    const draft: Draft = {
-      from, ends: ordered.map((e) => e.id), since: given, at: given ?? now,
-      share: offer?.kind === 'share' && share && offer.members.length ? { group: offer.group, members: offer.members } : null,
-    };
     // a replacement ends the old rows and starts a new one: one unit, never split across batches
-    write(writeDual(writerOf(projection, account, () => sync.newId()), draft), change === 'replace');
+    write(plannedOps(now), change === 'replace');
   }
   function end() {
     if (!start || half()) return;
@@ -221,6 +225,7 @@
     {#if change === 'replace'}<p class="text" role="status">{replaceText(everyone, given)}</p>{/if}
     {#if change === 'replace' && !canWrite}<p class="quiet" role="status">This can't be changed right now. Connect to your server and try again.</p>{/if}
   {/if}
+  {#if ordered.length >= 2 && !ending && !removing}<RelationshipWarnings plan={plannedOps} />{/if}
   {#if error && !ending}<p class="error" role="alert">{error}</p>{/if}
 
   {#snippet footer()}

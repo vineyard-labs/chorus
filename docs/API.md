@@ -163,7 +163,9 @@ with an optional body `{"wipe": true}` (absent or `false`: the device keeps its 
 closed on its next frame (`error unauthenticated`). When it next renews it learns when it was
 signed out (§2.2). Revoking the device you're calling from is a 400; another account's device is
 a 404; a body that isn't that JSON is a 400. `GET /me` lists the account's devices (signed-out
-ones aren't listed), each with `seal_key`, `seal_alg` and `approve` (null until registered), so the
+ones aren't listed). Device sessions also receive top-level `needs` (the account’s current exact
+capability names) and per-device `caps` (known names from its latest hello, initially `[]`).
+Token sessions receive null for both `devices` and `needs`. Each device comes with `seal_key`, `seal_alg` and `approve` (null until registered), so the
 account's other devices can approve a waiting one by its tag (ENCRYPTION §5.1 step 7).
 
 `GET /push/vapid` → `{public_key}` is the server's VAPID key for browsers' `pushManager.subscribe`

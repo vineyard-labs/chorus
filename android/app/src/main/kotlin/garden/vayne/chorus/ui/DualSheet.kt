@@ -148,14 +148,15 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
     }
     val capabilities by chorus.capabilities.collectAsState()
     val canReplace = change != DualEdit.Change.REPLACE || capabilities.mayWrite("ident4")
+    fun plannedDraft(now: Long) = DualEdit.Draft(from, ordered.map { it.id }, given, given ?: now,
+            (offer as? DualEdit.Offer.Share)?.takeIf { share && it.members.isNotEmpty() }?.let { DualEdit.Share(it.group, it.members) })
     fun save() {
         if (change == DualEdit.Change.REPLACE && !chorus.mayWriteCapability("ident4")) return
         val now = System.currentTimeMillis()
         if (ordered.size < 2) { error = DualEdit.PICK_ONE; return }
         given?.let { at -> DualEdit.dateProblem(at, if (change == DualEdit.Change.REPLACE) from else emptyList(), now) }?.let { error = it; return }
         val held = draft
-        val plan = DualEdit.Draft(from, ordered.map { it.id }, given, given ?: now,
-            (offer as? DualEdit.Offer.Share)?.takeIf { share && it.members.isNotEmpty() }?.let { DualEdit.Share(it.group, it.members) })
+        val plan = plannedDraft(now)
         write(held::stale) { DualEdit.write(it, plan) }
     }
 
@@ -239,6 +240,10 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
             }
             if (!canReplace) Text(garden.vayne.chorus.data.RelationMore.OFFLINE, color = p.danger)
             DualSummary(chorus, model, from, ordered.map { it.id }, given)
+            if (ordered.size >= 2) RelationshipWarnings(chorus, model.identityProjection, draft, given, share) {
+                val writer = chorus.dualWriter(model.identityProjection, checkNotNull(chorus.device).accountId)
+                DualEdit.write(writer, plannedDraft(System.currentTimeMillis()))
+            }
             if (start != null) {
                 FormDivider()
                 MenuRow("End this dual", R.drawable.ic_clock) { error = null; ending = true }

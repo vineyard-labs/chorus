@@ -22,8 +22,6 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- [~] identity-device-caps (Codex, 2026-12-21) — expose latest hello caps and warn in both clients’ relationship previews.
-
 - **In progress:** I-S2
 - **Owner:** Codex orchestrator, 2026-12-18
 - **Next concrete step:** I-S2. Finish R2c Android chat exclusions and recheck both clients against docs/IDENTITY_STEP2.md row 8. I2a2a held projection has migration 0048 reserved. R2f2a must persist per-reader schedules and planned-entry provenance for D-531. Recheck the 560 KB gz ceiling for every binding change. Keep ident4 out of client hello until R2d1 and R2e1 are ready together.
@@ -437,3 +435,5 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-12-18 Codex — Search 444d4726 filters sparse hits before history lookups. Remapped 50k search passed in 128.6 ms against 150 ms in the combined run. R2r eaf25e50 and d2047710 expose the resolver, templates and capability needs on web and Android. Normal, Android and performance checks passed. WASM measured 570,044 B gz9.
 - 2026-12-18 Codex — R2f1 adds viewer-filtered external suppression and the pure release planner. The 29 release and 23 external cases cover shared-space late arrivals, already-visible statuses and front-specific layers. Server and planner use the same waiting-state rule. Journal persistence and external delivery remain R2f2a and R2f2b.
 - 2026-12-18 Codex — R2c adds account ownership and shape checks for chat exclusions, reference parity, the deviceView resolver option and 18 shared cases. Welcome grants distinguish server support from permission to write. Web Chat info uses the Advanced exclusion editor. Both clients still state only ident2. The web suite passed 2,722 tests with three skips after fixing stale snapshot emissions in both syncing and opening tabs during restore and scope loss. Opening JS measured 296 KB gz and wasm 571,712 B gz9.
+
+- [x] 2026-12-21 Codex — identity-device-caps (IDENTITY_STEP2 §6.3). Device sessions get latest hello caps and account needs from `/me`. Web and Android type, More and Dual previews use `JsonReplica::relationship_warnings` over visible account history and the proposed batch. Missing or offline device information never blocks saving.

@@ -1093,6 +1093,55 @@ impl JsonReplica {
         self.create_together(ops_json, device_now_json, true)
     }
 
+    /// §6.3. Preview the same NewOps as create_batch, without advancing the real clock,
+    /// enqueueing edits or copying the replica's history across the bindings.
+    pub fn relationship_warnings(&self, input: &str) -> Result<String, String> {
+        let v: Value = parse("relationship review", input)?;
+        let me = &v["me"];
+        let account = me["account"]["id"].as_str().ok_or("missing account")?;
+        let device = v["device"].as_str().ok_or("missing device")?;
+        let scope = format!("account:{account}");
+        let cap = crate::sync::CAP_IDENT4;
+        let has = |list: &Value| list.as_array().is_some_and(|a| a.iter().any(|c| c == cap));
+        if !has(&v["enabled"]) || has(&me["needs"]) || !me["needs"].is_array() {
+            return Ok("[]".into());
+        }
+        let lagging: Vec<_> = me["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["id"] != device && !has(&d["caps"]))
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        if lagging.is_empty() {
+            return Ok("[]".into());
+        }
+        let mut scratch = crate::replica::Replica::new(device, 0);
+        scratch.clock = self.0.clock;
+        let now = parse("device now", &js(&v))?;
+        let mut planned = Vec::new();
+        for row in v["ops"].as_array().ok_or("missing batch")? {
+            let op: crate::replica::NewOp = parse("new op", &js(row))?;
+            if op.scope != scope {
+                return Err("wrong account".into());
+            }
+            let id = row["id"].as_str().ok_or("missing op id")?;
+            planned.push(scratch.new_local(id.into(), op, &now).map_err(|e| e.to_string())?);
+        }
+        let prefix: Vec<_> = self.0.store.visible().filter(|o| o.scope == scope).collect();
+        let enabled = &[cap];
+        if planned.is_empty()
+            || !crate::sync::needs_for(prefix.iter().copied(), enabled).is_empty()
+            || needs_for_ops_with_prefix(prefix.into_iter(), &planned, enabled).is_empty()
+        {
+            return Ok("[]".into());
+        }
+        Ok(js(&lagging
+            .iter()
+            .map(|name| format!("{name} will be read-only until it updates Chorus."))
+            .collect::<Vec<_>>()))
+    }
+
     fn create_together(&mut self, ops_json: &str, device_now_json: &str, unit: bool) -> Result<String, String> {
         let rows: Vec<Value> = parse("new ops", ops_json)?;
         let d: crate::replica::DeviceNow = parse("device now", device_now_json)?;
@@ -3049,8 +3098,11 @@ pub fn needs_for_ops(prefix_json: &str, ops_json: &str, enabled_caps_json: &str)
     let ops = parse_ops(ops_json)?;
     let enabled: Vec<String> = parse("enabled caps", enabled_caps_json)?;
     let enabled: Vec<&str> = enabled.iter().map(String::as_str).collect();
-    let needed = crate::sync::needs_for(prefix.iter().chain(ops.iter()), &enabled);
-    Ok(js(&needed))
+    Ok(js(&needs_for_ops_with_prefix(prefix.iter(), &ops, &enabled)))
+}
+
+fn needs_for_ops_with_prefix<'a>(prefix: impl Iterator<Item = &'a Op>, ops: &'a [Op], enabled: &[&str]) -> Vec<String> {
+    crate::sync::needs_for(prefix.chain(ops.iter()), enabled)
 }
 
 #[cfg(test)]

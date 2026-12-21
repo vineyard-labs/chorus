@@ -446,13 +446,17 @@ class Chorus private constructor(private val ctx: Context) {
     /** A dual's batch (IDENTITY §5.4.1): [problem] is asked of the latest model on the store thread, right
      * before writing, so rows that changed on another device are never written over. Throws with its
      * words; nothing is written then. */
+    internal fun dualWriter(p: JSONObject?, account: String): DualEdit.Writer {
+        val template = DualEdit.Template.parse(uniffi.chorus_ffi.dualTemplate(account))
+        val hasType = p?.optJSONObject("rows")?.optJSONObject("relationship_type")?.optJSONObject(template.id)?.optBoolean("exists") == true
+        return DualEdit.Writer(account, template, hasType, ::newId)
+    }
+
     internal suspend fun saveDual(problem: (Duals?) -> String?, plan: (DualEdit.Writer) -> List<DualOp>) =
         saveRelationshipBatch { p, account, now ->
             val latest = Duals.of(p, account, now, Lineage.of(p, account, now, _model.value.lineage), _model.value.duals)
             problem(latest)?.let { throw IllegalStateException(it) }
-            val template = DualEdit.Template.parse(uniffi.chorus_ffi.dualTemplate(account))
-            val hasType = p.optJSONObject("rows")?.optJSONObject("relationship_type")?.optJSONObject(template.id)?.optBoolean("exists") == true
-            plan(DualEdit.Writer(account, template, hasType, ::newId))
+            plan(dualWriter(p, account))
         }
 
     internal suspend fun saveRelationshipBatch(plan: (JSONObject, String, Long) -> List<DualOp>) =
@@ -968,6 +972,15 @@ class Chorus private constructor(private val ctx: Context) {
     }
 
     /** This account's devices, this one first (F1.6). */
+    internal suspend fun relationshipWarnings(me: JSONObject, ops: List<DualOp>): List<String> = withContext(dispatcher) {
+        val dev = device ?: return@withContext emptyList()
+        if (ops.isEmpty() || me.getJSONObject("account").getString("id") != dev.accountId) return@withContext emptyList()
+        val input = JSONObject().put("me", me).put("device", dev.deviceId).put("enabled", JSONArray(enabledCaps.value))
+            .put("now", System.currentTimeMillis()).put("ops", JSONArray(ops.map { it.json(dev.accountId) }))
+        val lines = JSONArray(checkNotNull(replica).relationshipWarnings(input.toString()))
+        List(lines.length()) { lines.getString(it) }
+    }
+
     suspend fun linkedDevices(): List<LinkedDevice> = DeviceLinks.devices(authedCall("GET", "/me"), device?.deviceId)
 
     /** Sign out another device of this account (`POST /devices/{id}/revoke`); with [wipe] its copy is
