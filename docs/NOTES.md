@@ -2801,6 +2801,14 @@ which otherwise waits out a hung test from another lane.
   push the batch by hand (`Device::push_raw`, built from `Device::op` so the ops never enter the
   outbox). A test that instead queues the chain and expects one ack with `[parent, dependent]`
   will see one batch per level and is testing the client, not the server.
+- A duplicate op id is a duplicate only within an account (SYNC §1 invariant 2, Astra d547 H1,
+  R2d2b r5): another account's stored op is never answered with its stamp. The one case where an
+  id is predictable is a PluralKit import (`import.rs`: UUIDv5 of the PK system's ids, with no
+  account in it). Two accounts importing the same PK export now see the second refused
+  `unprocessable` (before: silently answered with the first account's stamps and never stored), and
+  the refusal tells the second account that someone imported that system. Putting the account in
+  the v5 namespace would fix both, at the cost of a re-import by the same account after the change
+  not matching its old ids: an open follow-up, not changed here.
 
 ## Web
 

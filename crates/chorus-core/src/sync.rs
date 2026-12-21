@@ -1257,6 +1257,15 @@ pub fn wire_bytes<T: Serialize + ?Sized>(v: &T) -> usize {
 pub const UNIT_TOO_LARGE_TEXT: &str =
     "This change is too large to send in one piece. Make the text in it shorter and try again.";
 
+/// The code of an op held because an op of its unit has to wait ([`unit_answers`]).
+pub const UNIT_WAITING: &str = "unit_waiting";
+/// The code of an op refused because an op of its unit was refused for good ([`unit_answers`]).
+pub const UNIT_REFUSED: &str = "unit_refused";
+/// The code of a unit of the wrong shape, or a run naming an op twice ([`unit_refusal`]).
+pub const BAD_UNIT: &str = "bad_unit";
+/// The code of a unit that did not arrive whole ([`unit_refusal`]).
+pub const INCOMPLETE_UNIT: &str = "incomplete_unit";
+
 /// The answers to a unit's ops (D-547): `Ok` when every op was taken, else `Err` with every op of
 /// the unit answered as one (the one place that decides it, for the server and [`MemServer`]).
 ///
@@ -1291,14 +1300,14 @@ pub fn unit_answers(results: Vec<AckResult>, before: &BTreeSet<String>) -> Resul
                 let wait = error.retry_after_ms.unwrap_or(30_000);
                 AckResult::later(
                     r.id,
-                    "unit_waiting",
+                    UNIT_WAITING,
                     format!("A change it goes with has to wait: {}", error.message),
                     wait,
                 )
             } else {
                 AckResult::err(
                     r.id,
-                    if error.code == UPGRADE_REQUIRED { UPGRADE_REQUIRED } else { "unit_refused" },
+                    if error.code == UPGRADE_REQUIRED { UPGRADE_REQUIRED } else { UNIT_REFUSED },
                     format!("A change it goes with was refused: {}", error.message),
                     false,
                 )
@@ -1322,7 +1331,7 @@ pub fn unit_refusal<E>(
         run.iter().map(|o| AckResult::err(o.id.clone(), code, message.clone(), false)).collect::<Vec<_>>()
     };
     if let Some(e) = run.iter().find_map(|o| op::unit_shape(o).err()) {
-        return Ok(Some(refuse("bad_unit", e.to_string())));
+        return Ok(Some(refuse(BAD_UNIT, e.to_string())));
     }
     let Some(unit) = run.first().map(|o| &o.unit) else {
         return Ok(None);
@@ -1330,11 +1339,11 @@ pub fn unit_refusal<E>(
     let here: BTreeSet<&str> = run.iter().map(|o| o.id.as_str()).collect();
     if here.len() != run.len() {
         // an op of it twice: a run is never longer than its unit (Astra d547 L6)
-        return Ok(Some(refuse("bad_unit", "an op of this change came twice".into())));
+        return Ok(Some(refuse(BAD_UNIT, "an op of this change came twice".into())));
     }
     for id in unit.iter().filter(|id| !here.contains(id.as_str())) {
         if !stored(id)? {
-            return Ok(Some(refuse("incomplete_unit", "the rest of this change did not arrive with it".into())));
+            return Ok(Some(refuse(INCOMPLETE_UNIT, "the rest of this change did not arrive with it".into())));
         }
     }
     Ok(None)

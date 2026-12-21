@@ -1717,7 +1717,7 @@ fn accept_unit(
         let wait = e.retry_after_ms.unwrap_or(30_000);
         for (table, entity) in creates {
             if !held.iter().any(|(t, e, _, _)| *t == table && *e == entity) {
-                held.push((table, entity, "unit_waiting".to_string(), wait));
+                held.push((table, entity, chorus_core::sync::UNIT_WAITING.to_string(), wait));
             }
         }
     }
