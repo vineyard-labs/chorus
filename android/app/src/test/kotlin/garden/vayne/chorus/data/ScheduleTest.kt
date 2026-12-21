@@ -5,6 +5,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ScheduleTest {
+    @Test fun timedRelationshipSuppliesMissingScheduleBeforeItsOps() {
+        val schedule = Schedule({ null }, { _, _ -> })
+        val now = 1728000000000L
+        val fields = JSONObject().put("timezone", "Asia/Manila")
+        val time = RelationMore.time("08:00", "17:00", listOf(1))
+        val op = DualOp("a", "relationship.set", "r", JSONObject().put("condition",
+            JSONObject().put("all", org.json.JSONArray().put(time))))
+        fun plan(ready: Boolean, ops: List<DualOp> = listOf(op)) =
+            schedule.forRelationships("base|a", "a", ready, fields, now, ops) { "new" }
+        assertTrue(runCatching { plan(false) }.isFailure)
+        val first = plan(true)
+        assertEquals(listOf("system.set", "relationship.set"), first.map { it.kind })
+        val rules = first.first().payload.getJSONObject("time_rules")
+        assertEquals("Asia/Manila", rules.getString("tz"))
+        assertEquals(2, plan(true).size) // a refused unit must not throttle a retry
+        assertEquals(1, plan(true, listOf(op.copy(payload = JSONObject()))).size)
+        val projection = JSONObject("""{"rows":{"relationship":{"r":{"exists":true,"fields":${op.payload}}}}}""")
+        val sparse = op.copy(payload = JSONObject().put("certain", false))
+        assertEquals(2, schedule.forRelationships("base|a", "a", true, fields, now, listOf(sparse), projection) { "new" }.size)
+        fields.put("time_rules", rules)
+        assertEquals(listOf(op), plan(true))
+    }
+
     @Test fun android_time_rules_renewal_timezone_bound() {
         val saved = mutableMapOf<String, String>()
         val fields = JSONObject().put("timezone", "America/New_York")

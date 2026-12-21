@@ -447,20 +447,29 @@ class Chorus private constructor(private val ctx: Context) {
      * before writing, so rows that changed on another device are never written over. Throws with its
      * words; nothing is written then. */
     internal suspend fun saveDual(problem: (Duals?) -> String?, plan: (DualEdit.Writer) -> List<DualOp>) =
-        withContext(dispatcher) {
-            check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
-            val account = checkNotNull(device).accountId
-            val live = checkNotNull(replica)
-            // the rows as they are this moment, also when the model has not caught up yet
-            val p = projectionCache.takeUnless { rebuildPending.get() } ?: JSONObject(live.projection())
-            val now = System.currentTimeMillis()
+        saveRelationshipBatch { p, account, now ->
             val latest = Duals.of(p, account, now, Lineage.of(p, account, now, _model.value.lineage), _model.value.duals)
             problem(latest)?.let { throw IllegalStateException(it) }
             val template = DualEdit.Template.parse(uniffi.chorus_ffi.dualTemplate(account))
             val hasType = p.optJSONObject("rows")?.optJSONObject("relationship_type")?.optJSONObject(template.id)?.optBoolean("exists") == true
-            val ops = plan(DualEdit.Writer(account, template, hasType, ::newId))
-            if (ops.isEmpty()) return@withContext
-            val out = JSONObject(live.createBatch(JSONArray(ops.map { it.json(account) }).toString(), deviceNow()))
+            plan(DualEdit.Writer(account, template, hasType, ::newId))
+        }
+
+    internal suspend fun saveRelationshipBatch(plan: (JSONObject, String, Long) -> List<DualOp>) =
+        withContext(dispatcher) {
+            check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
+            val dev = checkNotNull(device)
+            val account = dev.accountId
+            val live = checkNotNull(replica)
+            // the rows as they are this moment, also when the model has not caught up yet
+            val p = projectionCache.takeUnless { rebuildPending.get() } ?: JSONObject(live.projection())
+            val at = System.currentTimeMillis()
+            val planned = plan(p, account, at)
+            if (planned.isEmpty()) return@withContext
+            val system = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(account)?.optJSONObject("fields")
+            val ops = schedule.forRelationships("${dev.base}|$account", account, scheduleReady(), system, at, planned, p, ::newId)
+            if (RelationMore.replaces(ops)) check(mayWriteCapability("ident4")) { RelationMore.OFFLINE }
+            val out = JSONObject(RelationMore.write(live, ops, account, deviceNow()))
             try {
                 store.save(live.takeRecordChanges())
             } catch (e: Exception) {
@@ -696,16 +705,20 @@ class Chorus private constructor(private val ctx: Context) {
         frontHistories.lastLeaves(account, _frontHistoryRevision.value) { r.lastLeaves(account) }
     }
 
+    private fun scheduleReady(): Boolean {
+        val socket = scheduleGate.socket ?: return false
+        return current(socket) && scheduleGate.ready(socket, mayWriteCapability("ident4"))
+    }
+
     private fun maintainSchedule() {
         scheduleTimer?.cancel()
-        val socket = scheduleGate.socket ?: return
+        if (scheduleGate.socket == null) return
         val dev = device ?: return
         val p = projectionCache ?: return
         if (rebuildPending.get()) return
         val fields = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(dev.accountId)?.optJSONObject("fields")
-        fun writable() = current(socket) && scheduleGate.ready(socket, mayWriteCapability("ident4"))
-        val wait = schedule.check("${dev.base}|${dev.accountId}", writable(), fields, System.currentTimeMillis()) {
-            check(writable())
+        val wait = schedule.check("${dev.base}|${dev.accountId}", scheduleReady(), fields, System.currentTimeMillis()) {
+            check(scheduleReady())
             createOnDispatcher("system.set", dev.accountId, it, accountScope, null, null, null)
         }
         scheduleTimer = scope.launch {

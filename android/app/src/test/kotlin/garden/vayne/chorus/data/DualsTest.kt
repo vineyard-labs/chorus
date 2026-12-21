@@ -186,6 +186,144 @@ class DualsTest {
     }
     private fun kinds(ops: List<DualOp>) = ops.map { it.kind to it.payload.keys().asSequence().sorted().joinToString(",") }
 
+    @Test fun legacySuccessorStaysListedAndRemovableInsideOneUnit() {
+        val type = rowId(500)
+        val id = rowId(501)
+        val r = replica(listOf(Op(day0, "reltype.set", type, JSONObject().put("name", "Friend").put("is_symmetric", true)),
+            Op(day0 + 1, "relationship.set", id, JSONObject().put("from_member_id", wren).put("to_kind", "member")
+                .put("to_id", kai).put("type_id", type).put("visibility", JSONObject().put("mode", "private")))))
+        val before = Model.parse(JSONObject(r.projection()), ME, now = NOW)
+        val original = RelationMore.fields(before.identityProjection, id)!!
+        val patch = JSONObject().put("certain", false).put("see", JSONObject.NULL)
+        var n = 810
+        val ops = RelationMore.plan(id, original, patch, true, NOW, null) { rowId(n++) }
+        assertEquals(3, ops.size)
+        assertEquals(ops[1].entity, ops[2].entity)
+        RelationMore.write(r, ops, ME, JSONObject().put("now", NOW).put("tz_offset_min", 0).toString())
+        val after = Model.parse(JSONObject(r.projection()), ME, now = NOW + 1)
+        val pairs = RelationMore.pairs(after, wren, NOW + 1)
+        assertEquals(id, pairs.single { it.ended }.id)
+        assertEquals(ops.last().entity, pairs.single { !it.ended && it.uncertain }.id)
+        assertEquals(1, ProfilePresentation.counts(after, wren).relationships)
+        val next = RelationMore.fields(after.identityProjection, ops.last().entity!!)!!
+        assertTrue(next.has("see") && next.isNull("see"))
+        assertEquals(NOW, next.getLong("since_at"))
+        val successor = ops.last().entity!!
+        val stored = JSONObject(r.takeRecordChanges()).getJSONArray("ops")
+        val unit = JSONArray(ops.map { it.id }).toString()
+        for (i in 0 until stored.length()) {
+            val item = stored.getJSONObject(i)
+            if (ops.any { it.id == item.getString("id") })
+                assertEquals(unit, JSONObject(item.getString("json")).getJSONArray("unit").toString())
+        }
+        for (member in listOf(wren, kai)) {
+            assertEquals(successor, LocalRelationships.rows(after, member).single().id)
+            assertEquals(successor, LocalRelationships.forMember(after, member).single().id)
+        }
+        apply(r, listOf(DualOp(rowId(n++), "relationship.delete", successor, JSONObject())), NOW + 2)
+        assertTrue(LocalRelationships.rows(Model.parse(JSONObject(r.projection()), ME, now = NOW + 3), wren).isEmpty())
+    }
+
+    @Test fun oversizedRelationshipUnitsShowTheCatalogueSentenceAndLeaveTheReplicaUntouched() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, kai)))
+        val before = r.projection()
+        val clock = JSONObject().put("now", NOW).put("tz_offset_min", 0).toString()
+        // Exercise both too_large errors through UniFFI: one oversized payload and
+        // a group of individually valid payloads that cannot travel together.
+        for ((count, kib) in listOf(1 to 300, 32 to 220)) {
+            val note = "x".repeat(kib * 1024)
+            val ops = listOf(DualOp(rowId(880), "relationship.set", rowId(1), JSONObject().put("until_at", NOW))) +
+                List(count) { i ->
+                    val payload = dualRow(2, listOf(wren, kai)).payload
+                        .put("supersedes", rowId(1)).put("note", note)
+                    DualOp(rowId(881 + i), "relationship.set", rowId(100 + i), payload)
+                }
+            val failure = runCatching { RelationMore.write(r, ops, ME, clock) }.exceptionOrNull()
+            assertEquals("This change is too large to send in one piece. Make the text in it shorter and try again.",
+                failure?.message)
+            assertEquals(before, r.projection())
+        }
+    }
+
+    @Test fun refusedRelationshipUnitDoesNotChangeTheReplica() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, kai)))
+        val before = r.projection()
+        val ops = listOf(DualOp(rowId(880), "relationship.set", rowId(1), JSONObject().put("until_at", NOW)),
+            DualOp(rowId(881), "relationship.set", rowId(2), JSONObject().put("supersedes", rowId(1)).put("priority", 3000)))
+        val failure = runCatching {
+            RelationMore.write(r, ops, ME, JSONObject().put("now", NOW).put("tz_offset_min", 0).toString())
+        }.exceptionOrNull()
+        assertEquals("Could not save that. Try again.", failure?.message)
+        assertEquals(before, r.projection())
+    }
+
+    @Test fun advancedAndProfileShareLineageAndEndedRows() {
+        val id = rowId(510)
+        val m = model(listOf(Op(day0 + 3, "relationship.set", id, JSONObject().put("from_member_id", wren)
+            .put("to_kind", "member").put("to_id", kai).put("type_id", template.id))),
+            listOf(remap("replaced", wren, ember)))
+        assertEquals(listOf(id), LocalRelationships.rows(m, ember).map { it.id })
+        assertEquals(listOf(id), RelationMore.pairs(m, ember, NOW).map { it.id })
+        assertTrue(LocalRelationships.rows(m, wren).isEmpty())
+    }
+
+    @Test fun replacementSharesItsConditionalAndClearedFieldsWithTheSummary() {
+        val condition = RelationMore.time("08:00", "17:00", listOf(1))
+        val model = model(listOf(dualRow(1, listOf(wren, ember)) {
+            put("condition", condition).put("see", JSONObject.NULL).put("act", "off")
+        }))
+        val dual = model.duals!!.of(wren).single()
+        val d = draft(listOf(dual), listOf(wren, ember, kai))
+        val written = DualEdit.write(writer(true), d).last().payload
+        assertTrue(written.has("see") && written.isNull("see"))
+        assertEquals(condition.toString(), written.getJSONObject("condition").toString())
+        val shown = DualEdit.summary(model.identityProjection, template.id, d).second
+        assertEquals(written.toString(), shown.toString())
+        val summary = RelationMore.preview(model, ME, "draft", shown, NOW, dual = true)
+        assertTrue(dual.members.contains(ember))
+        assertTrue(summary.toString(), summary.none { it.contains("The same goes between") })
+        val none = JSONObject(shown.toString()).apply {
+            remove("condition")
+            for (key in RelationMore.effects.keys) put(key, JSONObject.NULL)
+        }
+        val quiet = RelationMore.preview(model, ME, "draft", none, NOW, dual = true)
+        assertTrue(quiet.toString(), quiet.first().startsWith("Name only."))
+        assertTrue(summary.toString(), summary.any { it.contains("weren't fully checked") })
+    }
+
+    @Test fun dualSummaryAndRowMoreUseCoreBeforeAndAfterAnOverrideReset() {
+        val pair = listOf(wren, ember)
+        val draft = JSONObject().put("type_id", template.id).put("ends", ends(pair))
+        val first = Model.parse(projected(emptyList()), ME, now = NOW)
+        val defaults = RelationMore.preview(first, ME, "draft", draft, NOW, dual = true)
+        assertTrue(defaults.toString(), defaults.any { "private chats" in it })
+        val r = replica(typeOps() + dualRow(1, pair) { put("see", "off") })
+        val model = Model.parse(JSONObject(r.projection()), ME, now = NOW)
+        val fields = RelationMore.fields(model.identityProjection, rowId(1))!!
+        val patch = JSONObject().put("see", "inherit").put("certain", false)
+            .put("condition", RelationMore.time("08:00", "09:30", listOf(1, 2)))
+        val preview = RelationMore.preview(model, ME, rowId(1), RelationMore.merged(fields, patch), NOW)
+        assertTrue(preview.toString(), preview.any { it.startsWith("Marked uncertain") })
+        assertTrue(preview.toString(), preview.any { "weren't fully checked" in it })
+        var n = 800
+        apply(r, RelationMore.plan(rowId(1), fields, patch, false, NOW, null) { rowId(n++) })
+        val changed = RelationMore.fields(JSONObject(r.projection()), rowId(1))!!
+        assertEquals("inherit", changed.getString("see"))
+        val note = PostCompose.payload(model, ME, "note", wren, "Changed.", "", "", "private", "", "")
+        val ops = RelationMore.plan(rowId(1), changed, JSONObject().put("certain", true), true, NOW + 1, note) { rowId(n++) }
+        RelationMore.write(r, ops, ME, JSONObject().put("now", NOW + 1).put("tz_offset_min", 0).toString())
+        val stored = JSONObject(r.takeRecordChanges()).getJSONArray("ops")
+        val byId = (0 until stored.length()).associate { index ->
+            val entry = stored.getJSONObject(index)
+            entry.getString("id") to JSONObject(entry.getString("json"))
+        }
+        for (op in ops) assertEquals(JSONArray(ops.map { it.id }).toString(), byId.getValue(op.id).getJSONArray("unit").toString())
+        val saved = JSONObject(r.projection())
+        assertEquals(NOW + 1, RelationMore.fields(saved, rowId(1))!!.getLong("until_at"))
+        assertEquals(rowId(1), RelationMore.fields(saved, ops[1].entity!!)!!.getString("supersedes"))
+        assertEquals("private", ops.last().payload.getJSONObject("visibility").getString("mode"))
+    }
+
     @Test fun aNewDualTheTypeTheFirstTimeOneV2RowEvenForTwoAndTheSharedSubsystemTogether() {
         val g = rowId(800)
         val r = replica(listOf(Op(day0, "group.create", g, JSONObject().put("name", "Garden").put("kind", "subsystem")),
@@ -381,8 +519,6 @@ class DualsTest {
     @Test fun saysItPlainly() {
         assertEquals("San Tiago shares Foxglove's subsystem", DualEdit.sharesText(listOf("San Tiago"), "Foxglove"))
         assertEquals("San Tiago and Kai share Foxglove's subsystem", DualEdit.sharesText(listOf("San Tiago", "Kai"), "Foxglove"))
-        assertEquals("Foxglove and San Tiago share chats, speak in each other's chats, and count as each other for @front, reads and alerts.",
-            DualEdit.laterText(listOf("Foxglove", "San Tiago")))
         assertEquals("The dual as it was ends now, and one with A, B and C starts. The old one stays in their records.", DualEdit.replaceText(listOf("A", "B", "C"), null))
         assertEquals("San Tiago already has a dual with Kai. All three become alternates of each other.", DualEdit.alreadyText(listOf("San Tiago"), listOf("Kai"), 3))
     }
@@ -596,6 +732,7 @@ class DualsTest {
     // D-443: "who is whose alternate" and "which one shows" are answered in Duals.kt; nothing else asks
     // core or reads relationship rows for it.
     private val readers = mapOf(
+        "garden/vayne/chorus/data/RelationMore.kt" to "row editor and core preview inputs",
         "garden/vayne/chorus/data/IdentityDevice.kt" to "device projection inputs",
         "garden/vayne/chorus/data/Duals.kt" to "the choke point",
         "garden/vayne/chorus/data/LocalRelationships.kt" to "the plain links of a profile (a v2 row is nobody's plain link)",

@@ -41,6 +41,7 @@ import garden.vayne.chorus.data.Duals
 import garden.vayne.chorus.data.LocalRelationships
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.MemberDms
+import garden.vayne.chorus.data.RelationMore
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.ProfileAudience
 import garden.vayne.chorus.designsystem.LocalChorusPalette
@@ -67,6 +68,8 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
     var dualOpen by remember { mutableStateOf<Pair<Duals.Dual?, Int>?>(null) }
     val mine = model.duals?.of(member.id).orEmpty()
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    var advancedRow by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingNote by rememberSaveable { mutableStateOf<String?>(null) }
     var typesOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -78,7 +81,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
                 row.optString("display_name").takeUnless { row.isNull("display_name") || it.isBlank() }.orEmpty().ifBlank { row.optString("name") } } }.toMap()
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { }
     }
-    val rows = LocalRelationships.rows(model, member.id, remote)
+    val (rows, pairs) = LocalRelationships.view(model, member.id, System.currentTimeMillis(), remote)
     val inside = rows.filter { it.inside }
     val outside = rows.filter { !it.inside }
     val shown = if (tab == 0) inside else outside
@@ -114,6 +117,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
         if (error != null) Text(error.orEmpty(), color = p.danger, modifier = Modifier.padding(16.dp))
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             if (tab == 0 && model.duals != null) item(key = "duals") { Column { DualLines(chorus, model, member) { dualOpen = it to 0 } } }
+            if (tab == 0) item { AdvancedRelationships(pairs) { advancedRow = it } }
             if (shown.isEmpty() && (tab != 0 || mine.isEmpty())) item { EmptyState(R.drawable.ic_users, "No relationships yet", action = "Add relationship", onAction = { addMenu = true }) }
             items(shown, key = { it.id }) { row ->
                 Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Edit") { editing = row.id }.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -130,6 +134,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
                             if (!row.inside) Glyph(R.drawable.ic_globe, p.ink2, 13.dp)
                             Text(row.type, color = if (row.inside) p.accent else p.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
+                        if (pairs.any { it.id == row.id && it.uncertain }) Text("Uncertain", color = p.ink3)
                         row.note?.let { Text(it, color = p.ink2, fontSize = 14.sp, lineHeight = 20.sp) }
                     }
                     if (row.inside && other != null) Row(Modifier.clip(CircleShape).border(1.dp, p.line, CircleShape)
@@ -169,6 +174,10 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
             DrawerButton("Remove relationship", { confirm = true }, ButtonKind.Quiet)
         }) {
             ChorusField(note, { note = it.take(300) }, label = { Text("Note") }, modifier = Modifier.fillMaxWidth())
+            if (pairs.any { it.id == id && !it.ended }) DrawerButton("More", {
+                pendingNote = note.takeIf { it != raw.note.orEmpty() }
+                advancedRow = id
+            }, ButtonKind.Neutral)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Who can see it", color = p.ink2, modifier = Modifier.weight(1f))
                 AudienceChip("Relationship", ProfileAudience.of(ProfileAudience.parse(raw.visibility)), true, model.sharingBuckets,
@@ -179,6 +188,10 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
         if (confirm) ConfirmDrawer("Remove this relationship?", null, "Remove", {
             confirm = false; write("relationship.delete", id, JSONObject()) { editing = null }
         }, { confirm = false }, danger = true)
+    }
+    advancedRow?.let { id ->
+        fun dismiss() { advancedRow = null; pendingNote = null }
+        RelationMoreSheet(chorus, model, member.id, id, pendingNote, ::dismiss, { dismiss(); editing = null })
     }
     if (typesOpen) RelationshipTypesDrawer(chorus, model, advanced = false) { typesOpen = false }
 }
