@@ -121,6 +121,8 @@
     else targets = [...(picker.many ? targets : []), {kind:o.kind,id:o.id}];
   }
   function add() {
+    audience = { mode: 'private' };
+    targetKind = 'member'; targetMember = targetLabel = '';
     targets = []; swap = advanced = false; selectedType = ''; error = ''; note = '';
     if (group) adding = true; else menu = true;
   }

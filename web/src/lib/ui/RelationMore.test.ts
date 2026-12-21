@@ -23,7 +23,7 @@ const svelte = `${root}/node_modules/svelte/src`;
 let browser: Browser;
 let script: string;
 const mocks: Record<string, string> = {
-  client: `let n = 0; const heard = new Set();
+  client: `let n = window.idBase; const heard = new Set();
     export const sync = { accountId: '${ME}', accountScope: 'account:${ME}', accountCaughtUp: true, status: 'live', device: { account_id: '${ME}' }, granted: true,
       mayWriteCapability: (c) => c === 'ident4' && sync.granted, subscribe: (f) => { heard.add(f); return () => heard.delete(f); }, tell: () => heard.forEach((f) => f()),
       newId: () => '0192f8c2-0000-7000-b000-' + (++n).toString(16).padStart(12, '0'), createBatch: (ops) => window.saved.push(ops),
@@ -114,11 +114,20 @@ for (const mode of ['directional', 'symmetric', 'many', 'member']) it('adds and 
     if (mode === 'directional') await page.getByText('Swap direction').click();
     await page.getByLabel('Hill',{exact:true}).check();
     if (mode === 'many') await page.getByLabel('Wren',{exact:true}).check();
+    if (mode === 'symmetric') {
+      await page.getByRole('button',{name:/^New relationship:/}).click();
+      await page.getByRole('menuitemradio',{name:/Friends/}).click();
+    }
     await page.getByRole('dialog').getByRole('button',{name:'Add relationship'}).click();
     const [ops] = await saved(page);
     expect(ops[0].payload.form).toBe('v2');
     if (mode === 'directional') expect(ops[0].payload.ends).toMatchObject([{id:other,role:'from'},{id:group,role:'to'}]);
     expect(ops[0].payload.ends).toHaveLength(mode === 'many'?3:2);
+    if (mode === 'symmetric') {
+      expect(ops[0].payload.visibility).toEqual({mode:'friends'});
+      await page.getByRole('button',{name:'Add relationship'}).first().click();
+      await page.getByRole('button',{name:/^New relationship: Only us/}).waitFor();
+    }
     make(ops);
   }, source, false);
   await open(async page => {
@@ -129,6 +138,11 @@ for (const mode of ['directional', 'symmetric', 'many', 'member']) it('adds and 
     expect(ops[0].payload).toMatchObject({form:'v2',note:'Nearby'});
     make(ops);
     await page.getByRole('button',{name:/Edit Hill/}).click();
+    await page.getByRole('button',{name:/^Relationship:/}).click();
+    await page.getByRole('menuitemradio',{name:/Followers/}).click();
+    const visibility = (await saved(page))[1];
+    expect(visibility[0].payload).toEqual({form:'v2',visibility:{mode:'followers'}});
+    make(visibility);
     await page.getByRole('button',{name:'More',exact:true}).click();
     await impact(page).waitFor();
   }, source, false);
@@ -136,6 +150,8 @@ for (const mode of ['directional', 'symmetric', 'many', 'member']) it('adds and 
 
 type Saved = { id: string; kind: string; entity_id: string | null; payload: Record<string, unknown> }[];
 const saved = (page: Page) => page.evaluate(() => (window as any).saved as Saved[]);
+// A second mount can write back to the same replica. Give each page its own op ids.
+let idBase = 0;
 async function open(use: (page: Page) => Promise<void>, id: string = wren, more = true) {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
@@ -144,6 +160,7 @@ async function open(use: (page: Page) => Promise<void>, id: string = wren, more 
   try {
     await page.clock.setFixedTime(NOW);
     await page.setContent('<html><body></body></html>');
+    await page.evaluate(base => { (window as any).idBase = base; }, idBase += 1000);
     await page.addScriptTag({ content: script });
     await page.evaluate((b) => (window as any).start(b), wasm.toString('base64'));
     await page.evaluate(([p, m]) => (window as any).profile(p, m), [projection(), id] as const);
