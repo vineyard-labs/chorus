@@ -13,22 +13,31 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal class ReviewDevices(val me: JSONObject, val token: String)
+
 /** Fetch once per open sheet. Offline and incomplete drafts never prevent saving. */
 @Composable
-internal fun RelationshipWarnings(chorus: Chorus, vararg keys: Any?, plan: () -> List<DualOp>) {
+internal fun rememberReviewDevices(chorus: Chorus): ReviewDevices? {
     val enabled by chorus.enabledCaps.collectAsState()
-    val device = chorus.device?.deviceId ?: return
-    if ("ident4" !in enabled) return
+    val device = chorus.device?.deviceId ?: return null
+    if ("ident4" !in enabled) return null
     val me by produceState<JSONObject?>(null, device) {
         try { value = chorus.authedCall("GET", "/me") }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { value = null }
     }
+    return remember(me) { me?.let { ReviewDevices(it, chorus.newId()) } }
+}
+
+@Composable
+internal fun RelationshipWarnings(chorus: Chorus, me: ReviewDevices?, vararg keys: Any?, plan: () -> List<DualOp>) {
     val snapshot = me ?: return
     var lines by remember(snapshot, *keys) { mutableStateOf(emptyList<String>()) }
     LaunchedEffect(snapshot, *keys) {
-        try { lines = chorus.relationshipWarnings(snapshot, plan()) }
-        catch (e: CancellationException) { throw e }
+        try {
+            kotlinx.coroutines.delay(180)
+            lines = withContext(Dispatchers.Default) { chorus.relationshipWarnings(snapshot.me, snapshot.token, plan()) }
+        } catch (e: CancellationException) { throw e }
         catch (_: Exception) { lines = emptyList() }
     }
     for (line in lines) Text(line, color = LocalChorusPalette.current.warn)
@@ -228,6 +237,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         }
     }
     val f = remember(draft) { RelationMore.merged(original, draft) }
+    val reviewDevices = rememberReviewDevices(chorus)
     val dirty = patch.length() > 0
     val current = dirty && remember(original) { RelationMore.canRecord(original, System.currentTimeMillis(), true) }
     var fresh by remember(current) { mutableStateOf(false) }
@@ -300,7 +310,7 @@ internal fun RelationMoreSheet(chorus: Chorus, model: Model, member: String, id:
         }
         Text("Effect overrides for this relationship", color = p.ink)
         Overrides(f, pair.type, directional, pair.names, model.words, ::put)
-        if (dirty && review != null) RelationshipWarnings(chorus, revision, record, model.identityProjection, share, note, audience) {
+        if (dirty) RelationshipWarnings(chorus, reviewDevices, revision, record, model.identityProjection, share, note, audience) {
             plannedOps(System.currentTimeMillis())
         }
         for (line in review.orEmpty()) Text(line, color = p.ink)

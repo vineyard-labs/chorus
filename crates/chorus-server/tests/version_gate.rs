@@ -450,8 +450,17 @@ async fn a_hello_leaves_only_the_caps_the_server_knows() {
             .unwrap()
     };
     let initial = me().await;
+    assert_eq!(initial["devices"][0]["seal_blocked"], false);
     assert_eq!(initial["needs"], json!([]));
     assert_eq!(initial["devices"][0]["caps"], json!([]));
+    let set_needs = |text: &str| {
+        s.state.db.write(Class::Other).execute("UPDATE account SET needs=?1 WHERE id=?2", [text, &account]).unwrap();
+    };
+    set_needs("[42]");
+    let damaged = me().await;
+    assert_eq!(damaged["needs"], Value::Null);
+    assert_eq!(damaged["devices"][0]["id"], device);
+    set_needs("[]");
     let stored = || -> String {
         s.state
             .db
@@ -473,6 +482,7 @@ async fn a_hello_leaves_only_the_caps_the_server_knows() {
     assert!(push(&mut capable, vec![root()]).await[0].error.is_none());
     let mut old = connect(&s, &a, &stated[..100_001]).await;
     assert_eq!(me().await["devices"][0]["caps"], json!([]));
+    assert_eq!(me().await["devices"][0]["seal_blocked"], true);
     let refused = push(&mut old, vec![root()]).await;
     assert_eq!(refused[0].error.as_ref().map(|e| e.code.as_str()), Some("upgrade_required"));
 }
@@ -1522,4 +1532,73 @@ fn needs_for_caller_matrix() {
     };
     assert_eq!(judge_write(&w, &old_dev, &candidate, Mode::Live, now + 10).code(), Some("upgrade_required"));
     assert!(judge_write(&w, &new_dev, &candidate, Mode::Live, now + 10).is_allowed());
+}
+
+mod common;
+mod relationship_warning_ownership {
+    use super::common::source_scan::collect_rs_files;
+    use std::path::{Path, PathBuf};
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
+    }
+
+    fn rel_path(root: &Path, path: &Path) -> String {
+        path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")
+    }
+
+    fn collect(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries {
+            let path = entry.expect("entry").path();
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if path.is_dir() {
+                if name != "node_modules" && name != "pkg" {
+                    collect(&path, exts, out);
+                }
+            } else if exts.iter().any(|e| name.ends_with(e)) && !name.contains(".test.") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// IDENTITY_STEP2 §6.3: only core interprets a peer's hello. Both editors and the Dual
+    /// sheet must keep using the shared preview, including the separate web confirmation.
+    #[test]
+    fn relationship_device_warnings_have_one_owner() {
+        let root = repo_root();
+        let mut files = Vec::new();
+        collect(&root.join("web/src"), &[".ts", ".svelte"], &mut files);
+        collect(&root.join("android/app/src/main"), &[".kt"], &mut files);
+        collect_rs_files(&root.join("crates/chorus-core/src"), &mut files);
+        let mut owners = Vec::new();
+        for file in files {
+            let src = std::fs::read_to_string(&file).unwrap();
+            if src.contains("will be read-only until it updates Chorus.") {
+                owners.push(rel_path(&root, &file));
+            }
+        }
+        assert_eq!(owners, ["crates/chorus-core/src/api.rs"]);
+        for (dir, names, call) in [
+            (
+                "web/src/lib/ui",
+                &[
+                    "RelationshipTypeEditor.svelte",
+                    "TypeChangeReview.svelte",
+                    "RelationMore.svelte",
+                    "DualSheet.svelte",
+                ][..],
+                "<RelationshipWarnings ",
+            ),
+            (
+                "android/app/src/main/kotlin/garden/vayne/chorus/ui",
+                &["RelationshipTypesDrawer.kt", "RelationMoreSheet.kt", "DualSheet.kt"][..],
+                "RelationshipWarnings(chorus,",
+            ),
+        ] {
+            for name in names {
+                let src = std::fs::read_to_string(root.join(dir).join(name)).unwrap();
+                assert!(src.contains(call), "{name} lost the shared warning");
+            }
+        }
+    }
 }

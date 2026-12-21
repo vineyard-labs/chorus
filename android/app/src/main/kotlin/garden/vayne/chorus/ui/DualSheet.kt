@@ -146,6 +146,7 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
             else -> onClose()
         }
     }
+    val reviewDevices = rememberReviewDevices(chorus)
     val capabilities by chorus.capabilities.collectAsState()
     val canReplace = change != DualEdit.Change.REPLACE || capabilities.mayWrite("ident4")
     fun plannedDraft(now: Long) = DualEdit.Draft(from, ordered.map { it.id }, given, given ?: now,
@@ -240,7 +241,7 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
             }
             if (!canReplace) Text(garden.vayne.chorus.data.RelationMore.OFFLINE, color = p.danger)
             DualSummary(chorus, model, from, ordered.map { it.id }, given)
-            if (ordered.size >= 2) RelationshipWarnings(chorus, model.identityProjection, draft, given, share) {
+            if (ordered.size >= 2) RelationshipWarnings(chorus, reviewDevices, model.identityProjection, draft, given, share) {
                 val writer = chorus.dualWriter(model.identityProjection, checkNotNull(chorus.device).accountId)
                 DualEdit.write(writer, plannedDraft(System.currentTimeMillis()))
             }

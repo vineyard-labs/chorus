@@ -1352,10 +1352,10 @@ export class SyncClient {
     return r.ok ? r.json() : null;
   }
 
-  relationshipWarnings(me: unknown, ops: unknown[]): string[] {
+  relationshipWarnings(me: unknown, ops: unknown[], snapshot: string): string[] {
     if (!this.replica || !this.device || !ops.length) return [];
     return JSON.parse(this.replica.relationshipWarnings(JSON.stringify({
-      me, ops, device: this.device.device_id, enabled: this.enabledCaps, now: Date.now(),
+      me, ops, snapshot, device: this.device.device_id, enabled: this.enabledCaps, now: Date.now(),
     })));
   }
 

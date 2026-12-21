@@ -972,10 +972,10 @@ class Chorus private constructor(private val ctx: Context) {
     }
 
     /** This account's devices, this one first (F1.6). */
-    internal suspend fun relationshipWarnings(me: JSONObject, ops: List<DualOp>): List<String> = withContext(dispatcher) {
+    internal suspend fun relationshipWarnings(me: JSONObject, snapshot: String, ops: List<DualOp>): List<String> = withContext(dispatcher) {
         val dev = device ?: return@withContext emptyList()
         if (ops.isEmpty() || me.getJSONObject("account").getString("id") != dev.accountId) return@withContext emptyList()
-        val input = JSONObject().put("me", me).put("device", dev.deviceId).put("enabled", JSONArray(enabledCaps.value))
+        val input = JSONObject().put("me", me).put("snapshot", snapshot).put("device", dev.deviceId).put("enabled", JSONArray(enabledCaps.value))
             .put("now", System.currentTimeMillis()).put("ops", JSONArray(ops.map { it.json(dev.accountId) }))
         val lines = JSONArray(checkNotNull(replica).relationshipWarnings(input.toString()))
         List(lines.length()) { lines.getString(it) }

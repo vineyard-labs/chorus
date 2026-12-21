@@ -39,7 +39,7 @@ class TypeEditorTest {
         val input = JSONObject("""{"me":{"account":{"id":"${f.ME}"},"needs":[],"devices":[
             {"id":"here","name":"Here"},{"id":"old","name":"Phone","caps":[]},
             {"id":"other","name":"Tablet","caps":["ident4m"]},{"id":"new","name":"Laptop","caps":["ident4"]}]},
-            "device":"here","enabled":["ident4"],"now":${f.NOW}}""")
+            "device":"here","snapshot":"sheet","enabled":["ident4"],"now":${f.NOW}}""")
         val op = DualOp(f.kai, "reltype.set", f.ash, JSONObject().put("see", "forward")).json(f.ME)
         val ops = org.json.JSONArray().put(op)
         input.put("ops", ops)

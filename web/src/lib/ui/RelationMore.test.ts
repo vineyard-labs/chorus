@@ -129,8 +129,8 @@ it('shows the device line on More before Save without blocking the edit', async 
       host.sync.enabledCaps = ['ident4'];
       host.sync.relationshipDevices = async () => ({ account: { id: account }, needs: [],
         devices: [{ id: 'here', name: 'Here' }, { id: 'old', name: 'Phone', caps: [] }] });
-      host.sync.relationshipWarnings = (me: unknown, ops: unknown[]) => JSON.parse(replica.relationshipWarnings(
-        JSON.stringify({ me, ops, device: 'here', now: Date.now(), enabled: ['ident4'] })));
+      host.sync.relationshipWarnings = (me: unknown, ops: unknown[], snapshot: string) => JSON.parse(replica.relationshipWarnings(
+        JSON.stringify({ me, ops, snapshot, device: 'here', now: Date.now(), enabled: ['ident4'] })));
     }, ME);
     await page.getByText('Chats & speaking', { exact: true }).click();
     await page.getByLabel('Speak in private chats', { exact: true }).selectOption({ label: 'Both ways' });

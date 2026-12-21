@@ -6,17 +6,30 @@
   let me = $state.raw<unknown>();
   onMount(() => {
     // Offline or an older server: this is advisory and never gates Save.
-    if (sync.enabledCaps?.includes('ident4')) void sync.relationshipDevices().then((result) => (me = result), () => {});
+    if (sync.enabledCaps?.includes('ident4')) {
+      snapshot = sync.newId();
+      void sync.relationshipDevices().then((result) => (me = result), () => {});
+    }
   });
-  const lines = $derived.by(() => {
-    if (!me) return [];
-    try { return sync.relationshipWarnings(me, plan()); }
-    catch { return []; } // A partially edited batch can be invalid.
+  let snapshot: string;
+  let lines = $state<string[]>([]);
+  $effect(() => {
+    const devices = me;
+    if (!devices) return;
+    // Read reactive draft inputs here, then coalesce changes before crossing into wasm.
+    let ops: unknown[];
+    try { ops = plan(); }
+    catch { lines = []; return; }
+    const timer = setTimeout(() => {
+      try { lines = sync.relationshipWarnings(devices, ops, snapshot); }
+      catch { lines = []; } // A partially edited batch can be invalid.
+    }, 180);
+    return () => clearTimeout(timer);
   });
 </script>
 
 {#each lines as line}<p role="status">{line}</p>{/each}
 
 <style>
-  p { color: var(--ink-2); overflow-wrap: anywhere; }
+  p { color: var(--warn); overflow-wrap: anywhere; }
 </style>
