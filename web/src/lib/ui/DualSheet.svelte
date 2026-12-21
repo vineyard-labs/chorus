@@ -15,6 +15,8 @@
   import { previewWords } from '../relation-words';
   import { HALF_DATE } from '../remap';
   import { sync, type Projection } from '../sync/client';
+  // the one test of whether this device may write what needs ident4 (D-536), as More asks it
+  import { canWriteExclusions as mayWrite } from '../chat-exclusions';
   import DualRemove from './DualRemove.svelte';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
@@ -54,6 +56,10 @@
   let ending = $state(false);
   let removing = $state(false);
   let error = $state('');
+  // a replacement carries the old row's condition and overrides (ident4 fields): Save waits for the
+  // grant, as on Android and in More
+  let canWrite = $state(mayWrite(sync));
+  $effect(() => sync.subscribe(() => { canWrite = mayWrite(sync); }));
   let box = $state<HTMLElement>();
   let endBox = $state<HTMLElement>();
 
@@ -140,6 +146,7 @@
     const now = Date.now();
     const wrong = changedSince(duals, from, active) ?? (given === null ? null : dateProblem(given, change === 'replace' ? from : [], now));
     if (wrong) { error = wrong; return; }
+    if (change === 'replace' && !mayWrite(sync)) { canWrite = false; return; }
     const draft: Draft = {
       from, ends: ordered.map((e) => e.id), since: given, at: given ?? now,
       share: offer?.kind === 'share' && share && offer.members.length ? { group: offer.group, members: offer.members } : null,
@@ -212,13 +219,14 @@
       </div>
     {/if}
     {#if change === 'replace'}<p class="text" role="status">{replaceText(everyone, given)}</p>{/if}
+    {#if change === 'replace' && !canWrite}<p class="quiet" role="status">This can't be changed right now. Connect to your server and try again.</p>{/if}
   {/if}
   {#if error && !ending}<p class="error" role="alert">{error}</p>{/if}
 
   {#snippet footer()}
     <Button variant="quiet" onclick={back}>{step === 'pick' ? (start ? 'Back' : 'Cancel') : start ? 'Cancel' : 'Back'}</Button>
     {#if step === 'pick'}<Button variant="primary" grow onclick={settle}>Next</Button>
-    {:else}<Button variant="primary" grow onclick={save}>Save</Button>{/if}
+    {:else}<Button variant="primary" grow disabled={change === 'replace' && !canWrite} onclick={save}>Save</Button>{/if}
   {/snippet}
 </Sheet>
 

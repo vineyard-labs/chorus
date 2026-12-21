@@ -108,6 +108,20 @@ it('records a change from now: the old row ends, the new one keeps the rest and 
   expect([note.kind, note.payload]).toEqual(['post.create', { ...rest, text: 'Wren and Ember changed.' }]);
 });
 
+it('a recorded change keeps every explicit clear (null) on the successor, as Android and the dual do (R2e2b parity)', () => {
+  // stored clears, one changed to "follows the type" and one set to a clear in the sheet
+  const a = account({ see: null, act: null, inseparable: null, one_shown: null, posts: 'off' });
+  const before = a.stored();
+  const ops = recordChange(a.w, before, { act: 'inherit', listed: null }, NOW, null);
+  a.write(ops);
+  const rows = a.p().rows.relationship;
+  const [id] = Object.keys(rows).filter((k) => k !== ROW);
+  const fields = rows[id].fields;
+  for (const k of ['see', 'inseparable', 'one_shown', 'listed']) expect([k, k in fields, fields[k]]).toEqual([k, true, null]);
+  expect(fields.posts).toBe('off');
+  expect('act' in fields).toBe(false); // "follows the type" on a fresh row says nothing
+});
+
 it('a v2-only row stays one marked patch', () => {
   const { w } = account();
   const ends = [{ role: 'from', kind: 'member', id: wren }, { role: 'to', kind: 'group', id: uuid(9) }];

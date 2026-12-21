@@ -313,6 +313,24 @@ it('a dual replacement is written as one unit (D-547)', async () => {
   }, wren, false);
 }, 30_000);
 
+it('a dual replacement waits for the ident4 grant, as Android does (R2e2b parity)', async () => {
+  replica = new WebReplica('fixture', 1);
+  replica.absorb(dualOps([...typeOps(), dualRow(1, [wren, ember, ash], { since_at: DEC1 - DAY })]), '[]');
+  await open(async (page) => {
+    await page.evaluate(() => { const s = (window as any).sync; s.granted = false; s.tell(); });
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    await page.getByRole('button', { name: 'Take Ash out of the dual' }).click();
+    // a replacement carries the old row's condition and overrides: written only with the grant
+    await page.getByText("This can't be changed right now. Connect to your server and try again.").waitFor();
+    expect(await save(page).isDisabled()).toBe(true);
+    expect(await saved(page)).toEqual([]);
+    await page.evaluate(() => { const s = (window as any).sync; s.granted = true; s.tell(); });
+    expect(await save(page).isDisabled()).toBe(false);
+    await save(page).click();
+    expect((await saved(page)).length).toBe(1);
+  }, wren, false);
+}, 30_000);
+
 it("the dual sheet says what this account's Dual type does now, with or without one stored", async () => {
   const says = (page: Page) => page.getByRole('dialog').locator('details', { hasText: 'What this dual does' });
   const about = async (page: Page) => { await page.getByText('What this dual does').click(); await says(page).locator('li').first().waitFor(); return says(page).innerText(); };
