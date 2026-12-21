@@ -193,7 +193,9 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
         val raw = model.relationships.find { it.id == id }
         val row = rows.find { it.id == id }
         if (raw == null || row == null) { editing = null; return@let }
-        val v2 = RelationMore.fields(model.identityProjection, id)?.optString("form") == "v2"
+        val stored = RelationMore.fields(model.identityProjection, id)
+        val v2 = stored?.optString("form") == "v2"
+        val groupEnd = stored?.optJSONArray("ends")?.let { a -> (0 until a.length()).any { a.optJSONObject(it)?.optString("kind") == "group" } } == true
         val locked = raw.toKind == "group" && !writable
         fun patch(key: String, value: Any) = JSONObject().put(key, value).apply { if (v2) put("form", "v2") }
         var note by remember(id) { mutableStateOf(raw.note.orEmpty()) }
@@ -203,7 +205,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
             DrawerButton("Remove relationship", { confirm = true }, ButtonKind.Quiet, enabled = !locked)
         }) {
             if (locked) Text(RelationMore.OFFLINE)
-            if (v2) Text(GROUP_VISIBILITY)
+            if (groupEnd) Text(GROUP_VISIBILITY)
             ChorusField(note, { note = it.take(300) }, label = { Text("Note") }, modifier = Modifier.fillMaxWidth())
             if (pairs.any { it.id == id && !it.ended }) DrawerButton("More", {
                 pendingNote = note.takeIf { it != raw.note.orEmpty() }

@@ -45,6 +45,19 @@ class LocalRelationshipsTest {
             assertEquals(true, view("g").pairs.single().ended)
         }
     }
+    @Test fun aGroupRowFollowsAMemberWhoWasRemapped() {
+        val f = LineageFixture
+        val (type, garden, row) = listOf(1, 2, 3).map(f::recordId)
+        val ends = org.json.JSONArray("[{\"role\":\"from\",\"kind\":\"member\",\"id\":\"${f.wren}\"},{\"role\":\"to\",\"kind\":\"group\",\"id\":\"$garden\"}]")
+        val m = f.model(f.remap("replaced", f.wren, f.ember), more = listOf(
+            LineageFixture.Op(f.BEFORE, "reltype.set", type, JSONObject().put("name", "Guide").put("is_symmetric", false)),
+            LineageFixture.Op(f.BEFORE, "group.create", garden, JSONObject().put("name", "Garden").put("kind", "group")),
+            LineageFixture.Op(f.BEFORE, "relationship.set", row, JSONObject().put("form", "v2").put("type_id", type).put("ends", ends))))
+        assertEquals("Garden", LocalRelationships.rows(m, f.ember).single().name)
+        assertEquals("Ember", LocalRelationships.rows(m, garden).single().name)
+        assertEquals(emptyList<RelationshipRow>(), LocalRelationships.rows(m, f.wren))
+    }
+
     @Test fun projectionFiltersDeletedLinksAndUsesInverseLabels() {
         val p = JSONObject("""{"rows":{
             "member":{"kai":{"exists":true,"fields":{"name":"Kai"}},"rin":{"exists":true,"fields":{"name":"Rin"}}},

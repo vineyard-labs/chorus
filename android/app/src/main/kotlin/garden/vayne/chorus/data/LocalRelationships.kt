@@ -63,14 +63,18 @@ object LocalRelationships {
             if (ends != null && (ends.length() > 2 || f.has("from_member_id") || (0 until ends.length()).any { ends.optJSONObject(it)?.optString("kind") == "group" })) {
                 if (RelationMore.fields(model.identityProjection, link.typeId, "relationship_type")?.optString("template") == "dual") continue
                 val direct = (0 until ends.length()).mapNotNull { ends.optJSONObject(it) }
-                val here = direct.find { it.optString("id") == memberId } ?: continue
+                // a merged or replaced member reads as who they are now, as pairs do below
+                val here = direct.find { end ->
+                    val id = end.optString("id")
+                    if (end.optString("kind") == "group") id == memberId else memberId in current(id)
+                } ?: continue
                 val type = types[link.typeId]
                 val outgoing = here.optString("role") != "to"
                 val label = if (outgoing) type?.name ?: "Relationship" else type?.inverseName ?: "${type?.name ?: "Relationship"} (incoming)"
                 fun name(end: JSONObject): String {
                     val id = end.optString("id")
                     return if (end.optString("kind") == "group") model.groups.find { it.id == id }?.name ?: "Group"
-                        else model.memberName(id)
+                        else Lineage.andNames(current(id).map(model::memberName))
                 }
                 val until = f.optLong("until_at").takeUnless { f.isNull("until_at") }
                 val ended = link.id in replaced || (until != null && until <= now)
