@@ -11,7 +11,7 @@ import { loadCore } from '../core';
 import { WebReplica } from '../core/pkg/chorus_wasm.js';
 import type { Projection } from '../sync/client';
 import { dualOps, dualRow, typeOps } from '../testing/dual-fixture';
-import { accountOps, DAY, DEC1, ME, NOW, who, type Op } from '../testing/lineage-fixture';
+import { accountOps, DAY, DEC1, ME, NOW, who, type Op, type RemapShape } from '../testing/lineage-fixture';
 import { dateText } from '../lineage';
 
 const { wren, ember, kai, ash } = who;
@@ -85,14 +85,14 @@ const makeUnit = (ops: Saved) => {
   const rows = JSON.parse(replica.takeChanges()) as { ops: { id: string; unit?: string[] }[] };
   return ops.map((o) => rows.ops.find((r) => r.id === o.id)?.unit);
 };
-const V2 = ['see', 'act', 'certain', 'condition', 'since_at', 'until_at', 'directional'];
-function account(row: object = {}, more: Op[] = []) {
-  const ops = JSON.parse(accountOps([], [
+const V2 = ['form', 'ends', 'arity', 'see', 'act', 'certain', 'condition', 'since_at', 'until_at', 'directional'];
+function account(row: object = {}, more: Op[] = [], remaps: RemapShape[] = []) {
+  const ops = JSON.parse(accountOps(remaps, [
     [DEC1 - DAY, 'reltype.set', TYPE, { name: 'Guide', inverse_name: 'Guided', is_symmetric: false }], [DEC1 - DAY + 1, 'reltype.set', TYPE, { see: 'forward' }],
     [DEC1, 'relationship.set', ROW, { from_member_id: wren, to_kind: 'member', to_id: ember, to_label: null, type_id: TYPE, note: null, visibility: { mode: 'private' } }],
     ...(Object.keys(row).length ? [[DEC1 + 1, 'relationship.set', ROW, row] as Op] : []), ...more,
-  ])) as { payload: object; v: number }[];
-  for (const o of ops) if (Object.keys(o.payload).some((k) => V2.includes(k))) o.v = 2;
+  ])) as { kind: string; payload: object; v: number }[];
+  for (const o of ops) if (o.kind !== 'remap.create' && Object.keys(o.payload).some((k) => V2.includes(k))) o.v = 2;
   replica = new WebReplica('fixture', 1);
   replica.absorb(JSON.stringify(ops), '[]');
 }
@@ -162,7 +162,12 @@ it('opens the relationships of a group from its card, and another group can be p
     await page.getByRole('button', { name: /^Garden/ }).click();
     await page.getByRole('button', { name: 'Relationships of Garden' }).click();
     const sheet = page.getByRole('dialog', { name: 'Garden' });
+    // a group has no friends to list, and what opens from this sheet lies over it
+    await sheet.getByText('No relationships yet').waitFor();
+    expect(await sheet.getByRole('tab').count()).toBe(0);
     await sheet.getByRole('button', { name: 'Add relationship' }).click();
+    const z = (name: string) => page.getByRole('dialog', { name }).evaluate((e) => Number(getComputedStyle(e).zIndex));
+    expect(await z('Add relationship')).toBeGreaterThan(await z('Garden'));
     await page.getByLabel('Type', { exact: true }).selectOption(TYPE);
     await page.getByLabel('Hill', { exact: true }).check();
     await page.getByRole('dialog', { name: 'Add relationship' }).getByRole('button', { name: 'Add relationship' }).click();
@@ -171,6 +176,129 @@ it('opens the relationships of a group from its card, and another group can be p
     make(ops);
   }, wren, false);
 }, 20000);
+
+const GARDEN = uuid(91), HILL = uuid(92), PLAIN = uuid(93), LINK = uuid(94);
+const OFFLINE = "This can't be changed right now. Connect to your server and try again.";
+const HINT = 'Friends can see a group here only if they can see the group and everyone in it.';
+type EndOf = [role: string, kind: 'member' | 'group', id: string];
+const withEnds = (id: string, type: string, ends: EndOf[]): Op => [DEC1 + 9, 'relationship.set', id,
+  { form: 'v2', type_id: type, note: null, visibility: { mode: 'private' }, ends: ends.map(([role, kind, end]) => ({ role, kind, id: end })) }];
+/** Garden and Hill, a type with an effect (Guide) and one that only describes (Neighbour, any arity). */
+const grouped = (more: Op[], remaps: RemapShape[] = []) => account({}, [
+  [DEC1 + 2, 'group.create', GARDEN, { name: 'Garden', kind: 'group' }], [DEC1 + 3, 'group.create', HILL, { name: 'Hill', kind: 'group' }],
+  [DEC1 + 4, 'reltype.set', PLAIN, { name: 'Oversees', inverse_name: 'Overseen by', is_symmetric: false }], [DEC1 + 5, 'reltype.set', PLAIN, { directional: true, arity: 'group' }],
+  ...more,
+], remaps);
+const offlineNow = (page: Page) => page.evaluate(() => { const s = (window as any).sync; s.granted = false; s.tell(); });
+
+it('names a row by its two sides, so someone beside you is not on the other side (H1)', async () => {
+  grouped([withEnds(LINK, PLAIN, [['from', 'group', GARDEN], ['from', 'group', HILL], ['to', 'member', kai]])]);
+  await open(async (page) => {
+    const row = page.getByRole('listitem').filter({ hasText: 'Kai (with Hill)' });
+    expect(await row.innerText()).toContain('Oversees');
+    await page.getByRole('button', { name: 'Edit Kai (with Hill)' }).click();
+    await page.getByRole('button', { name: 'More', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Garden and Hill → Kai' }).waitFor();
+    await page.getByText('Chats & speaking', { exact: true }).click();
+    expect(await choices(page, 'Speak in private chats')).toContain('Garden and Hill → Kai');
+  }, GARDEN, false);
+  await open(async (page) => {
+    const row = page.getByRole('listitem').filter({ hasText: 'Garden and Hill' });
+    expect(await row.innerText()).toContain('Overseen by');
+    expect(await page.getByText('(with').count()).toBe(0);
+  }, kai, false);
+}, 30_000);
+
+it('a row reads as who its members are now, and an ended one keeps their name (M1)', async () => {
+  const row = withEnds(LINK, PLAIN, [['from', 'group', GARDEN], ['to', 'member', wren]]);
+  grouped([row], [{ changes: [{ from: ['wren'], to: ['kai'], mode: 'replaced' }] }]);
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit Kai' }).click();
+    await page.getByRole('button', { name: 'More', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Garden and Kai' }).waitFor();
+  }, GARDEN, false);
+  await open(async (page) => { await page.getByRole('button', { name: 'Edit Garden' }).waitFor(); }, kai, false);
+  await open(async (page) => { expect(await page.getByRole('button', { name: 'Edit Garden' }).count()).toBe(0); }, wren, false);
+  grouped([row], [{ changes: [{ from: ['wren'], mode: 'ended' }] }]);
+  await open(async (page) => { await page.getByRole('button', { name: 'Edit Wren' }).waitFor(); }, GARDEN, false);
+}, 30_000);
+
+it('two members picked under Advanced are an ordinary pair, with Message (M2)', async () => {
+  grouped([]);
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Add relationship' }).first().click();
+    await page.getByText('Relationship', { exact: true }).click();
+    await page.getByText('Advanced', { exact: true }).click();
+    await page.getByLabel('Type', { exact: true }).selectOption(PLAIN);
+    await page.getByLabel('Kai', { exact: true }).check();
+    await page.getByRole('dialog').getByRole('button', { name: 'Add relationship' }).click();
+    const [ops] = await saved(page);
+    expect(ops.map((o) => o.payload)).toEqual([{ from_member_id: wren, to_kind: 'member', to_id: kai, type_id: PLAIN, note: null, visibility: { mode: 'private' } }]);
+    make(ops);
+    await page.evaluate((p) => (window as any).update(p), projection());
+    await page.getByRole('listitem').filter({ hasText: 'Kai' }).getByRole('button', { name: 'Message' }).waitFor();
+  }, wren, false);
+  // the same pair as another client may have stored it
+  grouped([withEnds(LINK, PLAIN, [['from', 'member', wren], ['to', 'member', kai]])]);
+  await open(async (page) => { await page.getByRole('listitem').filter({ hasText: 'Kai' }).getByRole('button', { name: 'Message' }).waitFor(); }, wren, false);
+}, 30_000);
+
+it('without the grant, only what needs it waits (M3)', async () => {
+  const FUNCTIONAL = uuid(95);
+  grouped([withEnds(LINK, PLAIN, [['from', 'group', GARDEN], ['to', 'member', kai]]), withEnds(FUNCTIONAL, TYPE, [['from', 'member', wren], ['to', 'group', GARDEN]])]);
+  await open(async (page) => {
+    await offlineNow(page);
+    const edit = async (name: string, waits: boolean) => {
+      await page.getByRole('button', { name: `Edit ${name}`, exact: true }).click();
+      expect(await page.getByText(OFFLINE).count()).toBe(waits ? 1 : 0);
+      expect(await save(page).isDisabled()).toBe(waits);
+      expect(await page.getByRole('button', { name: 'Remove', exact: true }).isDisabled()).toBe(false);
+    };
+    await edit('Kai', false);
+    await page.getByLabel('Note', { exact: true }).fill('Nearby');
+    await save(page).click();
+    await edit('Wren', true);
+    await page.getByRole('button', { name: 'Remove', exact: true }).click();
+    expect((await saved(page)).map(([o]) => [o.kind, o.entity_id, o.payload])).toEqual([
+      ['relationship.set', LINK, { form: 'v2', note: 'Nearby' }], ['relationship.delete', FUNCTIONAL, {}]]);
+    // adding: a descriptive type is ready, one with an effect says why it isn't
+    await page.getByRole('button', { name: 'Add relationship' }).first().click();
+    const add = page.getByRole('dialog').getByRole('button', { name: 'Add relationship' });
+    await page.getByLabel('Type', { exact: true }).selectOption(PLAIN);
+    await page.getByText(HINT).waitFor();
+    await page.getByLabel('Hill', { exact: true }).check();
+    expect(await add.isDisabled()).toBe(false);
+    await page.getByLabel('Type', { exact: true }).selectOption(TYPE);
+    await page.getByLabel('Hill', { exact: true }).check();
+    await page.getByText(OFFLINE).waitFor();
+    expect(await add.isDisabled()).toBe(true);
+  }, GARDEN, false);
+  // a pair in its first form is never held back
+  account();
+  await open(async (page) => {
+    await offlineNow(page);
+    await page.getByRole('button', { name: 'Edit Ember' }).click();
+    await page.getByLabel('Note', { exact: true }).fill('Hi');
+    await save(page).click();
+    expect((await saved(page))[0][0].payload).toEqual({ note: 'Hi' });
+  }, wren, false);
+}, 30_000);
+
+it('says who can see a group only where the type takes one (L1)', async () => {
+  grouped([[DEC1 + 6, 'reltype.set', PLAIN, { ends: { from: ['member'], to: ['member'] } }]]);
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Add relationship' }).first().click();
+    await page.getByText('Relationship', { exact: true }).click();
+    await page.getByText('Advanced', { exact: true }).click();
+    expect(await page.getByText(HINT).count()).toBe(0);
+    await page.getByLabel('Type', { exact: true }).selectOption(PLAIN);
+    await page.getByLabel('Kai', { exact: true }).waitFor();
+    expect(await page.getByLabel('Hill', { exact: true }).count()).toBe(0);
+    expect(await page.getByText(HINT).count()).toBe(0);
+    await page.getByLabel('Type', { exact: true }).selectOption(TYPE);
+    await page.getByText(HINT).waitFor();
+  }, wren, false);
+}, 30_000);
 
 type Saved = { id: string; kind: string; entity_id: string | null; payload: Record<string, unknown> }[];
 const saved = (page: Page) => page.evaluate(() => (window as any).saved as Saved[]);

@@ -20,15 +20,10 @@ import {
 } from './index';
 
 interface CallCase { name: string; why: string; call: string; input: Record<string, unknown>; expect: unknown }
-it('builds group-only rows with the roles allowed by the type', () => {
-  for (const symmetric of [true, false]) {
-    const type = { is_symmetric: symmetric, ends: symmetric ? { peer: ['group'] } : { from: ['group'], to: ['group'] } };
-    const input = { type, kind: 'group', id: 'a', type_id: 't', targets: [{kind:'group',id:'b'}] };
-    expect(core.relationshipPicker(input).patches).toMatchObject([{form:'v2',ends:[
-      {kind:'group',id:'a',role:symmetric?'peer':'from'}, {kind:'group',id:'b',role:symmetric?'peer':'to'},
-    ]}]);
-    expect(core.relationshipPicker({...input,targets:[...input.targets,{kind:'group',id:'c'}]}).patches).toBeUndefined();
-  }
+it('answers every shared relationship case (fixtures/relationship_picker.json)', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../../../fixtures/relationship_picker.json', import.meta.url), 'utf8')) as { name: string; call?: string; input: unknown; output: unknown }[];
+  expect(cases.length).toBeGreaterThan(30);
+  for (const c of cases) expect(c.call === 'rows' ? core.relationshipRows(c.input) : core.relationshipPicker(c.input), c.name).toEqual(c.output);
 });
 interface ResolverQuery {
   call: string;

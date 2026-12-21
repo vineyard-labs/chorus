@@ -10,13 +10,14 @@
   import { buckets, groups, relationshipTypes, spaces, storedRelationship, type MemberRow } from '../data';
   import { bodyAuthors, frontLayers, frontList } from '../front-view';
   import { previewRelation } from '../identity-device';
-    import { PRIVATE, type Audience } from '../profile-audience';
+  import { PRIVATE, type Audience } from '../profile-audience';
   import {
     CHANGED, MOVED, changesOf, choiceOf, conditionProblem, DAY_NAMES, draftOf, effectGroups, EVERY_DAY, inForce, MAX_CLAUSES, options, proposed,
     PURPOSES, recordChange, sameRow, scopes, updateInPlace, usesTime, valueOf, writeCondition,
     type Choice, type Clause, type EffectRow, type Fields, type Hours, type Here, type StoredRow,
   } from '../relation-edit';
   import { previewWords } from '../relation-words';
+  import { relationshipRows } from '../relationship-rows';
   import { ownMembers } from '../remap-input';
   import { maybeRenewTimeRules } from '../schedule';
   import { authorCards, spaceTitle } from '../spaces';
@@ -33,7 +34,7 @@
   import Switch from './kit/Switch.svelte';
   import TextField from './kit/TextField.svelte';
 
-  let { projection, id, onclose }: { projection: Projection; /** the relationship */ id: string; onclose: () => void } = $props();
+  let { projection, id, layer = 0, onclose }: { projection: Projection; /** the relationship */ id: string; layer?: number; onclose: () => void } = $props();
 
   const account = untrack(() => sync.accountId);
   const start: StoredRow = untrack(() => storedRelationship(projection, id))!;
@@ -59,22 +60,17 @@
   const words = $derived(parseWords(projection.rows.system?.[account]?.fields.terminology as Parameters<typeof parseWords>[0]));
   const type = $derived(relationshipTypes(projection).find((t) => t.id === start.fields.type_id));
   const typeName = $derived(type?.name ?? 'Relationship');
-  const endIds = Array.isArray(start.fields.ends) ? (start.fields.ends as { id: string }[]).map((e) => e.id) : [start.fields.from_member_id as string, start.fields.to_id as string];
-  import { andNames } from '../lineage';
-  const title = $derived(andNames(endIds.map(nameOf)));
-  function side(role: string, fallbackId: string) {
-    const ids = Array.isArray(start.fields.ends) ? (start.fields.ends as {role:string;id:string}[]).filter(e => e.role === role).map(e => e.id) : [];
-    return ids.length ? andNames(ids.map(nameOf)) : nameOf(fallbackId);
-  }
+  // removed elsewhere while this is open, it keeps the words it had
+  const describe = () => relationshipRows(projection, account, [id]).get(id);
+  const first = untrack(describe)!;
+  const view = $derived(describe() ?? first);
+  const title = $derived(view.title);
   const authors = $derived.by(() => {
-    const fronting = bodyAuthors(projection, account).filter(id => own.some(m => m.id === id));
-    return fronting.length ? fronting : endIds.filter(id => own.some(m => m.id === id)).slice(0, 1);
+    const ours = (ids: string[]) => ids.filter((m) => own.some((o) => o.id === m));
+    const fronting = ours(bodyAuthors(projection, account));
+    return fronting.length ? fronting : ours(view.members).slice(0, 1);
   });
-  const oneWay = $derived.by(() => {
-    const set = projection.rows.relationship_type?.[start.fields.type_id as string]?.fields.directional;
-    return set == null ? !type?.is_symmetric : !!set;
-  });
-  const ends = $derived(oneWay ? { from: side('from', endIds[0]), to: side('to', endIds.at(-1)!) } : null);
+  const ends = $derived(view.sides && { from: view.sides[0], to: view.sides[1] });
 
   // ── the draft ──
   let draft = $state(untrack(() => draftOf(start, account)));
@@ -117,7 +113,7 @@
 
   function startNote(on: boolean) {
     share = on;
-    if (on && !noteText) noteText = `${title}'s relationship changed: ${typeName}.`;
+    if (on && !noteText) noteText = `${view.everyone}'s relationship changed: ${typeName}.`;
   }
 
   function plannedOps(at = Date.now()) {
@@ -155,7 +151,7 @@
   </label>
 {/snippet}
 
-<Sheet {title} subtitle={typeName} {onclose}>
+<Sheet {title} subtitle={typeName} {layer} {onclose}>
   {#if preview?.uncertain_warning}<p class="warn" role="status">{preview.uncertain_warning}</p>{/if}
   <FormCard><Switch label="Uncertain" disabled={!canWrite} bind:checked={() => !draft.certain, (on) => { draft.certain = !on; }} /></FormCard>
 

@@ -89,7 +89,7 @@
 {#if adding}<GroupMembersSheet {projection} {dark} groupId={adding} onclose={() => (adding = null)} />{/if}
 {#if related}
   <Sheet title={groupPath(related, gs)} subtitle="Relationships" onclose={() => (relating = null)}>
-    <Lazy load={screens.relationships} {projection} id={related.id} own {dark} />
+    <Lazy load={screens.relationships} {projection} id={related.id} own {dark} layer={1} />
   </Sheet>
 {/if}
 {#if editGroup}
