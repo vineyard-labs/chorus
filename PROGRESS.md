@@ -2,7 +2,7 @@
 
 This file is the baton. Two agents (Claude Opus 5.5 and GPT-6-sol) take turns on this repo, and
 either may run out of usage mid-task. **Read [AGENTS.md](AGENTS.md) first**, then
-[docs/NOTES.md](docs/NOTES.md) (environment and traps) before building anything.
+**Now** below and your task's line on the board. [docs/NOTES.md](docs/NOTES.md) has the traps, by area.
 
 Rules (short form):
 

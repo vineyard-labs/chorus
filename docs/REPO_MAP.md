@@ -14,23 +14,22 @@ Quick index of where code, specs, conformance fixtures, tests, and tooling live 
 
 ## Test Suites
 
-- **Core unit tests**: `crates/chorus-core/src/**/tests.rs` (run with `cargo test -p chorus-core --lib`)
-- **Core integration (`7` binaries in `crates/chorus-core/tests/`)**:
+- **Run them with** `python scripts/t.py` (what you changed, or by name), and `scripts/verify.py` before a commit.
+- **Core unit tests**: `crates/chorus-core/src/**/tests.rs`
+- **Core integration** (`crates/chorus-core/tests/`):
+  - `suite/` — purity, choke points, crypto/seal known answers, identity (conditions, held, preview, release), projector, text/front proptests, remap batch, `welcome_caps`, `perf`
   - `access_fixtures.rs` — cross-layer access model conformance
-  - `suite/main.rs` — purity, choke points, crypto/seal known answers, identity, projector, text/front proptests, remap batch, `perf`
-  - `identity_conditions.rs`, `identity_held.rs`, `identity_preview.rs`, `identity_release.rs`, `welcome_caps.rs` (added on the integration branch as standalone binaries; candidates for `suite/`)
 - **Server unit tests**: `crates/chorus-server/src/**/tests.rs`
-- **Server integration (`19` binaries in `crates/chorus-server/tests/`)**:
-  - `access_callers.rs`, `access_choke_point.rs`, `access_differential.rs`
-  - `identity_cache.rs`, `identity_load.rs`, `rebuild_log.rs` (kept standalone for global `tracing` interest caching)
-  - `guards/main.rs` — D-443 choke-point, SQL/op-target/ancestry/device-read/saved-state source guards
-  - `api/main.rs`, `sync/main.rs`, `storage/main.rs`, `identity/main.rs`
-  - `condition_choke_point.rs`, `unit_choke_point.rs`, `external_release_reader.rs`, `identity_fast_path.rs`, `identity_lineage_access.rs`, `identity_release.rs`, `identity_release_writers.rs`, `identity_time_rules.rs` (added on the integration branch as standalone binaries; candidates for `guards/` and `identity/`)
+- **Server integration** (`crates/chorus-server/tests/`):
+  - `guards/` — every source scan (D-443 choke points, SQL, op targets, ancestry, device reads, saved state, conditions, units); `access_choke_point.rs` and `access_callers.rs` beside it
+  - `api/`, `sync/`, `storage/`, `identity/` — the suites; `common/` holds their shared helpers (`World`, `TestDir`, `in_parallel`, the source lexer)
+  - `access_differential.rs` — the server against the access reference over generated worlds
+  - `identity_cache.rs`, `identity_load.rs`, `rebuild_log.rs`, `blob_disconnect.rs` — alone, because they read process-wide state
 
 ## Clients (`web/`, `android/`)
 
 - **Web (`web/src/lib/`)**: Svelte 5 + Vite PWA; generated core bindings in `core/` (wrapper `core/index.ts`), UI components in `ui/`, view/helper logic alongside Vitest tests (`*.test.ts`), mounted Svelte component test helpers in `testing/mounted.ts`, pure chat helpers in `chat-view.ts`.
-- **Android (`android/`)**: Kotlin + Jetpack Compose (`app/src/main/kotlin/garden/vayne/chorus/`), UniFFI bridge in `core-bridge/`, domain/data logic in `data/` (`Seal` in `data/seal/`), screens/components in `ui/` (`Chat.kt`, `ChatGestures.kt`, `RelationshipsScreen.kt`, etc.; the Chat.kt split from main 59469750 is to redo on current code), widgets in `widget/`. Gradle config cache/caching enabled (`org.gradle.caching=true`).
+- **Android (`android/`)**: Kotlin + Jetpack Compose (`app/src/main/kotlin/garden/vayne/chorus/`), UniFFI bridge in `core-bridge/`, domain/data logic in `data/` (`Seal` in `data/seal/`), screens/components in `ui/` (`Chat.kt` is the pane; `ChatMessageCard.kt`, `ChatAttachments.kt`, `ChatLabels.kt`, `ChatGestures.kt`; `RelationshipsScreen.kt`, etc.), widgets in `widget/`. Gradle config cache/caching enabled (`org.gradle.caching=true`).
 
 ## Contracts, Fixtures & Tooling
 
@@ -41,7 +40,9 @@ Quick index of where code, specs, conformance fixtures, tests, and tooling live 
   - Active handoffs: [handoff/README.md](handoff/README.md) (finished ones live in `docs/archive/`)
   - Domain specs: `SPEC.md`, `DATA_MODEL.md`, `SYNC.md`, `API.md`, `NOTIFICATIONS.md`, `ACCESS.md`, `ENCRYPTION.md`, `IDENTITY.md`, `REMAP_SHEET.md`, `DESIGN.md`, `CLIENTS.md`, `OPS.md`, `POLLS.md`, `HOME.md`
 - **Verification & build scripts (`scripts/`)**:
-  - `verify.py` — main gate (`--quick`, `--changed`, `--android`, `--offline`, `--perf`; enforces `decisions-index.py --check`, `projection-check.py`, `api-check.py`, `unittest`)
+  - `t.py` — the edit-and-test loop: the tests of the changed files, of named files, or by name
+  - `verify.py` — main gate (`--changed`, `--android`, `--perf`, `--quick`, `--offline`, `--fail-fast`; enforces `decisions-index.py --check`, `projection-check.py`, `api-check.py`, `unittest`)
+  - `buildenv.py`, `steps.py` — shared by both: the build environment, and running a step quietly
   - `decisions-index.py` — generates and verifies `docs/DECISIONS_INDEX.md` from `docs/DECISIONS.md`
   - `projection-check.py` / `api-check.py` — checks projector/op alignment and server/spec route parity
   - `board.py` — updates `Now`, `Board`, and `Log` in `PROGRESS.md` (`start`, `done`)

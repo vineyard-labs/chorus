@@ -6,11 +6,32 @@ of usage. Everything the next agent needs must therefore be **in the repo**, not
 
 ## Read order (every session, before touching code)
 
-1. `PROGRESS.md` — what is done, what is in progress, the next concrete step.
+1. `PROGRESS.md` — the **Now** section and your task's own line on the board, not the whole file.
 2. `docs/DECISIONS_INDEX.md` — compact index of all settled decisions (look up full text in `docs/DECISIONS.md` by `D-xxx` only when touching a rule). **Do not re-litigate or re-ask these.**
-3. The spec doc(s) for the task you are on (the board names them).
+3. The sections you need of the spec doc(s) for your task (the board names them), and of `docs/NOTES.md`
+   for the traps in your area (`grep "^## " docs/NOTES.md` lists them). Search these; they are long.
 4. `docs/OPEN_QUESTIONS.md` — if your task touches one, use the stated default and move on.
 5. `docs/REPO_MAP.md` — where crates, test suites, clients, fixtures, and scripts live.
+
+## The working loop
+
+```
+python scripts/t.py                # the tests of the files you have changed
+python scripts/t.py search blobs:: # tests by name, in Rust, web and Android
+python scripts/t.py --check        # type-check the whole Rust workspace, tests included
+python scripts/verify.py --changed # before a commit: every stage your change can affect
+```
+
+- Both scripts set up the build environment and a target folder of this checkout's own: a plain shell is enough.
+- Iterate with `t.py`, not with `verify.py` or `cargo test --profile gate`: an edit to a test result takes about
+  25 s there against 2 to 3 minutes. It prints only failures; the log it names has everything.
+- `verify.py` runs to the end and reports every failure at once. Fix them all, check each with `t.py`, then
+  run it again.
+- Do not edit a crate's sources while a build of it is running (`docs/NOTES.md`, "The compile cache").
+- Keep modules small enough to read whole. A module's tests go in a `tests.rs` beside it. A new integration
+  test joins a suite (`guards/`, `api/`, `sync/`, `storage/`, `identity/`; core's `suite/`), because each
+  binary of its own costs a link. Only a test that reads process-wide state gets its own binary, and its
+  header says why.
 
 ## The spec set
 
@@ -55,7 +76,7 @@ same commit and note it in the log.
 
 - **Atomic commits**, conventional-ish prefixes (`feat(core):`, `fix(server):`, `docs:`, `test:`,
   `chore:`). One logical change per commit. Tests land with the code they test.
-- **`python scripts/verify.py` must pass before every commit.** `--changed` runs only the stages a change can affect (D-118), which is enough to commit; `--quick` while iterating. **Run it in full, with `--android`, before a deploy.** The wall-clock budget tests are skipped by default: merges and deploys must also run `python scripts/verify.py --perf` (the gate's `-Perf`), which runs only them, one at a time.
+- **`python scripts/verify.py` must pass before every commit.** `--changed` runs only the stages a change can affect (D-118), which is enough to commit. **Run it in full, with `--android`, before a deploy.** The wall-clock budget tests are skipped by default: merges and deploys must also run `python scripts/verify.py --perf` (the gate's `-Perf`), which runs only them, one at a time.
 - **`chorus-core` is pure**: no IO, no clocks, no randomness except through passed-in parameters.
   Everything that must behave identically on server, Android and web lives there.
 - **Conformance fixtures** in `fixtures/` are the cross-language contract (see SYNC.md §9). If a

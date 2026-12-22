@@ -190,13 +190,11 @@
 
 ## Build environment (owner's PC)
 
-- A fresh shell has no MSVC environment: `aws-lc-sys` fails on `windows.h` / `kernel32.lib`.
-  Dot-source `F:\DunBuild\chorus-env.ps1` (process-only LIB/INCLUDE for Windows SDK 10.0.22000.0
-  and MSVC 14.51.36231, plus the F: target dirs).
-- `pwsh -File F:\DunBuild\chorus-verify.ps1 [args]` = env + `scripts/build-web-core.ps1` +
-  `verify.py --quick --offline [args]`, logged to `F:\DunBuild\chorus-verify.log`
-  (`CHORUS_TREE=<worktree>` to run elsewhere). It always adds `--quick`; for the full pre-deploy
-  gate source `chorus-env.ps1` and run `python scripts/verify.py --android --offline` yourself.
+- `scripts/buildenv.py` sets the build environment up for `t.py` and `verify.py`, filling in only what the
+  shell has not set: MSVC's INCLUDE and LIB (from `F:\DunBuild\chorus-env.ps1`), Gradle's folders, the JDK,
+  and a Cargo target of this checkout's own (`F:\DunBuild\targets\<checkout>`; delete it with the worktree).
+  For a bare `cargo` or `gradlew`, dot-source `chorus-env.ps1` first: a fresh shell has no MSVC environment
+  and `aws-lc-sys` fails on `windows.h` / `kernel32.lib`.
 - Running `gradlew` by hand (e.g. `:app:compileDebugKotlin --offline`, ~20 s warm): `chorus-env.ps1` doesn't set
   `GRADLE_USER_HOME`; without `F:\DunBuild\gradle` an offline build fails with "Plugin com.android.application
   was not found" (verify.py sets it). Set it and `JAVA_HOME` to the JBR first (UI21, 2026-11-08).
@@ -326,11 +324,30 @@
 - `F:\DunBuild\save-wip.ps1 -Worktree <path> -Lane <name> -CoAuthor <who>` saves a stopped lane's
   dirty tree as one `wip:` commit by explicit path (ignored files are never staged; refuses `main`,
   the integration branch, or a half-finished merge/rebase) and prints the hash.
-
-
 - **Linker & fingerprint trap (Windows):** setting `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link` links cleanly, but toggling the env var between commands invalidates workspace fingerprints (~272 crates). Only opt in consistently inside `F:/DunBuild/chorus-env.ps1` if used.
-- **Consolidated test suites & inline test extraction:** `crates/chorus-core/tests/` has 2 binaries (`access_fixtures`, `suite`) and `crates/chorus-server/tests/` has 11 binaries (`access_callers`, `access_choke_point`, `access_differential`, `identity_cache`, `identity_load`, `rebuild_log`, `guards`, `api`, `sync`, `storage`, `identity`). `rebuild_log` stays standalone because `tracing` caches global callsite interest process-wide. Large Rust modules place unit tests in `tests.rs` submodules (`#[cfg(test)] mod tests;`).
-- **Gate single-compile & concurrency (`scripts/verify.py`):** compiles `--workspace --profile gate --no-run --message-format=json` once, lists tests across compiled binaries directly, runs compiled Rust binaries with a 2-worker pool (`--test-threads=4`), then runs `npm test` uncontended followed by concurrent `npm run check` + `npm run build` (`--perf` keeps every timing test strictly serial on the compiled `.exe`s without re-invoking Cargo); Gradle runs receive `-Pchorus.devVersion=true` so non-Android commits keep debug manifest/lint tasks `UP-TO-DATE`.
+- **Test binaries (2026-12-23).** Core has 2 (`suite`, `access_fixtures`) and the server 12: the suites
+  `guards`, `api`, `sync`, `storage`, `identity`; the large `access_differential`, `access_choke_point`,
+  `access_callers`; and four that read process-wide state, so nothing may run beside them: `identity_cache`,
+  `identity_load`, `rebuild_log` (`tracing` caches callsite interest) and `blob_disconnect` (a byte counter).
+- **A suite's tests share one process.** A panic hook, a metric or a static sees the tests beside it.
+  `rest_fuzz` once reported another test's failed assert as a server panic: it now ignores panics raised
+  under `tests/`.
+- **How `verify.py` runs (2026-12-23).** It compiles the test binaries once, runs the source scans first, then
+  the rest two at a time (`--test-threads=4`) beside Gradle; the web suite follows alone, because it has
+  timings of its own. A failure stops nothing that can still run. `--perf` overlaps nothing. Core's
+  default-feature pass runs on `dev`: it proves that the feature set builds and passes, not speed.
+
+## The compile cache (kache) and incremental builds (2026-12-23)
+
+- `~/.cargo/config.toml` on the owner's PC makes `kache` the rustc wrapper. It serves dependencies and
+  unchanged crates across worktrees, and it **strips `-C incremental`** unless `KACHE_PRESERVE_INCREMENTAL=1`:
+  `CARGO_INCREMENTAL=1` or `incremental = true` alone silently does nothing. A one-line edit of `chorus-core`
+  then rebuilt the whole crate: 92 s, against 6 s. `t.py` sets both. Its `iter` profile (dependencies at opt 3,
+  ours at opt 1) takes an edit to a test result in 24 s (server) or 27 s (core), against 119 s and 178 s on
+  `gate`, all measured on a busy machine.
+- The first `iter` build of a checkout takes about 5 minutes and 7 GB. `iter` is never for timing tests.
+- Editing a file while its crate compiles can store the old code under the new text's key (below, R2a2).
+  To rule the cache out, rebuild with `RUSTC_WRAPPER` empty.
 
 ## Fixtures and the shared core
 
