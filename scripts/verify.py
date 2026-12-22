@@ -7,8 +7,8 @@
     python scripts/verify.py --changed  # only the stages what changed since main can affect (D-118)
     python scripts/verify.py --changed=REF  # the same, since REF
     python scripts/verify.py --release  # the Rust tests on the shipping profile (10-15 min after a change)
-    python scripts/verify.py --perf     # the Rust test stage runs ONLY the budget and load-sensitive tests,
-                                        # each alone and in series (merges and deploys; gate -Perf)
+    python scripts/verify.py --perf     # ONLY the budget and load-sensitive tests, each alone and in series, as a
+                                        # second run after a normal one (merges and deploys; gate -Perf)
 
 The wall-clock budget tests (TIMING_TESTS) are skipped by every other run: their numbers hold only
 on a quiet machine, so another checkout compiling fails them without saying anything about the
@@ -409,12 +409,11 @@ def has_node_modules(pkg_dir):
 
 def run_web_stage(web_dir, perf=False):
     if perf:
-        # the acting reader's warm timing runs alone, under PERF, before the rest of the suite
+        # only the acting reader's warm timing: the suite, the check and the bundle belong to the normal run
         run(['npm', 'test', '--', 'acting-perf.test.ts'], cwd=web_dir, env={'PERF': '1'},
             label='npm test acting-perf.test.ts (PERF)')
-    # The isolated perf run above already exercised the acting reader assertions.
-    exclude = ['--', '--exclude', 'src/lib/acting-perf.test.ts'] if perf else []
-    run(['npm', 'test', *exclude], cwd=web_dir, label='npm test')
+        return
+    run(['npm', 'test'], cwd=web_dir, label='npm test')
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         check = pool.submit(run, ['npm', 'run', 'check'], web_dir, None, 'npm run check')
         built = pool.submit(run, ['npm', 'run', 'build'], web_dir, None, 'npm run build')
@@ -485,8 +484,9 @@ def rust_profile(quick):
 
 def build_rust(profile, env, perf):
     """Lint and compile the Rust side: its test binaries and the timing tests among them."""
-    run(['cargo', 'fmt', '--all', '--check'])
-    run(['cargo', 'clippy', '--workspace', '--all-targets', '--keep-going', '--', '-D', 'warnings'])
+    if not perf:
+        run(['cargo', 'fmt', '--all', '--check'])
+        run(['cargo', 'clippy', '--workspace', '--all-targets', '--keep-going', '--', '-D', 'warnings'])
     binaries = build_test_binaries(profile, env=env)
     if binaries is None:
         return [], []

@@ -334,7 +334,7 @@
   under `tests/`.
 - **How `verify.py` runs (2026-12-23).** It compiles the test binaries once, runs the source scans first, then
   the rest two at a time (`--test-threads=4`) beside Gradle; the web suite follows alone, because it has
-  timings of its own. A failure stops nothing that can still run. `--perf` overlaps nothing. Core's
+  timings of its own. A failure stops nothing that can still run. `--perf` overlaps nothing and repeats nothing the normal run covers (no lint, web suite or bundle). Core's
   default-feature pass runs on `dev`: it proves that the feature set builds and passes, not speed.
 
 ## The compile cache (kache) and incremental builds (2026-12-23)
