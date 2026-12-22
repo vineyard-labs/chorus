@@ -1449,7 +1449,8 @@ mod r2r_tests {
 
     #[test]
     fn device_chat_vectors() {
-        let cases: Vec<Value> = serde_json::from_str(include_str!("../../../../fixtures/device_chat/cases.json")).unwrap();
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../../../fixtures/device_chat/cases.json")).unwrap();
         assert!(cases.len() >= 18);
         for case in cases {
             let dto = ok(case["cfg"].clone(), case["moment"].clone());
