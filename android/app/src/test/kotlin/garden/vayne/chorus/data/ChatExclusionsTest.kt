@@ -144,6 +144,11 @@ class ChatExclusionsTest {
         }
     }
 
+    /** The chat pane's source, whole: a scan of it must not lose code that moved to a file beside Chat.kt. */
+    private fun chatPane(): String = sourceFiles().let { files ->
+        listOf("Chat", "ChatMessageCard", "ChatAttachments", "ChatLabels").joinToString("\n") { files.getValue("ui/$it.kt") }
+    }
+
     @Test fun copyIsExactAndStatedCapsIncludeIdent4() {
         assertEquals("Advanced", ChatExclusions.ADVANCED)
         assertEquals("Exclude members", ChatExclusions.HEADING)
@@ -471,7 +476,7 @@ class ChatExclusionsTest {
         assertTrue("Equivalent: Lune" in model.listedBeside("a"))
         val files = sourceFiles()
         assertTrue(files.getValue("ui/MemberProfile.kt").contains("listedBeside("))
-        assertTrue(files.getValue("ui/Chat.kt").contains("Currently "))
+        assertTrue(chatPane().contains("Currently "))
         assertTrue(files.getValue("ui/ChatStage.kt").contains("remember(model, chatRefresh)"))
     }
 
@@ -839,7 +844,7 @@ class ChatExclusionsTest {
         // a different chat starts from its own list, not this one's
         assertEquals("other", ChatSpeaker.shownSpeakers(shown, "other", emptyList(), complete = false).channelId)
         // the pane composer resolves its speaker from every candidate, not from the loading list
-        val chat = sourceFiles().getValue("ui/Chat.kt")
+        val chat = chatPane()
         assertTrue(chat.contains("ChatSpeaker.composerSpeaker(selectedAuthor, candidateIds,"))
         assertFalse(chat.contains("selectedSpeaker(selectedAuthor, writableSenderIds"))
     }
@@ -875,16 +880,16 @@ class ChatExclusionsTest {
         assertEquals("a", composer(archived, "", null))
         assertEquals("a", composer(before, null, listOf("a")))
         // Chat.kt resolves both composers from these same candidates
-        val chat = sourceFiles().getValue("ui/Chat.kt")
+        val chat = chatPane()
         assertTrue(chat.contains("ChatSpeaker.paneCandidates(model, senderAccount, paneSides?.mine)"))
         assertTrue(chat.contains("ChatSpeaker.paneCandidates(model, chorus.device?.accountId.orEmpty(), keptTo)"))
         assertFalse(Regex("""ChatCompose\.members\([^)]*\)\s*\.filter""").containsMatchIn(chat))
     }
 
-    /** Writes in Chat.kt that act as the composer's speaker without going through ChatSpeaker.acting. */
+    /** Writes in the chat pane that act as the composer's speaker without going through ChatSpeaker.acting. */
     private fun actingBypasses(chat: String): List<String> {
         val out = ArrayList<String>()
-        // every op Chat.kt writes as a member carries the gate's `actor`, never the raw speaker
+        // every op the pane writes as a member carries the gate's `actor`, never the raw speaker
         for (m in Regex("""memberId\s*=\s*([\w.?]+)""").findAll(chat)) if (m.groupValues[1] != "actor") out += m.value
         for (raw in listOf("Polls.chatMember(model, actingMemberId)", "speakerId = replySpeakerId, onSpaceChanged",
             "enabled = replySpeakerId != null", "&& author != null, items", "pin(message) }", "replyPrivately(message) }")) if (raw in chat) out += raw
@@ -926,8 +931,8 @@ class ChatExclusionsTest {
         assertEquals(ChatSpeaker.Acting.Refused("c"), acting("c", mine = listOf("a")))
         // no pick and no speaker (closed chat): nobody, as before
         assertEquals(ChatSpeaker.Acting.Nobody, acting(null, closed = true))
-        // Chat.kt routes every acting write through that gate; a planted bypass is caught
-        val chat = sourceFiles().getValue("ui/Chat.kt")
+        // the pane routes every acting write through that gate; a planted bypass is caught
+        val chat = chatPane()
         assertEquals(emptyList<String>(), actingBypasses(chat))
         assertTrue(Regex("""memberId\s*=\s*actor""").findAll(chat).count() >= 3)
         assertEquals(listOf("memberId = replySpeakerId"),
@@ -979,7 +984,7 @@ class ChatExclusionsTest {
         assertTrue("the kept list stays otherwise whole", "speaker19" in seen.first())
         assertFalse(reloaded.members.any { it.id == "c" })
         // Chat.kt's effect passes the exclusions and who this chat names
-        val chat = sourceFiles().getValue("ui/Chat.kt")
+        val chat = chatPane()
         assertTrue(chat.contains("ChatExclusions.namedHere(model, id, sendAncestors)"))
         assertTrue(chat.contains("ChatSpeaker.shownSpeakers(shown, id, emptyList(), complete = false, exclusions, named)"))
     }
@@ -1019,7 +1024,7 @@ class ChatExclusionsTest {
         }
         val files = sourceFiles()
         assertEquals(emptySet<String>(), violations(files))
-        val chat = files.getValue("ui/Chat.kt")
+        val chat = chatPane()
         for (name in listOf("react", "reactAs")) {
             val callback = chat.substringAfter("fun $name(").substringBefore("\n    }")
             assertTrue(name, callback.contains("sendValidated(expectedEditorOwner = owner)"))
@@ -1315,7 +1320,7 @@ class ChatExclusionsTest {
 
     @Test fun chatActionsAndDispatcherSaveUseTheGuardedChokePoints() {
         val files = sourceFiles()
-        val chat = files.getValue("ui/Chat.kt")
+        val chat = chatPane()
         assertTrue(chat.contains("ChatExclusions.reactionOpsNow"))
         assertTrue(chat.contains("exclusionGuard.canSpeak"))
         assertTrue(chat.contains("rememberDeviceChatRevision(model)"))
