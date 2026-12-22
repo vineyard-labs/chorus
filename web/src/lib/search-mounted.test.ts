@@ -29,7 +29,7 @@ beforeAll(async()=>{
   },
  });
  browser=await launchChrome();
-},30000);
+});
 afterAll(async()=>browser?.close(),30000);
 async function start(){const page=await browser.newPage();await page.setContent('<html><body></body></html>');await page.addScriptTag({content:script});await page.getByRole('searchbox').fill('needle');await calls(page,1);return page;}
 async function calls(page:Page,n:number){await page.waitForFunction(n=>(window as any).requests.length>=n,n,{timeout:4000});}

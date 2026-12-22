@@ -149,7 +149,7 @@ for (const mode of ['directional', 'symmetric', 'many', 'member']) it('adds and 
     await page.getByRole('button',{name:'More',exact:true}).click();
     await impact(page).waitFor();
   }, source, false);
-}, 20000);
+});
 
 it('opens the relationships of a group from its card, and another group can be picked there', async () => {
   const garden = uuid(91), hill = uuid(92);
@@ -175,7 +175,7 @@ it('opens the relationships of a group from its card, and another group can be p
     expect(ops[0].payload.ends).toEqual([{ role: 'from', kind: 'group', id: garden }, { role: 'to', kind: 'group', id: hill }]);
     make(ops);
   }, wren, false);
-}, 20000);
+});
 
 const GARDEN = uuid(91), HILL = uuid(92), PLAIN = uuid(93), LINK = uuid(94);
 const OFFLINE = "This can't be changed right now. Connect to your server and try again.";
@@ -207,7 +207,7 @@ it('names a row by its two sides, so someone beside you is not on the other side
     expect(await row.innerText()).toContain('Overseen by');
     expect(await page.getByText('(with').count()).toBe(0);
   }, kai, false);
-}, 30_000);
+});
 
 it('a row reads as who its members are now, and an ended one keeps their name (M1)', async () => {
   const row = withEnds(LINK, PLAIN, [['from', 'group', GARDEN], ['to', 'member', wren]]);
@@ -221,7 +221,7 @@ it('a row reads as who its members are now, and an ended one keeps their name (M
   await open(async (page) => { expect(await page.getByRole('button', { name: 'Edit Garden' }).count()).toBe(0); }, wren, false);
   grouped([row], [{ changes: [{ from: ['wren'], mode: 'ended' }] }]);
   await open(async (page) => { await page.getByRole('button', { name: 'Edit Wren' }).waitFor(); }, GARDEN, false);
-}, 30_000);
+});
 
 it('two members picked under Advanced are an ordinary pair, with Message (M2)', async () => {
   grouped([]);
@@ -241,7 +241,7 @@ it('two members picked under Advanced are an ordinary pair, with Message (M2)', 
   // the same pair as another client may have stored it
   grouped([withEnds(LINK, PLAIN, [['from', 'member', wren], ['to', 'member', kai]])]);
   await open(async (page) => { await page.getByRole('listitem').filter({ hasText: 'Kai' }).getByRole('button', { name: 'Message' }).waitFor(); }, wren, false);
-}, 30_000);
+});
 
 it('without the grant, only what needs it waits (M3)', async () => {
   const FUNCTIONAL = uuid(95);
@@ -282,7 +282,7 @@ it('without the grant, only what needs it waits (M3)', async () => {
     await save(page).click();
     expect((await saved(page))[0][0].payload).toEqual({ note: 'Hi' });
   }, wren, false);
-}, 30_000);
+});
 
 it('says who can see a group only where the type takes one (L1)', async () => {
   grouped([[DEC1 + 6, 'reltype.set', PLAIN, { ends: { from: ['member'], to: ['member'] } }]]);
@@ -298,7 +298,7 @@ it('says who can see a group only where the type takes one (L1)', async () => {
     await page.getByLabel('Type', { exact: true }).selectOption(TYPE);
     await page.getByText(HINT).waitFor();
   }, wren, false);
-}, 30_000);
+});
 
 type Saved = { id: string; kind: string; entity_id: string | null; payload: Record<string, unknown> }[];
 const saved = (page: Page) => page.evaluate(() => (window as any).saved as Saved[]);
@@ -347,7 +347,7 @@ it('shows the device line on More before Save without blocking the edit', async 
     await save(page).click();
     expect(await saved(page)).toHaveLength(1);
   });
-}, 30_000);
+});
 
 it('web_row_more_conditions_v3_inherit_and_semantic_save', async () => {
   account({ act: 'both', certain: false });
@@ -496,7 +496,7 @@ it('a condition with parts the sheet has no control for is kept until it is remo
     await save(page).click();
     expect((await saved(page))[0][0].payload).toEqual({ certain: false, condition: null });
   });
-}, 30_000);
+});
 
 it('only a relationship between our own members has More', async () => {
   account({}, [[DEC1 + 2, 'relationship.set', uuid(3), { from_member_id: wren, to_kind: 'external', to_id: null, to_label: 'Robin', type_id: TYPE, note: null, visibility: { mode: 'private' } }]]);
@@ -506,7 +506,7 @@ it('only a relationship between our own members has More', async () => {
     await page.getByRole('button', { name: 'Remove' }).waitFor();
     expect(await page.getByRole('button', { name: 'More', exact: true }).count()).toBe(0);
   }, wren, false);
-}, 30_000);
+});
 
 it('a change too large to send in one piece is refused with a plain sentence (Astra d547 H3)', async () => {
   // the real core refuses a unit too heavy for one push before adding anything, in words
@@ -541,7 +541,7 @@ it('a dual replacement is written as one unit (D-547)', async () => {
     expect(await page.evaluate(() => (window as any).units)).toEqual([ids]);
     expect(makeUnit(ops)).toEqual(ids.map(() => ids));
   }, wren, false);
-}, 30_000);
+});
 
 it('a dual replacement waits for the ident4 grant, as Android does (R2e2b parity)', async () => {
   replica = new WebReplica('fixture', 1);
@@ -559,7 +559,7 @@ it('a dual replacement waits for the ident4 grant, as Android does (R2e2b parity
     await save(page).click();
     expect((await saved(page)).length).toBe(1);
   }, wren, false);
-}, 30_000);
+});
 
 it("the dual sheet says what this account's Dual type does now, with or without one stored", async () => {
   const says = (page: Page) => page.getByRole('dialog').locator('details', { hasText: 'What this dual does' });
