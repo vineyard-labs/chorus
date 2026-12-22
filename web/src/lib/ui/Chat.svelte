@@ -49,6 +49,18 @@
   import HandoverList from './HandoverList.svelte';
   import NoteChips from './NoteChips.svelte';
   import { afterSend, everyone, offered as asideOffered, on as asideOn, placeholder as asidePlaceholder } from '../chat-aside';
+  import {
+    draftKey,
+    emojiCompletionQuery,
+    emojiDrawRect,
+    emojiInsertFrom,
+    extractRoomLinks,
+    formatHeadTitle,
+    formatTagOf,
+    parseStoredDraft,
+    sharingOutward as isSharingOutward,
+    slowModeLabel,
+  } from '../chat-view';
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
@@ -322,16 +334,15 @@
   $effect(() => { draftDoc = draftProvenance; });
   let editingDocs = $state<ComposerDraft[]>([]);
   let beforeEdit: ComposerDraft | null = null;
-  const draftKey = (id: string) => `chorus.chat.draft:${sync.accountId}:${id}`;
+  const draftKeyFor = (id: string) => draftKey(sync.accountId, id);
   function restoreDraft(id: string | undefined): ComposerDraft {
     try {
-      const value = JSON.parse(id ? sessionStorage.getItem(draftKey(id)) ?? 'null' : 'null');
-      return value && typeof value.text === 'string' && Array.isArray(value.entities) ? value : { text: '', entities: [] };
+      return parseStoredDraft(id ? sessionStorage.getItem(draftKeyFor(id)) : null);
     } catch { return { text: '', entities: [] }; }
   }
   function saveDraft(id: string | undefined, value: ComposerDraft) {
     if (!id) return;
-    try { if (value.text) sessionStorage.setItem(draftKey(id), JSON.stringify(value)); else sessionStorage.removeItem(draftKey(id)); } catch { /* A full browser store must not interrupt typing. */ }
+    try { if (value.text) sessionStorage.setItem(draftKeyFor(id), JSON.stringify(value)); else sessionStorage.removeItem(draftKeyFor(id)); } catch { /* A full browser store must not interrupt typing. */ }
   }
   let cw = $state('');
   // an optional poll on the next message (Advanced, D-081)
@@ -440,26 +451,19 @@
     const image = emojiBitmap;
     const canvas = emojiCanvas;
     if (!image || !canvas) return;
-    const scale = Math.max(128 / image.width, 128 / image.height) * emojiZoom;
-    const width = image.width * scale;
-    const height = image.height * scale;
-    const x = (128 - width) / 2 + emojiX * (width - 128) / 2;
-    const y = (128 - height) / 2 + emojiY * (height - 128) / 2;
+    const { x, y, width, height } = emojiDrawRect(image.width, image.height, emojiZoom, emojiX, emojiY);
     const context = canvas.getContext('2d');
     context?.clearRect(0, 0, 128, 128);
     context?.drawImage(image, x, y, width, height);
   });
   const completion = $derived.by(() => {
-    const before = draft.slice(0, box?.selectionStart ?? draft.length);
-    const match = before.match(/(?:^|\s):([a-z0-9_]{1,32})$/);
-    return match ? activeEmoji.filter((e) => [e.name, ...e.aliases].some((name) => name.startsWith(match[1]))).slice(0, 8) : [];
+    const query = emojiCompletionQuery(draft, box?.selectionStart ?? draft.length);
+    return query ? activeEmoji.filter((e) => [e.name, ...e.aliases].some((name) => name.startsWith(query))).slice(0, 8) : [];
   });
 
   function insertEmoji(name: string) {
     const at = box?.selectionStart ?? draft.length;
-    const before = draft.slice(0, at);
-    const match = before.match(/(?:^|\s):([a-z0-9_]{1,32})$/);
-    const from = match ? at - match[1].length - 1 : at;
+    const from = emojiInsertFrom(draft, at);
     insertText(`:${name}: `, from, box?.selectionEnd ?? at);
     emojiPicker = false;
     queueMicrotask(() => { box?.focus(); box?.setSelectionRange(from + name.length + 3, from + name.length + 3); });
@@ -468,7 +472,7 @@
   async function addEmoji() {
     emojiError = '';
     const name = emojiName.trim();
-    if (!emojiFile || !/^[a-z0-9_]{2,32}$/.test(name)) { emojiError = 'Choose an image and a 2–32 character lowercase name.'; return; }
+    if (!emojiFile || !core.emojiValidName(name)) { emojiError = 'Choose an image and a 2–32 character lowercase name.'; return; }
     if (activeEmoji.some((e) => e.name === name)) { emojiError = 'That emoji name is already in use.'; return; }
     if (!['image/png', 'image/webp', 'image/gif'].includes(emojiFile.type)) { emojiError = 'Use PNG, WebP, or GIF.'; return; }
     try {
@@ -486,7 +490,7 @@
       const staged = await stageBlob(blob, blob.type, sync.accountId);
       sync.create('emoji.create', 'server', sync.newId(), {
         name,
-        aliases: emojiAliases.split(',').map((a) => a.trim()).filter((a) => /^[a-z0-9_]{2,32}$/.test(a)),
+        aliases: emojiAliases.split(',').map((a) => a.trim()).filter((a) => core.emojiValidName(a)),
         category: emojiCategory.trim() || 'Custom',
         blob_hash: staged.hash,
         is_animated: emojiFile.type === 'image/gif',
@@ -934,9 +938,7 @@
   }
 
   function sharingOutward(targetId: string, targetSpaceId: string, sourceSpaceId: string, sensitive: boolean): boolean {
-    if (targetId === current?.id) return false;
-    const sourceSpace = ss.find((s) => s.id === sourceSpaceId);
-    return (sourceSpace?.kind === 'internal' && targetSpaceId !== sourceSpaceId) || sensitive || !!privacyRoot?.member_ids?.length;
+    return isSharingOutward(targetId, current?.id, targetSpaceId, sourceSpaceId, ss, sensitive, !!privacyRoot?.member_ids?.length);
   }
 
   function moveQuote(targetId: string) {
@@ -1006,7 +1008,7 @@
     void projection;
     return sync.syncIssues().filter((i) => ['message.send', 'message.forward'].includes(i.kind) && i.payload.channel_id === current?.id);
   });
-  const slowLabel = (s: number) => (s < 60 ? `${s} s` : s < 3600 ? `${s / 60} min` : `${s / 3600} h`);
+  const slowLabel = slowModeLabel;
   // a group's name, description and face: its owner and admins (D-099)
   const groupEditable = $derived(!!space && canEditSpace(space.kind, roleIn(projection.rows.space_member, space.id, directory.get(space.id), sync.accountId)));
   const canManage = $derived.by(() => {
@@ -1069,7 +1071,7 @@
     : space?.kind === 'shared' && spaceChannels.length <= 1 ? space.name
     : current?.name ?? 'Chat');
   // a channel is named with its # (Figma F5.16); a chat that carries a person's or a space's name is not
-  const headTitle = $derived(!lockedOut && current && current.kind !== 'thread' && current.kind !== 'member_dm' && !current.special && roomTitle === current.name && space?.kind !== 'dm' ? `# ${roomTitle}` : roomTitle);
+  const headTitle = $derived(formatHeadTitle(lockedOut, current, space?.kind, roomTitle));
   const roomSubtitle = $derived.by(() => {
     if (current?.kind === 'thread') return parentChannel ? `in #${parentChannel.name}` : '';
     if (closedForUs) {
@@ -1128,15 +1130,7 @@
   // beside a name: the author's layer when they aren't in the innermost one, or another system's name
   const innermost = $derived(frontLayers(projection, sync.accountId)[0]?.id);
   function tagOf(m: MessageRow): string | undefined {
-    if (space?.kind !== 'internal') {
-      if (!m.account_id || m.account_id === sync.accountId) return undefined;
-      const a = directory.get(space?.id ?? '')?.accounts.find((x) => x.id === m.account_id);
-      return a?.display_name ?? (a?.handle ? `@${a.handle}` : undefined);
-    }
-    const authors = authorIds(lineage, m);
-    if (authors.length !== 1) return undefined;
-    const e = shownFront.entries.find((f) => f.subject_type === 'member' && f.subject_id === authors[0]);
-    return e && e.level !== innermost ? layerNames.get(e.level)?.toLowerCase() : undefined;
+    return formatTagOf(m, space?.kind, sync.accountId, directory.get(space?.id ?? '')?.accounts, authorIds(lineage, m), shownFront.entries, innermost, layerNames);
   }
   // members by where they are now (innermost layer first), with how far behind each one reads
   const byLayer = $derived.by(() => {
@@ -1172,11 +1166,7 @@
     const next = withCustom(folderSettings, setChat(folder, current.id, chatFolder, !holds(folder, current.id, chatFolder)));
     sync.create('pref.set', sync.accountScope, null, { device: '', key: FOLDERS_PREF, value: toJson(next) });
   }
-  const roomLinks = $derived(visibleMsgs.filter((m) => !m.deleted && !m.cw).flatMap((m) => m.entities.flatMap((e) => {
-    if (!['url', 'text_link'].includes(e.type) || m.entities.some((s) => s.type === 'spoiler' && s.offset < e.offset + e.length && s.offset + s.length > e.offset)) return [];
-    const url = e.type === 'url' ? m.text.slice(e.offset, e.offset + e.length) : String(e.url ?? '');
-    return /^https?:\/\//i.test(url) ? [{ id: `${m.id}:${e.offset}`, url, label: m.text.slice(e.offset, e.offset + e.length) }] : [];
-  })).reverse());
+  const roomLinks = $derived(extractRoomLinks(visibleMsgs));
 
   const infoTabs = $derived<{ id: InfoTab; label: string; count: number }[]>([
     ...(space?.kind === 'internal' && !homeHidden ? [{ id: 'members' as const, label: 'Members', count: byLayer.length }] : []),

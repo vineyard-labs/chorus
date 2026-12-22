@@ -230,21 +230,11 @@ pub struct ServerEnv {
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static MIGRATED_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
 static NEXT_ENV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn open_migrated_memory() -> Connection {
-    let tpl = MIGRATED_TEMPLATE.get_or_init(|| {
-        let mut c = db::open_memory().unwrap();
-        db::migrate(&mut c).unwrap();
-        Mutex::new(c)
-    });
     let mut conn = db::open_memory().unwrap();
-    {
-        let src = tpl.lock().unwrap_or_else(|e| e.into_inner());
-        let backup = rusqlite::backup::Backup::new(&src, &mut conn).unwrap();
-        backup.run_to_completion(1000, std::time::Duration::ZERO, None).unwrap();
-    }
+    db::migrate(&mut conn).unwrap();
     conn
 }
 

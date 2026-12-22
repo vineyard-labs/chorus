@@ -49,4 +49,12 @@ describe('chorus-core in the browser build', () => {
     ], { now: 20, members: { kai: ['m1'] } });
     expect(matches).toEqual([0]);
   });
+
+  it('validates custom emoji names using the core rule', () => {
+    expect(core.emojiValidName('ka_wave')).toBe(true);
+    expect(core.emojiValidName('k')).toBe(false);
+    expect(core.emojiValidName('Ka_Wave')).toBe(false);
+    expect(core.emojiValidName('two-words')).toBe(false);
+    expect(core.emojiValidName('x'.repeat(33))).toBe(false);
+  });
 });

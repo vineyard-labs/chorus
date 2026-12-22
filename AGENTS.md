@@ -7,9 +7,10 @@ of usage. Everything the next agent needs must therefore be **in the repo**, not
 ## Read order (every session, before touching code)
 
 1. `PROGRESS.md` — what is done, what is in progress, the next concrete step.
-2. `docs/DECISIONS.md` — settled decisions. **Do not re-litigate or re-ask these.**
+2. `docs/DECISIONS_INDEX.md` — compact index of all settled decisions (look up full text in `docs/DECISIONS.md` by `D-xxx` only when touching a rule). **Do not re-litigate or re-ask these.**
 3. The spec doc(s) for the task you are on (the board names them).
 4. `docs/OPEN_QUESTIONS.md` — if your task touches one, use the stated default and move on.
+5. `docs/REPO_MAP.md` — where crates, test suites, clients, fixtures, and scripts live.
 
 ## The spec set
 

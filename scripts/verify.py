@@ -12,8 +12,8 @@
 
 The wall-clock budget tests (TIMING_TESTS) are skipped by every other run: their numbers hold only
 on a quiet machine, so another checkout compiling fails them without saying anything about the
-commit. Each name is checked against `cargo test -- --list` first, so a renamed test fails the run
-instead of silently leaving the list. The load-sensitive tests (LOAD_SENSITIVE_TESTS) are treated
+commit. Each name is checked against the built workspace test list first, so a renamed test fails the
+run instead of silently leaving the list. The load-sensitive tests (LOAD_SENSITIVE_TESTS) are treated
 the same way: skipped by default, run by --perf alone, under the same name check. Before the timed
 loop starts, --perf runs the first selected timing test once untimed and discards its result so the
 binaries, page cache and CPU frequency are warm.
@@ -24,10 +24,14 @@ Run it in full, with --android, before a deploy, and with --perf too (AGENTS.md)
 
 Exits non-zero on the first failure and prints the command that failed, then what each step took.
 """
+import concurrent.futures
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -48,7 +52,7 @@ DOCS = {'AGENTS.md', 'CLAUDE.md', 'LICENSE', 'PRODUCT.md', 'PROGRESS.md', 'READM
 
 # Wall-clock budget tests (SPEC §9): they hold only on a quiet machine, so the default run skips
 # them and --perf runs only them, one at a time. Each entry is a test function name and must match
-# exactly one test; `cargo test -- --list` is checked first so a rename fails instead of drifting.
+# exactly one test; every compiled binary's `--list` is checked first so a rename fails instead of drifting.
 # Ratio-based scale tests (search_scale, activity_scale, authors_scale, notifier_scale) stay in the
 # default run: they assert shapes and relative cost, not an absolute number of milliseconds.
 TIMING_TESTS = (
@@ -87,6 +91,17 @@ LOAD_SENSITIVE_TESTS = (
     'a_page_of_uploads_in_flight_does_not_reset_the_sweep',
 )
 
+# Run heaviest binaries first so workers stay balanced instead of tailing on `storage`.
+RUST_PRIORITY = {
+    'storage': 0,
+    'access_differential': 1,
+    'api': 2,
+    'suite': 3,
+    'chorus_server': 4,
+    'identity': 5,
+    'sync': 6,
+}
+
 
 def stages_for(paths):
     stages = set()
@@ -112,24 +127,63 @@ def changed_paths(base):
 
 
 TIMES = []
+TIMES_LOCK = threading.Lock()
+PRINT_LOCK = threading.Lock()
 
 
-def timings():
-    print('\nTime by step:')
-    for seconds, cmd in TIMES:
-        print(f'{seconds:6.0f}s  {cmd[:90]}')
-    print(f'{sum(t for t, _ in TIMES):6.0f}s  total')
+def record_time(seconds, label):
+    with TIMES_LOCK:
+        TIMES.append((seconds, label))
 
 
-def run(cmd, cwd=ROOT, env=None):
-    print(f'\n▶ {" ".join(cmd)}', flush=True)
+def timings(wall_seconds=None):
+    with PRINT_LOCK:
+        print('\nTime by step:')
+        with TIMES_LOCK:
+            for seconds, cmd in TIMES:
+                print(f'{seconds:6.0f}s  {cmd[:90]}')
+            step_sum = sum(t for t, _ in TIMES)
+        if wall_seconds is not None:
+            print(f'{wall_seconds:6.0f}s  wall-clock total ({step_sum:.0f}s step sum)')
+        else:
+            print(f'{step_sum:6.0f}s  total')
+
+
+def run(cmd, cwd=ROOT, env=None, label=None, buffered=False):
+    shown = label or ' '.join(cmd)
+    if not buffered:
+        with PRINT_LOCK:
+            print(f'\n▶ {shown}', flush=True)
+        started = time.monotonic()
+        r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **(env or {})}, shell=(os.name == 'nt' and cmd[0] in ('npm', 'npx')))
+        dt = time.monotonic() - started
+        record_time(dt, shown)
+        if r.returncode != 0:
+            with PRINT_LOCK:
+                print(f'\n✗ failed: {shown}', file=sys.stderr)
+            timings()
+            sys.exit(r.returncode)
+        return
     started = time.monotonic()
-    r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **(env or {})}, shell=(os.name == 'nt' and cmd[0] in ('npm', 'npx')))
-    TIMES.append((time.monotonic() - started, ' '.join(cmd)))
+    r = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env={**os.environ, **(env or {})},
+        shell=(os.name == 'nt' and cmd[0] in ('npm', 'npx')),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    dt = time.monotonic() - started
+    record_time(dt, shown)
+    with PRINT_LOCK:
+        print(f'\n▶ {shown} ({dt:.1f}s)', flush=True)
+        if r.stdout:
+            print(r.stdout.rstrip(), flush=True)
     if r.returncode != 0:
-        print(f'\n✗ failed: {" ".join(cmd)}', file=sys.stderr)
-        timings()
-        sys.exit(r.returncode)
+        raise RuntimeError(f'failed ({r.returncode}): {shown}')
 
 
 def cargo_test(profile, extra):
@@ -137,48 +191,184 @@ def cargo_test(profile, extra):
     return ['cargo', 'test', '--workspace', '--profile', profile, '--', *extra]
 
 
-def perf_args(name):
-    """libtest arguments that run one budget test. Core's benches are `#[ignore]`d so a plain
-    `cargo test` never times them; without `--include-ignored` the perf pass reported them as
-    ignored and passed without measuring anything (found 2026-12-15, wave-1 batch)."""
-    return ['--include-ignored', '--nocapture', name]
+def parse_package_name(package_id, manifest_dir):
+    tail = package_id.rsplit('/', 1)[-1] if '/' in package_id else package_id.split(' ', 1)[0]
+    name = tail.split('#', 1)[0].split('@', 1)[0]
+    return name or os.path.basename(manifest_dir)
 
 
-def run_perf_warmup(profile, name, env=None):
-    """Run one selected timing test untimed and discard its result so test binaries, OS page cache
-    and CPU frequency are warm before the first measured budget test runs."""
-    cmd = cargo_test(profile, perf_args(name))
-    print(f'\n▶ {" ".join(cmd)}  (untimed warm-up, result discarded)', flush=True)
+def target_spec_from_json(pkg, target):
+    kinds = target.get('kind', ())
+    name = target.get('name', pkg)
+    if any(k in kinds for k in ('lib', 'rlib', 'cdylib', 'proc-macro')):
+        return (pkg, ('--lib',)), 'lib'
+    if 'test' in kinds:
+        return (pkg, ('--test', name)), name
+    if 'bin' in kinds:
+        return (pkg, ('--bin', name)), name
+    if 'bench' in kinds:
+        return (pkg, ('--bench', name)), name
+    if 'example' in kinds:
+        return (pkg, ('--example', name)), name
+    return None, name
+
+
+def parse_artifact_executables(output):
+    """Parse `cargo test --no-run --message-format=json` output into unique test binary dicts."""
+    found = []
+    seen = set()
+    for line in output.splitlines():
+        if not line.startswith('{'):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get('reason') != 'compiler-artifact':
+            continue
+        if not msg.get('profile', {}).get('test'):
+            continue
+        exe = msg.get('executable')
+        if not exe or exe in seen:
+            continue
+        seen.add(exe)
+        manifest_path = msg.get('manifest_path', '')
+        manifest_dir = os.path.dirname(manifest_path) if manifest_path else ROOT
+        pkg = parse_package_name(msg.get('package_id', ''), manifest_dir)
+        target = msg.get('target', {})
+        target_spec, short_name = target_spec_from_json(pkg, target)
+        found.append({
+            'pkg': pkg,
+            'name': target.get('name', short_name),
+            'kinds': tuple(target.get('kind', ())),
+            'exe': exe,
+            'manifest_dir': manifest_dir,
+            'target': target_spec,
+        })
+    return found
+
+
+def build_test_binaries(profile, env=None):
+    """Compile workspace test binaries once and return their executable descriptors."""
+    cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--no-run', '--message-format=json']
+    label = ' '.join(cmd)
+    with PRINT_LOCK:
+        print(f'\n▶ {label}', flush=True)
     started = time.monotonic()
-    subprocess.run(cmd, cwd=ROOT, env={**os.environ, **(env or {})},
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    TIMES.append((time.monotonic() - started, f'warm-up: {" ".join(cmd)}'))
-
-
-def listed_tests(profile):
-    """The test names cargo would run, so both test lists are checked against the real names."""
-    cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--', '--list']
-    print(f'\n▶ {" ".join(cmd)}  (checking TIMING_TESTS, LOAD_SENSITIVE_TESTS)', flush=True)
-    started = time.monotonic()
-    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace')
-    TIMES.append((time.monotonic() - started, ' '.join(cmd)))
+    r = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        env={**os.environ, **(env or {})},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    record_time(time.monotonic() - started, label)
     if r.returncode != 0:
-        print(r.stdout[-6000:], r.stderr[-4000:], file=sys.stderr)
-        print(f'\n✗ failed: {" ".join(cmd)}', file=sys.stderr)
+        for line in r.stdout.splitlines():
+            if not line.startswith('{'):
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rendered = msg.get('message', {}).get('rendered')
+            if rendered:
+                print(rendered, file=sys.stderr)
+        if r.stderr:
+            print(r.stderr[-4000:], file=sys.stderr)
+        print(f'\n✗ failed: {label}', file=sys.stderr)
         timings()
         sys.exit(r.returncode)
-    names = set()
-    for line in r.stdout.splitlines():
+    return parse_artifact_executables(r.stdout)
+
+
+def binary_exec_env(binary, extra_env=None):
+    merged = dict(extra_env or {})
+    merged['CARGO_MANIFEST_DIR'] = binary['manifest_dir']
+    return merged
+
+
+def list_test_binaries(binaries, env=None):
+    """Run `<exe> --list` across all compiled test binaries and return `{test_name: (target, binary)}`."""
+    cmd_label = f'list {len(binaries)} compiled test binaries'
+    with PRINT_LOCK:
+        print(f'\n▶ {cmd_label}  (checking TIMING_TESTS, LOAD_SENSITIVE_TESTS)', flush=True)
+    started = time.monotonic()
+
+    def probe(binary):
+        r = subprocess.run(
+            [binary['exe'], '--list'],
+            cwd=binary['manifest_dir'],
+            env={**os.environ, **binary_exec_env(binary, env)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+        return binary, r
+
+    listed = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(binaries)))) as pool:
+        for binary, r in pool.map(probe, binaries):
+            if r.returncode != 0:
+                print(r.stdout[-4000:], file=sys.stderr)
+                print(f'\n✗ failed: {binary["exe"]} --list', file=sys.stderr)
+                timings()
+                sys.exit(r.returncode)
+            for line in r.stdout.splitlines():
+                name, _, kind = line.partition(': ')
+                if kind.strip() in ('test', 'bench') and name.strip():
+                    listed[name.strip()] = (binary['target'], binary)
+    record_time(time.monotonic() - started, cmd_label)
+    return listed
+
+
+def parse_listed_tests(output):
+    """Parse combined stdout+stderr of `cargo test --workspace -- --list` into `{test_name: (pkg, target_flags) | None}`."""
+    targets = {}
+    current_pkg = None
+    current_target = None
+    running_re = re.compile(r'^\s*Running\s+(?:unittests\s+)?(\S+)\s+\((.+)\)\s*$')
+    for line in output.splitlines():
+        if line.lstrip().startswith('Doc-tests '):
+            current_target = None
+            continue
+        m = running_re.match(line)
+        if m:
+            rel = m.group(1).replace('\\', '/')
+            exe = os.path.basename(m.group(2))
+            stem = exe[:-4] if exe.endswith('.exe') else exe
+            crate_ident = re.sub(r'-[0-9a-f]{16}$', '', stem)
+            if rel == 'src/lib.rs':
+                current_pkg = crate_ident.replace('_', '-')
+                current_target = ('--lib',)
+            elif rel == 'src/main.rs':
+                pkg = current_pkg or crate_ident.replace('_', '-')
+                current_pkg = pkg
+                current_target = ('--bin', crate_ident.replace('_', '-'))
+            elif rel.startswith('tests/'):
+                sub = rel[len('tests/'):]
+                test_name = sub[:-len('/main.rs')] if sub.endswith('/main.rs') else os.path.splitext(sub)[0]
+                current_target = ('--test', test_name) if current_pkg else None
+            elif current_pkg:
+                bin_name = os.path.splitext(os.path.basename(rel))[0]
+                current_target = ('--bin', bin_name)
+            else:
+                current_target = None
+            continue
         name, _, kind = line.partition(': ')
         if kind.strip() in ('test', 'bench') and name.strip():
-            names.add(name.strip())
-    return names
+            targets[name.strip()] = (current_pkg, current_target) if (current_pkg and current_target) else None
+    return targets
 
 
-def timing_tests(profile):
-    """Fails on a stale or ambiguous TIMING_TESTS or LOAD_SENSITIVE_TESTS entry; returns the names to
-    skip or to run (the budget tests first, then the load-sensitive ones)."""
-    names = listed_tests(profile)
+def validate_timing_tests(listed):
+    """Fail on stale or ambiguous TIMING_TESTS/LOAD_SENSITIVE_TESTS entries; return matched items."""
+    names = set(listed)
     hits, stale = {}, []
     for entry in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS):
         found = sorted(n for n in names if entry in n)
@@ -194,7 +384,39 @@ def timing_tests(profile):
             print(f'\n✗ {list_of(entry)} matches more than one test: {entry} -> {found}; make it unique', file=sys.stderr)
         timings()
         sys.exit(1)
-    return [f for e in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS) for f in hits[e]]
+    return [(f, listed[f]) for e in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS) for f in hits[e]]
+
+
+def perf_test_cmd(profile, name, target):
+    """Command to run one budget/load test alone in its owning binary when known."""
+    if target:
+        pkg, flags = target
+        return ['cargo', 'test', '-p', pkg, *flags, '--profile', profile, '--', *perf_args(name)]
+    return cargo_test(profile, perf_args(name))
+
+
+def perf_args(name):
+    """libtest arguments that run one budget test. Core's benches are `#[ignore]`d so a plain
+    `cargo test` never times them; without `--include-ignored` the perf pass reported them as
+    ignored and passed without measuring anything (found 2026-12-15, wave-1 batch)."""
+    return ['--include-ignored', '--exact', '--nocapture', name]
+
+
+def perf_exe_cmd(binary, name):
+    """Direct executable invocation for one budget/load test without invoking Cargo."""
+    return [binary['exe'], *perf_args(name)]
+
+
+def run_perf_warmup(binary, name, env=None):
+    """Run one selected timing test untimed and discard its result so test binaries, OS page cache
+    and CPU frequency are warm before the first measured budget test runs."""
+    cmd = perf_exe_cmd(binary, name)
+    with PRINT_LOCK:
+        print(f'\n▶ {" ".join(cmd)}  (untimed warm-up, result discarded)', flush=True)
+    started = time.monotonic()
+    subprocess.run(cmd, cwd=binary['manifest_dir'], env={**os.environ, **binary_exec_env(binary, env)},
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    record_time(time.monotonic() - started, f'warm-up: {" ".join(cmd)}')
 
 
 def list_of(entry):
@@ -213,8 +435,6 @@ def bundle_budgets(dist):
     chunks; screens behind `import()` (web/src/lib/lazy-screens.ts) are fetched later and only counted
     in the total, which is printed so its growth stays visible."""
     import gzip
-    import json
-    import re
     assets = os.path.join(dist, 'assets')
     sizes, sources = {}, {}
     for name in os.listdir(assets):
@@ -254,7 +474,54 @@ def bundle_budgets(dist):
         sys.exit(1)
 
 
+def has_node_modules(pkg_dir):
+    nm = os.path.join(pkg_dir, 'node_modules')
+    return os.path.isdir(nm) and bool(os.listdir(nm))
+
+
+def run_web_stage(web_dir, perf=False):
+    if perf:
+        # the acting reader's warm timing runs alone, under PERF, before the rest of the suite
+        run(['npm', 'test', '--', 'acting-perf.test.ts'], cwd=web_dir, env={'PERF': '1'},
+            label='npm test acting-perf.test.ts (PERF)')
+    # The isolated perf run above already exercised the acting reader assertions.
+    exclude = ['--', '--exclude', 'src/lib/acting-perf.test.ts'] if perf else []
+    run(['npm', 'test', *exclude], cwd=web_dir, label='npm test')
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            pool.submit(run, ['npm', 'run', 'check'], web_dir, None, 'npm run check', True),
+            pool.submit(run, ['npm', 'run', 'build'], web_dir, None, 'npm run build', True),
+        ]
+        for f in concurrent.futures.as_completed(futs):
+            f.result()
+    bundle_budgets(os.path.join(web_dir, 'dist'))
+
+
+def binary_sort_key(binary):
+    return (RUST_PRIORITY.get(binary['name'], 50), binary['pkg'], binary['name'])
+
+
+def run_rust_binaries(binaries, timing_matches, env, test_threads=4):
+    skips_by_exe = {}
+    for name, (_, binary) in timing_matches:
+        skips_by_exe.setdefault(binary['exe'], []).append(name)
+
+    def one(binary):
+        skips = [a for name in skips_by_exe.get(binary['exe'], ()) for a in ('--skip', name)]
+        args = [binary['exe'], f'--test-threads={test_threads}', *skips]
+        label = f"{binary['pkg']} ({binary['name']})"
+        run(args, cwd=binary['manifest_dir'], env=binary_exec_env(binary, env), label=label, buffered=True)
+
+    ordered = sorted(binaries, key=binary_sort_key)
+    max_workers = max(1, min(2, len(ordered)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(one, b) for b in ordered]
+        for f in concurrent.futures.as_completed(futs):
+            f.result()
+
+
 def main():
+    wall_start = time.monotonic()
     # ▶ and ✓ crash a Windows console codepage when the output goes through a pipe
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
@@ -287,76 +554,110 @@ def main():
     if shutil.which('node'):
         run(['node', 'scripts/gen-tokens.mjs', '--check'])
         editor = os.path.join(ROOT, 'tools', 'pluralspec-editor')
-        if 'editor' in stages and os.path.isdir(os.path.join(editor, 'node_modules')):
+        if 'editor' in stages and has_node_modules(editor):
             run(['npm', 'test'], cwd=editor)
+    run([sys.executable, 'scripts/decisions-index.py', '--check'])
     run([sys.executable, 'scripts/projection-check.py'])
     run([sys.executable, 'scripts/api-check.py'])
     # this script's own tests (its argument parsing, scripts/test_verify.py): cheap, so every run
     run([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'])
+
+    rust_binaries = []
+    rust_timing = []
+    rust_env = None
+    rust_profile = 'gate'
     if 'rust' in stages:
         run(['cargo', 'fmt', '--all', '--check'])
         run(['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'])
-        # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
-        # unifies features across members, so a module that only exists behind `seal` can be
-        # missing from the default target and nothing notices (F3 A3)
-        run(['cargo', 'test', '-p', 'chorus-core', '--lib'])
         if quick:
-            profile, env = 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
+            rust_profile, rust_env = 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
         elif '--release' in sys.argv:
-            profile, env = 'release', None
+            rust_profile, rust_env = 'release', None
         else:
             # optimised: the convergence simulator and proptests are CPU-heavy, and speed budgets
             # only hold in optimised builds. Without release's link-time work (Cargo.toml, D-118).
-            profile, env = 'gate', None
-        if perf:
-            # only the budget and load-sensitive tests, each alone and in series (merges, deploys);
-            # warm up once with the first selected test (untimed) so cold startup doesn't trip it
-            selected = timing_tests(profile)
-            if selected:
-                run_perf_warmup(profile, selected[0], env=env)
-            for name in selected:
-                run(cargo_test(profile, perf_args(name)), env=env)
-        else:
-            # both lists are skipped: they fail for another checkout's compile, not the commit
-            skip = [a for name in timing_tests(profile) for a in ('--skip', name)]
-            run(cargo_test(profile, skip), env=env)
+            rust_profile, rust_env = 'gate', None
+        rust_binaries = build_test_binaries(rust_profile, env=rust_env)
+        listed = list_test_binaries(rust_binaries, env=rust_env)
+        rust_timing = validate_timing_tests(listed)
+        if not perf:
+            # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
+            # unifies features across members, so a module that only exists behind `seal` can be
+            # missing from the default target and nothing notices (F3 A3)
+            core_skip = [a for name, (target, _) in rust_timing if target == ('chorus-core', ('--lib',)) for a in ('--skip', name)]
+            run(['cargo', 'test', '-p', 'chorus-core', '--lib', '--profile', rust_profile, '--', *core_skip], env=rust_env)
+            run(['cargo', 'test', '--workspace', '--doc', '--profile', rust_profile], env=rust_env)
+
     web = os.path.join(ROOT, 'web')
-    build_web = 'web' in stages and os.path.isdir(os.path.join(web, 'node_modules'))
-    if build_web:
+    run_web = 'web' in stages and has_node_modules(web)
+
+    # Serial Cargo builds first so multiple `cargo` processes never contend on target/.cargo-lock.
+    if run_web:
+        # the shipped core: cargo wasm build, wasm-bindgen and Binaryen into web/src/lib/core/pkg (D-541)
         run(['node', 'web/build-core.mjs'])
-        if perf:
-            run(['npm', 'test', '--', 'acting-perf.test.ts'], cwd=web, env={'PERF': '1'})
     elif 'wasm' in stages:
         run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
-
-    if build_web:
-        run(['npm', 'run', 'check'], cwd=web)
-        # The isolated perf run above already exercised the acting reader assertions.
-        exclude = ['--', '--exclude', 'src/lib/acting-perf.test.ts'] if perf else []
-        run(['npm', 'test', *exclude], cwd=web)
-        run(['npm', 'run', 'build'], cwd=web)
-        bundle_budgets(os.path.join(web, 'dist'))
-    elif 'web' in stages:
-        print('\nSKIP web tests and budgets (missing web/node_modules, run npm ci in web/ first)')
+        if shutil.which('wasm-bindgen'):
+            target_dir = os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target')
+            wasm_file = os.path.join(target_dir, 'wasm32-unknown-unknown', 'wasm', 'chorus_wasm.wasm')
+            pkg_dir = os.path.join(ROOT, 'web', 'src', 'lib', 'core', 'pkg')
+            run(['wasm-bindgen', wasm_file, '--out-dir', pkg_dir, '--target', 'web'])
 
     gradlew = os.path.join(ROOT, 'android', 'gradlew.bat' if os.name == 'nt' else 'gradlew')
     if android and os.path.exists(gradlew):
         # JVM unit tests load the host debug build of chorus-ffi (core-bridge/build.gradle.kts)
         run(['cargo', 'build', '-p', 'chorus-ffi'])
+
+    if 'rust' in stages and perf:
+        # Quiet machine invariant: --perf runs each budget/load test strictly alone and in series;
+        # warm up once with the first selected test (untimed) so cold startup doesn't trip it
+        if rust_timing:
+            first_name, (_target, first_binary) = rust_timing[0]
+            run_perf_warmup(first_binary, first_name, rust_env)
+        for name, (_target, binary) in rust_timing:
+            run(
+                perf_exe_cmd(binary, name),
+                cwd=binary['manifest_dir'],
+                env=binary_exec_env(binary, rust_env),
+                label=f"{binary['pkg']}::{binary['name']} --exact {name}",
+            )
+        if run_web:
+            try:
+                run_web_stage(web, perf=True)
+            except RuntimeError as exc:
+                print(f'\n✗ {exc}', file=sys.stderr)
+                timings(time.monotonic() - wall_start)
+                sys.exit(1)
+        elif 'web' in stages and os.path.isdir(web):
+            print('\n(web: skipped — run `npm ci` in web/ first)')
+    else:
+        try:
+            if rust_binaries:
+                run_rust_binaries(rust_binaries, rust_timing, rust_env)
+            if run_web:
+                run_web_stage(web, perf=perf)
+            elif 'web' in stages and os.path.isdir(web):
+                print('\n(web: skipped — run `npm ci` in web/ first)')
+        except RuntimeError as exc:
+            print(f'\n✗ {exc}', file=sys.stderr)
+            timings(time.monotonic() - wall_start)
+            sys.exit(1)
+
+    if android and os.path.exists(gradlew):
         env = {'PERF': '1'} if perf else {}
         jbr = r'C:\Program Files\Android\Android Studio\jbr'
         if os.name == 'nt' and os.path.isdir(jbr):
             env['JAVA_HOME'] = jbr
         if os.name == 'nt' and os.path.isdir(r'F:\DunBuild\gradle'):
             env['GRADLE_USER_HOME'] = r'F:\DunBuild\gradle'
-        gradle_args = [gradlew, 'lint', 'testDebugUnitTest', '--console=plain']
+        gradle_args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '-Pchorus.devVersion=true', '--console=plain']
         if '--offline' in sys.argv:
             gradle_args.append('--offline')
         run(gradle_args, cwd=os.path.join(ROOT, 'android'), env=env)
     elif android:
         print('\n(android: no gradlew yet)')
 
-    timings()
+    timings(time.monotonic() - wall_start)
     print('\n✓ verify passed')
 
 

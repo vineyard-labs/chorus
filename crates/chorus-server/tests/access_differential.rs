@@ -5628,8 +5628,45 @@ fn access_differential_matches_reference() {
     let steps = AtomicU64::new(0);
     let started = Instant::now();
     run_case(&baseline_drift_spec(), &case_num, &steps).expect("baseline_drift_spec failed");
-    let mut runner = TestRunner::new(cfg);
-    let res = runner.run(&spec_strategy(), |spec| run_case(&spec, &case_num, &steps));
+    let collected = std::cell::RefCell::new(Vec::with_capacity(cases as usize + 8));
+    let mut gen_runner = TestRunner::new(cfg.clone());
+    gen_runner
+        .run(&spec_strategy(), |spec| {
+            collected.borrow_mut().push(spec);
+            Ok(())
+        })
+        .expect("generate access_differential specs");
+    let collected = collected.into_inner();
+    let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 6);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let first_err = std::sync::Mutex::new(None::<TestCaseError>);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= collected.len() {
+                        break;
+                    }
+                    if let Err(err) = run_case(&collected[idx], &case_num, &steps) {
+                        let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let res = if first_err.into_inner().unwrap_or_else(|e| e.into_inner()).is_some() {
+        TestRunner::new(cfg).run(&spec_strategy(), |spec| run_case(&spec, &case_num, &steps))
+    } else {
+        Ok(())
+    };
     let elapsed = started.elapsed();
     let total_steps = steps.load(Ordering::Relaxed).max(1);
     let us_per_step = elapsed.as_secs_f64() * 1_000_000.0 / (total_steps as f64);

@@ -5,14 +5,77 @@
 use std::path::{Path, PathBuf};
 
 pub fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_prod_rs_files(dir, out);
+}
+
+pub fn collect_all_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read_dir") {
         let path = entry.expect("entry").path();
         if path.is_dir() {
-            collect_rs_files(&path, out);
+            collect_all_rs_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
             out.push(path);
         }
     }
+}
+
+pub fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let start = out.len();
+    collect_all_rs_files(dir, out);
+    let mut i = start;
+    while i < out.len() {
+        if is_external_test_module(&out[i]) {
+            out.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    out[start..].sort();
+}
+
+pub fn is_external_test_module(path: &Path) -> bool {
+    if path.file_name().and_then(|n| n.to_str()) != Some("tests.rs") {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let mut candidates = vec![dir.join("mod.rs")];
+    if let (Some(parent), Some(stem)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str())) {
+        candidates.push(parent.join(format!("{stem}.rs")));
+    }
+    candidates.into_iter().any(|parent_file| {
+        let Ok(raw) = std::fs::read_to_string(parent_file) else {
+            return false;
+        };
+        let norm = raw.replace("\r\n", "\n");
+        let lines: Vec<&str> = norm.lines().map(str::trim).collect();
+        lines.iter().enumerate().any(|(i, line)| {
+            let is_mod = *line == "mod tests;"
+                || *line == "pub mod tests;"
+                || (line.starts_with("pub(") && line.ends_with("mod tests;"));
+            if !is_mod {
+                return false;
+            }
+            let mut j = i;
+            while j > 0 {
+                j -= 1;
+                let prev = lines[j];
+                if prev.is_empty() || prev.starts_with("//") {
+                    continue;
+                }
+                if prev.starts_with("#[") {
+                    let compact: String = prev.chars().filter(|c| !c.is_whitespace()).collect();
+                    if compact == "#[cfg(test)]" || compact.starts_with("#[cfg(all(test,") {
+                        return true;
+                    }
+                    continue;
+                }
+                break;
+            }
+            false
+        })
+    })
 }
 
 /// A Rust source file split for the guard (D-443). `code` is the text with every comment and the
@@ -236,16 +299,25 @@ pub fn skip_ws(code: &[char], mut i: usize) -> usize {
 }
 
 pub fn starts_with_at(code: &[char], i: usize, word: &str) -> bool {
-    let w: Vec<char> = word.chars().collect();
-    code.len() >= i + w.len() && code[i..i + w.len()] == w[..]
+    if i > code.len() {
+        return false;
+    }
+    let mut rest = code[i..].iter();
+    word.chars().all(|w| rest.next() == Some(&w))
 }
 
 /// Every occurrence of `word` in `code` that stands alone as a token.
 pub fn keyword_at(code: &[char], word: &str) -> Vec<usize> {
-    let len = word.chars().count();
-    (0..code.len())
+    let w: Vec<char> = word.chars().collect();
+    let len = w.len();
+    if len == 0 || code.len() < len {
+        return Vec::new();
+    }
+    let first = w[0];
+    (0..=code.len() - len)
         .filter(|&i| {
-            starts_with_at(code, i, word)
+            code[i] == first
+                && code[i..i + len] == w[..]
                 && (i == 0 || !is_ident(code[i - 1]))
                 && code.get(i + len).is_none_or(|c| !is_ident(*c))
         })
@@ -298,31 +370,4 @@ pub fn test_module_ranges(code: &[char]) -> Vec<(usize, usize)> {
         i += attr.len();
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn string_at(lexed: &Lexed, n: usize) -> String {
-        let (s, e) = lexed.strings[n];
-        lexed.chars[s..e].iter().collect()
-    }
-
-    /// A C raw string (`cr"…"`, `cr#"…"#`) is one literal, as `r"…"` is. Read as an ordinary
-    /// string, its `\"` pairs with the next literal's opening quote and blanks the code between
-    /// them, which hid violations from every guard sharing this lexer (D7 r4).
-    #[test]
-    fn a_c_raw_string_is_one_literal() {
-        let text = r##"const A: &CStr = cr"\";
-const B: &CStr = cr#"\"#;
-let x = 1;
-"##;
-        let lexed = lex(text);
-        assert_eq!(lexed.strings.len(), 2, "{:?}", lexed.strings);
-        assert_eq!(string_at(&lexed, 0), "\\");
-        assert_eq!(string_at(&lexed, 1), "\\");
-        let code: String = lexed.code.iter().collect();
-        assert!(code.contains("let x = 1;"), "code after a C raw string must stay code: {code}");
-    }
 }

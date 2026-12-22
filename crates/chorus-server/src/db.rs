@@ -326,6 +326,40 @@ pub fn migrate_new(conn: &mut Connection) -> anyhow::Result<usize> {
 
 fn migrate_logged(conn: &mut Connection, quiet: bool) -> anyhow::Result<usize> {
     let from = check_migratable(conn)?;
+    if from == 0 && conn.path().is_none_or(str::is_empty) {
+        let empty: bool = conn.query_row("SELECT count(*) = 0 FROM sqlite_master", [], |r| r.get(0))?;
+        if empty {
+            return clone_empty_memory(conn);
+        }
+    }
+    migrate_loop(conn, from, quiet)
+}
+
+thread_local! {
+    static MEMORY_TEMPLATE: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+}
+
+fn clone_empty_memory(conn: &mut Connection) -> anyhow::Result<usize> {
+    let need_init = MEMORY_TEMPLATE.with(|cell| cell.borrow().is_none());
+    if need_init {
+        let mut tpl = open_memory()?;
+        migrate_loop(&mut tpl, 0, true)?;
+        MEMORY_TEMPLATE.with(|cell| {
+            *cell.borrow_mut() = Some(tpl);
+        });
+    }
+    MEMORY_TEMPLATE.with(|cell| {
+        let borrow = cell.borrow();
+        let src = borrow.as_ref().expect("in-memory migration template initialized");
+        let backup = rusqlite::backup::Backup::new(src, conn)?;
+        backup.run_to_completion(1000, std::time::Duration::ZERO, None)?;
+        anyhow::Ok(())
+    })?;
+    rotate_generation(conn)?;
+    Ok(MIGRATIONS.len())
+}
+
+fn migrate_loop(conn: &mut Connection, from: usize, quiet: bool) -> anyhow::Result<usize> {
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
         apply(&tx, name, sql)?;
@@ -914,6 +948,26 @@ mod tests {
         assert_eq!(generation(&a).unwrap(), first, "reading it changes nothing");
         assert_eq!(migrate(&mut a).unwrap(), 0, "an up-to-date database runs nothing");
         assert_ne!(first, generation(&a).unwrap(), "a migration run rotates the token");
+    }
+
+    #[test]
+    fn empty_in_memory_migrations_match_schema_and_rotate_generation() {
+        let mut a = open_memory().unwrap();
+        let mut b = open_memory().unwrap();
+        assert_eq!(migrate(&mut a).unwrap(), MIGRATIONS.len());
+        assert_eq!(migrate(&mut b).unwrap(), MIGRATIONS.len());
+
+        let objects = |c: &Connection| -> Vec<(String, String, Option<String>)> {
+            let mut st = c.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(objects(&a), objects(&b));
+        assert_eq!(schema_version(&a).unwrap(), MIGRATIONS.len());
+        assert_eq!(schema_version(&b).unwrap(), MIGRATIONS.len());
+        assert_eq!(meta(&a, "last_migration").unwrap(), meta(&b, "last_migration").unwrap());
+        assert_eq!(meta(&a, "projection_version").unwrap(), meta(&b, "projection_version").unwrap());
+        assert_eq!(a.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_ne!(generation(&a).unwrap(), generation(&b).unwrap());
     }
 
     #[test]

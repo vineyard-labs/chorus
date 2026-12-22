@@ -2,14 +2,9 @@
 // taking the keyboard to the remap a profile points at, and a mention's reading without a pointer
 // (slice I3d). Mounted in a real browser: server rendering runs no effect, focus or style.
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { chromium, type Browser, type Page } from '@playwright/test';
-import { rolldown } from 'rolldown';
-import { compile } from 'svelte/compiler';
-import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { type Browser, type Page } from '@playwright/test';
+import { bundleMounted, launchChrome, SVELTE_SRC as svelte, WEB_ROOT as root } from './testing/mounted';
 
-const root = fileURLToPath(new URL('../../', import.meta.url)).replaceAll('\\', '/').replace(/\/$/, '');
-const svelte = `${root}/node_modules/svelte/src`;
 let browser: Browser;
 let script: string;
 
@@ -43,7 +38,7 @@ const mocks: Record<string, string> = {
 };
 
 beforeAll(async () => {
-  const bundle = await rolldown({ input: 'test:entry', platform: 'browser', resolve: { conditionNames: ['browser', 'import', 'default'] }, plugins: [{
+  script = await bundleMounted({
     name: 'mounted-lineage',
     resolveId(source, importer) {
       importer = importer?.replaceAll('\\', '/');
@@ -51,22 +46,13 @@ beforeAll(async () => {
       if (/\/core$/.test(source) && importer?.startsWith(root + '/src')) return 'test:core';
       if (source.endsWith('/sync/client')) return 'test:client';
       if (importer?.endsWith('/ui/RemapList.svelte') && source === './RemapSheet.svelte') return 'test:empty.svelte';
-      if (source === 'svelte') return `${svelte}/index-client.js`;
-      if (source === 'svelte/reactivity') return `${svelte}/reactivity/index-client.js`;
-      if (source.startsWith('svelte/internal/')) return `${svelte}/internal/${source.slice('svelte/internal/'.length)}${source === 'svelte/internal/client' ? '/index.js' : '.js'}`;
     },
     load(id) {
       if (id === 'test:entry') return `import 'test:state.svelte.js';${mocks.entry}`;
       if (id.startsWith('test:')) return mocks[id.slice(5)] ?? mocks[id.slice(5).replace(/\.svelte$/, '')];
     },
-    async transform(code, id) {
-      if (id === 'test:state.svelte.js') return (await import('svelte/compiler')).compileModule(code, { filename: 'state.svelte.js', generate: 'client' }).js.code;
-      if (id.endsWith('.svelte')) return compile(code, { filename: id.replace('test:', ''), generate: 'client', css: 'injected' }).js.code;
-    },
-  }] });
-  try { script = (await bundle.generate({ format: 'iife' })).output[0].code; } finally { await bundle.close(); }
-  const chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-  browser = await chromium.launch({ headless: true, ...(existsSync(chrome) ? { executablePath: chrome } : {}) });
+  });
+  browser = await launchChrome();
 }, 60_000);
 afterAll(async () => browser?.close(), 30_000);
 
