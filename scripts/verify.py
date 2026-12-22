@@ -22,7 +22,10 @@ It also runs scripts/api-check.py (docs/API.md documents every route).
 
 Run it in full, with --android, before a deploy, and with --perf too (AGENTS.md).
 
-Exits non-zero on the first failure and prints the command that failed, then what each step took.
+A failed step does not stop the run: everything that can still run does, so one run reports every failure
+(--fail-fast stops at the first). The source scans (tests/guards and the choke points) run before the long
+suites. The screen shows one line a step and the failures; the log named at the end has everything.
+While iterating, `python scripts/t.py` runs only the tests of the files being changed.
 """
 import concurrent.futures
 import json
@@ -33,6 +36,9 @@ import subprocess
 import sys
 import threading
 import time
+
+import buildenv
+import steps
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
@@ -91,15 +97,19 @@ LOAD_SENSITIVE_TESTS = (
     'a_page_of_uploads_in_flight_does_not_reset_the_sweep',
 )
 
-# Run heaviest binaries first so workers stay balanced instead of tailing on `storage`.
+# The source scans answer in seconds, so they go first; then the heaviest binaries, so the workers stay
+# balanced instead of tailing on `storage`.
 RUST_PRIORITY = {
-    'storage': 0,
-    'access_differential': 1,
-    'api': 2,
-    'suite': 3,
-    'chorus_server': 4,
-    'identity': 5,
-    'sync': 6,
+    'guards': 0,
+    'access_choke_point': 1,
+    'access_callers': 2,
+    'storage': 10,
+    'access_differential': 11,
+    'api': 12,
+    'suite': 13,
+    'chorus_server': 14,
+    'identity': 15,
+    'sync': 16,
 }
 
 
@@ -127,68 +137,54 @@ def changed_paths(base):
 
 
 TIMES = []
-TIMES_LOCK = threading.Lock()
+FAILED = []
 PRINT_LOCK = threading.Lock()
-
-
-def record_time(seconds, label):
-    with TIMES_LOCK:
-        TIMES.append((seconds, label))
+LOG = None
+FAIL_FAST = False
 
 
 def timings(wall_seconds=None):
     with PRINT_LOCK:
         print('\nTime by step:')
-        with TIMES_LOCK:
-            for seconds, cmd in TIMES:
-                print(f'{seconds:6.0f}s  {cmd[:90]}')
-            step_sum = sum(t for t, _ in TIMES)
+        for seconds, cmd in TIMES:
+            print(f'{seconds:6.0f}s  {cmd[:90]}')
         if wall_seconds is not None:
-            print(f'{wall_seconds:6.0f}s  wall-clock total ({step_sum:.0f}s step sum)')
-        else:
-            print(f'{step_sum:6.0f}s  total')
+            print(f'{wall_seconds:6.0f}s  wall-clock total')
 
 
-def run(cmd, cwd=ROOT, env=None, label=None, buffered=False):
+def fail(label):
+    """Record a failed step; under --fail-fast, end the run here."""
+    FAILED.append(label)
+    if FAIL_FAST:
+        finish()
+
+
+def finish(wall_seconds=None):
+    """The last lines of a run: what each step took, what failed, and where the whole output is."""
+    timings(wall_seconds)
+    if LOG:
+        print(f'log: {LOG}')
+    if FAILED:
+        print('\n✗ failed:\n' + '\n'.join(f'    {label}' for label in FAILED), file=sys.stderr, flush=True)
+        os._exit(1) if threading.current_thread() is not threading.main_thread() else sys.exit(1)
+    print('\n✓ verify passed', flush=True)
+
+
+def run(cmd, cwd=ROOT, env=None, label=None, show=False):
+    """One step. Returns whether it passed. [show] prints its output even then (measurements)."""
     shown = label or ' '.join(cmd)
-    if not buffered:
-        with PRINT_LOCK:
-            print(f'\n▶ {shown}', flush=True)
-        started = time.monotonic()
-        r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **(env or {})}, shell=(os.name == 'nt' and cmd[0] in ('npm', 'npx')))
-        dt = time.monotonic() - started
-        record_time(dt, shown)
-        if r.returncode != 0:
-            with PRINT_LOCK:
-                print(f'\n✗ failed: {shown}', file=sys.stderr)
-            timings()
-            sys.exit(r.returncode)
-        return
-    started = time.monotonic()
-    r = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env={**os.environ, **(env or {})},
-        shell=(os.name == 'nt' and cmd[0] in ('npm', 'npx')),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-    )
-    dt = time.monotonic() - started
-    record_time(dt, shown)
+    code, output, seconds = steps.execute(cmd, cwd, env, LOG)
+    TIMES.append((seconds, shown))
+    passed = steps.passed_count(output)
     with PRINT_LOCK:
-        print(f'\n▶ {shown} ({dt:.1f}s)', flush=True)
-        if r.stdout:
-            print(r.stdout.rstrip(), flush=True)
-    if r.returncode != 0:
-        raise RuntimeError(f'failed ({r.returncode}): {shown}')
-
-
-def cargo_test(profile, extra):
-    """One `cargo test --workspace` step in the chosen profile, with libtest arguments in `extra`."""
-    return ['cargo', 'test', '--workspace', '--profile', profile, '--', *extra]
+        print(f"{'✓' if code == 0 else '✗'} {seconds:5.1f}s  {shown}{'' if passed is None else f'  ({passed} passed)'}", flush=True)
+        if code:
+            print('\n'.join('    ' + line for line in steps.failure_lines(output)), flush=True)
+        elif show:
+            print(output.rstrip(), flush=True)
+    if code:
+        fail(shown)
+    return code == 0
 
 
 def parse_package_name(package_id, manifest_dir):
@@ -249,39 +245,20 @@ def parse_artifact_executables(output):
 
 
 def build_test_binaries(profile, env=None):
-    """Compile workspace test binaries once and return their executable descriptors."""
+    """Compile the workspace's test binaries once: their descriptors, or None when they do not build."""
     cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--no-run', '--message-format=json']
     label = ' '.join(cmd)
-    with PRINT_LOCK:
-        print(f'\n▶ {label}', flush=True)
     started = time.monotonic()
-    r = subprocess.run(
-        cmd,
-        cwd=ROOT,
-        env={**os.environ, **(env or {})},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-    )
-    record_time(time.monotonic() - started, label)
-    if r.returncode != 0:
-        for line in r.stdout.splitlines():
-            if not line.startswith('{'):
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            rendered = msg.get('message', {}).get('rendered')
-            if rendered:
-                print(rendered, file=sys.stderr)
-        if r.stderr:
-            print(r.stderr[-4000:], file=sys.stderr)
-        print(f'\n✗ failed: {label}', file=sys.stderr)
-        timings()
-        sys.exit(r.returncode)
+    r = subprocess.run(cmd, cwd=ROOT, env={**os.environ, **(env or {})}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, encoding='utf-8', errors='replace')
+    TIMES.append((time.monotonic() - started, label))
+    print(f"{'✗' if r.returncode else '✓'} {TIMES[-1][0]:5.1f}s  {label}", flush=True)
+    if r.returncode:
+        messages = [json.loads(line) for line in r.stdout.splitlines() if line.startswith('{')]
+        rendered = [m['message']['rendered'] for m in messages if m.get('message', {}).get('level') == 'error']
+        print('\n'.join(rendered) or r.stderr[-4000:], flush=True)
+        fail(label)
+        return None
     return parse_artifact_executables(r.stdout)
 
 
@@ -294,8 +271,6 @@ def binary_exec_env(binary, extra_env=None):
 def list_test_binaries(binaries, env=None):
     """Run `<exe> --list` across all compiled test binaries and return `{test_name: (target, binary)}`."""
     cmd_label = f'list {len(binaries)} compiled test binaries'
-    with PRINT_LOCK:
-        print(f'\n▶ {cmd_label}  (checking TIMING_TESTS, LOAD_SENSITIVE_TESTS)', flush=True)
     started = time.monotonic()
 
     def probe(binary):
@@ -323,47 +298,8 @@ def list_test_binaries(binaries, env=None):
                 name, _, kind = line.partition(': ')
                 if kind.strip() in ('test', 'bench') and name.strip():
                     listed[name.strip()] = (binary['target'], binary)
-    record_time(time.monotonic() - started, cmd_label)
+    TIMES.append((time.monotonic() - started, cmd_label))
     return listed
-
-
-def parse_listed_tests(output):
-    """Parse combined stdout+stderr of `cargo test --workspace -- --list` into `{test_name: (pkg, target_flags) | None}`."""
-    targets = {}
-    current_pkg = None
-    current_target = None
-    running_re = re.compile(r'^\s*Running\s+(?:unittests\s+)?(\S+)\s+\((.+)\)\s*$')
-    for line in output.splitlines():
-        if line.lstrip().startswith('Doc-tests '):
-            current_target = None
-            continue
-        m = running_re.match(line)
-        if m:
-            rel = m.group(1).replace('\\', '/')
-            exe = os.path.basename(m.group(2))
-            stem = exe[:-4] if exe.endswith('.exe') else exe
-            crate_ident = re.sub(r'-[0-9a-f]{16}$', '', stem)
-            if rel == 'src/lib.rs':
-                current_pkg = crate_ident.replace('_', '-')
-                current_target = ('--lib',)
-            elif rel == 'src/main.rs':
-                pkg = current_pkg or crate_ident.replace('_', '-')
-                current_pkg = pkg
-                current_target = ('--bin', crate_ident.replace('_', '-'))
-            elif rel.startswith('tests/'):
-                sub = rel[len('tests/'):]
-                test_name = sub[:-len('/main.rs')] if sub.endswith('/main.rs') else os.path.splitext(sub)[0]
-                current_target = ('--test', test_name) if current_pkg else None
-            elif current_pkg:
-                bin_name = os.path.splitext(os.path.basename(rel))[0]
-                current_target = ('--bin', bin_name)
-            else:
-                current_target = None
-            continue
-        name, _, kind = line.partition(': ')
-        if kind.strip() in ('test', 'bench') and name.strip():
-            targets[name.strip()] = (current_pkg, current_target) if (current_pkg and current_target) else None
-    return targets
 
 
 def validate_timing_tests(listed):
@@ -387,14 +323,6 @@ def validate_timing_tests(listed):
     return [(f, listed[f]) for e in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS) for f in hits[e]]
 
 
-def perf_test_cmd(profile, name, target):
-    """Command to run one budget/load test alone in its owning binary when known."""
-    if target:
-        pkg, flags = target
-        return ['cargo', 'test', '-p', pkg, *flags, '--profile', profile, '--', *perf_args(name)]
-    return cargo_test(profile, perf_args(name))
-
-
 def perf_args(name):
     """libtest arguments that run one budget test. Core's benches are `#[ignore]`d so a plain
     `cargo test` never times them; without `--include-ignored` the perf pass reported them as
@@ -416,7 +344,7 @@ def run_perf_warmup(binary, name, env=None):
     started = time.monotonic()
     subprocess.run(cmd, cwd=binary['manifest_dir'], env={**os.environ, **binary_exec_env(binary, env)},
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    record_time(time.monotonic() - started, f'warm-up: {" ".join(cmd)}')
+    TIMES.append((time.monotonic() - started, f'warm-up: {" ".join(cmd)}'))
 
 
 def list_of(entry):
@@ -488,13 +416,11 @@ def run_web_stage(web_dir, perf=False):
     exclude = ['--', '--exclude', 'src/lib/acting-perf.test.ts'] if perf else []
     run(['npm', 'test', *exclude], cwd=web_dir, label='npm test')
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        futs = [
-            pool.submit(run, ['npm', 'run', 'check'], web_dir, None, 'npm run check', True),
-            pool.submit(run, ['npm', 'run', 'build'], web_dir, None, 'npm run build', True),
-        ]
-        for f in concurrent.futures.as_completed(futs):
-            f.result()
-    bundle_budgets(os.path.join(web_dir, 'dist'))
+        check = pool.submit(run, ['npm', 'run', 'check'], web_dir, None, 'npm run check')
+        built = pool.submit(run, ['npm', 'run', 'build'], web_dir, None, 'npm run build')
+    check.result()
+    if built.result() is not False:
+        bundle_budgets(os.path.join(web_dir, 'dist'))
 
 
 def binary_sort_key(binary):
@@ -510,7 +436,7 @@ def run_rust_binaries(binaries, timing_matches, env, test_threads=4):
         skips = [a for name in skips_by_exe.get(binary['exe'], ()) for a in ('--skip', name)]
         args = [binary['exe'], f'--test-threads={test_threads}', *skips]
         label = f"{binary['pkg']} ({binary['name']})"
-        run(args, cwd=binary['manifest_dir'], env=binary_exec_env(binary, env), label=label, buffered=True)
+        run(args, cwd=binary['manifest_dir'], env=binary_exec_env(binary, env), label=label)
 
     ordered = sorted(binaries, key=binary_sort_key)
     max_workers = max(1, min(2, len(ordered)))
@@ -520,145 +446,153 @@ def run_rust_binaries(binaries, timing_matches, env, test_threads=4):
             f.result()
 
 
-def main():
-    wall_start = time.monotonic()
-    # ▶ and ✓ crash a Windows console codepage when the output goes through a pipe
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, 'reconfigure'):
-            stream.reconfigure(encoding='utf-8')
-    # the owner's C: is nearly full: build on F: there unless told otherwise (NOTES, PROGRESS)
-    roomy = r'F:\DunBuild\chorus-target'
-    if os.name == 'nt' and 'CARGO_TARGET_DIR' not in os.environ and os.path.isdir(roomy):
-        os.environ['CARGO_TARGET_DIR'] = roomy
-    quick = '--quick' in sys.argv
-    android = '--android' in sys.argv
-    perf = '--perf' in sys.argv
-    stages = set(EVERYTHING)
-    # The bare flag defaults to main. A following option belongs to the gate, not the revision.
-    changed = None
-    if '--changed' in sys.argv:
-        at = sys.argv.index('--changed')
-        changed = '--changed='
-        if at + 1 < len(sys.argv) and not sys.argv[at + 1].startswith('-'):
-            changed = '--changed=' + sys.argv[at + 1]
-    if changed is None:
-        changed = next((a for a in sys.argv if a.startswith('--changed=')), None)
-    if changed:
-        base = changed.partition('=')[2] or 'main'
-        paths = changed_paths(base)
-        stages = stages_for(paths)
-        # what changed decides: a change to the Android app is never passed without its tests
-        android = 'android' in stages
-        print(f'{len(paths)} files changed since {base}: {", ".join(sorted(stages)) or "quick checks only"}', flush=True)
+def option_changed(argv):
+    """The base of `--changed`, `--changed REF` or `--changed=REF`; None without it. The bare flag means main,
+    and an option after it belongs to the gate, not the revision."""
+    for at, arg in enumerate(argv):
+        if arg == '--changed':
+            following = argv[at + 1] if at + 1 < len(argv) else '-'
+            return 'main' if following.startswith('-') else following
+        if arg.startswith('--changed='):
+            return arg.partition('=')[2] or 'main'
+    return None
 
+
+def quick_checks(editor):
+    """What reads only the sources and docs. Every run has them."""
     if shutil.which('node'):
         run(['node', 'scripts/gen-tokens.mjs', '--check'])
-        editor = os.path.join(ROOT, 'tools', 'pluralspec-editor')
-        if 'editor' in stages and has_node_modules(editor):
-            run(['npm', 'test'], cwd=editor)
+        folder = os.path.join(ROOT, 'tools', 'pluralspec-editor')
+        if editor and has_node_modules(folder):
+            run(['npm', 'test'], cwd=folder)
     run([sys.executable, 'scripts/decisions-index.py', '--check'])
     run([sys.executable, 'scripts/projection-check.py'])
     run([sys.executable, 'scripts/api-check.py'])
     # this script's own tests (its argument parsing, scripts/test_verify.py): cheap, so every run
     run([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'])
 
-    rust_binaries = []
-    rust_timing = []
-    rust_env = None
-    rust_profile = 'gate'
-    if 'rust' in stages:
-        run(['cargo', 'fmt', '--all', '--check'])
-        run(['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'])
-        if quick:
-            rust_profile, rust_env = 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
-        elif '--release' in sys.argv:
-            rust_profile, rust_env = 'release', None
-        else:
-            # optimised: the convergence simulator and proptests are CPU-heavy, and speed budgets
-            # only hold in optimised builds. Without release's link-time work (Cargo.toml, D-118).
-            rust_profile, rust_env = 'gate', None
-        rust_binaries = build_test_binaries(rust_profile, env=rust_env)
-        listed = list_test_binaries(rust_binaries, env=rust_env)
-        rust_timing = validate_timing_tests(listed)
-        if not perf:
-            # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
-            # unifies features across members, so a module that only exists behind `seal` can be
-            # missing from the default target and nothing notices (F3 A3)
-            core_skip = [a for name, (target, _) in rust_timing if target == ('chorus-core', ('--lib',)) for a in ('--skip', name)]
-            run(['cargo', 'test', '-p', 'chorus-core', '--lib', '--profile', rust_profile, '--', *core_skip], env=rust_env)
-            run(['cargo', 'test', '--workspace', '--doc', '--profile', rust_profile], env=rust_env)
 
-    web = os.path.join(ROOT, 'web')
-    run_web = 'web' in stages and has_node_modules(web)
+def rust_profile(quick):
+    """The Rust tests' cargo profile and environment."""
+    if quick:
+        return 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
+    if '--release' in sys.argv:
+        return 'release', None
+    # optimised: the convergence simulator and proptests are CPU-heavy, and speed budgets only hold
+    # in optimised builds. Without release's link-time work (Cargo.toml, D-118).
+    return 'gate', None
 
-    # Serial Cargo builds first so multiple `cargo` processes never contend on target/.cargo-lock.
+
+def build_rust(profile, env, perf):
+    """Lint and compile the Rust side: its test binaries and the timing tests among them."""
+    run(['cargo', 'fmt', '--all', '--check'])
+    run(['cargo', 'clippy', '--workspace', '--all-targets', '--keep-going', '--', '-D', 'warnings'])
+    binaries = build_test_binaries(profile, env=env)
+    if binaries is None:
+        return [], []
+    timing = validate_timing_tests(list_test_binaries(binaries, env=env))
+    if not perf:
+        # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
+        # unifies features across members, so a module that only exists behind `seal` can be missing
+        # from the default target and nothing notices (F3 A3). What it proves is the feature set, not
+        # speed, and the same tests run optimised above: so on `dev`, which compiles in a fraction.
+        skips = [a for name, (target, _) in timing if target == ('chorus-core', ('--lib',)) for a in ('--skip', name)]
+        run(['cargo', 'test', '-p', 'chorus-core', '--lib', '--', *skips], env=env)
+        run(['cargo', 'test', '--workspace', '--doc', '--profile', profile], env=env)
+    return binaries, timing
+
+
+def build_wasm(run_web):
     if run_web:
         # the shipped core: cargo wasm build, wasm-bindgen and Binaryen into web/src/lib/core/pkg (D-541)
         run(['node', 'web/build-core.mjs'])
-    elif 'wasm' in stages:
-        run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
-        if shutil.which('wasm-bindgen'):
-            target_dir = os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target')
-            wasm_file = os.path.join(target_dir, 'wasm32-unknown-unknown', 'wasm', 'chorus_wasm.wasm')
-            pkg_dir = os.path.join(ROOT, 'web', 'src', 'lib', 'core', 'pkg')
-            run(['wasm-bindgen', wasm_file, '--out-dir', pkg_dir, '--target', 'web'])
+        return
+    run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
+    if shutil.which('wasm-bindgen'):
+        target = os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target')
+        wasm = os.path.join(target, 'wasm32-unknown-unknown', 'wasm', 'chorus_wasm.wasm')
+        run(['wasm-bindgen', wasm, '--out-dir', os.path.join(ROOT, 'web', 'src', 'lib', 'core', 'pkg'), '--target', 'web'])
 
+
+def run_perf(timing, env):
+    """The budget and load-sensitive tests, each strictly alone and in series on the compiled binaries."""
+    if timing:
+        # warm up once with the first test (untimed) so a cold start doesn't trip it
+        first_name, (_target, first_binary) = timing[0]
+        run_perf_warmup(first_binary, first_name, env)
+    for name, (_target, binary) in timing:
+        run(perf_exe_cmd(binary, name), cwd=binary['manifest_dir'], env=binary_exec_env(binary, env),
+            label=f"{binary['pkg']}::{binary['name']} --exact {name}", show=True)
+
+
+def run_android(gradlew, perf):
+    args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '--continue', '-Pchorus.devVersion=true', '--console=plain']
+    if '--offline' in sys.argv:
+        args.append('--offline')
+    run(args, cwd=os.path.join(ROOT, 'android'), env={'PERF': '1'} if perf else {})
+
+
+def main():
+    global LOG, FAIL_FAST
+    wall_start = time.monotonic()
+    steps.utf8_output()
+    buildenv.apply()
+    LOG = steps.new_log('verify.log')
+    FAILED.clear()
+    TIMES.clear()
+    FAIL_FAST = '--fail-fast' in sys.argv
+    android = '--android' in sys.argv
+    perf = '--perf' in sys.argv
+    stages = set(EVERYTHING)
+    base = option_changed(sys.argv)
+    if base:
+        paths = changed_paths(base)
+        stages = stages_for(paths)
+        # what changed decides: a change to the Android app is never passed without its tests
+        android = 'android' in stages
+        print(f'{len(paths)} files changed since {base}: {", ".join(sorted(stages)) or "quick checks only"}', flush=True)
+    rust = 'rust' in stages
+    web = os.path.join(ROOT, 'web')
+    run_web = 'web' in stages and has_node_modules(web)
     gradlew = os.path.join(ROOT, 'android', 'gradlew.bat' if os.name == 'nt' else 'gradlew')
-    if android and os.path.exists(gradlew):
+    if 'web' in stages and not run_web:
+        print('(web: skipped — run `npm ci` in web/ first)')
+    if android and not os.path.exists(gradlew):
+        print('(android: no gradlew yet)')
+        android = False
+
+    quick_checks('editor' in stages)
+    # Cargo builds one after another: several at once only wait on each other's lock.
+    profile, env = rust_profile('--quick' in sys.argv)
+    binaries, timing = build_rust(profile, env, perf) if rust else ([], [])
+    if run_web or 'wasm' in stages:
+        build_wasm(run_web)
+    if android:
         # JVM unit tests load the host debug build of chorus-ffi (core-bridge/build.gradle.kts)
         run(['cargo', 'build', '-p', 'chorus-ffi'])
 
-    if 'rust' in stages and perf:
-        # Quiet machine invariant: --perf runs each budget/load test strictly alone and in series;
-        # warm up once with the first selected test (untimed) so cold startup doesn't trip it
-        if rust_timing:
-            first_name, (_target, first_binary) = rust_timing[0]
-            run_perf_warmup(first_binary, first_name, rust_env)
-        for name, (_target, binary) in rust_timing:
-            run(
-                perf_exe_cmd(binary, name),
-                cwd=binary['manifest_dir'],
-                env=binary_exec_env(binary, rust_env),
-                label=f"{binary['pkg']}::{binary['name']} --exact {name}",
-            )
+    if perf:
+        # a quiet machine is the point: nothing overlaps
+        if rust:
+            run_perf(timing, env)
         if run_web:
-            try:
-                run_web_stage(web, perf=True)
-            except RuntimeError as exc:
-                print(f'\n✗ {exc}', file=sys.stderr)
-                timings(time.monotonic() - wall_start)
-                sys.exit(1)
-        elif 'web' in stages and os.path.isdir(web):
-            print('\n(web: skipped — run `npm ci` in web/ first)')
+            run_web_stage(web, perf=True)
+        if android:
+            run_android(gradlew, perf=True)
     else:
-        try:
-            if rust_binaries:
-                run_rust_binaries(rust_binaries, rust_timing, rust_env)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            # Gradle is mostly one long wait: it shares the machine with the Rust tests. The web suite goes
+            # after the Rust tests, because it has timings of its own (search.test.ts, 16 ms).
+            gradle = pool.submit(run_android, gradlew, False) if android else None
+            if binaries:
+                run_rust_binaries(binaries, timing, env)
             if run_web:
-                run_web_stage(web, perf=perf)
-            elif 'web' in stages and os.path.isdir(web):
-                print('\n(web: skipped — run `npm ci` in web/ first)')
-        except RuntimeError as exc:
-            print(f'\n✗ {exc}', file=sys.stderr)
-            timings(time.monotonic() - wall_start)
-            sys.exit(1)
-
-    if android and os.path.exists(gradlew):
-        env = {'PERF': '1'} if perf else {}
-        jbr = r'C:\Program Files\Android\Android Studio\jbr'
-        if os.name == 'nt' and os.path.isdir(jbr):
-            env['JAVA_HOME'] = jbr
-        if os.name == 'nt' and os.path.isdir(r'F:\DunBuild\gradle'):
-            env['GRADLE_USER_HOME'] = r'F:\DunBuild\gradle'
-        gradle_args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '-Pchorus.devVersion=true', '--console=plain']
-        if '--offline' in sys.argv:
-            gradle_args.append('--offline')
-        run(gradle_args, cwd=os.path.join(ROOT, 'android'), env=env)
-    elif android:
-        print('\n(android: no gradlew yet)')
-
-    timings(time.monotonic() - wall_start)
-    print('\n✓ verify passed')
+                if gradle:
+                    gradle.result()
+                run_web_stage(web)
+            if gradle:
+                gradle.result()
+    finish(time.monotonic() - wall_start)
 
 
 if __name__ == '__main__':

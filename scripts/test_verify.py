@@ -138,44 +138,7 @@ class ChangedBaseTests(unittest.TestCase):
         self.assertIn([sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], commands)
 
 
-class ListedTestsTargetTests(unittest.TestCase):
-    def test_parse_listed_tests_tracks_packages_and_targets(self):
-        sample = "\n".join([
-            "     Running unittests src\\lib.rs (F:\\DunBuild\\chorus-target\\gate\\deps\\chorus_core-72135a5dee707969.exe)",
-            "identity::tests::resolve_500_members: test",
-            "     Running tests\\perf.rs (F:\\DunBuild\\chorus-target\\gate\\deps\\perf-0643015601aee4b6.exe)",
-            "core_perf: test",
-            "     Running unittests src\\lib.rs (target/gate/deps/chorus_server-308add4cd661b528)",
-            "blobs::tests::a_page_of_uploads_in_flight_does_not_reset_the_sweep: test",
-            "     Running tests\\sync\\main.rs (F:\\DunBuild\\chorus-target\\gate\\deps\\sync-bc3eb454d9b97d10.exe)",
-            "chaos::chaos: test",
-            "     Running tests\\search.rs (F:\\DunBuild\\chorus-target\\gate\\deps\\search-03292a52206216e6.exe)",
-            "sparse_current_view_50k_first_screen_stays_within_budget: test",
-            "   Doc-tests chorus_server",
-        ])
-        parsed = verify.parse_listed_tests(sample)
-        self.assertEqual(parsed["identity::tests::resolve_500_members"], ("chorus-core", ("--lib",)))
-        self.assertEqual(parsed["core_perf"], ("chorus-core", ("--test", "perf")))
-        self.assertEqual(
-            parsed["blobs::tests::a_page_of_uploads_in_flight_does_not_reset_the_sweep"],
-            ("chorus-server", ("--lib",)),
-        )
-        self.assertEqual(parsed["chaos::chaos"], ("chorus-server", ("--test", "sync")))
-        self.assertEqual(
-            parsed["sparse_current_view_50k_first_screen_stays_within_budget"],
-            ("chorus-server", ("--test", "search")),
-        )
-
-    def test_perf_test_cmd_targets_single_binary(self):
-        self.assertEqual(
-            verify.perf_test_cmd("gate", "chaos::chaos", ("chorus-server", ("--test", "sync"))),
-            ["cargo", "test", "-p", "chorus-server", "--test", "sync", "--profile", "gate", "--", "--include-ignored", "--exact", "--nocapture", "chaos::chaos"],
-        )
-        self.assertEqual(
-            verify.perf_test_cmd("gate", "orphan", None),
-            ["cargo", "test", "--workspace", "--profile", "gate", "--", "--include-ignored", "--exact", "--nocapture", "orphan"],
-        )
-
+class TestBinaryTests(unittest.TestCase):
     def test_parse_artifact_executables_and_perf_exe_cmd(self):
         messages = "\n".join([
             json.dumps({
