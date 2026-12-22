@@ -7,10 +7,13 @@ mod common;
 mod ancestry_invariants;
 mod chat_policy_choke_point;
 mod choke_points;
+mod condition_choke_point;
 mod deps_choke_point;
 mod device_read_choke_point;
 mod fenced_writes_choke_point;
+mod identity_release_writers;
 mod saved_state_choke_point;
+mod unit_choke_point;
 
 #[test]
 fn source_scan_c_raw_string_is_one_literal() {

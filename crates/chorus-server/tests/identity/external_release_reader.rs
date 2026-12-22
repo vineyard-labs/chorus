@@ -6,7 +6,7 @@
 //! lists) is where relations are shown, and every other surface (posts, spaces, blobs, the
 //! notifier's follower view and space front status) is held to leaking none of it at every step.
 
-mod common;
+use crate::common;
 
 use chorus_server::{identity_release, notifier, posts, profiles, space_fronts, spaces};
 use common::identity::World;
@@ -964,7 +964,7 @@ fn purging_a_viewer_preserves_other_viewers_baseline() {
 #[test]
 fn incoming_relation_probes_use_relationship_to() {
     // Explain the production statement itself, keeping the SQL inside the audited function.
-    let body = include_str!("../src/identity_release.rs").split_once("fn relations_ending_at(").unwrap().1;
+    let body = include_str!("../../src/identity_release.rs").split_once("fn relations_ending_at(").unwrap().1;
     let sql = body.split('"').nth(1).unwrap();
     let w = World::new();
     let mut explain = w.c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();

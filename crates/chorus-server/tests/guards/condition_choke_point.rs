@@ -1,5 +1,5 @@
 //! D-443: only identity/condition.rs interprets relationship conditions.
-mod common;
+use crate::common;
 use common::source_scan::{blank, collect_rs_files, is_ident, lex, test_module_ranges};
 use std::path::Path;
 

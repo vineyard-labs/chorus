@@ -537,7 +537,11 @@ async fn every_route_survives_what_callers_can_throw_at_it() {
         let panics = panics.clone();
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            panics.lock().unwrap().push(info.to_string());
+            // the hook is the whole process's: a failing test beside this one is not the server's panic
+            let in_a_test = info.location().is_some_and(|at| at.file().replace('\\', "/").contains("/tests/"));
+            if !in_a_test {
+                panics.lock().unwrap().push(info.to_string());
+            }
             default(info);
         }));
     }

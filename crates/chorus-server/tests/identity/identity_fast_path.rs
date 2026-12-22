@@ -5,7 +5,7 @@
 //! one of those; on every world search's SQL guard (before its `LIMIT`) and the Rust view agree,
 //! and the reader's shortcut never shows a chat the full stage 4 hides.
 
-mod common;
+use crate::common;
 
 use chorus_core::identity;
 use chorus_server::access::read::{CurrentView, find_message_sql};

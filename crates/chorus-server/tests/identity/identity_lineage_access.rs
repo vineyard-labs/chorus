@@ -8,7 +8,7 @@
 //! `members` message audiences; `chat_exclude:` through lineage; sticky speakers (`autoproxy:`) in
 //! `messages::send`; and `identity_cache` equivalence across remap ops and timed bounds.
 
-mod common;
+use crate::common;
 
 use chorus_core::identity::access::{Kept, Speakers};
 use chorus_server::access::{blob, identity, read::CurrentView};

@@ -3,7 +3,7 @@
 //! for all its ops), which the server and the reference server both call. No other source spells
 //! a unit's answer codes, and both servers reach the two functions.
 
-mod common;
+use crate::common;
 
 use common::source_scan::is_external_test_module;
 use std::path::{Path, PathBuf};

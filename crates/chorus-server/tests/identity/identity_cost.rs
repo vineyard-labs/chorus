@@ -10,7 +10,7 @@
 //! Run it explicitly in **release** (it is `#[ignore]` so the gate's ordinary run skips it):
 //!
 //! ```text
-//! cargo test --release -p chorus-server --test identity_cost -- --ignored --nocapture
+//! cargo test --release -p chorus-server --test identity identity_cost -- --ignored --nocapture
 //! ```
 //!
 //! §13's numbers were measured in release, and the `gate` profile (LTO off, 16 codegen units) is

@@ -174,7 +174,7 @@ fn summary(l: &held::Ledger) -> Value {
 
 #[test]
 fn held_ledger_fixtures() {
-    let data: Value = serde_json::from_str(include_str!("../../../fixtures/identity/held/ledger.json")).unwrap();
+    let data: Value = serde_json::from_str(include_str!("../../../../fixtures/identity/held/ledger.json")).unwrap();
     assert_eq!(data["account_id"], ACCT);
     for case in data["cases"].as_array().unwrap() {
         let ops: Vec<Op> = serde_json::from_value(case["ops"].clone()).unwrap();
@@ -192,7 +192,7 @@ fn held_ledger_fixtures() {
 /// replacement in at the original time; the unselected one stays out; the index agrees.
 #[test]
 fn masked_fold_skips_held_ops_and_takes_selected_replacements() {
-    let data: Value = serde_json::from_str(include_str!("../../../fixtures/identity/held/ledger.json")).unwrap();
+    let data: Value = serde_json::from_str(include_str!("../../../../fixtures/identity/held/ledger.json")).unwrap();
     let case = data["cases"]
         .as_array()
         .unwrap()

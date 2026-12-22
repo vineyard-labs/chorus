@@ -134,7 +134,7 @@ edit.
 answer: `t_held`, the items (sorted by item id, with reason, detail, `decided_by`, `at_ingest` and
 the winning resolution), the ops the front fold leaves out, the replacements it takes in, and the
 ops D-262 may erase. They are op-level cases with their own runner
-(`crates/chorus-core/tests/identity_held.rs`, which also replays each case reversed and rebuilt from
+(`crates/chorus-core/tests/suite/identity_held.rs`, which also replays each case reversed and rebuilt from
 its evidence); the resolver runner skips the directory, as it does `lineage/records/`. The ids and
 clocks are spelled out by a script; the expectations were written by hand from the rules.
 ## External `one_shown` and the release planner (`effects/`)
@@ -184,6 +184,6 @@ its applicable schedule. A displayed state stays until its own change is due whi
 member remains named. A condition can only use layers shown on the front it tests.
 
 Both files are op/planner-level cases with their own runner
-(`crates/chorus-core/tests/identity_release.rs`); the resolver runner
+(`crates/chorus-core/tests/suite/identity_release.rs`); the resolver runner
 (`crates/chorus-core/src/identity/conformance.rs`) skips them, as it does `lineage/records/` and
 `held/`.

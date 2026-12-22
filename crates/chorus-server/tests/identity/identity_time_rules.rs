@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use chorus_core::{hlc::Hlc, op::Op};
 use chorus_server::{ingest, project};
 use common::identity::{NOW, World};

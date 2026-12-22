@@ -22,7 +22,7 @@ fn preview_removed_suppression() {
 /// Release wall-clock budget for effect-change preview (SPEC §9 / D-545, best of 3 samples
 /// < 100 ms per workload, < 150 ms for 1000/2000 unrelated rows and 20000 connected grants). Ignored by default; run by
 /// `verify.py --perf` or:
-/// `cargo test --release -p chorus-core --test identity_preview preview_conditional_budget -- --ignored --nocapture`
+/// `cargo test --release -p chorus-core --test suite preview_conditional_budget -- --ignored --nocapture`
 #[test]
 #[ignore = "release performance check"]
 fn preview_conditional_budget() {
@@ -883,7 +883,7 @@ fn preview_choke_point() {
             }
         }
     }
-    let api = include_str!("../src/api.rs");
+    let api = include_str!("../../src/api.rs");
     assert_eq!(api.matches("preview::impact(").count(), 1);
     for path in std::fs::read_dir(crates.join("chorus-core/src/identity")).unwrap() {
         let path = path.unwrap().path();
@@ -1009,7 +1009,8 @@ fn preview_shape_edit_incompatibility_and_overridden_effects() {
 }
 #[test]
 fn preview_bridge_matrix() {
-    for v in serde_json::from_str::<Vec<Value>>(include_str!("../../../fixtures/identity_preview/cases.json")).unwrap()
+    for v in
+        serde_json::from_str::<Vec<Value>>(include_str!("../../../../fixtures/identity_preview/cases.json")).unwrap()
     {
         let call = if v["kind"] == "type" { api::identity_preview_type } else { api::identity_preview_relation };
         let p: Value = serde_json::from_str(

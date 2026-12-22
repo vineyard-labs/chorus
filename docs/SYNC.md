@@ -587,7 +587,7 @@ the saved rows, a reload, another tab's handoff (`adopt_local`).
   all refused, an op stored before a duplicate; nothing is counted on a storage error, and the
   accepted counter never goes down (Astra d547 r2). The stored op and what is sent on carry no `unit`, a restore
   re-push included. The answer codes are core's (`UNIT_WAITING`, `UNIT_REFUSED`, `BAD_UNIT`,
-  `INCOMPLETE_UNIT`): `tests/unit_choke_point.rs` fails if any other source spells them, if any
+  `INCOMPLETE_UNIT`): `tests/guards/unit_choke_point.rs` fails if any other source spells them, if any
   server source uses a decision constant (only `UNIT_WAITING`, in `accept_unit`'s held chain), if
   `accept_unit` builds an answer itself, if `unit_refusal` and `unit_answers` are not called inside
   `accept_unit` and `MemServer`'s push, or if the

@@ -296,7 +296,7 @@ fn fixtures_pass() {
         // (`tests/remap_batch.rs` gives its batches to core); `upgrade_recovery` is an older build's
         // saved state (`tests/upgrade_recovery.rs`); `schedule` holds time_rules renewal vectors run
         // by `schedule`'s `shared_renewal_contract` and the web/Android conformance suites;
-        // `identity_preview` is run by `tests/identity_preview.rs` and both clients' bridge matrices
+        // `identity_preview` is run by `tests/suite/identity_preview.rs` and both clients' bridge matrices
         let own_runner = matches!(
             area.file_name().and_then(|n| n.to_str()),
             Some("access" | "identity_preview" | "remap_batch" | "schedule" | "upgrade_recovery")
@@ -311,7 +311,7 @@ fn fixtures_pass() {
                     && !f.ends_with("keys/alg.json")
                     && !f.ends_with("keys/root.json")
                     // Multi-case protocol and resolver vectors have dedicated runners in
-                    // tests/welcome_caps.rs and api::tests::r2r_tests::device_chat_vectors.
+                    // tests/suite/welcome_caps.rs and api::tests::r2r_tests::device_chat_vectors.
                     && !f.ends_with("welcome_caps/cases.json")
                     && !f.ends_with("device_chat/cases.json")
                 {

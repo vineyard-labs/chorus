@@ -55,7 +55,7 @@ enum SurfaceSpec {
 
 fn one_shown_cases() -> Vec<OneShownCase> {
     let file: OneShownFile =
-        serde_json::from_str(include_str!("../../../fixtures/identity/effects/one_shown_external.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../fixtures/identity/effects/one_shown_external.json")).unwrap();
     file.cases
 }
 
@@ -216,7 +216,7 @@ struct PlanCase {
 
 fn release_cases() -> Vec<PlanCase> {
     let file: PlanFile =
-        serde_json::from_str(include_str!("../../../fixtures/identity/effects/release_plan.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../fixtures/identity/effects/release_plan.json")).unwrap();
     file.cases
 }
 

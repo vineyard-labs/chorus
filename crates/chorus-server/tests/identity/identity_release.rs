@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 fn case(name: &str) -> PlanInput {
     let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../fixtures/identity/effects/release_plan.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../fixtures/identity/effects/release_plan.json")).unwrap();
     serde_json::from_value(fixture["cases"].as_array().unwrap().iter().find(|c|c["name"].as_str().unwrap().starts_with(name)).unwrap()["input"].clone()).unwrap()
 }
 fn memory() -> Connection {

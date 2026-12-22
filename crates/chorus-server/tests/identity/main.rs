@@ -7,6 +7,7 @@ mod access_common;
 mod common;
 
 mod access_damaged;
+mod external_release_reader;
 mod identity_agreement;
 mod identity_consumers_activity;
 mod identity_consumers_notifier;
@@ -16,5 +17,9 @@ mod identity_consumers_presence;
 mod identity_consumers_profiles;
 mod identity_consumers_search;
 mod identity_cost;
+mod identity_fast_path;
+mod identity_lineage_access;
 mod identity_r7_invariants;
+mod identity_release;
 mod identity_switch_perms;
+mod identity_time_rules;

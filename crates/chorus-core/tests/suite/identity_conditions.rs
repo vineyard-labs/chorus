@@ -421,7 +421,7 @@ fn unavailable_follow_recovery_does_not_satisfy_a_condition() {
 #[test]
 fn identity_shown_conditions_read_the_displayed_recorded_fronts() {
     let data: Value =
-        serde_json::from_str(include_str!("../../../fixtures/identity/relations/dual_groups.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../fixtures/identity/relations/dual_groups.json")).unwrap();
     let case = data["cases"].as_array().unwrap().iter().find(|c| c["name"] == "ab primary").unwrap();
     let mut p = case["projection"].clone();
     p["rows"]["relationship"]["r"]["fields"]["condition"] = json!({"present":{"who":{"member":"a"}}});
@@ -445,7 +445,7 @@ fn identity_shown_conditions_follow_the_shared_recorded_predicate() {
     use chorus_core::map::Map as BTreeMap;
 
     let data: Value =
-        serde_json::from_str(include_str!("../../../fixtures/identity/relations/dual_groups.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../fixtures/identity/relations/dual_groups.json")).unwrap();
     let original =
         data["cases"].as_array().unwrap().iter().find(|c| c["name"] == "ab primary").unwrap()["projection"].clone();
     let entry = |id: &str| json!({"subject_type":"member","subject_id":id,"layer_id":"front","is_primary":id == "b"});

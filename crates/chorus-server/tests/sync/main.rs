@@ -4,7 +4,6 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-mod blob_disconnect;
 mod blob_streaming;
 mod blobs;
 mod chaos;

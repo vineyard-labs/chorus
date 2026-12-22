@@ -9,7 +9,7 @@ use chorus_core::sync::{
 use serde_json::{Value, json};
 
 fn fixture() -> Value {
-    serde_json::from_str(include_str!("../../../fixtures/welcome_caps/cases.json")).unwrap()
+    serde_json::from_str(include_str!("../../../../fixtures/welcome_caps/cases.json")).unwrap()
 }
 
 fn strings(value: &Value) -> Vec<String> {

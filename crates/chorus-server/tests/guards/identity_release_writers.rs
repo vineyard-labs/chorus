@@ -117,7 +117,7 @@ fn journal_has_one_writer() {
 fn planted_bypass() {
     assert!(copied_policy(r#""bucket.unassign" => true"#));
     assert!(copied_policy("kind GLOB 'bucket.*'"));
-    let good = include_str!("../src/identity_release.rs");
+    let good = include_str!("../../src/identity_release.rs");
     assert!(routes_through_choke_points(good));
     assert!(copied_release_policy(&format!(r#"{good} "bucket.assign" | "bucket.unassign" => {{"#)));
     assert!(!routes_through_choke_points("notifier::policy_edit(a)"));
