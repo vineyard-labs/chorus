@@ -3,6 +3,9 @@
 //! for all its ops), which the server and the reference server both call. No other source spells
 //! a unit's answer codes, and both servers reach the two functions.
 
+mod common;
+
+use common::source_scan::is_external_test_module;
 use std::path::{Path, PathBuf};
 
 const CODES: &[&str] = &["\"unit_waiting\"", "\"unit_refused\"", "\"bad_unit\"", "\"incomplete_unit\""];
@@ -24,6 +27,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if (name.ends_with(".rs") || name.ends_with(".ts") || name.ends_with(".svelte") || name.ends_with(".kt"))
             && !name.contains(".test.")
             && !name.ends_with("Test.kt")
+            // a module's own test file, declared under `#[cfg(test)]`, is not shipped
+            && !is_external_test_module(&p)
         {
             out.push(p);
         }
