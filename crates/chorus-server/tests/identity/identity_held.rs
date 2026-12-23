@@ -2380,62 +2380,124 @@ fn only_a_remap_reads_the_whole_log_for_the_ledger() {
     assert_eq!((&ledger.items, &ledger.mask, ledger.through), (&whole.items, &whole.mask, whole.through));
 }
 
-/// §13 hot-path release bench (Opus L2, Astra M8): one live switch through ingest, and one read of
-/// everything a switch screen asks (own front, publication, lineage), after 10,000 switches.
+/// §13 hot-path release bench (Opus L2, Astra M8; I2a2a S1): one live switch through ingest, and one
+/// read of everything a switch screen asks (own front, publication, lineage), after a long history.
 ///
-/// `off` is the cost before held review: the cap is off, which is what every account pays today.
-/// `inactive` and `clean` are the ordinary accounts and are held to it. The I6 target is 10 % over it
-/// (IDENTITY §13); `clean` misses that today, because the publication reads the front cache a second
-/// time, so the limit here only catches a fold of the whole log coming back. `item`, `restored` and
-/// `quarantined` have evidence to weigh, every op folds their whole log again, and nothing limits them
-/// yet: that must be settled before `CAP_IDENT3` is released.
+/// Each limited row is also measured with the cap off, on the same account: what it pays before held
+/// review. The accounts the frontier (S1) is for are held to at most 1 ms over that per switch and per
+/// read, and must stay flat from 1,000 to 10,000 switches: `inactive`, `clean`, `remap` (a split applied), `item` (one
+/// held late split), `resolved` (the same, applied) and `follower` (an item, a follower and a space).
+/// Their split is of a member who fronted once. `bigitem` splits one who fronted half the history: its
+/// item names every switch the split rewrites, so it costs what that list costs, and has no limit.
+/// The rows S2 and S3 are for are measured without a limit: `legacy` (only `front.switch`, so the
+/// publication folds the log), `restored` (1, 100, 1,000 restored switches), `imported`, and
+/// `quarantined`, which stays slow by design; so is `items` (1,000 held switches), which grows with the
+/// items. `push500` is one push of 500 restored switches, in total.
 ///
 /// Run with: `cargo test -p chorus-server --profile gate --test identity
 /// identity_held::held_hot_path_long_history_budget -- --exact --ignored --nocapture`
 #[test]
 #[ignore = "release-mode §13 held hot-path budget"]
 fn held_hot_path_long_history_budget() {
-    const HISTORY: u64 = 10_000;
     let base = 1_795_000_000_000i64;
-    let mut p50 = std::collections::BTreeMap::new();
-    for kind in ["off", "inactive", "clean", "item", "restored", "quarantined"] {
-        let _g = (kind != "off").then(held::enable_ident3_for_test);
-        let env = Env::new(&format!("bench-10k-{kind}"));
+    // switch p50, read p50, switch p95, read p95, ledger p50 (µs)
+    let measure = |kind: &str, history: u64, cap: bool| -> [u128; 5] {
+        let _g = cap.then(held::enable_ident3_for_test);
+        let env = Env::new(&format!("bench-{history}-{kind}-{cap}"));
         let (_l, conn) = env.open_server();
         let acct = uid(1);
         let (s1, s2) = make_account(&conn, &acct, "alice");
-        let (kit, rin, kb, kc) = (uid(10), uid(11), uid(12), uid(13));
-        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin"), (&kb, "Kb"), (&kc, "Kc")], 20);
+        let (kit, rin, kb, kc, ash) = (uid(10), uid(11), uid(12), uid(13), uid(14));
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin"), (&kb, "Kb"), (&kc, "Kc"), (&ash, "Ash")], 20);
+        let legacy = |s: &Session, n: u64, m: &str, t: i64| {
+            let e = json!([{"subject_type": "member", "subject_id": m, "level": "front"}]);
+            let mut o = mk_op(s, n, "front.switch", 1, Some(&acct), 0, json!({"entries": e}));
+            o.device_at = t;
+            o
+        };
+        let next = |s: &Session, n: u64, m: &str, t: i64| {
+            if kind == "legacy" { legacy(s, n, m, t) } else { switch_op(s, n, m, t) }
+        };
+        let imported = kind == "imported";
         {
             let tx = conn.unchecked_transaction().unwrap();
-            for i in 0..HISTORY {
+            for i in 0..history {
                 let t = base + (i as i64) * 1000;
-                let mut o = switch_op(&s1, 100 + i, if i % 2 == 0 { &kit } else { &rin }, t);
+                let mut o = next(&s1, 100 + i, if i % 2 == 0 { &kit } else { &rin }, t);
                 o.account_id = Some(acct.clone());
                 o.occurred_at = Some(t);
                 o.received_at = Some(t);
-                chorus_server::oplog::insert(&tx, &o, false, false).unwrap();
+                chorus_server::oplog::insert_with_unproven(&tx, &o, false, false, imported).unwrap();
+            }
+            if imported {
+                let mut on = holds_on_op(&s1, 20_000);
+                on.account_id = Some(acct.clone());
+                on.occurred_at = Some(base);
+                on.received_at = Some(base);
+                chorus_server::oplog::insert_with_unproven(&tx, &on, false, false, true).unwrap();
             }
             tx.commit().unwrap();
         }
         chorus_server::fronts::rebuild_account(&conn, &acct).unwrap();
         let t = base + 20_000_000;
-        if !matches!(kind, "off" | "inactive") {
+        if imported {
+            held::fold_after_import(&conn, &acct).unwrap();
+        } else if cap && kind != "inactive" {
             push(&conn, &s1, holds_on_op(&s1, 20_000), t, false);
         }
+        // a split the phone made before it saw a switch of the member it splits: Ash, who fronted once,
+        // or (`bigitem`) Kit, who fronted every other switch of the history
+        let late_split = |n: u64| {
+            let m = if kind == "bigitem" { &kit } else { &ash };
+            push(&conn, &s1, switch_op(&s1, n, m, t + 1000), t + 1000, false);
+            push(&conn, &s2, split_op(&s2, n + 1, &uid(40), m, &kb, &kc, 0), t + 2000, false);
+            let l = held::load_ledger(&conn, &acct).unwrap();
+            assert_eq!(l.as_ref().is_some_and(|l| !l.items.is_empty()), cap);
+            l.and_then(|l| l.items.first().map(|i| i.item_id.clone()))
+        };
+        let restore = |count: u64, from: u64| {
+            for i in 0..count {
+                let m = if i % 2 == 0 { &kit } else { &rin };
+                push(&conn, &s1, switch_op(&s1, from + i, m, t + 1000 + i as i64), t + 1000, true);
+            }
+        };
         match kind {
-            "item" => {
-                push(&conn, &s1, switch_op(&s1, 20_001, &kit, t + 1000), t + 1000, false);
-                push(&conn, &s2, split_op(&s2, 20_002, &uid(40), &kit, &kb, &kc, 0), t + 2000, false);
-                assert!(!held::load_ledger(&conn, &acct).unwrap().unwrap().items.is_empty());
+            "remap" => {
+                push(&conn, &s1, split_op(&s1, 20_001, &uid(40), &kb, &kit, &kc, i64::MAX), t + 1000, false);
+                assert!(held::load_ledger(&conn, &acct).unwrap().is_none_or(|l| l.items.is_empty()));
             }
-            "restored" => {
-                push(&conn, &s1, switch_op(&s1, 20_001, &kit, t + 1000), t + 1000, true);
-                assert!(!held::load_ledger(&conn, &acct).unwrap().unwrap().evidence.unproven_ranges.is_empty());
+            "item" | "bigitem" => drop(late_split(20_001)),
+            "follower" => {
+                let follower = uid(2);
+                let _ = make_account(&conn, &follower, "bob");
+                add_follow(&conn, &uid(4), &follower, &acct);
+                setup_shared_space(&conn, &uid(3), &acct, &follower);
+                drop(late_split(20_001));
             }
+            "resolved" => {
+                if let Some(item) = late_split(20_001) {
+                    push(&conn, &s1, resolve_op(&s1, 20_003, &item, "apply"), t + 3000, false);
+                }
+            }
+            "items" => {
+                // a split of Kit that applies: every later switch naming Kit waits for a placement
+                push(&conn, &s1, split_op(&s1, 20_001, &uid(40), &kit, &kb, &kc, i64::MAX), t + 1000, false);
+                for i in 0..1000 {
+                    push(&conn, &s1, switch_op(&s1, 21_000 + i, &kit, t + 2000 + i as i64), t + 2000, false);
+                }
+                assert_eq!(held::load_ledger(&conn, &acct).unwrap().unwrap().items.len(), 1000);
+            }
+            "restored" => restore(1, 20_001),
+            "restored100" => restore(100, 20_001),
+            "restored1000" => restore(1000, 20_001),
             "quarantined" => {
                 conn.execute("UPDATE identity_ledger_checkpoint SET quarantined = 1", []).unwrap();
                 assert!(held::load_ledger(&conn, &acct).unwrap().unwrap().quarantined);
+            }
+            "push500" => {
+                let st = std::time::Instant::now();
+                restore(500, 20_001);
+                return [st.elapsed().as_micros(), 0, 0, 0, 0];
             }
             _ => {}
         }
@@ -2443,7 +2505,7 @@ fn held_hot_path_long_history_budget() {
         let mut us = [Vec::new(), Vec::new(), Vec::new()];
         for i in 0..100u64 {
             let t = base + 30_000_000 + (i as i64) * 1000;
-            let op = switch_op(&s1, 30_000 + i, if i % 2 == 0 { &kit } else { &rin }, t);
+            let op = next(&s1, 30_000 + i, if i % 2 == 0 { &kit } else { &rin }, t);
             let st = std::time::Instant::now();
             push(&conn, &s1, op, t, false);
             us[0].push(st.elapsed().as_micros());
@@ -2460,16 +2522,48 @@ fn held_hot_path_long_history_budget() {
         }
         us.iter_mut().for_each(|v| v.sort_unstable());
         let [sw, rd, led] = &us;
-        println!(
-            "§13 {HISTORY} switches, {kind:<11} switch p50={:>7}us p95={:>7}us | read p50={:>7}us p95={:>7}us | ledger p50={:>7}us",
-            sw[50], sw[95], rd[50], rd[95], led[50]
-        );
-        p50.insert(kind, [sw[50], rd[50]]);
-    }
-    for kind in ["inactive", "clean"] {
+        [sw[50], rd[50], sw[95], rd[95], led[50]]
+    };
+    let only: Option<String> = std::env::var("HELD_BENCH_ONLY").ok();
+    let mut p50 = std::collections::BTreeMap::new();
+    let limited = ["inactive", "clean", "remap", "item", "resolved", "follower"];
+    let unlimited = ["bigitem", "legacy", "restored", "restored100", "restored1000", "imported", "items", "quarantined"];
+    let mut over = Vec::new();
+    for kind in limited.into_iter().chain(unlimited).chain(["push500"]) {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|k| k == kind)) {
+            continue;
+        }
+        let limit = limited.contains(&kind);
+        let sizes: &[u64] = if limit { &[1_000, 10_000] } else { &[10_000] };
+        for &history in sizes {
+            // the same account with held review off: what it pays today
+            for cap in if limit { [false, true].as_slice() } else { &[true] } {
+                let [sw, rd, sw95, rd95, led] = measure(kind, history, *cap);
+                if kind == "push500" {
+                    println!("§13 {history:>6} switches, {kind:<12} one push of 500 restored switches: {}ms", sw / 1000);
+                    continue;
+                }
+                let name = if *cap { kind.to_string() } else { format!("{kind} (off)") };
+                println!(
+                    "§13 {history:>6} switches, {name:<18} switch p50={sw:>7}us p95={sw95:>7}us | read p50={rd:>7}us p95={rd95:>7}us | ledger p50={led:>7}us"
+                );
+                p50.insert((kind, history, *cap), [sw, rd]);
+            }
+        }
+        if !limit {
+            continue;
+        }
         for (what, i) in [("switch", 0), ("read", 1)] {
-            let (cost, off) = (p50[kind][i], p50["off"][i]);
-            assert!(cost < 4 * off.max(500), "{kind}: a {what} took {cost}us, against {off}us before held review");
+            let (cost, off) = (p50[&(kind, 10_000, true)][i], p50[&(kind, 10_000, false)][i]);
+            if cost > off + 1000 {
+                over.push(format!("{kind}: a {what} took {cost}us, against {off}us with held review off"));
+            }
+            // flat: ten times the history costs at most 10 % more, plus noise
+            let small = p50[&(kind, 1_000, true)][i];
+            if cost > small + small / 10 + 300 {
+                over.push(format!("{kind}: a {what} took {cost}us at 10,000 switches and {small}us at 1,000"));
+            }
         }
     }
+    assert!(over.is_empty(), "{}", over.join("\n"));
 }
