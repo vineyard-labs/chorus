@@ -387,9 +387,11 @@ impl Ledger {
     /// than of `before`, the ledger without `op`: held, let in, placed, or reversed otherwise. Then
     /// nothing derived from the earlier ops may be appended to; it is derived again.
     pub fn shifts(&self, before: &Ledger, op: &Op) -> bool {
+        // two differences: the clients' compact set (map.rs) has no `symmetric_difference`
+        let others = |m: &'_ BTreeSet<String>, n: &'_ BTreeSet<String>| {
+            m.difference(n).chain(n.difference(m)).any(|id| *id != op.id)
+        };
         let mask = |a: &Mask, b: &Mask| {
-            let others =
-                |m: &'_ BTreeSet<String>, n: &'_ BTreeSet<String>| m.symmetric_difference(n).any(|id| *id != op.id);
             others(&a.out, &b.out) || others(&a.selected, &b.selected)
         };
         self.quarantined != before.quarantined
@@ -397,7 +399,7 @@ impl Ledger {
             || mask(&self.pub_without_unproven, &before.pub_without_unproven)
             || mask(&self.pub_with_unproven, &before.pub_with_unproven)
             || self.remap_out != before.remap_out
-            || self.excluded_reversals.symmetric_difference(&before.excluded_reversals).any(|id| *id != op.id)
+            || others(&self.excluded_reversals, &before.excluded_reversals)
             || self.reversed_overrides != before.reversed_overrides
     }
 
