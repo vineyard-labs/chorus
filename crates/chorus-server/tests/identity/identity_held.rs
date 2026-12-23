@@ -2527,7 +2527,8 @@ fn held_hot_path_long_history_budget() {
     let only: Option<String> = std::env::var("HELD_BENCH_ONLY").ok();
     let mut p50 = std::collections::BTreeMap::new();
     let limited = ["inactive", "clean", "remap", "item", "resolved", "follower"];
-    let unlimited = ["bigitem", "legacy", "restored", "restored100", "restored1000", "imported", "items", "quarantined"];
+    let unlimited =
+        ["bigitem", "legacy", "restored", "restored100", "restored1000", "imported", "items", "quarantined"];
     let mut over = Vec::new();
     for kind in limited.into_iter().chain(unlimited).chain(["push500"]) {
         if only.as_deref().is_some_and(|o| !o.split(',').any(|k| k == kind)) {
@@ -2540,7 +2541,10 @@ fn held_hot_path_long_history_budget() {
             for cap in if limit { [false, true].as_slice() } else { &[true] } {
                 let [sw, rd, sw95, rd95, led] = measure(kind, history, *cap);
                 if kind == "push500" {
-                    println!("§13 {history:>6} switches, {kind:<12} one push of 500 restored switches: {}ms", sw / 1000);
+                    println!(
+                        "§13 {history:>6} switches, {kind:<12} one push of 500 restored switches: {}ms",
+                        sw / 1000
+                    );
                     continue;
                 }
                 let name = if *cap { kind.to_string() } else { format!("{kind} (off)") };
