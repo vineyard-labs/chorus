@@ -68,6 +68,8 @@ struct Run {
     confirmed: BTreeSet<String>,
     purged: bool,
     verbose: bool,
+    /// the account writes only `front.switch` and its legacy corrections
+    legacy_only: bool,
 }
 
 impl Drop for Run {
@@ -107,6 +109,7 @@ impl Run {
             confirmed: BTreeSet::new(),
             purged: false,
             verbose,
+            legacy_only: false,
         };
         run.audience();
         run
@@ -151,6 +154,25 @@ impl Run {
         let legacy_entry = json!({"subject_type": "member", "subject_id": m, "level": "front"});
         let remap = uid(200 + r.below(4));
         let at = at - (r.below(4) as i64) * 7000;
+        if self.legacy_only {
+            return match r.below(5) {
+                0 if !self.fronts.is_empty() => {
+                    let (id, _, _) = r.pick(&self.fronts).clone();
+                    let action = *r.pick(&["retract", "unretract", "amend"]);
+                    let p = if action == "amend" {
+                        json!({"target_op_id": id, "entries": [legacy_entry], "occurred_at": at})
+                    } else {
+                        json!({"target_op_id": id})
+                    };
+                    mk_op(s, n, &format!("front.{action}"), 1, None, 0, p)
+                }
+                _ => {
+                    let mut o = mk_op(s, n, "front.switch", 1, Some(&self.acct), 0, json!({"entries": [legacy_entry]}));
+                    o.device_at = at;
+                    o
+                }
+            };
+        }
         match r.below(20) {
             0..=3 => self.change(s, n, 1, &front, json!({"action": "switch", "effective_at": at, "entries": [entry]})),
             4 => self.change(s, n, 1, &front, json!({"action": "add", "effective_at": at, "entry": entry})),
@@ -649,7 +671,13 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     let fence_at = if r.one_in(4) { r.below(STEPS) } else { STEPS };
     // a quarter of the histories never see a restore, so their frontiers stay small
     let restores = !r.one_in(4);
+    run.legacy_only = r.one_in(8);
+    // a restore brings back a run of ops, sometimes a long one
+    let mut restoring = 0;
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    if run.legacy_only {
+        *seen.entry("legacy only".into()).or_default() += 1;
+    }
     // an op something already named, on its way
     let mut on_its_way: Option<(Session, Op)> = None;
     for i in 0..STEPS {
@@ -660,7 +688,11 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             *seen.entry("erase fence".into()).or_default() += 1;
         }
         let mut s = if r.one_in(2) { run.s1.clone() } else { run.s2.clone() };
-        let restore = restores && r.one_in(3);
+        if restores && restoring == 0 && r.one_in(10) {
+            restoring = 6;
+        }
+        let restore = restores && (restoring > 0 || r.one_in(3));
+        restoring -= i32::from(restoring > 0);
         let n = 100 + i;
         let mut op = if i == on_at { holds_on_op(&s, n) } else { run.draw(&mut r, &s, n, now) };
         op.hlc = Hlc::new((BASE + (i as i64 - r.below(4) as i64 * 3) * 1000) as u64, r.below(2) as u16, 1);
@@ -868,6 +900,7 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "repaired, signed",
         "brought back",
         "named before it arrived",
+        "legacy only",
         "lineage item",
         "restored item",
         "late item",
