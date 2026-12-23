@@ -617,6 +617,11 @@ impl Projector {
     /// The replacements `account`'s held ledger selects (I2a2a step 4), and whether it holds out a
     /// named front op: its front system is folded again when either changes, and the next delta
     /// has it.
+    /// The accounts a held selection or an all-held front system was set for ([`Projector::set_selected`]).
+    pub fn held_accounts(&self) -> BTreeSet<String> {
+        self.selected.keys().chain(self.held_named.iter()).cloned().collect()
+    }
+
     pub fn set_selected(&mut self, account: &str, selected: BTreeSet<String>, held_named: bool) {
         if self.selected.get(account).map_or(selected.is_empty(), |s| *s == selected)
             && self.held_named.contains(account) == held_named

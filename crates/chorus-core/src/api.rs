@@ -1423,7 +1423,7 @@ impl JsonReplica {
     /// The mask the on-demand front histories of `account_id` fold under: the held view's, for the
     /// account this device syncs as; `None` (today's fold) otherwise.
     fn held_mask(&mut self, account_id: &str) -> Option<crate::front_history::Mask> {
-        if !self.0.store.is_own_account(account_id) {
+        if !self.0.has_held() || !self.0.store.is_own_account(account_id) {
             return None;
         }
         let o = &self.0.held_view()?.overlay;
@@ -1443,10 +1443,11 @@ impl JsonReplica {
             can_erase: Option<String>,
         }
         let q: Question = parse("held question", question)?;
+        let pulling = self.0.own_scope_pulling();
         let view = self.0.held_view();
         match (q.items, q.can_erase) {
             (true, None) => Ok(js(&crate::replica::held::items(view))),
-            (false, Some(item)) => Ok(js(&crate::replica::held::can_erase(view, &item))),
+            (false, Some(item)) => Ok(js(&crate::replica::held::can_erase(view, &item, pulling))),
             _ => Err("ask for items or one item to erase".into()),
         }
     }

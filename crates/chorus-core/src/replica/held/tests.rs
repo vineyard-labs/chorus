@@ -75,7 +75,7 @@ fn welcome(epoch: &str, reconcile: bool, server_caps: bool) -> Frame {
 }
 
 fn device(device_caps: bool) -> Replica {
-    let mut r = Replica::new("phone", 3);
+    let mut r = Replica::new("tab", 3);
     if device_caps {
         r.set_caps(vec![CAP_IDENT3.into()]);
     }
@@ -121,7 +121,7 @@ fn a_device_holds_out_what_the_evidence_holds_out_in_either_order() {
         assert_eq!(items(Some(&view)), want.items);
         assert!(view.overlay.hidden.contains(&ops[3].id));
         let item = &want.items[0].item_id;
-        assert_eq!(can_erase(Some(&view), item), want.never_applied.contains(&ops[3].id));
+        assert_eq!(can_erase(Some(&view), item, false), want.never_applied.contains(&ops[3].id));
     }
     let mut plain = device(false);
     plain.on_frame(welcome("E", false, true), 0);
@@ -141,7 +141,7 @@ fn a_staged_snapshot_waits_for_its_ops_across_a_reload() {
     let hs = r.store.held_sync.as_ref().unwrap();
     assert!(hs.adopted.is_none() && hs.staged.is_some(), "covers seq 4, the device holds 2");
     let saved = r.take_record_changes();
-    let mut again = Replica::restore("phone", 3, saved.meta, saved.ops, Some(saved.hlc_last));
+    let mut again = Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last));
     again.set_caps(vec![CAP_IDENT3.into()]);
     again.on_frame(welcome("E", false, true), 0);
     again.on_frame(ops_frame(&ops[2..]), 0);
@@ -163,7 +163,7 @@ fn a_new_epoch_keeps_out_what_was_held_until_its_own_evidence() {
     let hs = r.store.held_sync.as_ref().unwrap();
     assert!(hs.adopted.is_none() && hs.stale.as_ref().is_some_and(|s| s.hidden.contains(&ops[3].id)));
     assert_eq!(remaps(&mut r), 0, "still held out");
-    assert!(!can_erase(r.held_view(), "anything"), "nothing is erased while settling");
+    assert!(!erasable(&mut r, "anything"), "nothing is erased while settling");
     // evidence cut before the restore is of another epoch
     evidence(&mut r, &snapshot("E", &ops));
     assert!(r.store.held_sync.as_ref().unwrap().staged.is_none(), "another epoch's evidence is dropped");
@@ -260,7 +260,7 @@ fn the_pusher_adopts_once_its_own_op_is_acked() {
     let Some(Frame::Push { batch, .. }) = out.into_iter().find(|f| matches!(f, Frame::Push { .. })) else {
         panic!("the switch goes out")
     };
-    let stamped = Op { seq: Some(4), account_id: Some(account()), device_id: Some("phone".into()), ..mine.clone() };
+    let stamped = Op { seq: Some(4), account_id: Some(account()), device_id: Some("tab".into()), ..mine.clone() };
     let mut server_log = ops[..3].to_vec();
     server_log.push(stamped);
     evidence(&mut r, &snapshot("E", &server_log));
@@ -271,9 +271,318 @@ fn the_pusher_adopts_once_its_own_op_is_acked() {
         occurred_at: Some(9000),
         received_at: Some(9000),
         account_id: Some(account()),
-        device_id: Some("phone".into()),
+        device_id: Some("tab".into()),
         error: None,
     };
     r.on_frame(Frame::Ack { batch, results: vec![ack] }, 0);
     assert!(r.store.held_sync.as_ref().unwrap().adopted.is_some(), "the ack completes what it covers");
+}
+
+// ─── rule 1: what no adopted snapshot covers yet (step 4 review M1, M2, M3) ────────────────────
+
+/// The evidence a restored server stores: `unproven` are the seqs that came back in restore batches.
+fn restored_snapshot(epoch: &str, ops: &[Op], unproven: &[i64]) -> Snapshot {
+    let ids: BTreeSet<String> =
+        ops.iter().filter(|o| o.seq.is_some_and(|s| unproven.contains(&s))).map(|o| o.id.clone()).collect();
+    let mut evidence = held::fold_with_unproven(&account(), ops, &Evidence::default(), &ids).evidence;
+    evidence.judged.clear();
+    evidence.before.clear();
+    evidence.through_seq = ops.iter().filter_map(|o| o.seq).max();
+    let covered = ops.iter().filter_map(|o| o.seq).max().unwrap_or(0);
+    Snapshot { account_id: account(), epoch: epoch.into(), covered, evidence }
+}
+
+fn hidden(r: &mut Replica, id: &str) -> bool {
+    r.held_view().is_some_and(|v| v.overlay.hidden.contains(id))
+}
+
+fn erasable(r: &mut Replica, item: &str) -> bool {
+    let pulling = r.own_scope_pulling();
+    let view = r.held_view().cloned();
+    can_erase(view.as_ref(), item, pulling)
+}
+
+fn caught(r: &mut Replica, ops: &[Op]) {
+    let ids: Vec<&str> = ops.iter().map(|o| o.id.as_str()).collect();
+    let to = ops.iter().filter_map(|o| o.seq).max().unwrap_or(0);
+    r.on_frame(Frame::Caught { scope: scope(), to, digest: crate::sync::Digest::of(ids) }, 0);
+}
+
+/// A switch before the turn-on, the turn-on, a switch after it, and a split of kit written after
+/// both: it applies when the server judges it live, and waits for review when it came back from a
+/// restore (D-544).
+fn applied_split_history() -> Vec<Op> {
+    let mut ops = history();
+    let split = json!({"effective_at": 3000, "scope": "partial", "entries": [{"id": "e1", "from": [kit()],
+        "to": [new_id(3, [0x12; 10]), new_id(3, [0x13; 10])], "mode": "recreated", "past": "heirs"}]});
+    ops[3] = Op { seen_seq: 3, ..acked(4, 4, "remap.create", Some(&new_id(5, [0x40; 10])), split) };
+    ops
+}
+
+/// M1: a reconcile turns every own op into a restore copy. The restored server takes the switch and
+/// the split again as unproven, and the snapshot sent right after the Welcome covers only what its
+/// backup had. Once the copies are acked and that snapshot is adopted, the split must stay out until
+/// a snapshot covers it: the device's own fold would judge it fresh and apply it, while the server
+/// holds it as restored.
+/// With the late split of [`history`], held before the reconcile too, stale mode lasts as long.
+#[test]
+fn acked_restore_copies_stay_out_until_a_snapshot_covers_them() {
+    let live = held::fold(&account(), &applied_split_history(), &Evidence::default());
+    assert!(live.items.is_empty(), "written live, the split applies");
+    for (ops, held_before) in [(applied_split_history(), false), (history(), true)] {
+        reconcile_with_restored_copies(ops, held_before);
+    }
+}
+
+fn reconcile_with_restored_copies(ops: Vec<Op>, held_before: bool) {
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops), 0);
+    evidence(&mut r, &snapshot("E", &ops));
+    assert_eq!(remaps(&mut r), usize::from(!held_before));
+    let out = r.on_frame(welcome("E2", true, true), 0);
+    let Some(Frame::Push { batch, ops: pushed, restore: true }) =
+        out.into_iter().find(|f| matches!(f, Frame::Push { restore: true, .. }))
+    else {
+        panic!("the reconcile sends restore copies")
+    };
+    assert_eq!(pushed.len(), 4);
+    // the backup had the first two; the server sends its evidence before it reads the push
+    evidence(&mut r, &snapshot("E2", &ops[..2]));
+    let ack = |o: &Op| crate::sync::AckResult {
+        id: o.id.clone(),
+        seq: o.seq,
+        occurred_at: o.occurred_at,
+        received_at: o.received_at,
+        account_id: Some(account()),
+        device_id: o.device_id.clone(),
+        error: None,
+    };
+    r.on_frame(Frame::Ack { batch, results: ops.iter().map(ack).collect() }, 0);
+    r.on_frame(ops_frame(&ops[..2]), 0);
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.is_some(), "the Welcome's snapshot is adopted");
+    assert_eq!(remaps(&mut r), 0, "an acked restore copy above what the snapshot covers stays out");
+    assert!(hidden(&mut r, &ops[2].id), "the switch after the turn-on too, until it is covered");
+    assert!(!hidden(&mut r, &ops[0].id), "covered, and before the turn-on");
+    let hs = r.store.held_sync.as_ref().unwrap();
+    assert!(hs.restored.contains(&ops[2].id) && hs.restored.contains(&ops[3].id), "remembered after the ack");
+    assert_eq!(hs.stale.is_some(), held_before, "stale mode lasts while acked copies lie above what it covers");
+    assert!(!erasable(&mut r, "anything"));
+    // the rest of the pull, and the snapshot before the scope's caught: they came back unproven
+    r.on_frame(ops_frame(&ops[2..]), 0);
+    let last = restored_snapshot("E2", &ops, &[3, 4]);
+    evidence(&mut r, &last);
+    caught(&mut r, &ops);
+    let hs = r.store.held_sync.as_ref().unwrap();
+    assert!(hs.adopted.as_ref().is_some_and(|s| s.covered == 4) && hs.stale.is_none() && hs.restored.is_empty());
+    let want = held::restore_evidence(&account(), &ops, &last.evidence, &BTreeSet::new()).unwrap();
+    assert!(want.mask.out.contains(&ops[3].id), "the server holds the restored split");
+    for o in &ops {
+        assert_eq!(hidden(&mut r, &o.id), want.mask.out.contains(&o.id), "{} as the server folds it", o.kind);
+    }
+    assert_eq!(remaps(&mut r), 0);
+    assert_eq!(items(r.held_view()), want.items);
+}
+
+/// M2: a device with no adopted snapshot (new, or just given `ident3`) catches up past the turn-on
+/// the staged snapshot names. What lies above it stays out until a snapshot covers it; what lies
+/// below it shows; with held review never on, nothing is kept out.
+#[test]
+fn a_first_catch_up_keeps_out_what_no_snapshot_covers_yet() {
+    let a = account();
+    let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
+    let mut server = history();
+    server.push(acked(
+        5,
+        5,
+        "front.change",
+        Some(&a),
+        json!({"action": "switch", "entries": entries, "effective_at": 2500}),
+    ));
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    evidence(&mut r, &snapshot("E", &server));
+    r.on_frame(ops_frame(&server[..4]), 0);
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.is_none(), "covers seq 5, the device holds 4");
+    assert_eq!(remaps(&mut r), 0, "the held split is not shown during the catch-up");
+    assert!(hidden(&mut r, &server[2].id), "nor a switch after the turn-on");
+    assert!(!hidden(&mut r, &server[0].id), "a switch before the turn-on shows");
+    r.on_frame(ops_frame(&server[4..]), 0);
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.is_some());
+    assert!(!hidden(&mut r, &server[2].id), "the fold applies it once its snapshot is adopted");
+    assert!(hidden(&mut r, &server[3].id));
+    assert_eq!(remaps(&mut r), 0);
+    // held review never turned on: nothing to keep out
+    let off: Vec<Op> = server.iter().filter(|o| o.kind != "pref.set").cloned().collect();
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    evidence(&mut r, &snapshot("E", &off));
+    r.on_frame(ops_frame(&off[..3]), 0);
+    assert!(r.held_view().is_none_or(|v| v.overlay.hidden.is_empty()));
+    assert_eq!(remaps(&mut r), 1, "no held review: the split shows");
+}
+
+/// M3: while a newer snapshot is staged, or the account scope is being pulled, the device does not
+/// know the server's answer yet: nothing may be erased. Both end, and the answer comes back.
+#[test]
+fn nothing_is_erasable_while_a_snapshot_is_staged_or_the_scope_is_pulled() {
+    let ops = history();
+    let want = held::fold(&account(), &ops, &Evidence::default());
+    let item = want.items[0].item_id.clone();
+    assert!(want.never_applied.contains(&ops[3].id), "the held split never applied");
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops), 0);
+    evidence(&mut r, &snapshot("E", &ops));
+    caught(&mut r, &ops);
+    assert!(erasable(&mut r, &item));
+    r.on_frame(welcome("E", false, true), 0);
+    assert!(!erasable(&mut r, &item), "the account scope is being pulled");
+    caught(&mut r, &ops);
+    assert!(erasable(&mut r, &item), "caught up");
+    let a = account();
+    let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
+    let mut more = ops.clone();
+    more.push(acked(
+        5,
+        5,
+        "front.change",
+        Some(&a),
+        json!({"action": "switch", "entries": entries, "effective_at": 2500}),
+    ));
+    let mut ahead = snapshot("E", &more);
+    ahead.covered = 6;
+    evidence(&mut r, &ahead);
+    assert!(r.store.held_sync.as_ref().unwrap().staged.is_some());
+    assert!(!erasable(&mut r, &item), "a newer snapshot is staged");
+}
+
+fn local_switch(r: &mut Replica, at: i64, random: u8) -> Op {
+    let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
+    let switch = crate::replica::NewOp {
+        kind: "front.change".into(),
+        scope: scope(),
+        entity_id: Some(account()),
+        payload: json!({"action": "switch", "entries": entries}),
+        member_id: None,
+        user_time: None,
+    };
+    let now = crate::replica::DeviceNow { now: at, tz_offset_min: 0, mono: None, boot_id: None };
+    r.create(switch, &now, [random; 10]).unwrap().0
+}
+
+/// Rule 1 never sticks, and never hides a genuine local write: a refused restore copy is on its way
+/// nowhere and ends stale mode; a Welcome without `ident3` ends held sync and everything shows; a
+/// turn-on newer than an inactive snapshot keeps out what follows it only until a snapshot covers it;
+/// a switch this device writes shows at once, while anything is kept out.
+#[test]
+fn rule_one_ends_in_every_case_and_never_hides_a_local_write() {
+    let ops = history();
+    // a refused restore copy
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops), 0);
+    evidence(&mut r, &snapshot("E", &ops));
+    let out = r.on_frame(welcome("E2", true, true), 0);
+    let Some(Frame::Push { batch, .. }) = out.into_iter().find(|f| matches!(f, Frame::Push { restore: true, .. }))
+    else {
+        panic!("copies go out")
+    };
+    evidence(&mut r, &snapshot("E2", &ops[..2]));
+    let refused =
+        crate::sync::AckError { code: "invalid".into(), message: String::new(), retry: false, retry_after_ms: None };
+    let results = ops
+        .iter()
+        .map(|o| crate::sync::AckResult {
+            id: o.id.clone(),
+            seq: o.seq.filter(|s| *s <= 2),
+            occurred_at: o.occurred_at,
+            received_at: o.received_at,
+            account_id: Some(account()),
+            device_id: o.device_id.clone(),
+            error: (o.seq > Some(2)).then(|| refused.clone()),
+        })
+        .collect();
+    r.on_frame(Frame::Ack { batch, results }, 0);
+    let mine = local_switch(&mut r, 9000, 7);
+    assert!(!hidden(&mut r, &mine.id), "a local write shows while stale");
+    r.on_frame(ops_frame(&ops[..2]), 0);
+    let hs = r.store.held_sync.as_ref().unwrap();
+    assert!(hs.adopted.is_some() && hs.restored.is_empty() && hs.stale.is_none(), "nothing left on its way");
+    assert!(!hidden(&mut r, &mine.id));
+
+    // a Welcome without ident3: held sync ends, nothing is kept out
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops), 0);
+    assert!(hidden(&mut r, &ops[2].id), "no evidence yet: unsure, so hidden");
+    r.on_frame(welcome("E", false, false), 0);
+    assert!(r.store.held_sync.is_none() && r.held_view().is_none());
+    assert_eq!(remaps(&mut r), 1);
+
+    // a turn-on after an inactive snapshot: what follows it waits for the snapshot that covers it
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops[..1]), 0);
+    evidence(&mut r, &snapshot("E", &ops[..1]));
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.as_ref().is_some_and(|s| !s.active()));
+    assert!(r.held_view().is_none(), "held review off: nothing kept out");
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops[1..]), 0);
+    assert!(hidden(&mut r, &ops[2].id) && hidden(&mut r, &ops[3].id), "after a turn-on no snapshot has seen");
+    assert!(!hidden(&mut r, &ops[0].id));
+    let mine = local_switch(&mut r, 9000, 8);
+    assert!(!hidden(&mut r, &mine.id), "a local write shows during the catch-up");
+    evidence(&mut r, &snapshot("E", &ops));
+    caught(&mut r, &ops);
+    assert!(!hidden(&mut r, &ops[2].id) && hidden(&mut r, &ops[3].id), "the fold decides once covered");
+    assert!(!hidden(&mut r, &mine.id));
+}
+
+/// L4: with the cap off, a history read is today's: it folds no held view and leaves the
+/// projector's pending changes for the projection to take.
+#[test]
+fn with_the_cap_off_history_readers_touch_nothing() {
+    let ops = history();
+    let mut j = crate::api::JsonReplica::new("tab", 3);
+    j.0.on_frame(welcome("E", false, false), 0);
+    j.0.on_frame(ops_frame(&ops), 0);
+    let pending = j.0.store.touched.clone();
+    assert!(!pending.is_empty());
+    let _ = j.front_system_history(&account());
+    let _ = j.effective_front_history(&account(), "front");
+    let _ = j.last_leaves(&account());
+    assert_eq!(j.0.store.touched, pending, "no refresh ran");
+}
+
+/// L5: an account switch leaves no held selection or all-held front system of the old account.
+#[test]
+fn an_account_switch_drops_the_old_accounts_held_selection() {
+    let ops = history();
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops), 0);
+    let _ = r.projection();
+    assert!(r.projector.held_accounts().contains(&account()), "nothing covered yet: its fronts are held out");
+    let other = new_id(9, [9; 10]);
+    let Frame::Welcome { epoch, offset_ms, max_seq, enabled_caps, server_time, core_min, read_only, .. } =
+        welcome("E", false, true)
+    else {
+        unreachable!()
+    };
+    let w = Frame::Welcome {
+        epoch,
+        account_id: other.clone(),
+        offset_ms,
+        scopes: vec![format!("account:{other}")],
+        max_seq,
+        reconcile: false,
+        core_min,
+        read_only,
+        enabled_caps,
+        server_time,
+    };
+    r.on_frame(w, 0);
+    let _ = r.projection();
+    assert!(r.projector.held_accounts().is_empty(), "{:?}", r.projector.held_accounts());
 }

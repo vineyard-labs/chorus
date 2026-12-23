@@ -582,10 +582,17 @@ impl Replica {
         }
         self.engine.now = now;
         let out = self.engine.on_frame_with(&mut self.store, frame, egress);
-        if held::try_adopt(&mut self.store, &self.engine) {
+        self.after_engine();
+        self.finish_frame(out, now, egress)
+    }
+
+    /// After the engine took a frame: remember new restore copies (rule 1 of [`held`]), and adopt a
+    /// staged snapshot the device now holds the ops of.
+    fn after_engine(&mut self) {
+        let noted = held::note_restore_copies(&mut self.store);
+        if held::try_adopt(&mut self.store, &self.engine) || noted {
             self.held_changed();
         }
-        self.finish_frame(out, now, egress)
     }
 
     /// The held evidence changed: saved with the metadata, and the view is folded again.
@@ -614,9 +621,7 @@ impl Replica {
         self.observe_ops(records.iter().map(Record::op), now);
         self.engine.now = now;
         let out = self.engine.on_records(&mut self.store, scope, records, to);
-        if held::try_adopt(&mut self.store, &self.engine) {
-            self.held_changed();
-        }
+        self.after_engine();
         self.finish_frame(out.into_iter().map(Outgoing::from).collect(), now, egress)
     }
 
@@ -650,6 +655,7 @@ impl Replica {
         let mut out = self.engine.pump_with(&self.store, egress);
         // a restore window that closed between frames (a held copy given up) is acted on here
         out.extend(self.engine.after_restore(&mut self.store).into_iter().map(Outgoing::from));
+        self.after_engine();
         out
     }
 
@@ -925,8 +931,14 @@ impl Replica {
             return Vec::new();
         }
         let before = self.held_view.take().map(|v| v.overlay).unwrap_or_default();
-        self.held_view = held::view(&self.store);
+        self.held_view = held::view(&self.store, &self.engine.device_id);
         let after = self.held_view.as_ref().map(|v| v.overlay.clone()).unwrap_or_default();
+        // an account this device no longer syncs as keeps no held selection (step 4 review L5)
+        for old in self.projector.held_accounts() {
+            if self.store.account.as_deref() != Some(old.as_str()) {
+                self.projector.set_selected(&old, Default::default(), false);
+            }
+        }
         if let Some(account) = self.store.account.clone() {
             let named = after.hidden.iter().any(|id| {
                 self.store.shown(id).is_some_and(|o| {
@@ -944,6 +956,18 @@ impl Replica {
     pub fn held_view(&mut self) -> Option<&held::View> {
         self.refresh();
         self.held_view.as_ref()
+    }
+
+    /// Whether this device keeps or shows anything of held evidence: without it, no reader needs a
+    /// held mask, and none folds a view (step 4 review L4: the cap-off path stays today's).
+    pub fn has_held(&self) -> bool {
+        self.store.held_sync.is_some() || self.held_view.is_some()
+    }
+
+    /// Whether the account scope this device syncs as is being pulled or repaired: until its
+    /// `caught`, the device does not hold what the server holds there.
+    pub fn own_scope_pulling(&self) -> bool {
+        self.store.account.as_ref().is_some_and(|a| self.engine.is_pulling(&format!("account:{a}")))
     }
 
     /// What changed in [`Replica::projection`] since the last call (`full` the first time).
