@@ -877,6 +877,10 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   logs, and fails without any one of its rules; the replay test below compares `load_ledger` with
   `load_whole_ledger` after every op. The cost at 10,000 switches is what
   `held_hot_path_long_history_budget` prints.
+- **A held item costs what its `detail` lists, on every read.** A late split's item names every switch
+  the split rewrites; the frontier stays small, but the stored rows are parsed, hashed and masked on
+  each read and switch. A split of a member with 5,000 switches costs about 8 ms a switch (the bench's
+  `bigitem`), against about 1 ms for one with a single switch.
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.
