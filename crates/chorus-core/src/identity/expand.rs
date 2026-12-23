@@ -267,28 +267,12 @@ struct GraphEntry {
 }
 
 impl GraphCache {
-    /// Priority-ordered display pairs for a hypothetical joint presence.
-    /// Do not assume a friend can see either end.
-    pub(super) fn preview_scopes(&self) -> BTreeMap<(String, String), Vec<super::ShowScope>> {
-        let mut pairs = BTreeMap::new();
-        if let Some(entry) = &self.entry {
-            for r in &entry.derived.rules {
-                for (i, a) in r.group.members.iter().enumerate() {
-                    for b in &r.group.members[i + 1..] {
-                        if r.compete(a, b) {
-                            pairs.entry((a.min(b).clone(), a.max(b).clone())).or_insert_with(|| match &r.effect {
-                                super::OneShown::In(s) => s.clone(),
-                                super::OneShown::Off => vec![],
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        pairs
+    /// [`preview_scopes`] of the graph this cache holds, for the preview's slow reference.
+    #[cfg(test)]
+    pub(super) fn preview_scopes(&self) -> PairScopes {
+        self.entry.as_ref().map(|e| preview_scopes(&e.derived.rules)).unwrap_or_default()
     }
-}
-impl GraphCache {
+
     /// Whether the last resolve through this cache reused its graph.
     pub fn reused(&self) -> bool {
         self.reused
@@ -319,6 +303,70 @@ impl GraphCache {
         }));
         self.reused = false;
         derived
+    }
+}
+
+pub(super) type PairScopes = BTreeMap<(String, String), Vec<super::ShowScope>>;
+
+/// Priority-ordered display pairs for a hypothetical joint presence.
+/// Do not assume a friend can see either end.
+fn preview_scopes(rules: &[DisplayRule]) -> PairScopes {
+    let mut pairs = BTreeMap::new();
+    for r in rules {
+        for (i, a) in r.group.members.iter().enumerate() {
+            for b in &r.group.members[i + 1..] {
+                if r.compete(a, b) {
+                    pairs.entry((a.min(b).clone(), a.max(b).clone())).or_insert_with(|| match &r.effect {
+                        super::OneShown::In(s) => s.clone(),
+                        super::OneShown::Off => vec![],
+                    });
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// The rows that act at one moment (§5.3 steps 1–2), before anything is built from them. Together
+/// with the config they are all the graph depends on, so a caller that tries many moments (the
+/// effect-change preview, D-545) builds one graph per distinct [`ActingRows::key`].
+pub(super) struct ActingRows<'a>(Vec<Row<'a>>);
+
+impl<'a> ActingRows<'a> {
+    /// `conditions` is [`super::condition::eligibility`]'s answer for `cfg`.
+    pub(super) fn of(cfg: &'a Config, at: i64, conditions: &[bool]) -> Self {
+        ActingRows(eligible::<false>(cfg, at, conditions).0)
+    }
+
+    pub(super) fn none() -> Self {
+        ActingRows(Vec::new())
+    }
+
+    /// Equal for two moments of one config exactly when the same rows act. The graph is then the
+    /// same too, as long as no lineage remap starts or ends between the two.
+    pub(super) fn key(&self) -> Vec<usize> {
+        self.0.iter().map(|row| row.source).collect()
+    }
+
+    /// The rows' `(id, type id)`.
+    pub(super) fn ids(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.0.iter().map(|r| (r.id.to_string(), r.type_id.to_string()))
+    }
+
+    /// Stage 3 of these rows with nobody recorded anywhere: every edge, class and display pair,
+    /// and empty pools. Only what reads the graph alone may ask it.
+    pub(super) fn graph(&self, cfg: &Config, at: i64) -> (Counted, PairScopes) {
+        let rules = display_rules(cfg, at, &self.0);
+        let scopes = preview_scopes(&rules);
+        let derived = Derived { exclusive_set_aside: Vec::new(), rules, graph: edges(cfg, at, &self.0) };
+        let nobody = Fronts {
+            fronts: BTreeMap::new(),
+            access: BTreeMap::new(),
+            fronting_layers: Vec::new(),
+            authorship_layers_unset: BTreeSet::new(),
+        };
+        let (Settle::Settled { value, .. } | Settle::Unsettled { value, .. }) = counted_from(cfg, &nobody, at, derived);
+        (value, scopes)
     }
 }
 
@@ -789,6 +837,9 @@ struct Row<'a> {
     transitive: bool,
     /// Exclusivity visit order prefix (§5.3 step 2): (pending, seq, creation clock); ties by `id`.
     order: (bool, u64, Hlc),
+    /// Which row of the config this is: its index in `Config.relations`, or past the end for a
+    /// link only the pref holds.
+    source: usize,
 }
 
 /// §5.3 step 2's visit order: accepted rows by (first accepted creation seq, row id), pending rows
@@ -1744,6 +1795,7 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64, conditions: &
             directional: ty.directional,
             transitive: ty.transitive,
             order,
+            source: index,
         });
     }
     // A pref with no row of its own is the legacy link of the shipped Contains type: its id is the
@@ -1760,7 +1812,7 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64, conditions: &
         };
         if let Some(mut contains) = contains {
             contains.id = contains_type;
-            for link in links.iter().filter(|l| l.from_pref_only) {
+            for (i, link) in links.iter().enumerate().filter(|(_, l)| l.from_pref_only) {
                 let Some(group) = &link.group else { continue };
                 if !cfg.lineage.remaps.is_empty()
                     && lineage::resolve(&cfg.lineage, &link.member, 0, at, Reading::Current).ids.is_empty()
@@ -1778,6 +1830,7 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64, conditions: &
                     directional: contains.directional,
                     transitive: contains.transitive,
                     order: (true, 0, link.clock),
+                    source: cfg.relations.len() + i,
                 });
             }
         }
@@ -1821,18 +1874,6 @@ pub fn row_views_with_presence(
         })
         .collect();
     (views, aside)
-}
-
-/// Effective `(id, type_id)` pairs that survive §5.3 steps 1–2 (pref bridge, time, shape,
-/// conditions, lineage, exclusivity) at `at` with recorded presence `fronts`.
-pub(super) fn active_row_ids(
-    cfg: &Config,
-    at: i64,
-    fronts: &super::condition::Recorded<'_>,
-) -> BTreeSet<(String, String)> {
-    let conditions = super::condition::eligibility(cfg, fronts, at);
-    let (rows, _) = eligible::<false>(cfg, at, &conditions);
-    rows.into_iter().map(|r| (r.id.into_owned(), r.type_id.into_owned())).collect()
 }
 
 /// The member a row's `from` end names, when it has one.

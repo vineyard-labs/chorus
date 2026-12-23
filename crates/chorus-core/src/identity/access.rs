@@ -632,6 +632,64 @@ fn chat_at(
     }
 }
 
+/// `member → its class`, as [`Counted::inseparable`].
+pub(super) type Classes = BTreeMap<String, BTreeSet<String>>;
+
+/// What one chat's answer is made of besides the relations, for a caller that asks the same chat
+/// under many graphs (the effect-change preview, D-545). It is read off [`chat_answer`]'s own
+/// answer with no relation acting, so threads, spaces, lineage and malformed lists stay that
+/// function's business; relations then only add who reaches a seed, and widen the exclusions.
+pub(super) struct ChatBase {
+    /// The listed members after lineage: the kept and speaking sets grow from these.
+    seeds: BTreeSet<String>,
+    kept: bool,
+    speaker_limited: bool,
+    /// Before the `inseparable` closure.
+    excluded: Vec<String>,
+    internal: bool,
+}
+
+impl ChatBase {
+    /// `bare` is stage 3 of `cfg` with no row acting.
+    pub(super) fn of(cfg: &Config, bare: &Counted, chats: &Chats, channel: &str) -> Self {
+        let answer = chat_answer(cfg, bare, chats, channel, None);
+        ChatBase {
+            kept: !answer.access.kept.is_empty(),
+            speaker_limited: answer.speaker_limited,
+            internal: answer.space == SpaceKind::Internal,
+            excluded: answer.excluded,
+            seeds: crate::sort::set(answer.seeds.into_iter().map(|e| e.member)),
+        }
+    }
+
+    pub(super) fn has_seed(&self, member: &str) -> bool {
+        self.seeds.contains(member)
+    }
+
+    fn reaches(&self, member: &str, reached: &[&str]) -> bool {
+        self.has_seed(member) || reached.iter().any(|to| self.has_seed(to))
+    }
+
+    /// Whether the chat is kept to `member`, who reaches `sees` through `see`.
+    pub(super) fn keeps(&self, member: &str, sees: &[&str]) -> bool {
+        self.kept && self.reaches(member, sees)
+    }
+
+    /// Whether `member`, who reaches `acts` through `act`, is one of the chat's listed speakers.
+    pub(super) fn speaks(&self, member: &str, acts: &[&str], classes: &Classes) -> bool {
+        self.speaker_limited && self.reaches(member, acts) && !self.excludes(member, classes)
+    }
+
+    /// Whether the chat is closed to `member` (§5.7); never in our own space.
+    pub(super) fn excludes(&self, member: &str, classes: &Classes) -> bool {
+        !self.internal
+            && self
+                .excluded
+                .iter()
+                .any(|id| id == member || classes.get(id).is_some_and(|class| class.contains(member)))
+    }
+}
+
 /// The recorded `here` set: Body's recorded `access` seeds, never the expanded `present[access]`
 /// pool (§5.7: "exclusions still use recorded `here` only").
 fn here_pool<'a>(_cfg: &Config, c: &'a Counted) -> BTreeSet<&'a str> {
