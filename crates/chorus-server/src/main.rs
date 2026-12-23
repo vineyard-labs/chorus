@@ -704,13 +704,27 @@ fn account_command(cfg: &Config, action: AccountCmd) -> anyhow::Result<()> {
             );
             let (id, _) = resolve(&account)?;
             let r = chorus_server::held::repair_account(&conn, &id)?;
+            if let Some(why) = r.still_quarantined {
+                anyhow::bail!(
+                    "{id}: held ledger could not be repaired without showing something that was held ({why}). \
+                     The account stays quarantined: its owner sees their history, followers and spaces see nothing, \
+                     and backups go on. Restoring an earlier backup is the only other way back"
+                );
+            }
             if r.repaired {
                 println!(
                     "{id}: held ledger repaired ({} item(s), erase fence seq {}); restart the server to resume sharing",
                     r.items, r.fence_seq
                 );
+                if r.withheld > 0 {
+                    println!(
+                        "{} change(s) could not be proven and stay hidden from followers and spaces until the owner \
+                         confirms them or records a new switch",
+                        r.withheld
+                    );
+                }
             } else {
-                println!("{id}: held ledger is not quarantined (nothing to repair)");
+                println!("{id}: held ledger is in order (nothing to repair)");
             }
         }
     }

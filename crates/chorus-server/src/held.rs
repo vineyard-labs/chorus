@@ -17,6 +17,9 @@ use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+mod repair;
+pub use repair::{RepairReport, repair_account};
+
 /// `server_meta` key storing the restore erase fence (`seq <= fence` is ineligible for D-262 erase).
 pub const ERASE_FENCE_KEY: &str = "held_erase_fence_seq";
 
@@ -1323,63 +1326,12 @@ pub fn fold_after_import(conn: &Connection, account: &str) -> anyhow::Result<Opt
     Ok(None)
 }
 
-/// Summary returned by [`repair_account`] (D-546).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RepairReport {
-    pub repaired: bool,
-    pub items: usize,
-    pub fence_seq: i64,
-}
-
-/// Explicit offline operator repair for a quarantined account's held-evidence ledger (D-546).
-/// Rebuilds `identity_ledger_checkpoint`, `front_held`, and `identity_ledger_win` from the op log,
-/// advances `held_erase_fence_seq` so pre-repair items cannot be D-262 erased without original
-/// proof, clears `quarantined = 0`, and refreshes the account's derived projections.
-pub fn repair_account(conn: &Connection, account: &str) -> anyhow::Result<RepairReport> {
-    let report = crate::db::savepoint(conn, "repair_held", || {
-        let exists: bool = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM account WHERE id = ?1)")?
-            .query_row([account], |r| r.get(0))?;
-        anyhow::ensure!(exists, "account {account} not found");
-
-        let needs_repair = match inspect_account(conn, account, None, None, false)? {
-            AccountState::Quarantined => true,
-            AccountState::Inactive | AccountState::Valid { .. } => false,
-        };
-        if !needs_repair {
-            let fence = erase_fence_seq(conn)?;
-            return Ok(RepairReport { repaired: false, items: 0, fence_seq: fence });
-        }
-
-        let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |r| r.get(0))?;
-        let fence = advance_erase_fence(conn, max_seq)?;
-        let (ops, unproven) = load_account_ops(conn, account, None)?;
-        let ev = Evidence { erase_fence_seq: fence, ..Default::default() };
-        let ledger = core_held::fold_with_unproven(account, &ops, &ev, &unproven);
-        let items = ledger.items.len();
-        if ledger.t_held.is_some() {
-            write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
-            refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
-        } else {
-            // No `holds_on` op survives (e.g. it was purged); remove corrupt held rows and checkpoint
-            // so the account returns to clean inactive state under the raised erase fence.
-            conn.execute("DELETE FROM front_held WHERE account_id = ?1", [account])?;
-            conn.execute("DELETE FROM identity_ledger_win WHERE account_id = ?1", [account])?;
-            conn.execute("DELETE FROM identity_ledger_checkpoint WHERE account_id = ?1", [account])?;
-            refresh_account_projections(conn, account, &BTreeSet::new())?;
-        }
-        crate::db::rotate_generation(conn)?;
-        Ok(RepairReport { repaired: true, items, fence_seq: fence })
-    })?;
-    if report.repaired {
-        tracing::info!(
-            account,
-            items = report.items,
-            fence_seq = report.fence_seq,
-            "repaired quarantined held ledger (D-546)"
-        );
+/// Remove an account's ledger rows, for the repair to write them anew.
+fn delete_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
+    for sql in [PURGE_FRONT_HELD_ACCOUNT, PURGE_WIN_ACCOUNT, PURGE_CHECKPOINT_ACCOUNT] {
+        conn.execute(sql, [account])?;
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Load an account's validated held ledger (or quarantined fail-closed ledger).
@@ -1445,6 +1397,64 @@ fn account_has_purged_held_op(conn: &Connection, account: &str, t_held_op: Optio
     Ok(found)
 }
 
+/// Why one unmarked account's stored ledger cannot be backed up; `None`: it can. This is the whole
+/// question, for the backup check and for the repair, which has to make the answer `None`.
+fn replay_mismatch(conn: &Connection, account: &str) -> anyhow::Result<Option<String>> {
+    let Some(cp) = load_checkpoint(conn, account)? else { return Ok(Some("missing checkpoint".into())) };
+    let held_rows = load_held_rows(conn, account)?;
+    let win_rows = load_win_rows(conn, account)?;
+    // Validate integrity_hash + provenance tuples + structural bindings.
+    let prov = load_provenance_tuples(conn, account)?;
+    if compute_digest(&cp, &held_rows, &win_rows, &prov) != cp.integrity_hash {
+        return Ok(Some("integrity_hash mismatch".into()));
+    }
+    if let Err(why) = validate_bindings(conn, account, &cp, &held_rows, &win_rows, None)? {
+        return Ok(Some(format!("binding mismatch: {why}")));
+    }
+
+    // Check replay eligibility: rules == HELD_RULES_VERSION and no purged held-relevant ops.
+    if cp.rules != HELD_RULES_VERSION {
+        tracing::info!(
+            account,
+            stored_rules = cp.rules,
+            current_rules = HELD_RULES_VERSION,
+            "held ledger check: skipping the replay due to rules version upgrade"
+        );
+        return Ok(None);
+    }
+    if account_has_purged_held_op(conn, account, cp.t_held_op.as_deref())? {
+        tracing::info!(account, "held ledger check: skipping the replay because a held-relevant op was purged");
+        return Ok(None);
+    }
+
+    // Full replay from empty pins over the complete ordered op stream with stored provenance!
+    let (ops, unproven) = load_account_ops(conn, account, None)?;
+    let empty = Evidence { erase_fence_seq: erase_fence_seq(conn)?, ..Default::default() };
+    let replayed = core_held::fold_with_unproven(account, &ops, &empty, &unproven);
+    if replayed.evidence.t_held_op != cp.t_held_op
+        || replayed.evidence.t_held != cp.t_held
+        || replayed.evidence.t_held_unproven != cp.t_held_unproven
+    {
+        return Ok(Some("replay t_held mismatch".into()));
+    }
+    let (exp_held, exp_wins) = ledger_to_rows(account, &replayed, &ops);
+    if exp_held != held_rows {
+        return Ok(Some("replay front_held mismatch".into()));
+    }
+    if exp_wins != win_rows {
+        return Ok(Some("replay identity_ledger_win mismatch".into()));
+    }
+    Ok(None)
+}
+
+/// The backup's refusal: which account, and the one command that clears it (OPS §5).
+fn damaged(account: &str, why: &str) -> String {
+    format!(
+        "held ledger of account {account}: {why}. No backup can be made until it is repaired: stop the server and run \
+         `chorus-server account repair-held {account}`"
+    )
+}
+
 /// `verify_rebuild` certification (§1):
 /// - Already-quarantined accounts (`quarantined = 1` in `source`) are skipped by hash & replay,
 ///   verified to stay `quarantined = 1` in `rebuilt`, and logged as a health warning.
@@ -1461,11 +1471,9 @@ pub fn verify_for_backup(source: &Connection, rebuilt: &Connection) -> Result<us
     let mut quarantined_warnings = 0usize;
     for account in accounts {
         let cp = load_checkpoint(source, &account).map_err(|e| format!("load checkpoint {account}: {e:#}"))?;
-        let held_rows = load_held_rows(source, &account).map_err(|e| format!("load front_held {account}: {e:#}"))?;
-        let win_rows = load_win_rows(source, &account).map_err(|e| format!("load win {account}: {e:#}"))?;
         let Some(cp) = cp else {
             // Missing checkpoint on an unmarked account -> fail closed!
-            return Err(format!("held ledger missing checkpoint for account {account}"));
+            return Err(damaged(&account, "missing checkpoint"));
         };
         if cp.quarantined {
             let reb_cp =
@@ -1480,57 +1488,10 @@ pub fn verify_for_backup(source: &Connection, rebuilt: &Connection) -> Result<us
             quarantined_warnings += 1;
             continue;
         }
-        // Unmarked account: validate integrity_hash + provenance tuples + structural bindings.
-        let prov = load_provenance_tuples(source, &account).map_err(|e| format!("load provenance {account}: {e:#}"))?;
-        let expected_hash = compute_digest(&cp, &held_rows, &win_rows, &prov);
-        if expected_hash != cp.integrity_hash {
-            return Err(format!("held ledger integrity_hash mismatch for account {account}"));
-        }
-        match validate_bindings(source, &account, &cp, &held_rows, &win_rows, None)
-            .map_err(|e| format!("validate bindings {account}: {e:#}"))?
-        {
-            Ok(_) => {}
-            Err(why) => return Err(format!("held ledger binding mismatch for account {account}: {why}")),
-        }
-
-        // Check replay eligibility: rules == HELD_RULES_VERSION and no purged held-relevant ops.
-        if cp.rules != HELD_RULES_VERSION {
-            tracing::info!(
-                account = %account,
-                stored_rules = cp.rules,
-                current_rules = HELD_RULES_VERSION,
-                "verify_rebuild: skipping held replay due to rules version upgrade"
-            );
-            continue;
-        }
-        let has_purged = account_has_purged_held_op(source, &account, cp.t_held_op.as_deref())
-            .map_err(|e| format!("purged check {account}: {e:#}"))?;
-        if has_purged {
-            tracing::info!(
-                account = %account,
-                "verify_rebuild: skipping held replay because a held-relevant op was purged"
-            );
-            continue;
-        }
-
-        // Full replay from empty pins over the complete ordered op stream with stored provenance!
-        let (ops, unproven) =
-            load_account_ops(source, &account, None).map_err(|e| format!("load ops {account}: {e:#}"))?;
-        let fence = erase_fence_seq(source).map_err(|e| format!("load erase fence: {e:#}"))?;
-        let empty = Evidence { erase_fence_seq: fence, ..Default::default() };
-        let replayed = core_held::fold_with_unproven(&account, &ops, &empty, &unproven);
-        if replayed.evidence.t_held_op != cp.t_held_op
-            || replayed.evidence.t_held != cp.t_held
-            || replayed.evidence.t_held_unproven != cp.t_held_unproven
-        {
-            return Err(format!("held ledger replay t_held mismatch for account {account}"));
-        }
-        let (exp_held, exp_wins) = ledger_to_rows(&account, &replayed, &ops);
-        if exp_held != held_rows {
-            return Err(format!("held ledger replay front_held mismatch for account {account}"));
-        }
-        if exp_wins != win_rows {
-            return Err(format!("held ledger replay identity_ledger_win mismatch for account {account}"));
+        match replay_mismatch(source, &account) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Err(damaged(&account, &why)),
+            Err(e) => return Err(format!("held ledger check of account {account} failed: {e:#}")),
         }
     }
     Ok(quarantined_warnings)

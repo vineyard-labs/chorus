@@ -362,8 +362,15 @@ error, preserves the raw rows without re-signing them, and marks that account `q
 account still sees its own front history and can keep recording switches privately; followers and
 spaces see nothing uncertain, uncertain remaps/reversals stay masked from lineage, and D-262 erase
 is blocked until repair. Unrelated accounts keep working and nightly backups continue verifying them
-with a health warning for the quarantined account. To clear quarantine, either restore an earlier
-verified backup taken before the corruption, or stop the server and run:
+with a health warning for the quarantined account.
+
+**A held ledger that does not replay.** The backup check also folds each account's log again from
+nothing and compares. If one account's ledger is whole but differs from that fold, **no backup of the
+server is made**, on purpose: the error is `held ledger of account <id>: replay ... mismatch` and names
+the command below. Followers are not affected meanwhile, and the check is never to be loosened.
+
+To clear a quarantine, either restore an earlier verified backup taken before the corruption, or use
+the repair; for a ledger that does not replay, use the repair. Stop the server and run:
 
 ```
 chorus-server account repair-held <account-id-or-handle>
@@ -371,7 +378,18 @@ chorus-server account repair-held <account-id-or-handle>
 
 `repair-held` rebuilds the account's held-evidence tables from its op log, advances
 `held_erase_fence_seq` so pre-repair items cannot be erased via D-262 without original proof,
-clears `quarantined`, and refreshes derived projections.
+clears `quarantined`, and refreshes derived projections. It does nothing to an account that is in order.
+
+- **It never lets out what was held.** A change the old ledger kept back and the log alone would let
+  through is marked unproven (D-544): the owner sees such a switch, a split or merge waits for review,
+  and followers and spaces get neither until the owner confirms it or records a new switch. The command
+  prints how many.
+- **The turn-on was purged** (D-546): held review stays on from the purged record. If the log cannot
+  say what was held (another front or remap change was purged too, or several records may have been the
+  turn-on), everything after the turn-on is marked that way.
+- **It can refuse.** If something would still come out, the account stays (or becomes) quarantined and
+  the command fails and says so. Backups of the server go on; only an older backup brings that
+  account's sharing back.
 
 ### Offsite backups are parked (D-466)
 

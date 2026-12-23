@@ -13,7 +13,7 @@ use crate::identity_held::{
     setup_shared_space, split_op, switch_op, uid,
 };
 
-const T: i64 = 1_795_000_100_000;
+pub(crate) const T: i64 = 1_795_000_100_000;
 const HOUR: i64 = 3_600_000;
 
 /// `bob` follows `acct` and is granted `fronts` and the custom layer `quiet`, with no delay.
@@ -35,23 +35,23 @@ fn follow(conn: &Connection, follower: &str, acct: &str, fronts: &[&str]) {
     .unwrap();
 }
 
-struct World {
-    env: Env,
-    _lock: chorus_server::server_lock::ServerLock,
-    conn: Connection,
-    acct: String,
+pub(crate) struct World {
+    pub(crate) env: Env,
+    pub(crate) lock: chorus_server::server_lock::ServerLock,
+    pub(crate) conn: Connection,
+    pub(crate) acct: String,
     bob: String,
     space: String,
-    s1: Session,
-    s2: Session,
-    kit: String,
-    kb: String,
-    kc: String,
-    rin: String,
+    pub(crate) s1: Session,
+    pub(crate) s2: Session,
+    pub(crate) kit: String,
+    pub(crate) kb: String,
+    pub(crate) kc: String,
+    pub(crate) rin: String,
 }
 
 /// Alice with four members, followed by bob, sharing her front with bob's space; holds are on.
-fn world(tag: &str, fronts: &[&str]) -> World {
+pub(crate) fn world(tag: &str, fronts: &[&str]) -> World {
     let env = Env::new(tag);
     let (lock, conn) = env.open_server();
     let (acct, bob, space) = (uid(1), uid(2), uid(3));
@@ -62,17 +62,17 @@ fn world(tag: &str, fronts: &[&str]) -> World {
     let (kit, kb, kc, rin) = (uid(10), uid(11), uid(12), uid(13));
     seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc"), (&rin, "Rin")], 20);
     push(&conn, &s1, holds_on_op(&s1, 30), T, false);
-    World { env, _lock: lock, conn, acct, bob, space, s1, s2, kit, kb, kc, rin }
+    World { env, lock, conn, acct, bob, space, s1, s2, kit, kb, kc, rin }
 }
 
 impl World {
-    fn deliver(&self, at: i64) {
+    pub(crate) fn deliver(&self, at: i64) {
         notifier::process_due(&self.conn, at).unwrap();
         space_fronts::process_due(&self.conn, at).unwrap();
     }
 
     /// What bob is shown of alice's front `id` ('' is Body), as stored.
-    fn shown(&self, id: &str) -> String {
+    pub(crate) fn shown(&self, id: &str) -> String {
         self.conn
             .query_row(
                 "SELECT entries FROM follower_front_view WHERE follower_account_id=?1 AND target_account_id=?2 AND front_id=?3",
@@ -89,7 +89,7 @@ impl World {
     }
 
     /// The follow and the space of `world` have no ops, so a rebuild would not make them.
-    fn backup_ok(&self) {
+    pub(crate) fn backup_ok(&self) {
         for table in ["follow", "space_sharing", "space_member", "space"] {
             self.conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
         }
@@ -102,7 +102,7 @@ impl World {
     }
 }
 
-fn reverse(s: &Session, n: u64, remap: &str, reversed: bool) -> Op {
+pub(crate) fn reverse(s: &Session, n: u64, remap: &str, reversed: bool) -> Op {
     mk_op(s, n, "remap.reverse", 1, Some(remap), 0, json!({"reversed": reversed}))
 }
 
