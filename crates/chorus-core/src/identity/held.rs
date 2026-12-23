@@ -593,9 +593,21 @@ struct State<'a> {
     /// Op ids that already had a persisted item in `evidence.items` before this fold.
     pinned_item_ops: BTreeSet<String>,
     evidence: Option<&'a Evidence>,
+    /// The ops are the account's frontier ([`fold_frontier`]), not its whole log.
+    frontier: bool,
+    /// A frontier fold reached a step that reads every switch: its answer is not this fold's.
+    needs_whole: bool,
 }
 
 impl State<'_> {
+    /// The guard of the frontier fold: a step about to read **every** front op of the account (not
+    /// one it looks up by id) asks this first. In a frontier fold the answer is "stop": the old
+    /// switches left out could change what the step finds, so the caller folds the whole log.
+    fn reads_every_switch(&mut self) -> bool {
+        self.needs_whole |= self.frontier;
+        self.frontier
+    }
+
     fn outcome(&self, op: &str) -> Outcome {
         let Some(ids) = self.by_op.get(op) else { return Outcome::Applied };
         let regs: Vec<(&String, Option<&Reg>)> = ids.iter().map(|i| (i, self.regs.get(i))).collect();
@@ -884,7 +896,7 @@ impl State<'_> {
     /// or before `T_held` keeps its recorded reading (§8.2: never retroactively held).
     fn reconcile(&mut self, remap: usize, decider: &str, seq: Option<i64>) {
         let Some(seq) = seq else { return };
-        if !self.judges(Some(seq)) {
+        if !self.judges(Some(seq)) || self.reads_every_switch() {
             return;
         }
         let op_id = self.remaps[remap].op_id.clone();
@@ -982,6 +994,54 @@ pub fn fold_with_unproven<'a>(
     fold_ops_with_unproven(account, ops.into_iter().collect(), evidence, unproven)
 }
 
+// ─── the frontier (I2a2a S1) ─────────────────────────────────────────────────
+
+/// A frontier fold reached a step that reads every switch of the account (a fresh `remap.create`'s
+/// clash test, or a held remap that starts to apply): fold the whole log instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeedsWhole;
+
+/// [`fold_with_unproven`] over the account's **frontier**: the ops that can still change an answer,
+/// given evidence the server stored (`through_seq` set, no `judged`). The frontier is the union of
+/// 1. every op the evidence names: the turn-on, each item's op and `decided_by`, the ever-applied
+///    ops and the ever-winning resolutions;
+/// 2. every `remap.*` op, every `front.*` op at a version other than 1, every unproven or restored
+///    `front.*` op, and every `identity.holds_on` pref with its tombstones;
+/// 3. every op past `through_seq`, the one being written among them;
+/// 4. every op an op of the frontier names ([`frontier_names`]);
+/// 5. every correction (`target_op_id`) of an op of the frontier;
+///
+/// closed under 4 and 5. What is left out is proven, v1, at or before `through_seq`, holds no item
+/// and is named by nothing in the frontier. The fold never judges such an op again, and finds it
+/// otherwise only by looking it up by an id the frontier names (rules 4, 5) or by reading every
+/// switch: there it stops with [`NeedsWhole`]. Its answer is then the whole fold's, but for
+/// `evidence.judged` and `before` (fewer entries) and `never_applied` (empty: erasing asks the whole
+/// fold).
+pub fn fold_frontier<'a>(
+    account: &str,
+    frontier: impl IntoIterator<Item = &'a Op>,
+    evidence: &Evidence,
+    unproven: &BTreeSet<String>,
+) -> Result<Ledger, NeedsWhole> {
+    fold_inner(account, frontier.into_iter().collect(), evidence, unproven, true)
+}
+
+/// The op ids `o` names that a frontier holding `o` holds too (rule 4 of [`fold_frontier`]): a
+/// correction's target, a resolution's item and `by`, a replacement's items. Ids only, unchecked.
+pub fn frontier_names(o: &Op) -> Vec<String> {
+    let p = &o.payload;
+    let text = |v: &Value| v.as_str().map(String::from);
+    let items = |v: &Value| v.as_str().and_then(parse_item).map(|i| i.op_id.to_string());
+    let mut out: Vec<String> = Vec::new();
+    out.extend(p.get("target_op_id").and_then(text));
+    out.extend(p.get("review_id").and_then(items));
+    out.extend(p.get("replaces").and_then(Value::as_array).into_iter().flatten().filter_map(items));
+    out.extend(p.get("by").and_then(Value::as_array).into_iter().flatten().filter_map(text));
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn is_deciding_kind(kind: &str) -> bool {
     kind.starts_with("front.") || kind.starts_with("remap.")
 }
@@ -1016,6 +1076,26 @@ pub fn restore_evidence(
     evidence: &Evidence,
     restored: &BTreeSet<String>,
 ) -> Result<Ledger, &'static str> {
+    let pins = checked_pins(account, ops, evidence)?;
+    Ok(fold_ops_with_unproven(account, ops.iter().collect(), &pins, restored))
+}
+
+/// [`restore_evidence`] over the account's **frontier** instead of its whole log (I2a2a S1): the
+/// same checks, then [`fold_frontier`]. Every op the evidence names is in a frontier, so the checks
+/// see the rows they would see in the whole log.
+pub fn restore_frontier(
+    account: &str,
+    frontier: &[Op],
+    evidence: &Evidence,
+    restored: &BTreeSet<String>,
+) -> Result<Result<Ledger, NeedsWhole>, &'static str> {
+    let pins = checked_pins(account, frontier, evidence)?;
+    Ok(fold_inner(account, frontier.iter().collect(), &pins, restored, true))
+}
+
+/// The evidence as [`restore_evidence`] folds it: bound to rows of this account's log, with what a
+/// purge took out of it dropped.
+fn checked_pins(account: &str, ops: &[Op], evidence: &Evidence) -> Result<Evidence, &'static str> {
     let scope = format!("account:{account}");
     let rows: BTreeMap<_, _> = ops.iter().filter(|o| o.scope == scope).map(|o| (o.id.as_str(), o)).collect();
     let bound = |id: &str| rows.get(id).copied().ok_or("held evidence outside account log");
@@ -1116,11 +1196,26 @@ pub fn restore_evidence(
         pins.applied.remove(&id);
         pins.ever_won.remove(&id);
     }
-    Ok(fold_ops_with_unproven(account, ops.iter().collect(), &pins, restored))
+    Ok(pins)
+}
+
+fn fold_ops_with_unproven(account: &str, ops: Vec<&Op>, evidence: &Evidence, unproven: &BTreeSet<String>) -> Ledger {
+    fold_inner(account, ops, evidence, unproven, false).unwrap_or_else(|_| unreachable!("only a frontier stops"))
 }
 
 // not generic, so the web core carries one copy (NOTES.md, R25)
-fn fold_ops_with_unproven(account: &str, ops: Vec<&Op>, evidence: &Evidence, unproven: &BTreeSet<String>) -> Ledger {
+fn fold_inner(
+    account: &str,
+    ops: Vec<&Op>,
+    evidence: &Evidence,
+    unproven: &BTreeSet<String>,
+    frontier: bool,
+) -> Result<Ledger, NeedsWhole> {
+    // A frontier leaves out only proven ops at or before `through_seq`; without that watermark, or
+    // with seq-free pins (`judged`) or a quarantine that trusts nothing, it stands for nothing.
+    if frontier && (evidence.through_seq.is_none() || !evidence.judged.is_empty() || evidence.quarantined) {
+        return Err(NeedsWhole);
+    }
     let scope = format!("account:{account}");
     let mut ops: Vec<&Op> = crate::model::dedupe(ops.into_iter().filter(|o| o.scope == scope));
     crate::sort::by(&mut ops, |a, b| {
@@ -1135,6 +1230,7 @@ fn fold_ops_with_unproven(account: &str, ops: Vec<&Op>, evidence: &Evidence, unp
         erase_fence_seq: evidence.erase_fence_seq,
         quarantined: evidence.quarantined,
         evidence: pinned.then_some(evidence),
+        frontier,
         ..State::default()
     };
     st.applied = evidence.applied.clone();
@@ -1170,8 +1266,15 @@ fn fold_ops_with_unproven(account: &str, ops: Vec<&Op>, evidence: &Evidence, unp
             through = o.seq;
         }
         step(&mut st, o, &mut t_held_op);
+        if st.needs_whole {
+            return Err(NeedsWhole);
+        }
     }
-    finish(st, &ops, t_held_op, through, evidence.through_seq.is_some())
+    if frontier {
+        // the last op judged may be one the frontier left out: the watermark keeps it
+        through = through.max(evidence.through_seq);
+    }
+    Ok(finish(st, &ops, t_held_op, through, evidence.through_seq.is_some()))
 }
 
 fn step(st: &mut State, o: &Op, t_held_op: &mut Option<String>) {
@@ -1240,6 +1343,9 @@ fn remap_create(st: &mut State, o: &Op) {
         // §4.3 and §4.10: the later of two concurrent remaps whose members touch, and a remap that
         // arrives after other devices' switches recorded meanwhile name its members, are held `late`
         if !st.pinned(&o.id, o.seq) && st.judges(o.seq) {
+            if st.reads_every_switch() {
+                return;
+            }
             let s = o.seq.unwrap_or_default();
             let unseen = |seq: Option<i64>, dev: &str| seq.is_some_and(|m| r.seen < m && m < s) && dev != r.device;
             let mut clash: Vec<String> = st
@@ -1596,7 +1702,9 @@ fn finish(
     // (5) targeted uncertainty veto: no unproven op names O or any of O's items;
     // (6) account is not quarantined.
     let mut never_applied = BTreeSet::new();
-    if !st.quarantined {
+    // whether any op names a held op is a question about every op: a frontier fold never answers it,
+    // so it lets nothing be erased (I2a2c asks the whole fold)
+    if !st.quarantined && !st.frontier {
         for op in &ops_with_items {
             if st.is_unproven_id(op) {
                 continue;
