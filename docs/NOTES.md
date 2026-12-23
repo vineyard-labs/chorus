@@ -864,10 +864,19 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **A decision, an amendment or a retraction can arrive before the op it names.** The fold may not ask
   whether the target is in the log *now*: live it is not yet, in a replay it is, and the two then
   disagree about `identity_ledger_win`. What depends on the prefix is read back from `ever_won`.
-- **The clean-ledger shortcuts need no items, no wins, no unproven ops, and (for an append) no remap op
-  at all.** An account with one item, even a resolved one, folds its whole log several times per op.
-  The cost at 10,000 switches is what `held_hot_path_long_history_budget` prints; read it before
-  `CAP_IDENT3` is released.
+- **The ledger folds its frontier, not the log** (I2a2a S1). `held::load_frontier` reads what can
+  still change an answer (core's `fold_frontier` lists the rules) through the indexes of 0049; core
+  stops with `NeedsWhole` where a step would read every switch (a fresh `remap.create`, a held remap
+  that starts to apply), and `fold_stored` then reads the whole log. A new step in core's fold that
+  looks at every front op must ask `reads_every_switch` first, or the frontier answers wrongly
+  without an error. A new reader of the whole log goes in the scan's list in `access_choke_point.rs`.
+  `load_ledger` never fills `never_applied`: what may be erased is asked of `load_whole_ledger`.
+- **A partial index is used only when the query repeats its condition.** `HELD_FRONTIER_WHERE` and
+  `FRONT_TARGET_WHERE` are 0049's text; `held/tests.rs` checks the plans before and after `ANALYZE`.
+- **Checking the frontier:** `identity_held_frontier` (core) compares it with the whole fold over random
+  logs, and fails without any one of its rules; the replay test below compares `load_ledger` with
+  `load_whole_ledger` after every op. The cost at 10,000 switches is what
+  `held_hot_path_long_history_budget` prints.
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.

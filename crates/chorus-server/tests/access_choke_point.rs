@@ -2135,6 +2135,25 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         ("crates/chorus-server/src/project.rs", "account_front"),
     ];
 
+    const HELD: &str = "crates/chorus-server/src/held.rs";
+    const REPAIR: &str = "crates/chorus-server/src/held/repair.rs";
+    /// Who reads an account's whole log for its ledger.
+    const WHOLE_LOG: &[(&str, &str)] = &[
+        (HELD, "fold_stored"),
+        (HELD, "quarantined_ledger"),
+        (HELD, "after_op"),
+        (HELD, "load"),
+        (HELD, "rebuild_all"),
+        (HELD, "fold_after_import"),
+        (HELD, "replay_mismatch"),
+        (REPAIR, "refold"),
+        (REPAIR, "<module>"),
+    ];
+    /// Who asks for the ledger with `never_applied` (I2a2c's erase admission adds itself here).
+    const WHOLE_LEDGER: &[(&str, &str)] = &[];
+    const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load")];
+    const LEDGER_FOLDS: &[(&str, &str)] = &[(HELD, "*"), (REPAIR, "*")];
+
     fn scan_held_rules(rel: &str, src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let lexed = lex(src);
@@ -2195,6 +2214,27 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 let other = before.trim_end().ends_with('.') || before == "search::";
                 if !other && !in_test(at) && !UNMASKED_FOLDS.contains(&(rel, func)) {
                     out.push(format!("{rel}: front history folded without the ledger's mask (`{word}`, fn `{func}`)"));
+                }
+            }
+        }
+
+        // 6. Ledger ops (I2a2a S1): only held.rs reads or folds them, and the whole log only where the
+        //    frontier is not to be trusted (quarantine, rebuild, import, repair, the backup check, the
+        //    turn-on) or cannot answer (`fold_stored`), and for the erase admission (`load_whole_ledger`).
+        for (word, allowed) in [
+            ("load_whole_log", WHOLE_LOG),
+            ("load_whole_ledger", WHOLE_LEDGER),
+            ("load_frontier", FRONTIER_LOADS),
+            ("fold_with_unproven", LEDGER_FOLDS),
+            ("restore_evidence", LEDGER_FOLDS),
+            ("restore_frontier", LEDGER_FOLDS),
+            ("fold_frontier", LEDGER_FOLDS),
+        ] {
+            for at in keyword_at(&lexed.code, word).into_iter().filter(|at| !in_test(*at)) {
+                let before: String = lexed.code[at.saturating_sub(3)..at].iter().collect();
+                let func = enclosing_fn(&fns, at).unwrap_or("<module>");
+                if before != "fn " && !allowed.contains(&(rel, func)) && !allowed.contains(&(rel, "*")) {
+                    out.push(format!("{rel}: the held ledger's ops read or folded by `{word}` in fn `{func}`"));
                 }
             }
         }
@@ -2428,6 +2468,31 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             "crates/chorus-server/src/ingest.rs",
             "fn bad(o: &Op) { if o.kind == \"front.review_resolve\" { let _ = Event::from_op(a, o); } }",
             "planted Event::from_op on front.review_resolve",
+        ),
+        (
+            "crates/chorus-server/src/fronts.rs",
+            "fn bad(c: &Connection) { let _ = crate::held::load_whole_log(c, a, None); }",
+            "planted whole-log load outside held.rs",
+        ),
+        (
+            "crates/chorus-server/src/held.rs",
+            "pub fn own_mask(c: &Connection) { let _ = load_whole_log(c, a, None); }",
+            "planted whole-log load in a held.rs reader",
+        ),
+        (
+            "crates/chorus-server/src/notifier.rs",
+            "use crate::held::{load_whole_log as everything};",
+            "planted whole-log load imported under another name",
+        ),
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn bad(c: &Connection) { let _ = held::load_whole_ledger(c, a); }",
+            "planted erase-admission ledger outside its caller",
+        ),
+        (
+            "crates/chorus-server/src/a_new_module.rs",
+            "fn bad() { let _ = core_held::restore_evidence(a, &ops, &ev, &u); }",
+            "planted ledger fold outside held.rs",
         ),
     ];
     for (file, snippet, label) in planted {
