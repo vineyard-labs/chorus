@@ -356,7 +356,7 @@ fn agree(s: &Srv, d: &mut Dev, tag: &str) {
     let ledger = held::load_whole_ledger(&conn, &acct).unwrap();
     let want = ledger.as_ref().map(|l| l.items.clone()).unwrap_or_default();
     let pulling = d.replica.own_scope_pulling();
-    let view = d.replica.held_view().cloned();
+    let view = d.replica.held_view_for_erase().cloned();
     assert_eq!(chorus_core::replica::held::items(view.as_ref()), want, "{tag}: {}'s held items", d.name);
     for item in &want {
         let server = ledger.as_ref().is_some_and(|l| l.never_applied.contains(&item.op_id));
@@ -382,7 +382,7 @@ fn never_erases_more(s: &Srv, d: &mut Dev, tag: &str) {
     let conn = s.conn();
     let ledger = held::load_whole_ledger(&conn, &acct).unwrap();
     let pulling = d.replica.own_scope_pulling();
-    let view = d.replica.held_view().cloned();
+    let view = d.replica.held_view_for_erase().cloned();
     for item in chorus_core::replica::held::items(view.as_ref()) {
         if chorus_core::replica::held::can_erase(view.as_ref(), &item.item_id, pulling) {
             let ok = ledger.as_ref().is_some_and(|l| l.never_applied.contains(&item.op_id));

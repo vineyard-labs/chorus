@@ -1099,8 +1099,19 @@ pub fn restore_evidence(
     evidence: &Evidence,
     restored: &BTreeSet<String>,
 ) -> Result<Ledger, &'static str> {
+    let refs: Vec<&Op> = ops.iter().collect();
+    restore_evidence_refs(account, &refs, evidence, restored)
+}
+
+/// [`restore_evidence`] over borrowed ops (a device folds its store's ops without copying them).
+pub fn restore_evidence_refs(
+    account: &str,
+    ops: &[&Op],
+    evidence: &Evidence,
+    restored: &BTreeSet<String>,
+) -> Result<Ledger, &'static str> {
     let pins = checked_pins(account, ops, evidence)?;
-    Ok(fold_ops_with_unproven(account, ops.iter().collect(), &pins, restored))
+    Ok(fold_ops_with_unproven(account, ops.to_vec(), &pins, restored))
 }
 
 /// [`restore_evidence`] over the account's **frontier** instead of its whole log (I2a2a S1): the
@@ -1112,15 +1123,85 @@ pub fn restore_frontier(
     evidence: &Evidence,
     restored: &BTreeSet<String>,
 ) -> Result<Result<Ledger, NeedsWhole>, &'static str> {
+    let refs: Vec<&Op> = frontier.iter().collect();
+    restore_frontier_refs(account, &refs, evidence, restored)
+}
+
+/// [`restore_frontier`] over borrowed ops: what a device folds for an ordinary change (I2a2a step 4
+/// review M4), its frontier chosen by [`frontier_of`].
+pub fn restore_frontier_refs(
+    account: &str,
+    frontier: &[&Op],
+    evidence: &Evidence,
+    restored: &BTreeSet<String>,
+) -> Result<Result<Ledger, NeedsWhole>, &'static str> {
     let pins = checked_pins(account, frontier, evidence)?;
-    Ok(fold_inner(account, frontier.iter().collect(), &pins, restored, true))
+    Ok(fold_inner(account, frontier.to_vec(), &pins, restored, true))
+}
+
+/// The frontier of [`fold_frontier`] chosen from an account's whole log, as the server's
+/// `held::load_frontier` chooses it from its indexes (its rules 1 to 5, closed under 4 and 5): what
+/// a device folds instead of its whole log. `log` is the account scope's ops, in any order; the
+/// frontier keeps it. One pass over the log, then lookups only for the ids the frontier names.
+pub fn frontier_of<'a>(log: &[&'a Op], evidence: &Evidence, unproven: &BTreeSet<String>) -> Vec<&'a Op> {
+    let through = evidence.through_seq.unwrap_or(i64::MIN);
+    let is_unproven =
+        |o: &Op| unproven.contains(&o.id) || o.seq.is_some_and(|s| in_ranges(&evidence.unproven_ranges, s));
+    let mut named: BTreeSet<&str> = BTreeSet::new();
+    named.extend(evidence.t_held_op.iter().map(String::as_str));
+    for p in evidence.items.values() {
+        named.insert(p.op_id.as_str());
+        named.insert(p.decided_by.as_str());
+    }
+    named.extend(evidence.applied.iter().map(String::as_str));
+    named.extend(evidence.ever_won.iter().map(String::as_str));
+    let mut set: BTreeSet<&str> = BTreeSet::new();
+    let mut work: Vec<&'a Op> = Vec::new();
+    // corrections by the op they correct (rule 5), and every op by id once a name needs it (rule 4)
+    let mut corrections: BTreeMap<&str, Vec<&'a Op>> = BTreeMap::new();
+    for &o in log {
+        if o.kind.starts_with("front.")
+            && let Some(t) = o.payload.get("target_op_id").and_then(Value::as_str)
+        {
+            corrections.entry(t).or_default().push(o);
+        }
+        let rule2 = matches!(o.kind.as_str(), "remap.create" | "remap.reverse")
+            || o.kind == "pref.set"
+            || (o.kind.starts_with("front.") && (o.v != 1 || is_unproven(o)));
+        if named.contains(o.id.as_str()) || rule2 || o.seq.is_none_or(|s| s > through) {
+            set.insert(o.id.as_str());
+            work.push(o);
+        }
+    }
+    let mut by_id: Option<BTreeMap<&str, &'a Op>> = None;
+    while let Some(o) = work.pop() {
+        let names = frontier_names(o);
+        if !names.is_empty() {
+            let index = by_id.get_or_insert_with(|| log.iter().map(|x| (x.id.as_str(), *x)).collect());
+            for n in &names {
+                if let Some(&x) = index.get(n.as_str())
+                    && set.insert(x.id.as_str())
+                {
+                    work.push(x);
+                }
+            }
+        }
+        if o.kind.starts_with("front.") {
+            for &c in corrections.get(o.id.as_str()).into_iter().flatten() {
+                if set.insert(c.id.as_str()) {
+                    work.push(c);
+                }
+            }
+        }
+    }
+    log.iter().filter(|o| set.contains(o.id.as_str())).copied().collect()
 }
 
 /// The evidence as [`restore_evidence`] folds it: bound to rows of this account's log, with what a
 /// purge took out of it dropped.
-fn checked_pins(account: &str, ops: &[Op], evidence: &Evidence) -> Result<Evidence, &'static str> {
+fn checked_pins(account: &str, ops: &[&Op], evidence: &Evidence) -> Result<Evidence, &'static str> {
     let scope = format!("account:{account}");
-    let rows: BTreeMap<_, _> = ops.iter().filter(|o| o.scope == scope).map(|o| (o.id.as_str(), o)).collect();
+    let rows: BTreeMap<&str, &Op> = ops.iter().filter(|o| o.scope == scope).map(|o| (o.id.as_str(), *o)).collect();
     let bound = |id: &str| rows.get(id).copied().ok_or("held evidence outside account log");
     let mut pins = evidence.clone();
     let mut removed = BTreeSet::new();

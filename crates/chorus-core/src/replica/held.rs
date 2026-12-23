@@ -82,6 +82,9 @@ pub struct View {
     /// Ops held out only until the server has them again (restore copies), or until a snapshot of
     /// a new epoch is adopted: while any is, nothing may be erased.
     pub settling: bool,
+    /// The ops of held items that never applied, from the whole fold: `None` until asked
+    /// ([`complete`]), since an ordinary change folds only the frontier (step 4 review M4).
+    pub never_applied: Option<BTreeSet<String>>,
 }
 
 /// Whether this device reads held evidence on this connection: it said `ident3` and so did the
@@ -159,7 +162,8 @@ pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
     let mut changed = false;
     if let Some(covered) = hs.staged.as_ref().map(|s| s.covered) {
         let mut held_to = store.cursor(&scope);
-        if !engine.is_pulling(&scope) {
+        // the scan is for the pusher (its own op moves no cursor), only while the cursor is short
+        if held_to < covered && !engine.is_pulling(&scope) {
             let top = store.visible().filter(|o| o.scope == scope).filter_map(|o| o.seq).max().unwrap_or(0);
             held_to = held_to.max(top);
         }
@@ -283,21 +287,7 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
             .min_by_key(|seq| seq.unwrap_or(i64::MAX)),
         _ => None,
     };
-    let mut ops: Vec<Op> = Vec::new();
-    let mut withheld: BTreeSet<String> = BTreeSet::new();
-    let mut restoring = false;
-    for o in store.visible().filter(|o| o.scope == scope) {
-        if kept_out(store, hs, device, turn_on, o) {
-            withheld.insert(o.id.clone());
-            continue;
-        }
-        // restore copies not yet acked: out of the fold until the server has them
-        if o.seq.is_none() && store.restoring.contains(&o.id) {
-            restoring |= held::is_relevant(o);
-            continue;
-        }
-        ops.push(o.clone());
-    }
+    let (ops, withheld, restoring) = fold_input(store, hs, device, &scope, turn_on);
     let active = hs.adopted.as_ref().is_some_and(Snapshot::active);
     if !active && hs.stale.is_none() && withheld.is_empty() {
         return None;
@@ -305,7 +295,8 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     let settling = hs.stale.is_some() || hs.staged.is_some() || restoring || !withheld.is_empty();
     let mut v = View { settling, ..View::default() };
     if let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) {
-        let ledger = fold(account, &ops, &snap.evidence);
+        let (ledger, whole) = fold(account, &ops, &snap.evidence);
+        v.never_applied = whole.then(|| ledger.never_applied.clone());
         v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
         v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
         v.overlay.selected.extend(ledger.mask.selected.iter().cloned());
@@ -319,21 +310,77 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     Some(v)
 }
 
-/// The one shared fold ([`held::restore_evidence`]), as the server's readers fold; evidence the log
-/// cannot bind folds as the server folds a quarantined account (fail closed).
-fn fold(account: &str, ops: &[Op], evidence: &Evidence) -> Ledger {
-    match held::restore_evidence(account, ops, evidence, &BTreeSet::new()) {
-        Ok(ledger) => ledger,
-        Err(_) => {
-            let closed = Evidence {
-                quarantined: true,
-                erase_fence_seq: evidence.erase_fence_seq,
-                unproven_ranges: evidence.unproven_ranges.clone(),
-                ..Evidence::default()
-            };
-            held::fold_with_unproven(account, ops, &closed, &BTreeSet::new())
+/// What the held view folds: the account's own ops the store shows, without what rule 1 keeps out
+/// and without restore copies not yet acked; also what rule 1 keeps out, and whether a restore copy
+/// of a ledger-moving op is on its way.
+fn fold_input<'a>(
+    store: &'a MemStore,
+    hs: &HeldSync,
+    device: &str,
+    scope: &str,
+    turn_on: Option<Option<i64>>,
+) -> (Vec<&'a Op>, BTreeSet<String>, bool) {
+    let mut ops: Vec<&Op> = Vec::new();
+    let mut withheld: BTreeSet<String> = BTreeSet::new();
+    let mut restoring = false;
+    for o in store.visible().filter(|o| o.scope == scope) {
+        if kept_out(store, hs, device, turn_on, o) {
+            withheld.insert(o.id.clone());
+            continue;
         }
+        // restore copies not yet acked: out of the fold until the server has them
+        if o.seq.is_none() && store.restoring.contains(&o.id) {
+            restoring |= held::is_relevant(o);
+            continue;
+        }
+        ops.push(o);
     }
+    (ops, withheld, restoring)
+}
+
+/// The one shared fold, as the server's readers fold: its frontier ([`held::frontier_of`],
+/// [`held::restore_frontier_refs`]), the whole log where the frontier cannot answer
+/// ([`held::restore_evidence_refs`]). Evidence the log cannot bind folds as the server folds a
+/// quarantined account (fail closed). True when the whole log was folded (`never_applied` is then
+/// the erase answer; a frontier fold leaves it empty).
+fn fold(account: &str, ops: &[&Op], evidence: &Evidence) -> (Ledger, bool) {
+    let none = BTreeSet::new();
+    match held::restore_frontier_refs(account, &held::frontier_of(ops, evidence, &none), evidence, &none) {
+        Ok(Ok(ledger)) => (ledger, false),
+        Ok(Err(held::NeedsWhole)) => (whole(account, ops, evidence), true),
+        Err(_) => (closed(account, ops, evidence), true),
+    }
+}
+
+fn whole(account: &str, ops: &[&Op], evidence: &Evidence) -> Ledger {
+    held::restore_evidence_refs(account, ops, evidence, &BTreeSet::new())
+        .unwrap_or_else(|_| closed(account, ops, evidence))
+}
+
+fn closed(account: &str, ops: &[&Op], evidence: &Evidence) -> Ledger {
+    let closed = Evidence {
+        quarantined: true,
+        erase_fence_seq: evidence.erase_fence_seq,
+        unproven_ranges: evidence.unproven_ranges.clone(),
+        ..Evidence::default()
+    };
+    held::fold_with_unproven(account, ops.iter().copied(), &closed, &BTreeSet::new())
+}
+
+/// Fill `view.never_applied` from the whole fold, for an erase question: the only reader that needs
+/// every op of the log.
+pub fn complete(store: &MemStore, device: &str, view: &mut View) {
+    if view.never_applied.is_some() || view.ledger.is_none() {
+        return;
+    }
+    let (Some(hs), Some(scope), Some(account)) = (store.held_sync.as_ref(), own_scope(store), store.account.as_deref())
+    else {
+        return;
+    };
+    let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) else { return };
+    let turn_on = None; // an active snapshot decides alone
+    let (ops, ..) = fold_input(store, hs, device, &scope, turn_on);
+    view.never_applied = Some(whole(account, &ops, &snap.evidence).never_applied);
 }
 
 /// `{items, settling}` for the held review screen, and whether one item may be erased: the one
@@ -350,8 +397,8 @@ pub fn can_erase(view: Option<&View>, item_id: &str, pulling: bool) -> bool {
         return false;
     }
     let Some(v) = view.filter(|v| !v.settling) else { return false };
-    let Some(l) = v.ledger.as_ref() else { return false };
-    l.items.iter().any(|i| i.item_id == item_id && l.never_applied.contains(&i.op_id))
+    let (Some(l), Some(never)) = (v.ledger.as_ref(), v.never_applied.as_ref()) else { return false };
+    l.items.iter().any(|i| i.item_id == item_id && never.contains(&i.op_id))
 }
 
 #[cfg(test)]

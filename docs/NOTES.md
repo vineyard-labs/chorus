@@ -917,10 +917,17 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   that: replacements the ledger *selects* must be folded in (`Projector::set_selected`), and an
   account whose every named front op is held out still has a front system, as the server's front
   cache does (an empty one): replay seed 4 found it.
-- **The device folds its whole own log** with the shared fold (`held::restore_evidence`) each time an
-  op of its ledger or its evidence changes; the server's frontier needs stored state a device lacks.
-  The account scope's ops are few next to messages, but a long front history makes it the cost to
-  watch if devices get slow (I2a2c or S3).
+- **The device folds its frontier, not its whole log** (step 4 fixes, review M4): `held::frontier_of`
+  chooses from the device's own ops what `held::load_frontier` chooses from the server's indexes
+  (S1's property test holds the two to the same set), and `restore_frontier_refs` folds it, over
+  borrowed ops. `NeedsWhole` falls back to the whole fold, and `canEraseHeld` alone asks the whole
+  fold (`held::complete`, through `Replica::held_view_for_erase`), since a frontier fold leaves
+  `never_applied` empty. Measured native (`held_evidence_device_budget`): a live switch at 10,000
+  switches with one held item went from 131 ms to about 3.8 ms, and with 1,000 held items from 6 s to
+  about 19 ms (the items themselves are in the frontier, as on the server). It is not flat yet: one
+  pass over the store's visible ops builds the fold input, and `frontier_of` makes one more over the
+  account's ops (about 0.3 ms at 1,000 switches). Flat needs an index of the account's
+  ledger-moving ops by seq kept by the replica (a candidate for S3).
 - **The held fold is now in the web core.** It was dead code to the wasm exports before; reaching it
   from the replica costs about 37 KB gzip-9 (637,479 bytes at step 4, against 655,360).
 

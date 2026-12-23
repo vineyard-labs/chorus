@@ -958,6 +958,16 @@ impl Replica {
         self.held_view.as_ref()
     }
 
+    /// [`Replica::held_view`] with the whole fold's erase answer in it ([`held::complete`]): what
+    /// `canEraseHeld` reads. The one reader that folds every op of the account.
+    pub fn held_view_for_erase(&mut self) -> Option<&held::View> {
+        self.refresh();
+        if let Some(v) = self.held_view.as_mut() {
+            held::complete(&self.store, &self.engine.device_id, v);
+        }
+        self.held_view.as_ref()
+    }
+
     /// Whether this device keeps or shows anything of held evidence: without it, no reader needs a
     /// held mask, and none folds a view (step 4 review L4: the cap-off path stays today's).
     pub fn has_held(&self) -> bool {

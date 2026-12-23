@@ -520,6 +520,16 @@ fn history(seed: u64, without: Without, verbose: bool, seen: &mut Seen) -> Resul
             purged = true;
             seen.purged += 1;
         }
+        // a device chooses the same frontier from its log as the server's loader (step 4 review M4)
+        if without == Without::Nothing {
+            let refs: Vec<&Op> = g.log.iter().collect();
+            let device: Vec<&str> = held::frontier_of(&refs, &now, &g.unproven).iter().map(|o| o.id.as_str()).collect();
+            let reference = frontier(&g.log, &now, &g.unproven, without);
+            let reference: Vec<&str> = reference.iter().map(|o| o.id.as_str()).collect();
+            if device != reference {
+                return Err(tag(&format!("device frontier {device:?}, reference {reference:?}")));
+            }
+        }
         // a read after the op
         let whole = held::restore_evidence(ACCT, &g.log, &now, &g.unproven);
         let part = held::restore_frontier(ACCT, &frontier(&g.log, &now, &g.unproven, without), &now, &g.unproven);

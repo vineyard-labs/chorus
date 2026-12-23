@@ -1444,10 +1444,11 @@ impl JsonReplica {
         }
         let q: Question = parse("held question", question)?;
         let pulling = self.0.own_scope_pulling();
-        let view = self.0.held_view();
         match (q.items, q.can_erase) {
-            (true, None) => Ok(js(&crate::replica::held::items(view))),
-            (false, Some(item)) => Ok(js(&crate::replica::held::can_erase(view, &item, pulling))),
+            (true, None) => Ok(js(&crate::replica::held::items(self.0.held_view()))),
+            (false, Some(item)) => {
+                Ok(js(&crate::replica::held::can_erase(self.0.held_view_for_erase(), &item, pulling)))
+            }
             _ => Err("ask for items or one item to erase".into()),
         }
     }

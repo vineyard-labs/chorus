@@ -117,7 +117,7 @@ fn a_device_holds_out_what_the_evidence_holds_out_in_either_order() {
             evidence(&mut r, &snap);
         }
         assert_eq!(remaps(&mut r), 0, "evidence_first={evidence_first}: the held split is not shown");
-        let view = r.held_view().cloned().unwrap();
+        let view = r.held_view_for_erase().cloned().unwrap();
         assert_eq!(items(Some(&view)), want.items);
         assert!(view.overlay.hidden.contains(&ops[3].id));
         let item = &want.items[0].item_id;
@@ -298,7 +298,7 @@ fn hidden(r: &mut Replica, id: &str) -> bool {
 
 fn erasable(r: &mut Replica, item: &str) -> bool {
     let pulling = r.own_scope_pulling();
-    let view = r.held_view().cloned();
+    let view = r.held_view_for_erase().cloned();
     can_erase(view.as_ref(), item, pulling)
 }
 
