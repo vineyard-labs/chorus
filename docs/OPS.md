@@ -383,7 +383,8 @@ clears `quarantined`, and refreshes derived projections. It does nothing to an a
 - **It never lets out what was held.** A change the old ledger kept back and the log alone would let
   through is marked unproven (D-544): the owner sees such a switch, a split or merge waits for review,
   and followers and spaces get neither until the owner confirms it or records a new switch. The command
-  prints how many.
+  prints how many. An older "apply" on the review of such a change does not count as that confirmation;
+  the owner decides again.
 - **The turn-on was purged** (D-546): held review stays on from the purged record. If the log cannot
   say what was held (another front or remap change was purged too, or several records may have been the
   turn-on), everything after the turn-on is marked that way.

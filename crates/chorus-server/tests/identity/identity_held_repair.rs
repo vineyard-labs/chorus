@@ -129,6 +129,31 @@ fn repair_keeps_hidden_what_the_log_cannot_prove() {
     }
 }
 
+/// "Apply" on a switch's `#restored` item means nothing while the switch is proven. When the repair marks
+/// the switch, that old decision must not confirm it; a decision made afterwards does.
+#[test]
+fn an_old_decision_does_not_confirm_what_the_repair_marks() {
+    let _g = held::enable_ident3_for_test();
+    let mut w = world("repair-early-apply", &[]);
+    let remap = push(&w.conn, &w.s2, split_op(&w.s2, 31, &uid(50), &w.kit, &w.kb, &w.kc, 99), T, false);
+    let switch = push(&w.conn, &w.s1, switch_op(&w.s1, 32, &w.kit, T + 1), T + 1, false);
+    let restored = core_held::item_id(&switch.id, &Part::Restored);
+    push(&w.conn, &w.s1, resolve_op(&w.s1, 33, &restored, "apply"), T + 2, false);
+    purge_op(&mut w, &remap.id);
+    assert!(published_body_ids(&w.conn, &w.acct).is_empty(), "the switch waits for its member");
+    w.conn.execute("DELETE FROM identity_ledger_checkpoint", []).unwrap();
+    w.conn.execute("DELETE FROM front_held", []).unwrap();
+    assert!(held::validate_account(&w.conn, &w.acct).unwrap());
+
+    let report = held::repair_account(&w.conn, &w.acct).unwrap();
+    assert!(report.repaired, "{report:?}");
+    assert!(published_body_ids(&w.conn, &w.acct).is_empty(), "the old decision let the switch out");
+    push(&w.conn, &w.s1, resolve_op(&w.s1, 41, &restored, "apply"), T + 5, false);
+    let kit = vec![w.kit.clone()];
+    assert_eq!(published_body_ids(&w.conn, &w.acct), kit, "the owner's answer after the repair counts");
+    stays_repaired(w, &kit);
+}
+
 /// M1: several records may have been the turn-on, and the first of them is purged. The first counts:
 /// a later one would call what arrived in between history from before held review.
 #[test]

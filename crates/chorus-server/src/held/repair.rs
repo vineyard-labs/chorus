@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use chorus_core::identity::held::{self as core_held, Evidence, HELD_RULES_VERSION, Ledger, Pinned};
+use chorus_core::identity::held::{self as core_held, Evidence, HELD_RULES_VERSION, Ledger, Part, Pinned};
 use chorus_core::op::Op;
 use rusqlite::Connection;
 
@@ -153,6 +153,22 @@ fn items_still_readable(
     Ok(items)
 }
 
+/// The decisions that would confirm an op of `marked` although they were made before the repair marked
+/// it: `(decision, op)`. "Apply" on `held:<op>#restored` meant nothing while the op was proven, so it
+/// must not count as the owner's answer now. Marked unproven too, it does nothing (D-544 rule 5).
+fn early_confirmations(ops: &[Op], marked: &BTreeSet<String>) -> Vec<(String, String)> {
+    let live: BTreeSet<&str> =
+        ops.iter().filter(|o| !chorus_core::op::is_purged(&o.payload)).map(|o| o.id.as_str()).collect();
+    ops.iter()
+        .filter(|o| o.kind == "front.review_resolve" && o.payload["resolution"] == "apply")
+        .filter_map(|o| {
+            let item = core_held::parse_item(o.payload["review_id"].as_str()?)?;
+            let early = item.part == Part::Restored && marked.contains(item.op_id) && live.contains(item.op_id);
+            early.then(|| (o.id.clone(), item.op_id.to_string()))
+        })
+        .collect()
+}
+
 fn mark_unproven(conn: &Connection, ids: &BTreeSet<String>) -> anyhow::Result<()> {
     let mut st = conn.prepare_cached("UPDATE op SET unproven = 1 WHERE id = ?1")?;
     for id in ids {
@@ -167,6 +183,7 @@ fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairRe
     let (ops, mut unproven) = load_whole_log(conn, account, None)?;
     let candidates = turn_ons(&ops);
     let mut withheld = BTreeSet::new();
+    let mut void = BTreeSet::new();
     let mut items = 0;
     let mut still_quarantined = None;
 
@@ -211,6 +228,11 @@ fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairRe
         // Holding one op can let out another (a switch waits only while its split is applied), so until
         // nothing more comes out. Each round marks at least one more op of a finite log.
         let ledger = loop {
+            for (decision, op) in early_confirmations(&ops, &withheld) {
+                unproven.insert(decision.clone());
+                void.insert(decision);
+                hidden.insert(op);
+            }
             let ledger = judge(&unproven);
             let back = kept_back(&ledger, &ops);
             let out: BTreeSet<String> = hidden.difference(&back).cloned().collect();
@@ -228,6 +250,7 @@ fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairRe
             let mut mismatch = None;
             let written = crate::db::savepoint(conn, "repair_held_rows", || {
                 mark_unproven(conn, &withheld)?;
+                mark_unproven(conn, &void)?;
                 delete_rows(conn, account)?;
                 write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
                 mismatch = replay_mismatch(conn, account)?;
