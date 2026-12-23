@@ -615,3 +615,41 @@ fn a_device_takes_an_advance_over_the_lists_it_holds() {
     assert_eq!(hs.adopted.as_ref(), Some(&newer), "advanced and adopted");
     assert!(!hidden(&mut r, &next.id), "covered: the fold applies the switch");
 }
+
+/// Newer evidence staged during a catch-up can hold an op the device already shows, by an op that
+/// has not arrived yet: a restored switch shows at once (D-544), and a restored `hold` of it, still
+/// on its way, makes it wait. Until the device adopts that snapshot it keeps out the op of every
+/// item the snapshot names (step 4 fixes, the random device check).
+#[test]
+fn a_staged_snapshot_keeps_out_what_it_names_before_its_ops_arrive() {
+    let a = account();
+    let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
+    let switch =
+        acked(5, 4, "front.change", Some(&a), json!({"action": "switch", "entries": entries, "effective_at": 2500}));
+    let hold = json!({"resolution": "hold", "review_id": held::item_id(&switch.id, &held::Part::Whole)});
+    let hold = Op { v: 2, ..acked(6, 5, "front.review_resolve", None, hold) };
+    let mut ops = history()[..3].to_vec();
+    ops.push(switch.clone());
+    let old = restored_snapshot("E", &ops, &[4]);
+    let before = held::fold_with_unproven(&a, &ops, &Evidence::default(), &[switch.id.clone()].into_iter().collect());
+    assert!(!before.mask.out.contains(&switch.id), "a restored switch shows at once");
+    let mut all = ops.clone();
+    all.push(hold.clone());
+    let new = restored_snapshot("E", &all, &[4, 5]);
+    let unproven = [switch.id.clone(), hold.id.clone()].into_iter().collect();
+    let after = held::fold_with_unproven(&a, &all, &Evidence::default(), &unproven);
+    assert!(after.mask.out.contains(&switch.id), "the restored hold makes it wait");
+
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops), 0);
+    evidence(&mut r, &old);
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.is_some());
+    assert!(!hidden(&mut r, &switch.id), "shown by the snapshot the device has");
+    evidence(&mut r, &new);
+    assert!(r.store.held_sync.as_ref().unwrap().staged.is_some(), "staged: the hold is not here yet");
+    assert!(hidden(&mut r, &switch.id), "the staged snapshot names it: out while its ops arrive");
+    r.on_frame(ops_frame(std::slice::from_ref(&hold)), 0);
+    assert!(r.store.held_sync.as_ref().unwrap().staged.is_none(), "adopted once the hold is here");
+    assert!(hidden(&mut r, &switch.id), "and the fold of it keeps it out");
+}

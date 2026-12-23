@@ -979,6 +979,18 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   after a restore is a restored remap (it always waits for review) and set-aside or placed switches,
   not the switch itself. A test of rule 1 that checks a restored switch is hidden after the covering
   snapshot checks the wrong thing; check the device against `restore_evidence` of that snapshot.
+- **A staged snapshot fails closed** (found by the random device check): during a catch-up the device
+  holds only part of the log a newer snapshot was read from, so neither the adopted snapshot nor a
+  fold of the staged one can be trusted for ops it already shows (a restored `hold` still on its way
+  makes an earlier restored switch wait; a later resolution unselects a replacement). While a
+  snapshot is staged, the op of every item it names stays out, so does what a fold of it holds out,
+  and no replacement is taken. It ends when the snapshot is adopted (the cursor reaches `covered`);
+  live batches adopt at once, so only a catch-up sees it.
+- **A CLI purge (D-053) reaches a device only as tombstones from a repair or a pull from zero.**
+  Until then the device folds the old body. If evidence read after the purge arrives first (a purged
+  `apply` of a restored remap), the device shows what the server now holds. The random check sends
+  the tombstones before any evidence read after the purge; the window is not closed (open question
+  in the step 4 fixes report).
 - **Stale mode ends** only once a new-epoch snapshot is adopted *and* no restore copy of a
   ledger-moving op is on its way or acked above what it covers (`settle`).
 - **`canEraseHeld` is advisory** (`can_erase`): no while a snapshot is staged, the own scope is

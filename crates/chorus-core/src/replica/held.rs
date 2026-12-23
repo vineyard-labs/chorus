@@ -289,7 +289,8 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     };
     let (ops, withheld, restoring) = fold_input(store, hs, device, &scope, turn_on);
     let active = hs.adopted.as_ref().is_some_and(Snapshot::active);
-    if !active && hs.stale.is_none() && withheld.is_empty() {
+    let staged = hs.staged.as_ref().filter(|s| s.active());
+    if !active && staged.is_none() && hs.stale.is_none() && withheld.is_empty() {
         return None;
     }
     let settling = hs.stale.is_some() || hs.staged.is_some() || restoring || !withheld.is_empty();
@@ -305,6 +306,17 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     if let Some(stale) = &hs.stale {
         v.overlay.hidden.extend(stale.hidden.iter().cloned());
         v.overlay.selected.extend(stale.selected.iter().cloned());
+    }
+    // newer evidence, staged until the ops it covers are here: the device holds only part of what
+    // it was read from, so a fold of it cannot be trusted either way. Fail closed while the catch-up
+    // runs: the op of every item it names stays out (an earlier op a later remap now holds, say),
+    // and so does what a fold of it holds out; no replacement is taken.
+    if let Some(snap) = staged {
+        v.overlay.hidden.extend(snap.evidence.items.values().map(|p| p.op_id.clone()));
+        let (ledger, _) = fold(account, &ops, &snap.evidence);
+        v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
+        v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
+        v.overlay.selected.clear();
     }
     v.overlay.hidden.extend(withheld);
     Some(v)
