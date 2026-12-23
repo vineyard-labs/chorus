@@ -134,6 +134,17 @@ fn a_purpose_pool_is_the_selected_fronts_layers_at_that_time() {
     let now = w.at();
     assert!(pool(&w, "c", "mentions", now).is_empty());
 
+    // A switch taken back and restored: between the two it was not there, though it is now.
+    let body = w.legacy_switch(&a, json!([World::entry("front", &kai)]));
+    let retracted = w.id();
+    w.op(&a, "front.retract", &scope, &retracted, json!({"target_op_id": body.id}));
+    let between = w.at();
+    let restored = w.id();
+    w.op(&a, "front.unretract", &scope, &restored, json!({"target_op_id": body.id}));
+    let after = w.at();
+    assert!(!pool(&w, "body", "mentions", between).contains(&kai), "the restore came later");
+    assert!(pool(&w, "body", "mentions", after).contains(&kai));
+
     // An account with no named fronts has no pool at all (the callers keep their legacy tables).
     let b = w.account("person", "b");
     assert!(fronts::purpose_members(&w.c, &b, "c", "mentions", first).unwrap().is_none());

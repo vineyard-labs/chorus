@@ -2349,8 +2349,9 @@ const FRONT_BOUNDS: &str = concat!(
     front_ops_where!()
 );
 
-/// Seek from the newest end of the partial expression index (0047).
-const LATEST_FRONT_OP: &str = concat!(
+/// The time of an account's latest front op. Seek from the newest end of the partial expression index
+/// (0047).
+pub(crate) const LATEST_FRONT_OP: &str = concat!(
     "SELECT max(coalesce(occurred_at, device_at)) FROM op INDEXED BY op_front_time WHERE scope = ?1 AND ",
     front_ops_where!()
 );
