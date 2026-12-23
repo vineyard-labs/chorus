@@ -559,14 +559,13 @@ fn has_holds_on_or_tombstone_op(
         return Ok(false);
     }
     let scope = format!("account:{account}");
-    // D-546 + Astra M8: filter in SQL on `$.key = 'identity.holds_on'` so unrelated prefs and
-    // pre-0049 bare pref tombstones (no `key`) are skipped without parsing every pref in Rust.
+    // D-546 + Astra M8: literal predicate matches partial index `op_holds_on_scope` for O(1) seek.
     let mut st = conn.prepare_cached(
         "SELECT id, v, payload FROM op
          WHERE scope = ?1 AND status = 'applied' AND kind = 'pref.set'
-           AND json_valid(payload) AND json_extract(payload, '$.key') = ?2",
+           AND json_valid(payload) AND json_extract(payload, '$.key') = 'identity.holds_on'",
     )?;
-    let mut rows = st.query(params![scope, core_held::HOLDS_ON])?;
+    let mut rows = st.query([scope])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
         if exclude_op_id == Some(id.as_str()) {
@@ -850,16 +849,15 @@ fn candidate_accounts(conn: &Connection, overrides: Option<&PurgeOverrides>) -> 
             accounts.insert(id?);
         }
     }
-    // Independent missing-checkpoint scan over `op` for surviving accounts with `pref.set`
-    // (`identity.holds_on = true` or D-546 purged `identity.holds_on` tombstone).
+    // Independent missing-checkpoint scan over `op` using partial index `op_holds_on_scope`.
     let mut st = conn.prepare(
         "SELECT substr(op.scope, 9), op.id, op.v, op.payload
          FROM op
          JOIN account a ON a.id = substr(op.scope, 9)
          WHERE op.scope LIKE 'account:%' AND op.status = 'applied' AND op.kind = 'pref.set'
-           AND json_valid(op.payload) AND json_extract(op.payload, '$.key') = ?1",
+           AND json_valid(op.payload) AND json_extract(op.payload, '$.key') = 'identity.holds_on'",
     )?;
-    let mut rows = st.query([core_held::HOLDS_ON])?;
+    let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
         let acct: String = r.get(0)?;
         if accounts.contains(&acct) {
@@ -1017,6 +1015,60 @@ fn write_validated(conn: &Connection, account: &str, ledger: &Ledger, ops: &[Op]
     Ok(())
 }
 
+fn empty_clean_ledger(evidence: Evidence) -> Ledger {
+    Ledger {
+        t_held: evidence.t_held,
+        items: Vec::new(),
+        outcomes: BTreeMap::new(),
+        mask: chorus_core::front_history::Mask::default(),
+        never_applied: BTreeSet::new(),
+        through: evidence.through_seq,
+        evidence,
+        remap_out: BTreeSet::new(),
+        excluded_reversals: BTreeSet::new(),
+        reversed_overrides: BTreeMap::new(),
+        quarantined: false,
+        pub_without_unproven: chorus_core::front_history::Mask::default(),
+        pub_with_unproven: chorus_core::front_history::Mask::default(),
+    }
+}
+
+fn has_newer_held_op(conn: &Connection, account: &str, after_seq: i64, before_seq: Option<i64>) -> anyhow::Result<bool> {
+    let scope = format!("account:{account}");
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM op
+             WHERE scope = ?1 AND status = 'applied' AND seq > ?2 AND (?3 IS NULL OR seq < ?3)
+               AND (kind LIKE 'front.%' OR kind LIKE 'remap.%') LIMIT 1)",
+        )?
+        .query_row(params![scope, after_seq, before_seq], |r| r.get(0))?)
+}
+
+fn has_any_remap_op(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    let scope = format!("account:{account}");
+    // Matches partial index `op_remap_scope` for O(1) seek even on 100k-op histories.
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM op
+             WHERE scope = ?1 AND status = 'applied' AND kind IN ('remap.create', 'remap.reverse') LIMIT 1)",
+        )?
+        .query_row([scope], |r| r.get(0))?)
+}
+
+fn is_simple_live_front_op(o: &Op) -> bool {
+    o.v == 1
+        && matches!(
+            o.kind.as_str(),
+            "front.switch" | "front.add" | "front.remove" | "front.update" | "front.define" | "front.layer"
+        )
+        || (o.kind == "front.change"
+            && o.v == 1
+            && !matches!(
+                o.payload.get("action").and_then(|v| v.as_str()),
+                Some("amend" | "retract" | "unretract")
+            ))
+}
+
 /// Update one account's held ledger inside the live-write transaction (before hooks/projections).
 /// Validates existing stored evidence first (never re-signs corrupt evidence; never raises `rules`).
 pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Result<Option<Ledger>> {
@@ -1061,7 +1113,39 @@ pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Resu
             }
             Ok(None)
         }
-        AccountState::Valid { evidence, rules } => {
+        AccountState::Valid { mut evidence, rules } => {
+            // Opus L2 / Astra M8: O(1) incremental checkpoint advance on ordinary live front ops
+            // when the account has zero held items, zero wins, zero unproven ops, and no remap ops
+            // (so the op cannot become held or alter any item), preserving exact digest & rules.
+            if !unproven_write
+                && evidence.items.is_empty()
+                && evidence.ever_won.is_empty()
+                && evidence.unproven_ranges.is_empty()
+                && !evidence.t_held_unproven
+                && let (Some(th), Some(new_seq)) = (evidence.through_seq, o.seq)
+                && new_seq > th
+                && is_simple_live_front_op(o)
+                && !has_newer_held_op(conn, account, th, Some(new_seq))?
+                && !has_any_remap_op(conn, account)?
+            {
+                evidence.through_seq = Some(new_seq);
+                let cp = CheckpointRow {
+                    account_id: account.into(),
+                    t_held_op: evidence.t_held_op.clone(),
+                    t_held: evidence.t_held,
+                    t_held_unproven: false,
+                    through_seq: Some(new_seq),
+                    rules,
+                    integrity_hash: String::new(),
+                    quarantined: false,
+                };
+                let digest = compute_digest(&cp, &[], &[], &[]);
+                conn.prepare_cached(
+                    "UPDATE identity_ledger_checkpoint SET through_seq = ?2, integrity_hash = ?3 WHERE account_id = ?1",
+                )?
+                .execute(params![account, new_seq, digest])?;
+                return Ok(Some(empty_clean_ledger(*evidence)));
+            }
             let (ops, unproven) = load_account_ops(conn, account, None)?;
             match core_held::restore_evidence(account, &ops, &evidence, &unproven) {
                 Ok(ledger) => {
@@ -1251,6 +1335,18 @@ pub fn load_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Le
             Ok(Some(core_held::fold_with_unproven(account, &ops, &ev, &unproven)))
         }
         AccountState::Valid { evidence, .. } => {
+            // Opus L2 / Astra M8: when validated evidence has zero pins, zero wins, zero unproven
+            // ops, and `through_seq` is caught up to the op log, the ledger is clean in O(1)
+            // without refolding the full history.
+            if evidence.items.is_empty()
+                && evidence.ever_won.is_empty()
+                && evidence.unproven_ranges.is_empty()
+                && !evidence.t_held_unproven
+                && let Some(th) = evidence.through_seq
+                && !has_newer_held_op(conn, account, th, None)?
+            {
+                return Ok(Some(empty_clean_ledger(*evidence)));
+            }
             let (ops, unproven) = load_account_ops(conn, account, None)?;
             match core_held::restore_evidence(account, &ops, &evidence, &unproven) {
                 Ok(ledger) => Ok(Some(ledger)),

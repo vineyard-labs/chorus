@@ -786,9 +786,13 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     assert_eq!(lineage.remaps[0].id, rm.entity().unwrap());
     drop((conn_d, lock_d));
 
-    // Part B: Pre-0049 database (at migration 0048) upgraded to 0049 preserves existing history with zero quarantine.
+    // Part B (Opus L3): Pre-0049 database (at migration 0048) upgraded to 0049 preserves existing
+    // front history for an inactive account AND handles an account with pre-existing `holds_on`
+    // cleanly via repair/backfill.
     let upg_env = Env::new("pre0049-upgrade");
     let db_path = upg_env.cfg.db_path();
+    let acct_holds = uid(2);
+    let moss = uid(15);
     {
         let conn = chorus_server::db::open(&db_path).unwrap();
         let pre_count = chorus_server::db::MIGRATIONS.len() - 1;
@@ -798,14 +802,25 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
         chorus_server::db::set_meta(&conn, "schema_version", &pre_count.to_string()).unwrap();
         chorus_server::db::set_meta(&conn, "projection_version", "5").unwrap();
         let (sa, _) = make_account(&conn, &acct, "alice");
-        // Insert a pre-0049 member.create and switch directly into op without the unproven column.
+        let (sb, _) = make_account(&conn, &acct_holds, "bob");
+        // Inactive account: member.create + switch.
         let mem = mk_op(&sa, 20, "member.create", 1, Some(&kit), 0, json!({"name": "Kit"}));
         let sw = switch_op(&sa, 25, &kit, now);
-        for o in [&mem, &sw] {
+        // Active-holds account: member.create + holds_on + switch (written pre-0049 without checkpoint).
+        let mem_b = mk_op(&sb, 30, "member.create", 1, Some(&moss), 0, json!({"name": "Moss"}));
+        let on_b = holds_on_op(&sb, 31);
+        let sw_b = switch_op(&sb, 32, &moss, now + 1000);
+        for (a, dev, o) in [
+            (&acct, &sa.device_id, &mem),
+            (&acct, &sa.device_id, &sw),
+            (&acct_holds, &sb.device_id, &mem_b),
+            (&acct_holds, &sb.device_id, &on_b),
+            (&acct_holds, &sb.device_id, &sw_b),
+        ] {
             conn.execute(
                 "INSERT INTO op (id,scope,kind,entity_id,payload,v,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,time_source,seen_seq,received_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,'auto',0,?10)",
-                params![o.id, o.scope, o.kind, o.entity_id, o.payload.to_string(), o.v, o.hlc.to_string(), acct, sa.device_id, now, o.device_at],
+                params![o.id, o.scope, o.kind, o.entity_id, o.payload.to_string(), o.v, o.hlc.to_string(), a, dev, now, o.device_at],
             )
             .unwrap();
         }
@@ -813,6 +828,18 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     let (lock_u, conn_u) = upg_env.open_server();
     assert_eq!(project::projection_version(&conn_u).unwrap(), project::PROJECTION_VERSION);
     assert!(held::load_ledger(&conn_u, &acct).unwrap().is_none(), "pre-0049 account without t_held stays inactive");
+    assert_eq!(own_body_ids(&conn_u, &acct), vec![kit.clone()], "Opus L3: pre-0049 inactive front history preserved");
+    assert_eq!(published_body_ids(&conn_u, &acct), vec![kit], "Opus L3: pre-0049 inactive publication preserved");
+    // Account with pre-0049 holds_on (without checkpoint backfill) fails closed on publication while
+    // preserving owner's front history (D-546), and repair restores full active checkpoint + publication.
+    assert!(is_quarantined(&conn_u, &acct_holds), "uncheckpointed holds_on fails closed until backfill/repair");
+    assert_eq!(own_body_ids(&conn_u, &acct_holds), vec![moss.clone()], "Opus L3 / D-546: owner history preserved");
+    assert!(published_body_ids(&conn_u, &acct_holds).is_empty(), "uncheckpointed holds_on hides publication until repair");
+    let rep = held::repair_account(&conn_u, &acct_holds).unwrap();
+    assert!(rep.repaired);
+    assert!(!is_quarantined(&conn_u, &acct_holds));
+    assert_eq!(own_body_ids(&conn_u, &acct_holds), vec![moss.clone()]);
+    assert_eq!(published_body_ids(&conn_u, &acct_holds), vec![moss]);
     let unproven_default: i64 = conn_u.query_row("SELECT sum(unproven) FROM op", [], |r| r.get(0)).unwrap();
     assert_eq!(unproven_default, 0, "pre-0049 ops default to unproven = 0");
     drop((conn_u, lock_u));
@@ -2206,4 +2233,70 @@ fn opaque_future_version_reversal_cannot_win_over_proven_reversal() {
     let winner_after_rebuild: Option<String> =
         conn.query_row("SELECT reversed_op FROM remap WHERE id = ?1", [&rm_id], |r| r.get(0)).unwrap();
     assert_eq!(winner_after_rebuild.as_deref(), Some(rev_low.id.as_str()), "Astra M7: rebuild keeps proven v1 winner");
+}
+
+/// §13 hot-path release bench (Opus L2, Astra M8): measures live switch ingest + own/publication
+/// reads on a 10,000-switch history for both an inactive account and an active `holds_on` account.
+/// Run with: `cargo test -p chorus-server --test identity_held held_hot_path_long_history_budget --release -- --ignored --nocapture`
+#[test]
+#[ignore = "release-mode §13 held hot-path budget"]
+fn held_hot_path_long_history_budget() {
+    let _g = held::enable_ident3_for_test();
+    for active in [false, true] {
+        let env = Env::new(&format!("bench-10k-active-{active}"));
+        let (_l, conn) = env.open_server();
+        let acct = uid(1);
+        let (s1, _) = make_account(&conn, &acct, "alice");
+        let (kit, rin) = (uid(10), uid(11));
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin")], 20);
+        let base = 1_795_000_000_000i64;
+        // Seed 10,000 front.change switches in a single tx, then rebuild once so cache is warm.
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..10_000u64 {
+                let m = if i % 2 == 0 { &kit } else { &rin };
+                let t = base + (i as i64) * 1000;
+                let mut o = switch_op(&s1, 100 + i, m, t);
+                o.account_id = Some(acct.clone());
+                o.occurred_at = Some(t);
+                o.received_at = Some(t);
+                chorus_server::oplog::insert(&tx, &o, false, false).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        chorus_server::fronts::rebuild_account(&conn, &acct).unwrap();
+        if active {
+            push(&conn, &s1, holds_on_op(&s1, 20_000), base + 20_000_000, false);
+        }
+
+        // Measure 100 live switches + reads on top of the 10,000-switch history!
+        let mut switch_us = Vec::with_capacity(100);
+        let mut read_us = Vec::with_capacity(100);
+        for i in 0..100u64 {
+            let m = if i % 2 == 0 { &kit } else { &rin };
+            let t = base + 30_000_000 + (i as i64) * 1000;
+            let op = switch_op(&s1, 30_000 + i, m, t);
+            let st = std::time::Instant::now();
+            push(&conn, &s1, op, t, false);
+            switch_us.push(st.elapsed().as_micros());
+
+            let rt = std::time::Instant::now();
+            let cur = chorus_server::fronts::current(&conn, &acct).unwrap();
+            let _ = chorus_server::notifier::front_presence(&conn, &acct, cur.as_ref(), "").unwrap();
+            let _ = chorus_server::remap::load(&conn, &acct).unwrap();
+            read_us.push(rt.elapsed().as_micros());
+        }
+        switch_us.sort_unstable();
+        read_us.sort_unstable();
+        let sw_p50 = switch_us[50];
+        let sw_p95 = switch_us[95];
+        let rd_p50 = read_us[50];
+        let rd_p95 = read_us[95];
+        println!(
+            "§13 10k-switch bench (active={active}): switch p50={sw_p50}us p95={sw_p95}us | read(current+front_presence+remap::load) p50={rd_p50}us p95={rd_p95}us"
+        );
+        // Budget: both inactive and active live switch + read stay well under 5 ms (5000 us) p50!
+        assert!(sw_p50 < 5_000, "active={active} live switch p50={sw_p50}us exceeded 5ms budget");
+        assert!(rd_p50 < 5_000, "active={active} read p50={rd_p50}us exceeded 5ms budget");
+    }
 }

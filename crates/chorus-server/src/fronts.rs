@@ -150,12 +150,15 @@ pub fn account_ops(conn: &Connection, account: &str) -> anyhow::Result<Vec<Op>> 
 }
 
 /// Fold an account's front ops into an [`Index`], applying the held ledger's mask when active
-/// (IDENTITY §8.3, D-544). Uses a constant sentinel ledger watermark (`Some(0)`) so `Index::append`
-/// still fails closed while `front_system_cache.append_guard` stays invariant across unrelated
-/// non-front ops (`remap.*`, `member.*`, etc.) between live ingest and full rebuild.
+/// (IDENTITY §8.3, D-544). Tracks the account's max front seq (`last_front_seq`) in `guard.ledger`
+/// so `Index::append_judged` gives O(1) incremental appends on live switches while staying
+/// byte-identical with full rebuilds across unrelated non-front ops (`remap.*`, `member.*`, etc.).
 pub(crate) fn index_from_ops(conn: &Connection, account: &str, ops: &[Op]) -> anyhow::Result<Index> {
     match crate::held::load_ledger(conn, account)? {
-        Some(ledger) => Ok(Index::from_ops_masked(account, ops, &ledger.mask, Some(0))),
+        Some(ledger) => {
+            let last_front_seq = ops.iter().filter_map(|o| o.seq).max().unwrap_or(0);
+            Ok(Index::from_ops_masked(account, ops, &ledger.mask, Some(last_front_seq)))
+        }
         None => Ok(Index::from_ops(account, ops)),
     }
 }
@@ -190,15 +193,21 @@ pub fn after_op(conn: &Connection, op: &Op) -> anyhow::Result<()> {
     if row.is_none() && !chorus_core::front_history::is_named_kind(&op.kind) {
         return Ok(());
     }
-    // IDENTITY §8.3: accounts with held ledger active bypass `Index::append` and use masked fold.
-    if !has_held
-        && let (Some(row), Some(seq)) = (&row, op.seq)
+    if let (Some(row), Some(seq)) = (&row, op.seq)
         && row.1 == front_seq(conn, account, Some(seq))?
         && let Some(mut index) = decode(account, row)
     {
         let previous = index.current.clone();
-        if index.append(op) {
-            return write(conn, account, &index, Some(&previous));
+        if !has_held {
+            if index.append(op) {
+                return write(conn, account, &index, Some(&previous));
+            }
+        } else if op.kind != "front.review_resolve" && op.v == 1 && index.guard.ledger == Some(row.1) {
+            // Astra M8 / IDENTITY §8.3: O(1) guarded append for ordinary judged front ops.
+            let is_held = crate::held::load_ledger(conn, account)?.is_some_and(|l| l.mask.out.contains(&op.id));
+            if index.append_judged(op, is_held) {
+                return write(conn, account, &index, Some(&previous));
+            }
         }
     }
     rebuild_account(conn, account)?;

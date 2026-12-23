@@ -28,7 +28,12 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let Some(id) = o.entity() else { return Ok(()) };
     let Some(account) = o.scope.strip_prefix("account:") else { return Ok(()) };
     if o.kind == "remap.reverse" {
-        let excluded = crate::held::load_ledger(conn, account)?.map(|l| l.excluded_reversals).unwrap_or_default();
+        let excluded = if crate::project::is_rebuilding() {
+            // `rebuild_on` runs `recompute_reversals` once per checkpointed account after `held::rebuild_all`.
+            std::collections::BTreeSet::new()
+        } else {
+            crate::held::load_ledger(conn, account)?.map(|l| l.excluded_reversals).unwrap_or_default()
+        };
         recompute_reversals_for_entity(conn, account, id, &excluded)?;
         return crate::accounts::sync_needs(conn, account, std::iter::once(o));
     }

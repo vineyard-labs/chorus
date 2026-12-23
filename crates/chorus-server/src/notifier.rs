@@ -180,6 +180,34 @@ fn published_snapshot(
     account: &str,
 ) -> anyhow::Result<Option<BTreeMap<String, chorus_core::identity::held::PublicationFront>>> {
     let Some(ledger) = crate::held::load_ledger(conn, account)? else { return Ok(None) };
+    // Opus L2 / Astra M8: when the validated ledger is clean (not quarantined, zero masked ops,
+    // zero unproven ops, zero selected replacements), `publication_fold` equals the cached
+    // `fronts::current` projection, avoiding a full history refold on every switch.
+    if !ledger.quarantined
+        && ledger.pub_without_unproven.out.is_empty()
+        && ledger.pub_without_unproven.selected.is_empty()
+        && ledger.pub_with_unproven.out.is_empty()
+        && ledger.pub_with_unproven.selected.is_empty()
+        && let Some(current) = crate::fronts::current(conn, account)?
+    {
+        return Ok(Some(
+            current
+                .resolved
+                .into_iter()
+                .filter(|(_, f)| !f.deleted)
+                .map(|(id, f)| {
+                    (
+                        id,
+                        chorus_core::identity::held::PublicationFront {
+                            name: Some(f.name),
+                            effective: f.effective,
+                            notifications: f.notifications,
+                        },
+                    )
+                })
+                .collect(),
+        ));
+    }
     let ops = crate::fronts::account_ops(conn, account)?;
     Ok(Some(chorus_core::identity::held::publication_fold(account, &ops, &ledger)))
 }

@@ -2,6 +2,11 @@
 -- Requires integration changes including 0048_identity_release.sql first.
 ALTER TABLE op ADD COLUMN unproven INTEGER NOT NULL DEFAULT 0 CHECK(unproven IN (0, 1));
 CREATE INDEX IF NOT EXISTS op_unproven_scope ON op(scope, seq) WHERE restored = 1 OR unproven = 1;
+CREATE INDEX IF NOT EXISTS op_holds_on_scope ON op(scope, seq)
+    WHERE status = 'applied' AND kind = 'pref.set'
+      AND json_valid(payload) AND json_extract(payload, '$.key') = 'identity.holds_on';
+CREATE INDEX IF NOT EXISTS op_remap_scope ON op(scope, seq)
+    WHERE status = 'applied' AND kind IN ('remap.create', 'remap.reverse');
 
 CREATE TABLE IF NOT EXISTS identity_ledger_checkpoint (
     account_id      TEXT PRIMARY KEY,

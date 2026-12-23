@@ -1374,7 +1374,9 @@ fn write_daily(conn: &Connection, account: &str, tz: i32, from_day_start: Option
 fn append_front(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     const DAY: i64 = 86_400_000;
     let Some(account) = account_of(&o.scope) else { return Ok(false) };
-    if crate::held::has_checkpoint(conn, account)? {
+    if crate::held::has_checkpoint(conn, account)?
+        && crate::held::load_ledger(conn, account)?.is_some_and(|l| l.mask.out.contains(&o.id))
+    {
         return Ok(false);
     }
     let Ok(fo) = FrontOp::from_op(o) else { return Ok(false) };
@@ -2125,6 +2127,10 @@ thread_local! {
     /// aside). Any other entity's op is its only one, so it can be projected without reading it
     /// back from the log.
     static SINGLE_OP: std::cell::RefCell<Option<std::sync::Arc<std::collections::HashSet<String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn is_rebuilding() -> bool {
+    REBUILDING.with(std::cell::Cell::get)
 }
 
 /// Rebuild every projection from the op log (`chorus-server rebuild`).
