@@ -898,7 +898,7 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **An unproven remap can keep the frontier from answering.** An unproven op is never pinned, so each
   frontier fold replays its step. A `remap.create` that is unproven but not held as restored (as when
   the turn-on itself came back from a restore) reaches the clash scan in every fold and stops with
-  `NeedsWhole`: replay seed 543 folds the whole log 5 to 40 times per op after its second restored
+  `NeedsWhole`: replay seed 543 (with the generator of 4e8994f6) folds the whole log 5 to 40 times per op after its second restored
   remap. A live turn-on with a restored split, applied or not, does not (0 whole-log loads in the
   bench). Fixing it means a frontier rule for unproven remaps (S1's rules), or S3.
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after

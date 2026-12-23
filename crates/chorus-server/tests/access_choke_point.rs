@@ -2150,12 +2150,21 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         (HELD, "fold_after_import"),
         (HELD, "replay_mismatch"),
         (REPAIR, "refold"),
-        (REPAIR, "<module>"),
     ];
     /// Who asks for the ledger with `never_applied` (I2a2c's erase admission adds itself here).
     const WHOLE_LEDGER: &[(&str, &str)] = &[];
     const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load")];
-    const LEDGER_FOLDS: &[(&str, &str)] = &[(HELD, "*"), (REPAIR, "*")];
+    /// Who folds the ledger's ops (core's `held::fold`, `fold_with_unproven`, `restore_*`, `fold_frontier`).
+    const LEDGER_FOLDS: &[(&str, &str)] = &[
+        (HELD, "fold_stored"),
+        (HELD, "quarantined_ledger"),
+        (HELD, "after_op"),
+        (HELD, "load"),
+        (HELD, "rebuild_all"),
+        (HELD, "fold_after_import"),
+        (HELD, "replay_mismatch"),
+        (REPAIR, "refold"),
+    ];
 
     fn scan_held_rules(rel: &str, src: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -2236,9 +2245,17 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             for at in keyword_at(&lexed.code, word).into_iter().filter(|at| !in_test(*at)) {
                 let before: String = lexed.code[at.saturating_sub(3)..at].iter().collect();
                 let func = enclosing_fn(&fns, at).unwrap_or("<module>");
-                if before != "fn " && !allowed.contains(&(rel, func)) && !allowed.contains(&(rel, "*")) {
+                if before != "fn " && !allowed.contains(&(rel, func)) {
                     out.push(format!("{rel}: the held ledger's ops read or folded by `{word}` in fn `{func}`"));
                 }
+            }
+        }
+        // core's plain ledger fold (`front_history::fold` is a front fold, judged above)
+        for at in keyword_at(&lexed.code, "fold").into_iter().filter(|at| !in_test(*at)) {
+            let before: String = lexed.code[at.saturating_sub(6)..at].iter().collect();
+            let func = enclosing_fn(&fns, at).unwrap_or("<module>");
+            if before == "held::" && !LEDGER_FOLDS.contains(&(rel, func)) {
+                out.push(format!("{rel}: the held ledger's ops read or folded by `held::fold` in fn `{func}`"));
             }
         }
 
@@ -2547,6 +2564,32 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
     for (file, snippet, label) in planted {
         assert!(!scan_held_rules(file, snippet).is_empty(), "planted bypass not caught: {label}");
     }
+    // the S1 review's L1: each of these is caught by the ledger rule itself, not only by another
+    for (file, snippet, label) in [
+        (
+            "crates/chorus-server/src/notifier.rs",
+            "fn own_mask(c: &Connection) { let ops = my_select(c); let _ = core_held::fold(a, &ops, &ev); }",
+            "planted plain ledger fold over the module's own select",
+        ),
+        (
+            "crates/chorus-server/src/held.rs",
+            "pub fn own_view(c: &Connection) { let _ = core_held::fold_with_unproven(a, &ops, &ev, &u); }",
+            "planted ledger fold in a new held.rs reader",
+        ),
+        (
+            "crates/chorus-server/src/held/repair.rs",
+            "use super::{load_whole_log as everything};",
+            "planted whole-log load imported under another name in repair.rs",
+        ),
+    ] {
+        let found = scan_held_rules(file, snippet);
+        assert!(
+            found.iter().any(|v| v.contains("the held ledger's ops")),
+            "planted bypass not caught: {label}: {found:?}"
+        );
+    }
+    let history = "fn index_from_ops() { let _ = front_history::fold(a, &ops); }";
+    assert!(scan_held_rules("crates/chorus-server/src/fronts.rs", history).is_empty(), "a front fold where it may");
     let sums = "fn fine() -> i64 { [1].iter().fold(0, |a, b| a + b) } // fold(a, &ops)";
     assert!(scan_held_rules("crates/chorus-server/src/a_new_module.rs", sums).is_empty(), "an iterator's fold");
     let masked = "fn fine() { let m = own_mask(c, a)?; let _ = fold_masked(a, &ops, &m); let _ = Mask::default(); }";

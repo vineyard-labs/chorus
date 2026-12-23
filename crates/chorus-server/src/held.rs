@@ -614,6 +614,7 @@ pub(crate) fn load_whole_log(
 
 /// The statements [`load_frontier`] reads with: rule 2 by `op_held_frontier`, the turn-on prefs by
 /// `op_holds_on_scope`, rule 3 by `op_scope_seq`, ops named by id, and corrections by `op_front_target`.
+/// An id that names an op of another kind or account finds nothing, as in the whole log.
 fn frontier_statements() -> [String; 5] {
     [
         format!("SELECT {LEDGER_COLUMNS} FROM op WHERE scope = ?1 AND {HELD_FRONTIER_WHERE}"),
@@ -621,7 +622,9 @@ fn frontier_statements() -> [String; 5] {
         format!(
             "SELECT {LEDGER_COLUMNS} FROM op WHERE scope = ?1 AND seq > ?2 AND status = 'applied' AND {LEDGER_KINDS}"
         ),
-        format!("SELECT {LEDGER_COLUMNS} FROM op WHERE id = ?1 AND scope = ?2 AND status = 'applied'"),
+        format!(
+            "SELECT {LEDGER_COLUMNS} FROM op WHERE id = ?1 AND scope = ?2 AND status = 'applied' AND {LEDGER_KINDS}"
+        ),
         format!(
             "SELECT {LEDGER_COLUMNS} FROM op WHERE json_extract(payload, '$.target_op_id') = ?1 AND {FRONT_TARGET_WHERE}
                AND scope = ?2"

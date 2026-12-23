@@ -71,6 +71,28 @@ fn the_frontier_reads_its_indexes_with_and_without_analyze() {
     check("after ANALYZE");
 }
 
+/// Evidence that names an op the whole log does not hold (another kind, another account, not applied)
+/// brings nothing into the frontier (S1 review, L2).
+#[test]
+fn the_frontier_takes_by_id_only_what_the_whole_log_holds() {
+    let conn = database();
+    let other_kind = op(5000, A, "member.update", 1, json!({"name": "Kit"}));
+    let other_account = op(5001, B, "front.change", 1, json!({"action": "retract", "target_op_id": ""}));
+    let not_applied = op(5002, A, "front.change", 1, json!({"action": "retract", "target_op_id": ""}));
+    for o in [&other_kind, &other_account, &not_applied] {
+        crate::oplog::insert(&conn, o, false, false).unwrap();
+    }
+    conn.execute("UPDATE op SET status = 'rejected' WHERE id = ?1", [&not_applied.id]).unwrap();
+    let (all, _) = load_whole_log(&conn, A, None).unwrap();
+    let mut ev = Evidence { through_seq: all.last().and_then(|o| o.seq), ..Default::default() };
+    ev.applied.extend([other_kind.id.clone(), other_account.id.clone(), not_applied.id.clone()]);
+    let (frontier, _) = load_frontier(&conn, A, &ev).unwrap();
+    for o in [&other_kind, &other_account, &not_applied] {
+        assert!(!all.iter().any(|f| f.id == o.id), "the whole log holds {}", o.kind);
+        assert!(!frontier.iter().any(|f| f.id == o.id), "the frontier took {} by id", o.kind);
+    }
+}
+
 /// The frontier holds every op the rules name and no old switch beyond them.
 #[test]
 fn the_frontier_holds_what_its_rules_name() {

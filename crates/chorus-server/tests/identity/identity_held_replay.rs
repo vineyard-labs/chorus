@@ -70,6 +70,8 @@ struct Run {
     verbose: bool,
     /// the account writes only `front.switch` and its legacy corrections
     legacy_only: bool,
+    /// ops the account's ledger does not hold: another kind, another scope, another account's switch
+    foreign: Vec<String>,
 }
 
 impl Drop for Run {
@@ -88,11 +90,13 @@ impl Run {
             .join(format!("held-replay-{seed}-{:016x}", rand::random::<u64>()));
         let (acct, bob, space, front) = (uid(1), uid(2), uid(3), uid(5));
         let (s1, s2) = make_account(&conn, &acct, "alice");
-        let _ = make_account(&conn, &bob, "bob");
+        let (b1, _) = make_account(&conn, &bob, "bob");
         let members: Vec<String> = (10..15).map(uid).collect();
         let pairs: Vec<(&str, &str)> = members.iter().map(|m| (m.as_str(), "M")).collect();
         seed_members(&conn, &s1, &pairs, 20);
-        let run = Run {
+        let bobs = crate::identity_held::switch_op(&b1, 40, &uid(20), 1000);
+        let bobs = crate::identity_held::push(&conn, &b1, bobs, 1000, false).id;
+        let mut run = Run {
             seed,
             conn,
             cfg,
@@ -110,13 +114,17 @@ impl Run {
             purged: false,
             verbose,
             legacy_only: false,
+            foreign: vec![bobs],
         };
-        run.audience();
+        let audience = run.audience();
+        run.foreign.extend(audience);
         run
     }
 
-    /// Bob follows alice, sees everything she shares at once, and is in a space with her.
-    fn audience(&self) {
+    /// Bob follows alice, sees everything she shares at once, and is in a space with her. The ids of
+    /// the account's `follow.accept` and the space's `space.create`.
+    fn audience(&self) -> Vec<String> {
+        let mut named = Vec::new();
         let ceiling = json!({
             "share_current_front": true, "switch_notifications": true, "delay": {"min_s": 0, "max_s": 0},
             "allow_now": true, "levels": ["front", "cocon", "present"], "layers": ["quiet"], "fronts": [self.front],
@@ -137,7 +145,35 @@ impl Run {
         ] {
             let mut op = mk_op(&self.s1, n, kind, 1, Some(entity), 0, payload);
             op.scope.clone_from(scope);
-            crate::identity_held::push(&self.conn, &self.s1, op, 1000, false);
+            let op = crate::identity_held::push(&self.conn, &self.s1, op, 1000, false);
+            if matches!(kind, "follow.accept" | "space.create") {
+                named.push(op.id);
+            }
+        }
+        named
+    }
+
+    /// An op of the account that names one its ledger does not hold (S1 review, L3): a correction's
+    /// `target_op_id`, a decision's `review_id`, or a placement's `by`. The server may refuse it.
+    fn foreign_named(&self, r: &mut Rng, s: &Session, n: u64) -> Op {
+        let id = r.pick(&self.foreign).clone();
+        match r.below(4) {
+            0 => mk_op(s, n, "front.retract", 1, None, 0, json!({"target_op_id": id})),
+            1 => self.change(s, n, 1, &self.acct, json!({"action": "retract", "target_op_id": id})),
+            2 => {
+                let part = r.pick(&[Part::Whole, Part::Lineage, Part::Restored]).clone();
+                resolve_op(s, n, &core_held::item_id(&id, &part), r.pick(&["apply", "discard", "hold"]))
+            }
+            _ => {
+                let item = if self.items.is_empty() || r.one_in(2) {
+                    core_held::item_id(&id, &Part::Lineage)
+                } else {
+                    r.pick(&self.items).clone()
+                };
+                let mut o = resolve_op(s, n, &item, "replaced");
+                o.payload["by"] = json!([id]);
+                o
+            }
         }
     }
 
@@ -741,6 +777,17 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
                 continue;
             }
         }
+        // an op that names one the ledger does not hold, drawn apart so the rest of the history stays
+        let mut aside = Rng(seed.rotate_left(29) ^ (i + 1).wrapping_mul(0x9e37_79b9));
+        if aside.one_in(10) {
+            let mut named = run.foreign_named(&mut aside, &s, n);
+            named.id = uid(9500 + i);
+            if let Some(named) = run.store(&s, named, now, false) {
+                run.remember(&named, false);
+                *seen.entry("names an op outside the ledger".into()).or_default() += 1;
+            }
+            run.check(&format!("step {i}, names an op outside the ledger"));
+        }
         // a unit refused at its last op: everything it did is undone
         if r.one_in(8) {
             let before = run.derived();
@@ -926,6 +973,7 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "repaired, signed",
         "brought back",
         "named before it arrived",
+        "names an op outside the ledger",
         "legacy only",
         "lineage item",
         "restored item",
