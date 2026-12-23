@@ -698,7 +698,7 @@ impl Run {
         self.conn = other;
     }
 
-    fn purge_one(&mut self, r: &mut Rng) {
+    fn purge_one(&mut self, r: &mut Rng) -> Vec<String> {
         let ids: Vec<String> = self
             .conn
             .prepare(
@@ -710,14 +710,23 @@ impl Run {
             .collect::<Result<_, _>>()
             .unwrap();
         if ids.is_empty() {
-            return;
+            return Vec::new();
         }
         let victim = r.pick(&ids).clone();
         if self.verbose {
             println!("  purge {victim}");
         }
-        purge::run(&self.cfg, &mut self.conn, &purge::Target::Op(victim), "held-replay").unwrap();
+        let ids = purge::run(&self.cfg, &mut self.conn, &purge::Target::Op(victim), "held-replay").unwrap();
         self.purged = true;
+        ids
+    }
+
+    /// Feed the device; remember what the server stored from its pushes.
+    fn feed(&mut self, device: &mut Device, fed: &mut Rng, now: i64, tag: &str) {
+        let held_active = held::has_checkpoint(&self.conn, &self.acct).unwrap();
+        for (o, restore) in device.feed(&self.conn, now, &mut |n| fed.below(n), tag) {
+            self.remember(&o, restore && held_active);
+        }
     }
 }
 
@@ -745,7 +754,7 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     let mut on_its_way: Option<(Session, Op)> = None;
     // one of the account's own devices (I2a2a step 4), fed from a generator of its own so the
     // histories stay what they were
-    let mut device = Device::new(&run.acct);
+    let mut device = Device::new(&run.conn, &run.s1, "held-device");
     let mut fed = Rng(seed.rotate_left(17) ^ 0xD1CE_D1CE);
     for i in 0..STEPS {
         let now = BASE + (i as i64) * 60_000;
@@ -861,9 +870,42 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             *seen.entry("brought back".into()).or_default() += 1;
         }
         run.check(&format!("step {i}"));
+        // the device writes an op of its own, or reconciles with a server that lost ops (sometimes
+        // one only it still has)
+        if fed.one_in(4) {
+            let session = device.session.clone();
+            // numbers of its own, so the names it writes are never the history's
+            let mut w = run.draw(&mut fed, &session, 300 + i, now);
+            w.id = uid(20_000 + i);
+            w.hlc = Hlc::new((BASE + i as i64 * 1000) as u64, 7, 7);
+            device.write(w, now);
+            *seen.entry("device wrote".into()).or_default() += 1;
+        }
+        // a new device of the account: its first catch-up is the whole history so far
+        if fed.one_in(10) {
+            for (k, n) in std::mem::take(&mut device.seen) {
+                *seen.entry(k).or_default() += n;
+            }
+            device = Device::new(&run.conn, &run.s1, &format!("held-device-{i}"));
+            *seen.entry("new device".into()).or_default() += 1;
+        }
+        if fed.one_in(8) {
+            let lost = (!fed.one_in(4)).then(|| {
+                let session = device.session.clone();
+                let mut w = run.draw(&mut fed, &session, 400 + i, now);
+                w.id = uid(21_000 + i);
+                w.hlc = Hlc::new((BASE + i as i64 * 1000) as u64, 8, 7);
+                w
+            });
+            device.reconcile(lost, &format!("seed {seed} step {i}"));
+            *seen.entry("device reconciled".into()).or_default() += 1;
+        }
         if fed.one_in(2) {
-            device.feed(&run.conn, &mut |n| fed.below(n));
-            device.check(&run.conn, &format!("seed {seed} step {i}"));
+            let tag = format!("seed {seed} step {i}");
+            run.feed(&mut device, &mut fed, now, &tag);
+            if !device.busy() {
+                device.check(&run.conn, &tag);
+            }
         }
         if r.one_in(6) {
             run.check_shown(now + 86_400_000, &format!("step {i}"));
@@ -874,9 +916,9 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             *seen.entry("rebuilt".into()).or_default() += 1;
         }
         if r.one_in(20) {
-            // a purge rewrites rows the device holds: it starts again
-            device = Device::new(&run.acct);
-            run.purge_one(&mut r);
+            // a purge rewrites rows the device holds: a repair sends their tombstones
+            let ids = run.purge_one(&mut r);
+            device.purged(ids);
             run.check(&format!("step {i}, purged"));
             run.check_shown(now + 86_400_000, &format!("step {i}, purged"));
             *seen.entry("purged".into()).or_default() += 1;
@@ -898,9 +940,21 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             *seen.entry("clean ledger".into()).or_default() += 1;
         }
     }
-    device.feed(&run.conn, &mut |n| fed.below(n));
-    device.check(&run.conn, &format!("seed {seed} at the end"));
+    let tag = format!("seed {seed} at the end");
+    run.feed(&mut device, &mut fed, end, &tag);
+    for _ in 0..40 {
+        if !device.busy() {
+            break;
+        }
+        run.feed(&mut device, &mut fed, end, &tag);
+    }
+    // what the last pushes stored, and their acks
+    run.feed(&mut device, &mut fed, end, &tag);
+    device.check(&run.conn, &tag);
     *seen.entry("device checked".into()).or_default() += 1;
+    for (k, n) in std::mem::take(&mut device.seen) {
+        *seen.entry(k).or_default() += n;
+    }
     run.check_rebuild("at the end");
     // before anything is purged, a ledger can also be whole and still not replay
     if r.one_in(2) && held::has_checkpoint(&run.conn, &run.acct).unwrap() {
@@ -994,6 +1048,11 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "late item",
         "clean ledger",
         "device checked",
+        "device wrote",
+        "device reconciled",
+        "new device",
+        "device took a purge",
+        "device could erase",
     ] {
         assert!(seen.get(need).copied().unwrap_or(0) as u64 >= cases / 20, "too few '{need}': {seen:?}");
     }
