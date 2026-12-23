@@ -904,3 +904,22 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.
+
+### Held evidence on the account's own devices (I2a2a step 4, 2026-12-23, Claude Opus)
+
+- **The pusher never gets an Ops frame for its own op**, only its ack (`fan_out`'s `skip`). Evidence
+  that covers that op arrives before the ack, and the device's cursor stays below its `covered`. A
+  device therefore adopts a staged snapshot when its cursor reaches `covered` or, while the scope is
+  not being pulled, when the highest seq it holds in the scope does (`replica/held.rs`, `try_adopt`):
+  live ops reach a device in seq order before the evidence that follows them.
+- **Held-out ops leave the device projection like refused ops**, so every reader of the projection
+  (lineage rows, fronts, the front system) needs no mask of its own. Two things are not covered by
+  that: replacements the ledger *selects* must be folded in (`Projector::set_selected`), and an
+  account whose every named front op is held out still has a front system, as the server's front
+  cache does (an empty one): replay seed 4 found it.
+- **The device folds its whole own log** with the shared fold (`held::restore_evidence`) each time an
+  op of its ledger or its evidence changes; the server's frontier needs stored state a device lacks.
+  The account scope's ops are few next to messages, but a long front history makes it the cost to
+  watch if devices get slow (I2a2c or S3).
+- **The held fold is now in the web core.** It was dead code to the wasm exports before; reaching it
+  from the replica costs about 37 KB gzip-9 (637,479 bytes at step 4, against 655,360).
