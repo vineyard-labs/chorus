@@ -232,6 +232,7 @@ channel of another space is refused "in another space", as the reference's
 | `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
 | `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
 | `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
+| `ServerOnlyMarker` | standing G1 | a `remap.unpacked` from a device (D-548; a preserved restore copy of the server's own passes) | `g1_write_standing` `server_only_marker` |
 | `SealGate` | standing G1 | `accounts::gate_of` (`Gate::Seal`) in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
 | `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
 | `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
@@ -255,6 +256,12 @@ channel of another space is refused "in another space", as the reference's
 Not refusals, and outside the registry: the holds (`WriteDenial::hold`, `blob_pending`, `slow_mode`,
 all live-only), the D-167 suspension hold (a device push of a suspended account waits, in both
 modes), and `ingest::unprocessable` (the projection could not apply an op the gates allowed).
+
+Every site after the two version gates is asked by one function, `ingest::refusal_of` (D-548, 2026-12-24):
+`judge` calls it before it stamps and stores, and the server's unpack of a remap's plan will ask
+each entry through it. A new check goes there, in its place in the order; the table test
+`refusal_of_answers_as_judge_did` pins each row's answer and the order of six pairs of sites. With
+`ServerOnlyMarker` there are 32 sites, 19 standing.
 
 ### 2.3 The hold rule: one answer for hidden and unknown
 

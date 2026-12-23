@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 404 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 405 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -425,3 +425,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-545** *(Owner, 2026-12-20)*: Effect-change preview uses exhaustive-or-warn enumeration over condition atoms (2026-12-20…
 - **D-546** *(Owner, 2026-12-20)*: Narrow pref tombstone and quarantine scope for held review (owner, 2026-12-20; IDENTITY §8.2…
 - **D-547** *(Claude Opus 5.5 (R2d2b), orchestrator)*: Sync atomic op units (2026-12-21; SYNC §6.5, DATA_MODEL §2; R2d2b r2). A client may mark ops…
+- **D-548** *(Claude Opus 5.5 (I2a2b design v3; step 1 records it))*: A remap's companion edits are a plan the server unpacks when the remap first applies…

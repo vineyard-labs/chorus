@@ -711,8 +711,9 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `front.define` v2 | `follow_layers`: sparse `{<layer id>: {front, layer} or null}` | LWW per key (clock `follow:<layer id>`), as `purpose_layers` | own fronts (Body is the account id); no link to itself; cycles accepted (held by the resolver if they don't settle) | plain |
 | `front.lock` (new; entity: the front) | `{subject_type, subject_id, layer_id, strength: none/lock/stuck}` | LWW per (front, subject, layer) by HLC, the smaller id winning an equal clock (canonical, like `front.review_resolve`) | subject owned; values | plain |
 | `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced/erase, by?: [op ids]}` (`erase`: D-262, §8.7) | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
-| `remap.create` (new; entity: the remap) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, visibility?, note?}` | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended, and `past` is `keep` for those three (they have no separate heir, so an earlier record never reads as nobody); `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows | plain, visibility default Private; `note` sealed (Private). Step 1 (D-520): `visibility` is always Private and `note` is not offered (§4.8, §4.11) |
+| `remap.create` (new; entity: the remap; v2 with a `plan`, D-548) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, visibility?, note?, companion_ids?, plan?}` (v2: `plan`, below) | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended, and `past` is `keep` for those three (they have no separate heir, so an earlier record never reads as nobody); `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows; v2: the plan's rules below | plain, visibility default Private; `note` sealed (Private). Step 1 (D-520): `visibility` is always Private and `note` is not offered (§4.8, §4.11) |
 | `remap.reverse` (new; entity: the remap) | `{reversed: bool}` | LWW by canonical (HLC, id) | the remap is this account's | plain |
+| `remap.unpacked` (D-548; server-only) | `{remap_op_id, part: edits/trash, outcomes: [{index, result: superseded/refused, why?}]}`; `why` (refused only) `taken`, `deleted`, `gone`, `id_taken` or `unprocessable` | APP: one per unpacked part, its id derived from the header (`UUIDv5(header id, part, "marker")`); never projected | refused from a device (`ServerOnlyMarker`) unless a preserved restore copy of the server's own; codes only (`identity::plan::unpacked_problem`) | plain |
 | `card.set` (E4's kind, next version; heir selectors, §4.8; never written before E4, D-520) | E4's fields plus `variant` (an opaque id), `read_from`, `read_until?`, `written_from?`, `written_until?`, `as_ids` (≤ 32, in order), `source` (`[{remap, entry}]`, the mappings the selector composes); `card` null evicts | LWW-F per field on the row keyed `(space, of_type, of_id, variant)`, length-prefixed (§4.8); a variant absent keeps E4's three-field key | `of_type: member`; `of_id`, `as_ids` and every `source` remap are the author's; half-open intervals with `from < until`; at release the server checks the rectangle against **every** applicable remap of the account, not only those in `source`, and withholds a selector that disagrees (§4.8) | `card` sealed (Card, as E4); the rest plain, `source` read only by the server and never forwarded |
 | `view.rule` (new; entity: the rule; an upsert like `feed.set`) and `view.delete`, `view.restore` | `target`, `enabled`, `name`, `condition`, `result`, `mode`, `on_unknown`, `sort_key` | LWW-F per field; delete is a tombstone (SYNC §5.4a) | shape only on the server (the rest is sealed): `target` in the set, `enabled` a bool; devices check the grammar (§9.2) | `target`, `enabled` plain; the rest sealed (Private): the server never reads them |
 | `pref.set` `chat_exclude:<channel>` (new key) | `[member ids]` or null | LWW (pref) | own members (D-119, like `member_status:`) | plain (the server reads it; add it to ENCRYPTION §2.2's list of server-read keys) |
@@ -724,20 +725,30 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `pref.set` `view.active` (I7) | list of manual-view names | LWW (pref) | envelope on server; devices check list of strings | sealed (Private); fixed key, never names in keys |
 | `system.set` (v2 structural patch) | `time_rules: {version, tz, tz_clock?, transitions: [[utc_ms, offset_min]], covered_until}` | LWW-F bound to winning `system.timezone` (`tz` must match current winning zone; renewals preserve historical transitions and stale-zone renewals are ignored) | sorted unique UTC boundaries, bounded integer offsets, valid IANA `tz`, explicit coverage (initial ≥ 365 d forward + history; renewed by first `ident4` readers when < 90 d remain) | plain; §1.2, no local time-zone lookup |
 
-`remap.create` also carries `companion_ids: [op ids]`, the member creations/archives, copied
-audiences, handles and group edits that confirmation will write. New writers generate ids first
-and emit the remap header before its companions, staging those companions' externally visible
-effects durably in `identity_companion_stage` under its identity revision even if the remap is
-held or split across sync chunks. Retained step-1 outboxes (which wrote companions before the
-header) replay through a safe legacy path preserving original ids, payloads, timestamps, `seen_seq`,
-and manifest order. Unknown companions keep that revision unready; request missing ops through
-normal sync. They are never a reason to publish part of the batch early. This is an immutable
-same-account manifest (ids unique, ≤ 5000), checked as ops arrive; a foreign or mismatched companion
-withholds the revision and shows an own-account issue. Discarding a held remap exposes three
-explicit choices: **keep staged**, **release** ordinary companion edits (`companion_action: release`,
-using the fact schedule), or **compensate** (write ordinary inverse edits). The mapping alone can
-be reversed, while companion history remains restorable. Existing ordinary edits outside a manifest
-retain today's rules.
+`remap.create` also carries `companion_ids: [op ids]`, an immutable same-account manifest (ids
+unique, ≤ 5000) of the ops written beside it. A **v1** remap (step 1, §4.11) lists every companion
+there: creations, archives, handle edits, group additions, written as ordinary ops in its batch.
+Under `ident3` a remap is **v2** (D-548; `op::event_version`: a `plan` key makes it v2) and lists
+only its heirs (`member.create`, audience only us) in `companion_ids`. Everything else rides in
+`plan: {edits, trash}` and is written by the server, once, when the remap first folds applied and
+not reversed:
+
+- `edits` (≤ 250): `{kind, entity_id?, payload}` with `kind` `member.archive` (`entity_id` the
+  member, payload `{}`), `group.add_member` (`entity_id` the group, payload `{member_id}`) or
+  `handle.move` (no `entity_id`, payload `{handle, from, to}`: intent, rebased on the rows the
+  server finds).
+- `trash` (≤ 5,000): op ids of switches to move to Trash (`front.change {action: retract}` when the
+  target has a front entity, else `front.retract`, chosen by the server).
+- No ids in the plan: entry *i* of part *p* gets `UUIDv5(header id, p, i)` on the server. Every id
+  is a valid id, no edit or target appears twice, and nothing in the plan is named in
+  `companion_ids` (`identity::plan::plan_problem`, on every device and at ingest).
+- Each unpacked part ends with a server-only `remap.unpacked {remap_op_id, part, outcomes}` listing
+  the entries not made (`superseded`, or `refused` with a code), codes only. Devices may not push it.
+
+The unpack's triggers, stamps, savepoints, catch-up and its interaction with restore, rebuild and
+import are D-548's (`i2a2bc-build-plan-v3.md` §1 until its steps land here). The earlier design
+that staged companions in `identity_companion_stage` is replaced; that table (0048) stays, unused.
+Existing ordinary edits outside a manifest retain today's rules.
 
 `relationship.set` v2 also permits `migration_source: <pref op id>` for §3.6's materialization,
 plain and immutable on that materialization; it is not an explicit user link edit. `front.change`
@@ -2676,7 +2687,7 @@ each client states every capability it implements and enables gated writers **on
 | --- | --- | --- |
 | `ident1` | I1 / S1a | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit`; an `identity.fronting_layers` value narrower than the default, one that omits `front` or `cocon` (D-260: it narrows the `access` pool, which an old device does not read) |
 | `ident2` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector (I3 ships before I2, so the two levels swapped, D-520) |
-| `ident3` | I2 | `front.review_resolve` v2 (held items), `pref.set identity.holds_on = true` (`device: ""`), `front.change` v2 (`history_only` single-layer replacement carrying `replaces`, §8.5) |
+| `ident3` | I2 | `front.review_resolve` v2 (held items), `pref.set identity.holds_on = true` (`device: ""`), `front.change` v2 (`history_only` single-layer replacement carrying `replaces`, §8.5), `remap.create` v2 (a `plan`, D-548), `remap.unpacked` (D-548) |
 | `ident4` | I4 / R2 | a `see_messages` value on any type or row, Contains included (D-265); any **functional** relation type or row other than Contains (at least one non-null effect or explicit veto on the type or row, including Dual, Equivalent and Overseer — **never** a Basic name-only custom type whose effects are all absent/off, D-533/D-534/D-540); a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
 | `ident4m` | I3m | a `remap.create` with a non-null `maintainer` (§4.5; frozen separately from `ident2` and `ident4` so step-1 `ident2` and first-wave `ident4` builds stay sound) |
 | `ident5` | I5 | `composition` |
