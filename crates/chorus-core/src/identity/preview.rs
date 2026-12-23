@@ -325,6 +325,9 @@ struct World<'a> {
     rows: ActingRows<'a>,
     facts: Facts,
     classes: access::Classes,
+    /// The graph itself, for [`Compared::check`].
+    #[cfg(debug_assertions)]
+    counted: Counted,
 }
 
 impl World<'_> {
@@ -357,7 +360,13 @@ impl<'a> Side<'a> {
         *self.by_rows.entry(rows.key()).or_insert_with(|| {
             let (counted, scopes) = rows.graph(self.cfg, at);
             let facts = facts(self.cfg, &counted, scopes);
-            self.worlds.push(World { rows, facts, classes: counted.inseparable });
+            self.worlds.push(World {
+                rows,
+                facts,
+                #[cfg(debug_assertions)]
+                counted: counted.clone(),
+                classes: counted.inseparable,
+            });
             self.worlds.len() - 1
         })
     }
@@ -370,6 +379,32 @@ struct Compared<'a> {
     after: Vec<World<'a>>,
     chats: Vec<access::ChatBase>,
     evals: Vec<(usize, usize, Delta)>,
+}
+
+#[cfg(debug_assertions)]
+impl Compared<'_> {
+    /// [`access::ChatBase`] gives the lists of [`access::chat_answer`], the one owner of the rule
+    /// (D-443), in every world and chat.
+    fn check(&self, e: &Enumerable<'_>) {
+        for (cfg, worlds) in [(e.before, &self.before), (e.after, &self.after)] {
+            for world in worlds {
+                for (chat, id) in self.chats.iter().zip(e.chats.keys()) {
+                    let answer = access::chat_answer(cfg, &world.counted, e.chats, id, None);
+                    let (kept, speakers) = (&answer.access.kept, &answer.access.speakers);
+                    for m in cfg.members.keys().chain(kept).chain(speakers) {
+                        let now = (
+                            chat.keeps(m, &world.reached(Effect::See, m)),
+                            chat.speaks(m, &world.reached(Effect::Act, m), &world.classes),
+                            chat.excludes(m, &world.classes),
+                        );
+                        let own = answer.space == access::SpaceKind::Internal;
+                        let rule = (kept.contains(m), speakers.contains(m), !own && answer.excluded.contains(m));
+                        assert_eq!(now, rule, "ChatBase and chat_answer differ (kept, speaks, excluded): {id}, {m}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Evals for Compared<'_> {
@@ -411,29 +446,24 @@ impl Evals for Compared<'_> {
 /// Stage 3: exhaustive enumeration over every (interval, presence bits) assignment on the
 /// sub-configs. `None` when one assignment changes more than [`MAX_CHANGED_FACTS`] facts.
 ///
-/// The supported-input gate comes first: conditions read Body alone, and no remap starts or ends
-/// after `interval_starts[0]`.
+/// The supported-input gate comes first: the conditions of relevant rows read Body alone, and no
+/// remap starts or ends after `interval_starts[0]`. An edited row that has ended is not relevant, so
+/// its condition may still read another front: every assignment keeps the whole presence.
 fn enumerate<'a>(e: &Enumerable<'a>) -> Option<Enumeration<'a>> {
     let mut questions = condition::Questions::default();
     let edited = questions.slots(e.edited);
     let mut before = Side::new(e.before, &mut questions);
     let mut after = Side::new(e.after, &mut questions);
-    let body = System {
-        layers: BTreeMap::new(),
-        fronts: crate::sort::map(
-            e.presence.fronts.get_key_value(&e.before.account_id).map(|(k, f)| (k.clone(), f.clone())),
-        ),
-    };
     let mut assignments = Vec::with_capacity(e.interval_starts.len() << e.atoms.len());
     let mut matched = BTreeSet::new();
     let mut evals = Vec::new();
     let mut by_worlds: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for (interval_idx, &at) in e.interval_starts.iter().enumerate() {
         for p_mask in 0..(1usize << e.atoms.len()) {
-            let fronts = build_system(e.before, &body, at, e.atoms, p_mask).resolve();
+            let fronts = build_system(e.before, e.presence, at, e.atoms, p_mask).resolve();
             let answers = questions.answer(e.before, &condition::recorded(&fronts), at);
             for (r, slot) in e.edited.iter().zip(&edited) {
-                if slot.is_some_and(|i| answers[i]) && r.since_at.is_none_or(|s| s <= at) && !matched.contains(&r.id) {
+                if slot.is_some_and(|i| answers[i]) && r.since_at.is_none_or(|s| s <= at) {
                     matched.insert(r.id.clone());
                 }
             }
@@ -450,8 +480,10 @@ fn enumerate<'a>(e: &Enumerable<'a>) -> Option<Enumeration<'a>> {
     }
     let (bare, _) = ActingRows::none().graph(e.before, e.interval_starts[0]);
     let chats = e.chats.keys().map(|id| access::ChatBase::of(e.before, &bare, e.chats, id)).collect();
-    let evals = Box::new(Compared { before: before.worlds, after: after.worlds, chats, evals });
-    Some(Enumeration { assignments, matched, evals })
+    let compared = Compared { before: before.worlds, after: after.worlds, chats, evals };
+    #[cfg(debug_assertions)]
+    compared.check(e);
+    Some(Enumeration { assignments, matched, evals: Box::new(compared) })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1141,8 +1173,8 @@ struct OverRowCap {
 /// Prove the row cap before building adjacency when every acting row already touches
 /// an edited end. Otherwise only the full component walk can establish the warning ids.
 /// For counts, reciprocal units and exclusive claims compete within a type. Keep every
-/// edited row, and leave group ends, conditions on more than one member, bridge preferences
-/// and remaps to the normal path.
+/// edited row and every member its condition names, and leave group ends, conditions with a
+/// `present` clause that names no member, bridge preferences and remaps to the normal path.
 fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
     let Change::Type(ty) = change else { return None };
     if cfg.relations.len() <= MAX_ROW_EVALS || !cfg.prefs.member_subsystem.is_empty() || !cfg.lineage.remaps.is_empty()
@@ -1158,11 +1190,11 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
     let selected = edited_rows(rows, ty, &None);
     let mut seeds = BTreeSet::new();
     for r in &selected {
-        let mut one_member = true;
+        let mut named = true;
         if let Some(expr) = &r.condition {
-            condition::visit_present(expr, &mut |p| one_member &= p.who_member.is_some());
+            condition::visit_present(expr, &mut |p| named &= p.who_member.is_some());
         }
-        if !one_member || r.ends.iter().any(|e| e.kind != EndKind::Member) {
+        if !named || r.ends.iter().any(|e| e.kind != EndKind::Member) {
             return None;
         }
         if live(r) {

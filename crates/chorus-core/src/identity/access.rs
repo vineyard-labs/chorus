@@ -447,6 +447,8 @@ struct Descent {
     levels: usize,
 }
 
+/// A change to who is kept, who speaks or who is excluded because of a relation must reach
+/// [`ChatBase`] too; debug builds of the preview compare the two.
 fn chat_at(
     cfg: &Config,
     c: &Counted,

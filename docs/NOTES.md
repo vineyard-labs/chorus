@@ -101,7 +101,7 @@
   the set of warning ids is already complete, and only the banner counts are left to do.
   `over_row_cap` then keeps only the edited type for them (reciprocal units and exclusive
   claims are per type). It defers to the ordinary component walk for remaps, subsystem
-  preferences, edited group ends or edited conditions that name anything but one member,
+  preferences, edited group ends or an edited condition with a `present` clause that names no member,
   and whenever any acting row might be outside the component.
 - Exact §6.3 guarantee, first local midnight dates, and per-line chat annotations (D-545,
   asserted in debug builds over all enumerated assignments; the gate guarantees those
@@ -109,7 +109,8 @@
   and exact affected chat sets per `(assignment, fact)`. Stage 3 never resolves an assignment by
   itself: presence reaches the enumerated answer only through which conditional rows hold, so
   each condition is asked once per presence, each set of acting rows is expanded once, and what a
-  chat answers with no relation acting is read once (`ChatBase`). `preview/reference.rs` keeps the
+  chat answers with no relation acting is read once (`ChatBase`, which debug builds compare with
+  `chat_answer` in every world). `preview/reference.rs` keeps the
   slow way (a full resolve and `chat_answer` per assignment) for the random equality test. A new
   way for presence or time to change a fact must reach both. Future boundaries render
   `"Starting <date>"` only when `cfg.time_rules` covers both sides of the boundary, the
