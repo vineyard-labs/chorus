@@ -1043,15 +1043,15 @@ fn replica_history_reads_include_pending_edits_and_exclude_refused_or_removed_op
     )
     .unwrap();
     let id = created["op"]["id"].as_str().unwrap();
-    let read = |r: &JsonReplica| -> Value { serde_json::from_str(&r.front_system_history(account)).unwrap() };
-    assert_eq!(read(&replica)["resolved"][account]["state"], "overridden");
+    let read = |r: &mut JsonReplica| -> Value { serde_json::from_str(&r.front_system_history(account)).unwrap() };
+    assert_eq!(read(&mut replica)["resolved"][account]["state"], "overridden");
     let history: Value = serde_json::from_str(&replica.effective_front_history(account, account)).unwrap();
     assert_eq!(history["current"]["state"], "overridden");
     replica.0.store.reject(
         id,
         AckError { code: "forbidden".into(), message: "refused".into(), retry: false, retry_after_ms: None },
     );
-    assert_eq!(read(&replica)["resolved"][account]["state"], "following");
+    assert_eq!(read(&mut replica)["resolved"][account]["state"], "following");
     replica.absorb("[]", &js(&serde_json::json!([fixture["args"][0][1]["id"]]))).unwrap();
     let visible: Vec<_> = replica.0.store.visible().cloned().collect();
     assert_eq!(replica.front_system_history(account), js(&crate::front_history::fold(account, &visible)));
@@ -1062,7 +1062,7 @@ fn replica_history_reads_include_pending_edits_and_exclude_refused_or_removed_op
     replica.projection();
     replica.projection_delta();
     let before = replica.projection_digest();
-    read(&replica);
+    read(&mut replica);
     replica.effective_front_history(account, account);
     assert_eq!(replica.projection_digest(), before);
     let delta: Value = serde_json::from_str(&replica.projection_delta()).unwrap();

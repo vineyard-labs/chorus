@@ -51,7 +51,9 @@ use crate::sync::Digest;
 /// v14: relationship v3 `"inherit"` overrides, replay-derived creation/link provenance and
 /// explicit legacy Contains targets, and `pref.op_id` tie-breaking (R2a1, D-537).
 /// v15: system.set v2 time_rules, timezone-bound renewals and relationship conditions (R2b).
-pub const PROJECTION_VERSION: u32 = 15;
+/// v16: held evidence on the account's own devices (I2a2a step 4): ops a held ledger holds out are
+/// not projected, and the replacements it selects fold into the front system; the digest names them.
+pub const PROJECTION_VERSION: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +249,20 @@ pub struct Projector {
     /// One genuinely new front event since recompute can append. Replacements, removals or
     /// multiple events need the full surviving account set and invalidate this candidate.
     front_appends: BTreeMap<String, Option<String>>,
+    /// Per account, the replacements its held ledger selects (`front_history::Mask::selected`,
+    /// [`Projector::set_selected`]): its front system folds them in. Empty for every account
+    /// without held evidence, which folds exactly as before.
+    selected: BTreeMap<String, BTreeSet<String>>,
+    /// Accounts whose held ledger holds out a named front op: like the server's front cache, they
+    /// have a front system even when every named op of theirs is held out.
+    held_named: BTreeSet<String>,
+}
+
+/// What [`Projector::digest`] adds for one selected replacement, so a snapshot made under another
+/// selection is not adopted.
+fn selected_hash(account: &str, id: &str) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(format!("chorus.projection.selected.v1\0{account}\0{id}").as_bytes()).into()
 }
 
 impl Projector {
@@ -332,6 +348,7 @@ impl Projector {
             (self.proj, self.front_indexes) = model::project_indexed(ops.iter().copied());
             self.proj.opaque = opaque;
             self.partial = false;
+            self.reselect();
         }
     }
 
@@ -405,12 +422,26 @@ impl Projector {
     fn load<'a>(&mut self, visible: impl IntoIterator<Item = &'a Op>) {
         let ops = model::dedupe(visible);
         (self.proj, self.front_indexes) = model::project_indexed(ops.iter().copied());
+        let selected = !self.selected.is_empty() || !self.held_named.is_empty();
         for o in ops {
             self.index_op(o);
             // a reader that already saw an (empty) projection needs these as a delta
             self.changed.extend(self.op_keys[&o.id].iter().cloned());
         }
         self.proj.opaque = self.opaque.len();
+        if selected {
+            self.reselect();
+        }
+    }
+
+    /// Fold again the front system of every account with selected replacements, after a whole
+    /// projection was made without them ([`model::project_indexed`] knows no held ledger).
+    fn reselect(&mut self) {
+        let accounts: Vec<String> = self.selected.keys().chain(self.held_named.iter()).cloned().collect();
+        for account in accounts {
+            self.front_appends.insert(account.clone(), None);
+            self.recompute_front_system(&account);
+        }
     }
 
     fn insert_op(&mut self, o: Op, dirty: &mut BTreeSet<Key>) {
@@ -552,12 +583,13 @@ impl Projector {
 
     fn recompute_front_system(&mut self, account: &str) {
         let candidate = self.front_appends.remove(account).flatten();
-        if !self.named_front_counts.contains_key(account) {
+        if !self.named_front_counts.contains_key(account) && !self.held_named.contains(account) {
             self.front_indexes.remove(account);
             self.proj.front_systems.remove(account);
             return;
         }
         if let Some(op) = candidate.as_ref().and_then(|id| self.ops.get(id))
+            && !self.selected.contains_key(account)
             && let Some(index) = self.front_indexes.get_mut(account)
             && index.append(op)
         {
@@ -571,9 +603,48 @@ impl Projector {
             .flatten()
             .filter_map(|(_, id)| self.ops.get(id))
             .collect();
-        let index = crate::front_projection::Index::from_ops(account, ops);
+        let index = match self.selected.get(account) {
+            Some(selected) => {
+                let mask = crate::front_history::Mask { out: Default::default(), selected: selected.clone() };
+                crate::front_projection::Index::from_ops_masked(account, ops, &mask, None)
+            }
+            None => crate::front_projection::Index::from_ops(account, ops),
+        };
         self.proj.front_systems.insert(account.into(), index.current.clone());
         self.front_indexes.insert(account.into(), index);
+    }
+
+    /// The replacements `account`'s held ledger selects (I2a2a step 4), and whether it holds out a
+    /// named front op: its front system is folded again when either changes, and the next delta
+    /// has it.
+    pub fn set_selected(&mut self, account: &str, selected: BTreeSet<String>, held_named: bool) {
+        if self.selected.get(account).map_or(selected.is_empty(), |s| *s == selected)
+            && self.held_named.contains(account) == held_named
+        {
+            return;
+        }
+        if self.held_named.contains(account) != held_named {
+            let marker = selected_hash(account, "");
+            if held_named {
+                self.held_named.insert(account.to_string());
+                self.digest.add_hash(&marker);
+            } else {
+                self.held_named.remove(account);
+                self.digest.remove_hash(&marker);
+            }
+        }
+        for id in self.selected.remove(account).unwrap_or_default() {
+            self.digest.remove_hash(&selected_hash(account, &id));
+        }
+        for id in &selected {
+            self.digest.add_hash(&selected_hash(account, id));
+        }
+        if !selected.is_empty() {
+            self.selected.insert(account.to_string(), selected);
+        }
+        self.front_appends.insert(account.to_string(), None);
+        self.recompute_front_system(account);
+        self.changed.insert(Key::FrontSystem(account.to_string()));
     }
 
     /// What changed since the last call. The first call says `full` (read everything once).

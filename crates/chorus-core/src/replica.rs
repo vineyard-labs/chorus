@@ -18,6 +18,8 @@ use crate::sync::{
 };
 use crate::time::TimeSource;
 
+pub mod held;
+
 /// An op the server asked for again later (slow mode, D-076): it goes out at `until` (device ms).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Held {
@@ -64,6 +66,11 @@ pub struct Replica {
     projector: Projector,
     /// Opening from a snapshot: the ops still to index, and how far along (see [`Replica::begin`]).
     indexing: Option<(Vec<String>, usize)>,
+    /// The account's held view ([`held::view`]), when held evidence is synced and holds anything
+    /// out; recomputed in [`Replica::refresh`] when [`Replica::held_dirty`] says so.
+    held_view: Option<held::View>,
+    /// The held view must be recomputed: evidence was adopted, or an op it depends on changed.
+    held_dirty: bool,
 }
 
 /// What to persist after a call.
@@ -128,6 +135,8 @@ impl Replica {
             clock: HlcClock::new(node),
             projector: Projector::new(),
             indexing: None,
+            held_view: None,
+            held_dirty: false,
         }
     }
 
@@ -257,7 +266,8 @@ impl Replica {
         // the saved retry deadlines (D-076): nothing goes before the time the server gave
         let mut engine = ClientEngine::new(device_id);
         engine.held = store.held.clone();
-        Replica { engine, store, clock, projector: Projector::new(), indexing: None }
+        let held_dirty = store.held_sync.is_some();
+        Replica { engine, store, clock, projector: Projector::new(), indexing: None, held_view: None, held_dirty }
     }
 
     /// Persisted rows (a slice of them), each a whole record admitted against the saved metadata
@@ -282,13 +292,16 @@ impl Replica {
 
     /// Index up to `n` more ops; true when all are.
     pub fn index_step(&mut self, n: usize) -> bool {
+        if self.indexing.is_none() {
+            self.refresh_held();
+        }
         let (ids, at) = self.indexing.get_or_insert_with(|| {
             let ids = self.store.visible().map(|o| o.id.clone()).collect();
             (ids, 0)
         });
         let end = at.saturating_add(n).min(ids.len());
         for id in &ids[*at..end] {
-            if let Some(o) = self.store.shown(id) {
+            if let Some(o) = shown_unheld(&self.store, self.held_view.as_ref(), id) {
                 self.projector.index_op(o);
             }
         }
@@ -304,10 +317,11 @@ impl Replica {
         self.indexing = None;
         // ops created or changed while opening: the snapshot can't include them
         self.settle_saved();
-        let fresh = self.store.take_touched();
+        let mut fresh = self.store.take_touched();
+        fresh.extend(self.refresh_held());
         let ok = self.projector.adopt(snapshot, &fresh);
-        let store = &self.store;
-        self.projector.sync_ids(fresh, |id| store.shown(id));
+        let (store, view) = (&self.store, self.held_view.as_ref());
+        self.projector.sync_ids(fresh, |id| shown_unheld(store, view, id));
         ok
     }
 
@@ -541,12 +555,43 @@ impl Replica {
     }
 
     pub(crate) fn on_frame_with(&mut self, frame: Frame, now: i64, egress: Egress) -> Vec<Outgoing> {
-        if let Frame::Ops { ops, .. } = &frame {
-            self.observe_ops(ops.iter(), now);
+        match &frame {
+            Frame::Ops { ops, .. } => self.observe_ops(ops.iter(), now),
+            Frame::Welcome { epoch, enabled_caps, reconcile, account_id, .. } => {
+                let wanted = held::wanted(&self.engine, enabled_caps);
+                // the view of the account the evidence was of, before a new epoch forgets it
+                self.refresh_held();
+                let same = self.store.account.as_deref() == Some(account_id.as_str());
+                let view = self.held_view.as_ref().filter(|_| same);
+                // another account's evidence is never this one's
+                let dropped = !same && self.store.held_sync.take().is_some();
+                if held::on_welcome(&mut self.store, wanted, epoch, *reconcile, view) || dropped {
+                    self.held_changed();
+                }
+            }
+            Frame::HeldEvidence { .. } => {
+                if held::on_chunk(&mut self.store, frame) {
+                    self.held_changed();
+                    if held::try_adopt(&mut self.store, &self.engine) {
+                        self.held_changed();
+                    }
+                }
+                return Vec::new();
+            }
+            _ => {}
         }
         self.engine.now = now;
         let out = self.engine.on_frame_with(&mut self.store, frame, egress);
+        if held::try_adopt(&mut self.store, &self.engine) {
+            self.held_changed();
+        }
         self.finish_frame(out, now, egress)
+    }
+
+    /// The held evidence changed: saved with the metadata, and the view is folded again.
+    fn held_changed(&mut self) {
+        self.store.meta_dirty = true;
+        self.held_dirty = true;
     }
 
     /// Apply a fully decoded page from the authoritative server delivery path.
@@ -569,6 +614,9 @@ impl Replica {
         self.observe_ops(records.iter().map(Record::op), now);
         self.engine.now = now;
         let out = self.engine.on_records(&mut self.store, scope, records, to);
+        if held::try_adopt(&mut self.store, &self.engine) {
+            self.held_changed();
+        }
         self.finish_frame(out.into_iter().map(Outgoing::from).collect(), now, egress)
     }
 
@@ -849,13 +897,53 @@ impl Replica {
 
     /// Bring the projector up to date with only the ops the store says changed.
     fn refresh(&mut self) {
-        let touched = self.store.take_touched();
+        let mut touched = self.store.take_touched();
+        if self.store.held_sync.is_some() || self.held_view.is_some() {
+            let store = &self.store;
+            // an op of the account's held ledger changed, or one left the store
+            if !self.held_dirty
+                && touched.iter().any(|id| store.ops.get(id).is_none_or(|o| held::concerns(store, o.op())))
+            {
+                self.held_dirty = true;
+            }
+            touched.extend(self.refresh_held());
+        }
         if self.projector.is_empty() {
-            self.projector.sync(self.store.visible());
+            let view = self.held_view.as_ref();
+            let store = &self.store;
+            self.projector.sync(store.visible().filter(|o| !view.is_some_and(|v| v.overlay.hidden.contains(&o.id))));
             return;
         }
-        let store = &self.store;
-        self.projector.sync_ids(touched, |id| store.shown(id));
+        let (store, view) = (&self.store, self.held_view.as_ref());
+        self.projector.sync_ids(touched, |id| shown_unheld(store, view, id));
+    }
+
+    /// Fold the held view again if it may have changed ([`Replica::held_dirty`]), and tell the
+    /// projector which replacements it selects. The ids whose being held out changed.
+    fn refresh_held(&mut self) -> Vec<String> {
+        if !std::mem::take(&mut self.held_dirty) {
+            return Vec::new();
+        }
+        let before = self.held_view.take().map(|v| v.overlay).unwrap_or_default();
+        self.held_view = held::view(&self.store);
+        let after = self.held_view.as_ref().map(|v| v.overlay.clone()).unwrap_or_default();
+        if let Some(account) = self.store.account.clone() {
+            let named = after.hidden.iter().any(|id| {
+                self.store.ops.get(id).is_some_and(|o| {
+                    o.scope.strip_prefix("account:") == Some(account.as_str())
+                        && crate::front_history::is_named_kind(&o.kind)
+                })
+            });
+            self.projector.set_selected(&account, after.selected.clone(), named);
+        }
+        before.hidden.difference(&after.hidden).chain(after.hidden.difference(&before.hidden)).cloned().collect()
+    }
+
+    /// The account's held view, up to date: what [`crate::api`] reads for held items and erasing,
+    /// and the mask the on-demand front histories fold under.
+    pub fn held_view(&mut self) -> Option<&held::View> {
+        self.refresh();
+        self.held_view.as_ref()
     }
 
     /// What changed in [`Replica::projection`] since the last call (`full` the first time).
@@ -863,6 +951,11 @@ impl Replica {
         self.refresh();
         self.projector.take_delta()
     }
+}
+
+/// The op `id` as the projection shows it: [`MemStore::shown`], unless the held view holds it out.
+fn shown_unheld<'a>(store: &'a MemStore, view: Option<&held::View>, id: &str) -> Option<&'a Op> {
+    store.shown(id).filter(|_| !view.is_some_and(|v| v.overlay.hidden.contains(id)))
 }
 
 impl MemStore {
@@ -888,6 +981,7 @@ impl MemStore {
             account: self.account.clone(),
             awaiting_canonical: self.awaiting_canonical.clone(),
             authored: Default::default(),
+            held_sync: self.held_sync.clone(),
         }
     }
 }

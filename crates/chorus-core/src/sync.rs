@@ -2040,6 +2040,11 @@ impl ClientEngine {
             && !store.restore_pending()
     }
 
+    /// Whether `scope` is being pulled or repaired: its live delivery is paused until `caught`.
+    pub(crate) fn is_pulling(&self, scope: &str) -> bool {
+        self.pulls_out.contains_key(scope) || self.repairing.contains_key(scope)
+    }
+
     /// A `caught` of the engine's own is now due for `scope`.
     fn asked(&mut self, scope: &str) {
         *self.pulls_out.entry(scope.to_string()).or_insert(0) += 1;
@@ -2489,6 +2494,10 @@ pub struct MemStore {
     /// ([`MemStore::take_authored`]). Never saved: a restart has nothing newly authored.
     #[serde(skip)]
     pub(crate) authored: BTreeSet<String>,
+    /// The account's held evidence (I2a2a step 4, [`crate::replica::held`]): only on a connection
+    /// where this device and the server both said `ident3`, so absent (and not saved) otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_sync: Option<Box<crate::replica::held::HeldSync>>,
 }
 
 /// Whether `op` carries a stamp of the server's: an op this device made and never had accepted has
