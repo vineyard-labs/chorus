@@ -1538,7 +1538,8 @@ pub fn changes_config(kind: &str, payload: &Value) -> bool {
     !matches!(classify(&op), Touch::Nothing | Touch::Presence)
 }
 
-/// [`classified`], with a `pref.set` narrowed on its key.
+/// [`classified`], with a `pref.set` narrowed on its key and `front.review_resolve` on its version:
+/// only v2 (a `held:` item) can let a remap in, v1 answers a D-037 card about the front alone.
 pub fn classify(o: &Op) -> Touch {
     match classified(&o.kind) {
         Some(Touch::Config) if o.kind == "pref.set" => {
@@ -1551,6 +1552,7 @@ pub fn classify(o: &Op) -> Touch {
                 Touch::Nothing
             }
         }
+        Some(Touch::ConfigAndPresence) if o.v != 2 => Touch::Presence,
         Some(touch) => touch,
         // a kind this build does not know (`op::validate` refuses it anyway): nothing to bump
         None => Touch::Nothing,
@@ -2839,13 +2841,18 @@ mod tests {
     /// `PRAGMA query_only`, which must never write it). The revision ids are chained
     /// ([`chained_rev`]), so the assertion walks the same chain the projector builds (Opus r3 M1).
     #[test]
-    fn resolution_invalidates_both_identity_inputs() {
-        let mut c = crate::db::open_memory().unwrap();
-        crate::db::migrate(&mut c).unwrap();
-        let review = op("front.review_resolve", "account:a", "r", json!({}), 17);
-        after_project(&c, &review).unwrap();
-        let revision = chained_rev("", &review);
-        assert_eq!(cache(&c), (17, revision.clone(), 17, revision));
+    fn only_a_held_resolution_invalidates_both_identity_inputs() {
+        let bumped = |v: u32| {
+            let mut c = crate::db::open_memory().unwrap();
+            crate::db::migrate(&mut c).unwrap();
+            let review = Op { v, ..op("front.review_resolve", "account:a", "r", json!({}), 17) };
+            after_project(&c, &review).unwrap();
+            (cache(&c), chained_rev("", &review))
+        };
+        let (cache, revision) = bumped(1);
+        assert_eq!(cache, (0, String::new(), 17, revision), "v1 answers a D-037 card: no remap depends on it");
+        let (cache, revision) = bumped(2);
+        assert_eq!(cache, (17, revision.clone(), 17, revision), "v2 can let a held remap in");
     }
 
     #[test]
