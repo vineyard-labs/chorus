@@ -162,15 +162,40 @@ wasm and UniFFI):
    Incompatible edits (e.g. changing a symmetric type with `peer` ends to directional, or changing a
    group type with >2-end rows to `pair`) return a structured incompatibility error listing the
    blocking rows rather than mis-previewing stranded ends.
-2. **Situational decision procedure (D-535):** Diffs before vs. after across:
+2. **Exhaustive-or-warn decision procedure (D-535, D-545):** Diffs before vs. after across:
    - stage-3 resolved edges and reachability graphs (`see`, `act`, `see_messages`, `inseparable`,
      `side`, `shown`, `listed`, `posts`, all five `present` purposes, `one_shown` scopes),
-   - **per-member synthetic presence scenarios**: evaluates `kept`, `speakers`, and `audience` under
-     (a) `"while A is here"` for each affected end, (b) explicit synthetic scenarios satisfying each
-     conditional/timed row's presence/time clauses (including joint multi-member presence such as
-     `"while A and C are both here"` and absence clauses `"while A is away"`), and (c) currently
-     active pools at `moment`. Unsatisfiable/contradictory conditions (e.g. `present(A) && !present(A)`)
-     are flagged separately as `impossible_conditions` rather than silently dropped.
+   - **exhaustive enumeration over a scoped supported-input gate, restricted sub-config, and
+     deterministic work budget (`ATOM_CAP = 8`, 256 assignments, unified row/edge/front/chat/fact/stage-4
+     budgets)**: collects all non-expired effective rows (any type, via `expand::preview_rows`,
+     skipping non-edited effectless non-exclusive non-reciprocal rows) in the connected component
+     of the edited rows (including loaded chat membership/exclusions/parent chains and
+     non-reversed remaps), and restricts resolution to only that component's rows (plus any
+     legacy stable Contains bridge rows competing with kept `member_subsystem` entries),
+     members, groups, remaps, and chats.
+     A scoped supported-input gate verifies every relevant row and member uses only constructs
+     the atoms represent faithfully (Body-front `present(member)` resolving to at most one active
+     member — including finished 1-to-1 / many-to-1 remaps — with no explicit layers, an active
+     non-following Body front with no multi-target past-remap entry hitting an atom, valid
+     conditions with no recurring `time` windows, and no future or expiring non-reversed remaps
+     touching the component or relevant condition members); any unsupported construct or budget
+     hit (including single-assignment edits and transitive fact explosions) marks all relevant
+     rows `incomplete` without sampling (warning on, `no_access_change` withheld). Within the
+     gate and budget (where `ATOM_CAP = 8` counts both presence atoms and future
+     `since_at`/`until_at` boundaries), preview diffs before vs. after on every assignment while
+     keeping non-atom members at their real state `"now"` and clearing all Body entries (any
+     layer, including old past-remapped ids) resolving to an off atom. Every changed fact's exact
+     change-set — and exact per-line affected chat annotation — is summarized as a sound union of
+     §6.3 forms (`unconditional`, `When <summary>`, `Starting <date>`, `Starting <date>, when
+     <summary>`), rendering `"Starting <date>"` only for the first exact local midnight of a
+     later civil day covered by `cfg.time_rules` (rejecting mid-day boundaries, repeated DST
+     fall-back midnights, and missing timezone coverage). Any fact or chat split without an exact
+     §6.3 cover marks its causing rows `incomplete`. Within the gate and budget, edited rows
+     whose condition never holds in any assignment are flagged as `impossible_conditions`. Actual
+     chat-visibility deltas are also recorded for `"now"` and work-budgeted `"while A is here"`
+     probes (up to 32) without suppressing exact lines when cut. (The debug invariant checks both
+     fact-level and chat-level soundness and completeness over all enumerated assignments; the
+     gate guarantees those assignments cover the supported space.)
    - **Virtual pref-only Contains links:** when previewing Contains before `S1a` materializes
      `member_subsystem:` prefs, effective pref-backed links are counted **once** alongside stored
      rows (never double-counted with migrated `contains:<m>` rows).
@@ -237,6 +262,57 @@ urgency; terminology substitutions apply everywhere).
     - `Show their posts on profile` (`posts`) — `<A>'s profile lists <B>'s posts beside its own on your devices.`
 - **Priority section:** `Priority` (`-1000` to `1000`, default `0`; helper: `When two relationships disagree on an effect, the higher number wins. Equivalent is 30, Dual is 25, Overseer is 10, Contains is 0.`)
 
+#### 6.2.1 Editor wording the catalogue left open (web `R2d2a`, `web/src/lib/type-editor.ts`; Android matches)
+
+- **Group ends.** Choose `Advanced` in a member's `Add relationship` drawer, or open
+  `Members › Groups`, a group's card, `Relationships` and choose `Add relationship`. Pick a type and one or more
+  members or groups. The current member or group counts towards the limit of 32.
+  Directional types show `From` or `To` and offer `Swap direction` when both work.
+  Only direct ends list the relationship. `Ended` keeps its history.
+  “Friends can see a group here only if they can see the group and everyone in it.” shows only
+  where the type takes a group (adding) or a group is an end (editing).
+  A row reads from the end it is opened from: the opposite side, then who is beside you, as
+  `Dawn (with Hill)`. `More` is titled `A and B`, or `A → B and C` for a directional row of more
+  than two. Members read as who they are now (§4.4); one whose lineage ended keeps their name.
+  Two members make an ordinary pair, with `Message`, however the row was stored.
+  Only writes that need `ident4` wait for it: `Remove`, edits of a first-form row and group rows
+  of a type without effects do not.
+
+- **Where:** `Members › Advanced` row `Relationships` (sub: `Types, effects and rules`); the page lists
+  `Starter templates` (the four above, name + description) and `Your types`, then `New relationship type`.
+  The Basic Types sheet (profile › Add relationship › Types) lists each type with `Edit` and ends with
+  `New relationship type`; "Effects and rules" appears only when the editor is opened from the Advanced page.
+- **"Effects and rules" summary words**, in this order, joined with ` · ` and followed by `Priority <N>`:
+  `Sees chats`, `Speaks`, `Reads kept messages`, `Excluded together`, `Counts as present`,
+  `One shown at a time`, `Shown fronting`, `Same side`, `Listed`, `Shows posts`.
+- **Effect helpers** in the type editor read `<A>` as `From` and `<B>` as `To` (`<Type>` is the name being typed).
+  Direction choices: `Off` · `From → To` · `To → From` · `Both ways` (directional), `Off` · `Both ways` (otherwise).
+- **Allowed ends** rows: `Allowed ends · From` / `Allowed ends · To` (directional) or `Allowed ends`.
+- **`Count as present for…`** is one direction choice per purpose (`Private chats`, `@front mentions`, `Read marks`,
+  `Chat alerts`, `Default speaker`), not shared chips: a type may count different purposes in different directions,
+  and editing one purpose never rewrites another's (`present` is one LWW field, so the editor writes it whole with
+  every untouched purpose exactly as stored: absent stays absent; it never collapses to `"off"`, which would veto
+  untouched purposes, D-537).
+- **Saving** is planned against the type as it is at that moment: only fields edited since the sheet opened are
+  written over the current type; any change to how it works (Same both ways included) runs core's preview, whose
+  `total_rows` (stored rows and pref-only Contains links) decides the review; Apply plans again and asks again if
+  the result changed. An unsaved starter template shows no `Name-only by default…` subtitle.
+- **Changed elsewhere:** when the owner edited the shape (Same both ways, inverse name, direction, allowed ends,
+  one per member, both sides must list each other) and another device changed it differently meanwhile, nothing
+  is saved; the sheet stays open on the type as it now is and says
+  `This type changed on another device. Check your changes and save again.` On that retry the owner keeps
+  only the fields they edited; every untouched field, shown or hidden, is the other device's.
+  In Basic, when the owner's edit and the other device's change both move hidden shape (direction, allowed
+  ends, one per member, both sides must list each other) and disagree, Basic offers no retry: it says
+  `This type changed on another device. Open it in Advanced to check it.` and refuses to save until the
+  type is opened from `Members › Advanced › Relationships`.
+- **Shape conflict** (core's `blocking_rows` from `validate_shape_compatibility`):
+  `<N> relationships don't fit this shape. Change or remove them first.` (singular:
+  `1 relationship doesn't fit this shape. Change or remove it first.`)
+- **Singulars:** `In use by 1 relationship.` · `Apply to 1 relationship`.
+- **Not writable yet** (server has not acknowledged `ident4`): the Effects and rules controls are disabled
+  without a sentence, as Chat exclusions do.
+
 ### 6.3 Plain-sentence preview before saving (D-534 & D-535)
 
 #### New type (0 existing non-deleted rows) — inline preview card
@@ -274,14 +350,22 @@ urgency; terminology substitutions apply everywhere).
   - `"<Dawn> will no longer be able to speak in <1> private DM (<DM with @y>)."`
   - `"<Lune> and <Luna> will both be excluded from chats where either is excluded (<1> chat: <#general>)."`
 - **Conditional or future changes** (omitted if empty):
-  - `"When <condition summary> holds, <A> will see <B>'s private chats (<2> chats)."`
-  - `"Starting <date>, <A> will see <B>'s private chats (<2> chats)."`
+  - `"When <condition summary>: <base sentence>"`
+  - `"Starting <date>: <base sentence>"`
+  - `"Starting <date>, when <condition summary>: <base sentence>"`
+  - Use the unconditional gain, loss or display sentence with its original capital, omitting the leading `While <A> is here, ` clause.
+- **Immediately after conditional changes** (whenever `incomplete` is nonempty, even if the section is empty), show `incomplete_warning`:
+  - Partial result (some lines shown, uncovered conditional/timed facts): `Some conditional changes weren't fully checked (<N> relationships). They may change access too.`
+  - Full gate or work-budget bailout (all lines withheld): `Some changes weren't fully checked (<N> relationships). They may change access.`
+  - Use `(1 relationship)` for one.
 - **Display and lists** (omitted if empty):
   - `"Only one of <Sol> and <Luna> will show at a time on your front card and in your member lists."`
   - `"Only one of <Sol> and <Luna> will show to friends (at your next normal reveal, if shared)."`
   - `"<Dawn> will be listed as \"<Overseer>\" on <Luna>'s profile."`
-- **No access change line** (only when gains, losses and conditional changes are all empty):
+- **No access change line** (only when there are no access gains or losses):
+  - Ignore display-only changes, whether unconditional, conditional or future.
   - `No member's chat or speaking access changes.`
+  - Omit this line when `incomplete` is nonempty because an unchecked scenario could change access.
 - **Below-`ident4` device warning** (only when `sync::needs_for` with prefix reports `ident4` newly added and devices lack it):
   - `<Phone> will be read-only until it updates Chorus.`
 - **Buttons:** `Apply to <N> relationships` (or `Save changes`) · `Back`
@@ -293,7 +377,34 @@ urgency; terminology substitutions apply everywhere).
   - Condition builder: `Only active when…` (`<Member/Group> is in <Front> (<Layers>)`; `Between <HH:MM> and <HH:MM> on <Days> (system time)`).
   - Per-row overrides: `Effect overrides for this relationship` (`Follows "<Type>"` [emits `"inherit"` in v3 when resetting a stored override] / `Clear (defer to lower priority)` [emits `null`] / `Off` [emits `false`/`"off"`] / direction or purpose override).
   - Save mode (§5.5): `Update in place` (`Fixes a mistake. History reads as the updated relationship.`) vs. `Record a change from now` (`Ends the current relationship now and starts a new one, keeping earlier history as it was.`) + optional `Share a note to Journal` (default off; audience `Only us`).
-- **Dual sheet:** derives its active-effects summary dynamically from the Dual type's current effects via `R2p`'s `identity::explain`, replacing step 1's `"Coming in a later update"` banner.
+- **Row "More" on the web (R2d2b), words beyond the catalogue above** (Android's row editor uses
+  the same): the sheet is titled `<A> and <B>` under the type's name; a switch `Uncertain` (the
+  profile row then reads `Uncertain`); the condition's controls `Who`, `Is in` (fronts), `Any
+  layer` and the layers, `Between` / `And` with day chips `Mon`…`Sun`, `Always active.` when
+  there is none, `All of these have to be true.` for several, buttons `Add who is here` / `Add a
+  time` / `Remove condition`, and for a stored condition with `any`, `not` or `anyone`: `This
+  condition has parts that can't be changed here. It stays as it is unless you remove it.`
+  Problems: `Choose who has to be here.` · `Choose both times.` · `Choose at least one day.`
+  Override choices beyond the four: `Choose where` (`one_shown` scopes), `Choose for each`
+  (`present`, one four-state choice per purpose), and a stored value the list has no name for
+  shows as `Different each way` (kept unless changed). Effect groups are headed `Chats &
+  speaking`, `<Fronting> & presence`, `Display`. The live preview (§6.3 sections, headed `What
+  this relationship does` for `sentences`) shows `incomplete_warning` and `uncertain_warning`
+  exactly as core returns them. Other states: `This relationship doesn't fit its type, so it
+  does nothing. Change the type first.` (`blocking_rows`), `Couldn't work out what this changes,
+  so it can't be saved yet. Close this and try again.`, `This relationship changed on another
+  device. Open it again.`, `This can't be changed right now. Connect to your server and try
+  again.` (no `ident4` grant). `Record a change from now` is offered only while the row is in
+  force; when the row started or ended between the screen opening and Save, Save writes nothing
+  and says `This relationship started or ended while this was open. Open it again.`. A change too
+  large to send in one piece (a unit over `sync::UNIT_MAX_BYTES`, refused by `createUnit` before
+  anything is added, `too_large`, SYNC §6.5) says core's `sync::UNIT_TOO_LARGE_TEXT` exactly: `This
+  change is too large to send in one piece. Make the text in it shorter and try again.` The sheet
+  stays open with the draft. A recorded change keeps the row's explicit clears (`null`) on the new
+  row, as a dual replacement does. The Journal note is drafted as `<A> and <B>'s relationship changed: <Type>.` A
+  relationship that ended is listed under `Ended` with its dates. "More" is offered only for a
+  relationship between two of the account's own members.
+- **Dual sheet:** derives its active-effects summary dynamically from the Dual type's current effects via `R2p`'s `identity::explain`, replacing step 1's `"Coming in a later update"` banner. Web (R2d2b): a disclosure `What this dual does` lists core's sentences, `incomplete_warning` when set, and the footer, and nothing of its own (D-443): core's sentences for a row name its first and last end, so with three or more alternates the sheet's list of who is in the dual is what names the rest. The row it reads is the one Save writes: a replacement keeps the leading row's condition and its explicit clears (`null`), which a later "follows the type" would otherwise widen. Because it carries them, a replacement waits for the `ident4` grant: without it Save is off and the sheet says `This can't be changed right now. Connect to your server and try again.` (web and Android alike; a new dual and End do not wait). A replacement too large to send in one piece says the same sentence as More above.
 - **Chat info › Advanced › Exclude members (§5.7, D-264):**
   - DM / shared space helper: `Excluded members can't speak here. While any of them is here, this chat is hidden and won't notify you. Other people in this chat never see this list.`
   - Internal chat helper: `Hides this chat from your lists while any excluded member is here.`

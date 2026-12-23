@@ -40,9 +40,9 @@ const fixture = JSON.parse(
 ) as Fixture;
 
 describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.json)', () => {
-  it('has the shared cases and states only ident2 in this client patch', () => {
+  it('has the shared cases and states ident2 and ident4 in this client patch', () => {
     expect(fixture.cases.length).toBeGreaterThanOrEqual(5);
-    expect(STATED_CAPS).toEqual(['ident2']);
+    expect(STATED_CAPS).toEqual(['ident2', 'ident4']);
   });
 
   for (const c of fixture.cases) {
@@ -57,18 +57,15 @@ describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.
         c.expect.granted_caps.includes('ident2'),
       );
       expect(grantIsWritable(grant, fixture.server, fixture.device_account, false)).toBe(c.expect.writable);
-      // The editor writer gate also needs the client build to state the capability: with a build
-      // stating ident4 it is exactly acknowledged && writable && active owner; current STATED_CAPS
-      // states only ident2, so ident4 stays disabled here.
       expect(grantMayWrite(grant, fixture.server, fixture.device_account, false, 'ident4', ['ident2', 'ident4'])).toBe(
         c.expect.ident4 && c.expect.writable,
       );
-      expect(grantMayWrite(grant, fixture.server, fixture.device_account, false, 'ident4', STATED_CAPS)).toBe(false);
+      expect(grantMayWrite(grant, fixture.server, fixture.device_account, false, 'ident4', STATED_CAPS)).toBe(c.expect.ident4 && c.expect.writable);
       const snap = capabilitySnapshot(grant, fixture.server, fixture.device_account, false);
       expect(snap.caps).toEqual(c.expect.granted_caps);
       expect(snap.writable).toBe(c.expect.writable);
       expect(snap.acknowledges('ident4')).toBe(c.expect.ident4);
-      expect(snap.mayWrite('ident4')).toBe(false);
+      expect(snap.mayWrite('ident4')).toBe(c.expect.ident4 && c.expect.writable);
     });
   }
 
@@ -123,7 +120,7 @@ describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.
     // Offline (no clear) keeps both the acknowledgement and the writable state.
     expect(grantAcknowledges(writable, fixture.server, fixture.device_account, 'ident4')).toBe(true);
     expect(grantMayWrite(writable, fixture.server, fixture.device_account, false, 'ident4', ['ident2', 'ident4'])).toBe(true);
-    expect(grantMayWrite(writable, fixture.server, fixture.device_account, false, 'ident4', STATED_CAPS)).toBe(false);
+    expect(grantMayWrite(writable, fixture.server, fixture.device_account, false, 'ident4', STATED_CAPS)).toBe(true);
     if (!writable) throw new Error("Expected a writable welcome");
     expect(sameCapabilityGrant(writable, writable)).toBe(true);
     expect(sameCapabilityGrant(writable, { ...writable, readOnly: 'suspended' })).toBe(false);
@@ -153,9 +150,9 @@ describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.
     );
     const snap = capabilitySnapshot(grant, fixture.server, fixture.device_account, false);
     expect(snap.acknowledges('ident4')).toBe(true);
-    expect(snap.mayWrite('ident4')).toBe(false);
+    expect(snap.mayWrite('ident4')).toBe(true);
     expect(snap.mayWrite('ident2')).toBe(true);
-    expect(snap.statedCaps).toEqual(['ident2']);
+    expect(snap.statedCaps).toEqual(['ident2', 'ident4']);
     const future = capabilitySnapshot(grant, fixture.server, fixture.device_account, false, ['ident2', 'ident4']);
     expect(future.mayWrite('ident4')).toBe(true);
     const signedOut = capabilitySnapshot(grant, fixture.server, fixture.device_account, true, ['ident2', 'ident4']);

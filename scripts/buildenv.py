@@ -1,0 +1,62 @@
+"""The build environment for this checkout, so no command needs a shell set up first.
+
+`apply()` fills in only what the shell has not already set, so a lane's own env script still wins. On the
+owner's PC (where F:\\DunBuild exists) that is the MSVC include and library paths, a Cargo target folder of
+this checkout's own on F:, Gradle's folders and the JDK. Elsewhere it does nothing.
+
+A target folder is never shared between checkouts: Cargo fingerprints a path dependency relative to its
+workspace, so two worktrees on one target take each other's chorus-core for their own (docs/NOTES.md).
+"""
+import hashlib
+import os
+import subprocess
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+ROOMY = r'F:\DunBuild'
+JBR = r'C:\Program Files\Android\Android Studio\jbr'
+
+
+def checkout_name(root=ROOT):
+    """A short name for this checkout: its folder, and enough of its path to tell two apart."""
+    path = os.path.normcase(os.path.abspath(root))
+    return f'{os.path.basename(path)}-{hashlib.sha256(path.encode()).hexdigest()[:6]}'
+
+
+def msvc_env(script):
+    """INCLUDE and LIB as [script] (F:\\DunBuild\\chorus-env.ps1) sets them, without its other defaults."""
+    command = f". '{script}'; \"INCLUDE=$env:INCLUDE\"; \"LIB=$env:LIB\""
+    out = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command', command],
+                         capture_output=True, text=True, encoding='utf-8', check=True).stdout
+    pairs = (line.split('=', 1) for line in out.splitlines() if '=' in line)
+    return {key: value for key, value in pairs if key in ('INCLUDE', 'LIB') and value}
+
+
+def defaults(environ, root=ROOT, roomy=ROOMY):
+    """What `apply` adds to [environ]."""
+    if os.name != 'nt' or not os.path.isdir(roomy):
+        return {}
+    wanted = {
+        'CARGO_TARGET_DIR': os.path.join(roomy, 'targets', checkout_name(root)),
+        'CHORUS_GRADLE_BUILD_DIR': os.path.join(roomy, 'gradle-builds', checkout_name(root)),
+        'GRADLE_USER_HOME': os.path.join(roomy, 'gradle'),
+        # full debug info overflows the PDB (LNK1318) and fills the disk
+        'CARGO_PROFILE_DEV_DEBUG': 'line-tables-only',
+        'CARGO_PROFILE_TEST_DEBUG': 'line-tables-only',
+    }
+    if os.path.isdir(JBR):
+        wanted['JAVA_HOME'] = JBR  # the shell's may be Java 8, which Gradle refuses
+    added = {k: v for k, v in wanted.items() if k == 'JAVA_HOME' or not environ.get(k)}
+    script = os.path.join(roomy, 'chorus-env.ps1')
+    if os.path.isfile(script) and not (environ.get('INCLUDE') and environ.get('LIB')):
+        added.update(msvc_env(script))
+    return added
+
+
+def apply(incremental=False):
+    """Fill in this process's environment. [incremental] is the edit loop's: a one-line edit recompiles what it
+    touches, not the crate. The owner's compile cache (kache, the rustc wrapper) strips `-C incremental` unless told
+    to keep it, which made each edit of chorus-core cost 90 s instead of 6 (docs/NOTES.md)."""
+    os.environ.update(defaults(os.environ))
+    if incremental:
+        os.environ['CARGO_INCREMENTAL'] = '1'
+        os.environ['KACHE_PRESERVE_INCREMENTAL'] = '1'

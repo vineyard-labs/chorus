@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use axum::extract::DefaultBodyLimit;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -15,13 +15,11 @@ use chorus_core::op::Op;
 use chorus_core::sync::{Frame, PAGE_OPS};
 use chorus_core::time::ClockSample;
 use rusqlite::Connection;
-use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::auth::{self, AuthError};
 use crate::config::Config;
-use crate::follows::{self, FollowError};
 use crate::metrics::Class;
 use crate::{blobs, db, ingest, now_ms, oplog};
 
@@ -352,6 +350,7 @@ pub struct Shared {
     /// a hash between its first writer phase and its last, so two requests cannot write the same part
     /// file (D-167 finding 3; per account since D1's second review, finding 3).
     pub(crate) open_uploads: Mutex<std::collections::HashSet<(String, String)>>,
+    pub(crate) blob_sweep: blobs::SweepState,
 }
 
 pub type AppState = Arc<Shared>;
@@ -402,6 +401,7 @@ impl Shared {
             spools,
             cooldowns,
             open_uploads: Mutex::new(std::collections::HashSet::new()),
+            blob_sweep: blobs::SweepState::default(),
         }))
     }
 

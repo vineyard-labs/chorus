@@ -1,3 +1,6 @@
+import { hasRelationRows } from './duals';
+import { visibleReaders } from './chat-visible';
+import { authorshipPool, purposePool } from './identity-device';
 import { core, type SpeakerContext } from './core';
 import type { Lineage } from './lineage';
 import type { Projection } from './sync/client';
@@ -23,8 +26,8 @@ export function channelFrontChoices(p: Projection, account: string): { id: strin
     .sort((a, b) => (a.id === account ? -1 : b.id === account ? 1 : a.name.localeCompare(b.name)));
 }
 
-/** Default speaker through the one core rule (`default_speaker_for_front_with_lineage`): configured
- * accounts apply the channel front's authorship pool; lineage & `members`-mode choices resolve in core. */
+/** Core resolves sticky choices through lineage, then falls back to counted authorship
+ * for the selected front (always Body on an unconfigured account). */
 export function channelSpeaker(
   p: Projection,
   account: string,
@@ -33,15 +36,17 @@ export function channelSpeaker(
   lineage: Lineage | null = null,
   choices: readonly string[] | null = null,
 ): string[] {
-  const named = p.front_systems?.[account];
+  // R2r's pool already contains Current ids. Only sticky choices and the last authors
+  // are recorded ids. Ask core for those first, with an empty fallback, so a swap
+  // cannot be applied twice when those choices run out.
+  const selected = core.defaultSpeakerForFrontWithLineage(
+    { ...context, fronting: [], eligible_fronting: [] }, null, '', '',
+    lineage?.rawRowsJson ?? '', choices, lineage?.at ?? 0,
+  );
+  if (selected.length || context.mode === 'off') return selected;
+  const pool = authorshipPool(p, account, p.front_systems?.[account] ? channelFrontId(p, account, channel) : account);
   return core.defaultSpeakerForFrontWithLineage(
-    context,
-    named?.system ?? null,
-    named ? account : '',
-    named ? channelFrontId(p, account, channel) : '',
-    lineage ? lineage.rawRowsJson : '',
-    choices,
-    lineage ? lineage.at : 0,
+    { mode: 'front', members: context.members, ...pool }, null, '', '', '', null, 0,
   );
 }
 
@@ -52,6 +57,12 @@ export function channelReaders(
   fronting: NonNullable<SpeakerContext['fronting']>, ownMembers: string[],
 ): string[] {
   const named = p.front_systems?.[account];
+  if (hasRelationRows(p)) {
+    const pool = purposePool(p, account, channelFrontId(p, account, channel), 'reading');
+    return core.readReadersForFront(perMember, pool.map(e => ({
+      subject_type: 'member', subject_id: e.member, layer_id: e.layers?.[0] ?? '', is_primary: !!e.primary,
+    })), visibleReaders(p, account, channel, ownMembers));
+  }
   if (!named) return core.readReaders(perMember, fronting);
   const front = named.resolved[channelFrontId(p, account, channel)];
   const pool = front && !front.deleted ? front.purpose_candidates.reading ?? [] : [];

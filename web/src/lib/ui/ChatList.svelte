@@ -17,6 +17,7 @@ import { activeViewers, memberVisible } from '../hidden';
   import { authorCards, spaceTitle, type SpaceInfo } from '../spaces';
   import { defaultLevel, SPECIAL_LOOK, specialSubtitle } from '../special';
   import { privateSides } from '../chat-manage';
+  import { shownBody } from '../identity-device';
   import { deviceChatGuard } from '../chat-visible';
   import { sync, type Projection } from '../sync/client';
   import AvatarImage from './AvatarImage.svelte';
@@ -97,8 +98,8 @@ import { activeViewers, memberVisible } from '../hidden';
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
       // a member's private chats only while one of them is here (D-097)
-      if (!privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside, lineage) || !exclusions.visible(c)) continue;
-      const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, viewingAs, lineage, (id) => own.has(id)));
+      if ((!exclusions.acting && !privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside, lineage)) || !exclusions.visible(c)) continue;
+      const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, viewingAs, lineage, (id) => own.has(id), projection, sync.accountId));
       // cleared for us: gone until something newer arrives
       const cleared = organize.hidden.get(c.id);
       if (cleared !== undefined && (latest?.occurred_at ?? 0) <= cleared) continue;
@@ -231,7 +232,8 @@ import { activeViewers, memberVisible } from '../hidden';
   const layers = $derived(frontLayers(projection, sync.accountId));
   // members inside a fronting subsystem come with it (D-092, display only)
   // the front as switched (D-102: a subsystem's members don't each join the strip), one of each dual (IDENTITY §5.4.1)
-  const expanded = $derived({ entries: dualsOf(projection)?.front(sync.accountId, bodyPresence(projection, sync.accountId)) ?? bodyPresence(projection, sync.accountId), via: new Map<string, string>() });
+  const displayBody = $derived(shownBody(projection, sync.accountId));
+  const expanded = $derived({ ...displayBody, entries: dualsOf(projection)?.front(sync.accountId, displayBody.entries) ?? displayBody.entries });
   const here = $derived(expanded.entries.filter((e) => e.subject_type === 'member' && people.has(e.subject_id))
     .sort((a, b) => layers.findIndex((l) => l.id === a.level) - layers.findIndex((l) => l.id === b.level) || Number(b.is_primary) - Number(a.is_primary)));
   const layerName = (id: string) => layers.find((l) => l.id === id)?.name ?? '';
@@ -254,7 +256,7 @@ import { activeViewers, memberVisible } from '../hidden';
       {#each here as e (e.subject_id)}
         {@const m = people.get(e.subject_id)!}
         {@const c = core.adaptColor(m.color, dark)}
-        <button class="here-one" onclick={onswitch} title="{nameOf(m.id)} · {layerName(e.level)}{expanded.via.has(m.id) ? ` with ${expanded.via.get(m.id)}` : ''}" aria-label="{nameOf(m.id)}, {layerName(e.level)}. Switch who is here">
+        <button class="here-one" onclick={onswitch} title="{nameOf(m.id)} · {layerName(e.level)}{expanded.via.has(m.id) ? ` with ${nameOf(expanded.via.get(m.id)!)}` : ''}" aria-label="{nameOf(m.id)}, {layerName(e.level)}. Switch who is here">
           <span class="ring" class:front={e.level === 'front' || e.is_primary} class:cocon={e.level === 'cocon'}>
             <span class="face" style="background: {c.ring}; color: {c.avatar_ink}"><AvatarImage hash={m.avatar_blob} glyph={m.sigils[0] ?? m.name[0]} name={nameOf(m.id)} /></span>
           </span>

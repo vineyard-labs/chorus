@@ -126,6 +126,17 @@ object Handover {
     /** Who acknowledges or ticks: the primary fronter, else the first member of ours (the speaker rule). */
     fun reader(model: Model, accountId: String): Member? = Reply.speaker(model) ?: ChatCompose.members(model, accountId).firstOrNull()
 
+    /** Whether Home may show the handover card for [chat] right now (same visibility rule as chat lists). */
+    fun homeVisible(model: Model, accountId: String, chat: ChatChannel?): Boolean =
+        chat != null && ChatOrganize.shown(model, accountId = accountId)(chat.id)
+
+    /** Whether [acknowledger] may acknowledge a handover in [chat] right now ([ChatSpeaker.acting] over [deviceChatGuard]). */
+    fun ackActing(model: Model, accountId: String, chat: ChatChannel?, acknowledger: Member?): ChatSpeaker.Acting {
+        if (chat == null) return ChatSpeaker.Acting.Nobody
+        val guard = deviceChatGuard(model, accountId)
+        return ChatSpeaker.acting(acknowledger?.id, acknowledger?.id) { guard.canSpeak(chat, it) }
+    }
+
     /** The ops an ack and a tick write. */
     fun ackPayload(id: String, member: String): JSONObject = JSONObject().put("message_id", id).put("member_id", member)
     fun tickPayload(id: String, item: String, done: Boolean, member: String): JSONObject =

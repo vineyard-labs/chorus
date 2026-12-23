@@ -9,6 +9,7 @@
   import * as fd from '../fronting-display';
   import { frontingUi } from '../fronting-ui.svelte';
   import { ownMembers, whoKey, whoMap, type Who } from '../fronting-subjects';
+  import { listedBeside, shownBody } from '../identity-device';
   import { dualsOf } from '../duals';
   import { statusLines, stretchStarts } from '../member-status-line';
   import LinkDevice from './LinkDevice.svelte';
@@ -35,7 +36,11 @@
   const own = $derived(ownMembers(projection));
   // one of each dual shows on a front, with "⇄" to whoever else is on it (IDENTITY §5.4.1); a change still starts from everyone who is
   const duals = $derived(dualsOf(projection));
-  const shownOn = (f: (typeof fronts)[number]) => duals?.front(f.id, f.entries) ?? f.entries;
+  const body = $derived(shownBody(projection, sync.accountId));
+  const shownOn = (f: (typeof fronts)[number]) => {
+    const entries = f.body ? body.entries.map(({ level, ...e }) => ({ ...e, layer_id: level })) : f.entries;
+    return duals?.front(f.id, entries) ?? entries;
+  };
   const scene = $derived(fd.scene(layers, selected ? shownOn(selected) : [], display, frontId, (duals?.away(own, selected?.entries ?? []) ?? own).map((m) => m.id)));
   // when each subject arrived: the front's effective history, cached per front change (never per render)
   const since = $derived(stretchStarts(projection, frontId));
@@ -98,7 +103,15 @@
   const simpleRest = $derived(scene.all.filter((l) => l.id !== scene.nested[0]?.id && !l.hidden).flatMap((l) => l.entries.map((e) => ({ e, l }))));
 </script>
 
-{#snippet swap(e: FrontPresence)}{#if duals}<DualSwap name={whoOf(e)?.name ?? 'Someone'} others={swaps(e)} {dark} sub={layerOf} onpick={(w) => (placing = w)} />{/if}{/snippet}
+{#snippet swap(e: FrontPresence)}
+  {#if e.subject_type === 'member'}
+    {@const via = selected?.body && body.via.get(e.subject_id)}
+    {#if via}<small>with {who.get(whoKey('member', via))?.name ?? 'Someone'}</small>{/if}
+    {#each listedBeside(projection, sync.accountId, e.subject_id) as link}
+      <small>{link.name}: {who.get(whoKey('member', link.member))?.name ?? 'Someone'}</small>
+    {/each}
+  {/if}
+  {#if duals}<DualSwap name={whoOf(e)?.name ?? 'Someone'} others={swaps(e)} {dark} sub={layerOf} onpick={(w) => (placing = w)} />{/if}{/snippet}
 {#snippet memberRow(e: FrontPresence, simple: boolean)}
   <div class="row" class:simple>
     <div class="mid">

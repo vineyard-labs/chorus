@@ -1,0 +1,21 @@
+//! Consolidated chorus-server `sync` integration test suite.
+
+#[allow(unused_imports)]
+#[path = "../common/mod.rs"]
+mod common;
+
+mod blob_streaming;
+mod blobs;
+mod chaos;
+mod db_pool;
+mod early_answer;
+mod handover;
+mod home_setup;
+mod home_tls;
+mod load;
+mod metrics;
+mod op_count;
+mod push_delivery;
+mod server_auth_format;
+mod sync_e2e;
+mod version_gate;

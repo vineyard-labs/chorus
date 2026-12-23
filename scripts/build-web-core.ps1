@@ -7,6 +7,9 @@
 # wasm-bindgen crate (`cargo install wasm-bindgen-cli --version 0.2.128 --locked`).
 param([switch]$Debug)
 $ErrorActionPreference = 'Stop'
+if (-not $env:CARGO_TARGET_DIR -and (Test-Path 'F:\DunBuild\chorus-target')) {
+    $env:CARGO_TARGET_DIR = 'F:\DunBuild\chorus-target'
+}
 $buildArgs = @(if ($Debug) { '--debug' })
 node (Join-Path $PSScriptRoot '../web/build-core.mjs') @buildArgs
 if ($LASTEXITCODE) { throw 'web core build failed' }

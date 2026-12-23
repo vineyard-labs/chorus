@@ -1,11 +1,8 @@
 // Mount the real client component: SSR cannot exercise $state identity or subscriptions.
 import { beforeAll, afterAll, expect, it } from 'vitest';
-import { chromium, type Browser, type Page } from '@playwright/test';
-import { rolldown } from 'rolldown';
-import { compile } from 'svelte/compiler';
-import { existsSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-const root=fileURLToPath(new URL('../../',import.meta.url)).replaceAll('\\','/').replace(/\/$/,'');
+import { type Browser, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { bundleMounted, launchChrome, WEB_ROOT as root } from './testing/mounted';
 let browser:Browser, script:string;
 beforeAll(async()=>{
  const mocks:Record<string,string>={
@@ -21,20 +18,18 @@ beforeAll(async()=>{
   './kit/UnderlineTabs.svelte':`<script>let {tabs,value=$bindable()}=$props();</script><div role="tablist">{#each tabs as t}<button role="tab" onclick={()=>value=t.id}>{t.label}</button>{/each}</div>`,
   '../polls':`export const pollOf=()=>null;`
  };
- const bundle=await rolldown({input:'test:entry',platform:'browser',resolve:{conditionNames:['browser','import','default']},plugins:[{
-  name:'mounted-search',resolveId(source,importer){importer=importer?.replaceAll('\\','/');if(source.startsWith('test:'))return source;
+ script=await bundleMounted({
+  name:'mounted-search',
+  resolveId(source,importer){importer=importer?.replaceAll('\\','/');if(source.startsWith('test:'))return source;
    if(importer?.endsWith('/ui/Search.svelte')){if(source in mocks)return 'test:mock:'+source;if(source.endsWith('.svelte'))return 'test:card.svelte';}
-   if(source==='svelte')return root+'/node_modules/svelte/src/index-client.js';
-   if(source.startsWith('svelte/internal/'))return root+'/node_modules/svelte/src/internal/'+source.slice('svelte/internal/'.length)+(source==='svelte/internal/client'?'/index.js':'.js');
-  },load(id){if(id==='test:entry')return `import {mount,unmount} from '${root}/node_modules/svelte/src/index-client.js';import Search from '${root}/src/lib/ui/Search.svelte';const app=mount(Search,{target:document.body,props:{projection:{rows:{pref:{},post:{}}},initialScope:'posts'}});window.stopSearch=()=>unmount(app);`;
+  },
+  load(id){if(id==='test:entry')return `import {mount,unmount} from '${root}/node_modules/svelte/src/index-client.js';import Search from '${root}/src/lib/ui/Search.svelte';const app=mount(Search,{target:document.body,props:{projection:{rows:{pref:{},post:{}}},initialScope:'posts'}});window.stopSearch=()=>unmount(app);`;
    if(id.startsWith('test:mock:'))return mocks[id.slice('test:mock:'.length)];if(id==='test:card.svelte')return '<script>let {post}=$props();</script><article>{post?.text}</article>';
    if(id.endsWith('.svelte'))return readFileSync(id,'utf8');
-  },transform(code,id){if(id.endsWith('.svelte'))return compile(code,{filename:id,generate:'client',css:'injected'}).js.code;}
- }]});
- try{script=(await bundle.generate({format:'iife'})).output[0].code;}finally{await bundle.close();}
- const chrome='C:/Program Files/Google/Chrome/Application/chrome.exe';
- browser=await chromium.launch({headless:true,...(existsSync(chrome)?{executablePath:chrome}:{})});
-},30000);
+  },
+ });
+ browser=await launchChrome();
+});
 afterAll(async()=>browser?.close(),30000);
 async function start(){const page=await browser.newPage();await page.setContent('<html><body></body></html>');await page.addScriptTag({content:script});await page.getByRole('searchbox').fill('needle');await calls(page,1);return page;}
 async function calls(page:Page,n:number){await page.waitForFunction(n=>(window as any).requests.length>=n,n,{timeout:4000});}

@@ -514,6 +514,8 @@ pub(crate) fn load_account_ops(
             },
             seen_seq: r.get(17)?,
             received_at: Some(r.get(18)?),
+            // D-547: which ops travelled together is not kept in the log
+            unit: Vec::new(),
         });
     }
     Ok((ops, unproven))

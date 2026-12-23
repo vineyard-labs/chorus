@@ -23,12 +23,24 @@ strip = true
 
 # The gate's Rust tests (scripts/verify.py, D-118): optimised like release, so the simulator and
 # speed budgets mean the same, without the link-time work that only matters for what ships.
-# Release builds each of the 38 test binaries with thin LTO and one codegen unit.
+# Release builds each of the 13 test binaries with thin LTO and one codegen unit.
 [profile.gate]
 inherits = "release"
 lto = "off"
 codegen-units = 16
 strip = false
+
+# The edit-and-test loop (`python scripts/t.py`): dependencies optimised once, our own crates built
+# incrementally with light optimisation. Never for timing tests: their budgets hold on `gate`.
+[profile.iter]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+incremental = true
+
+[profile.iter.package."*"]
+opt-level = 3
+debug = false
 
 # Web builds: the bundle budget is bytes over the wire (SPEC §9), so optimise every crate for
 # size — only in `--profile wasm` builds; the server keeps `release`.

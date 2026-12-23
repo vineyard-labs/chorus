@@ -85,6 +85,7 @@ fn from_row_raw(r: &Row) -> rusqlite::Result<(Op, String)> {
         time_source: if ts == "user" { TimeSource::User } else { TimeSource::Auto },
         seen_seq: r.get(17)?,
         received_at: Some(r.get(18)?),
+        unit: Vec::new(),
     };
     Ok((o, payload))
 }

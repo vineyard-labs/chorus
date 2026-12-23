@@ -3,7 +3,7 @@
 `welcome_caps/cases.json` pins the D-536 / SYNC §6.2 `welcome.enabled_caps` contract across
 runtimes:
 
-- `crates/chorus-core/tests/welcome_caps.rs` parses every `welcome` into `Frame::Welcome`, checks
+- `crates/chorus-core/tests/suite/welcome_caps.rs` parses every `welcome` into `Frame::Welcome`, checks
   `welcome_caps` (the core's field; absent or empty serializes away), refuses malformed
   `enabled_caps`, and checks the canonical sorted release helper against
   `ENABLED_CAPS_FOR_RELEASE`.

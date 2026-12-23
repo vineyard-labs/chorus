@@ -14,8 +14,13 @@ fun memberVisible(
     viewingAs: String?,
     lineage: Lineage? = null,
     own: Set<String>? = null,
+    model: Model? = null,
 ): Boolean {
     if (message.visibilityMode != "members" || spaceKind != "internal") return true
+    if (model?.acting == true) {
+        val allowed = model.audience(message.visibleMemberIds)
+        return viewingAs in allowed || activeViewers(front, lineage).any { it in allowed }
+    }
     if (lineage == null) {
         val raw = message.visibleMemberIds
         if (raw.isEmpty() || (own != null && raw.none { it in own })) return false

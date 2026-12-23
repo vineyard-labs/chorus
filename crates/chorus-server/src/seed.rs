@@ -52,6 +52,7 @@ fn op(serial: u64, at: i64, kind: &str, scope: &str, entity: String, payload: Va
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

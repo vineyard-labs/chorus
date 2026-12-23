@@ -163,7 +163,12 @@ with an optional body `{"wipe": true}` (absent or `false`: the device keeps its 
 closed on its next frame (`error unauthenticated`). When it next renews it learns when it was
 signed out (§2.2). Revoking the device you're calling from is a 400; another account's device is
 a 404; a body that isn't that JSON is a 400. `GET /me` lists the account's devices (signed-out
-ones aren't listed), each with `seal_key`, `seal_alg` and `approve` (null until registered), so the
+ones aren't listed). Device sessions also receive top-level `needs` (the account’s current exact
+capability names, null if unreadable), per-device `caps` (known names from its latest hello)
+and `seal_blocked` (already below the seal gate, excluded from relationship warnings). A device
+with no hello since migration 0040 reports `[]` and counts as lagging until it connects, even
+if it has already updated. When `needs` is null, clients omit the warning.
+Token sessions receive null for both `devices` and `needs`. Each device comes with `seal_key`, `seal_alg` and `approve` (null until registered), so the
 account's other devices can approve a waiting one by its tag (ENCRYPTION §5.1 step 7).
 
 `GET /push/vapid` → `{public_key}` is the server's VAPID key for browsers' `pushManager.subscribe`
@@ -590,7 +595,8 @@ speaker, by the apps' default-speaker rule, core `speaker::default_speaker` read
 (D-074, D-103, IDENTITY §4.4): a person account's own member; else the room's sticky member (in
 `members` mode the first chosen one the account may still write as; a member split by a remap
 speaks as its first heir), `latch`'s latest authors, or nobody for `off`; else the primary fronter,
-else the first member fronting. With nobody, the send asks for `authors`); `format` is `markup` (default, parsed with
+else the first eligible member in the room's counted authorship pool. This can be a co-conscious
+member even when nobody is on the front layer. With nobody, the send asks for `authors`); `format` is `markup` (default, parsed with
 the apps' parser, mentioning your own members and the server's emoji), `plain` or `entities`;
 `reply_to` must be a message you can read. It becomes an ordinary `message.send` op attributed to
 `token:<id>` and answers `201 {message_id, op_id, message}`.

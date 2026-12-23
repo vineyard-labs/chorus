@@ -59,6 +59,19 @@ object ChatSpeaker {
             .put("last_authors", JSONArray(lastAuthors))
             .put("members", JSONArray(writableIds.toList()))
         val choicesJson = if (setting.mode == "members") JSONArray(setting.members).toString() else ""
+        val identity = model.identity()
+        if (identity != null) {
+            context.put("fronting", JSONArray()).put("eligible_fronting", JSONArray())
+            val selected = JSONArray(withLineage(context.toString(), "", "", "", lineage?.rawRows.orEmpty(),
+                choicesJson, lineage?.at ?: 0L))
+            if (selected.length() > 0 || mode == "off") return selected.optString(0).ifEmpty { null }
+            // Counted ids are already current. Applying lineage twice would undo a swap.
+            val front = named?.let { frontOf(model, channelId) } ?: model.viewerAccountId
+            val pool = identity.query(JSONObject().put("authorshipFront", front)).optJSONObject("authorship") ?: return null
+            val fallback = JSONObject().put("mode", "front").put("members", JSONArray(writableIds.toList()))
+                .put("fronting", pool.getJSONArray("fronting")).put("eligible_fronting", pool.opt("eligible_fronting"))
+            return JSONArray(withLineage(fallback.toString(), "", "", "", "", "", 0L)).optString(0).ifEmpty { null }
+        }
         val result = withLineage(
             context.toString(),
             named?.systemJson.orEmpty(),
@@ -197,6 +210,11 @@ object ChatSpeaker {
      */
     fun speakers(model: Model, channelId: String, writable: Set<String>): List<String> {
         val s = model.speakerDefaults[channelId] ?: SpeakerDefault()
+        if (model.acting && s.mode == "front") {
+            val front = frontOf(model, channelId) ?: model.viewerAccountId.orEmpty()
+            return model.pool(front, "authorship").sortedByDescending { it.optBoolean("primary") }
+                .map { it.optString("member") }.filter { it in writable }
+        }
         val ids = when (s.mode) {
             "front" -> ChatPresentation.recorded(model, channelId).filter { it.subjectType == "member" && (it.level == "front" || it.level == "cocon") }
                 .sortedByDescending { it.isPrimary }.map { it.subjectId }

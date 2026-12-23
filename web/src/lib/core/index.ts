@@ -90,6 +90,9 @@ export interface IdentityCfg { config?: Json; projection?: Json; account?: strin
 /** Optional stage-4 query inputs; an absent key is not asked and stays null in the DTO.
  *  `listed: null` is an unrestricted audience, `[]` is restricted to nobody. */
 export interface IdentityQuery {
+  deviceSpeakers?: boolean;
+  authorshipFront?: string;
+  deviceList?: boolean;
   /** Apply the device-only internal chat list and composer restrictions (§5.7). */
   deviceView?: boolean;
   channel?: string | null;
@@ -97,6 +100,26 @@ export interface IdentityQuery {
   speakers?: string[] | null;
   listed?: string[] | null;
 }
+/** R2p: what a change to one relationship row does (core `preview::ImpactPreview`), in core's own
+ *  sentences. `incomplete_warning` is shown as it comes whenever it is set (D-545). */
+export interface ImpactPreview {
+  blocking_rows: string[];
+  impossible_conditions: string[];
+  incomplete: string[];
+  incomplete_warning: string | null;
+  title: string;
+  banner: string[];
+  sentences: string[];
+  footer: string;
+  gains: string[];
+  losses: string[];
+  conditional: string[];
+  display: string[];
+  no_access_change: string | null;
+  uncertain_warning: string | null;
+}
+/** `names` (id to name) and `terminology` (word to the account's own) go into the sentences. */
+export interface PreviewMoment extends IdentityMoment { names: Record<string, string>; terminology: Record<string, string> }
 /** R2r moment: `presence` is a folded `front_system::System`, not a `front_projection::Current`. */
 export interface IdentityMoment {
   at?: number;
@@ -107,6 +130,10 @@ export interface IdentityMoment {
 }
 /** R2r device resolver DTO: all 13 keys always present; unrequested query results are null. */
 export interface IdentityResolution {
+  deviceSpeakers?: string[];
+  authorship?: SpeakerContext;
+  deviceExcluded?: string[];
+  deviceList?: Record<string, boolean>;
   counted: Json;
   chatAccess: Json;
   maySpeak: boolean | null;
@@ -121,6 +148,23 @@ export interface IdentityResolution {
   closedCycles: string[][];
   nextExpiryMs: number | null;
 }
+/** IDENTITY_STEP2 §5: core's `ImpactPreview`, every owner-facing line already worded (§6.3).
+ *  Clients show these strings as they are and never derive a line of their own (D-545). */
+export interface TypePreview {
+  title: string;
+  banner: string[];
+  sentences: string[];
+  footer: string;
+  gains: string[];
+  losses: string[];
+  conditional: string[];
+  display: string[];
+  incomplete: string[];
+  incomplete_warning: string | null;
+  no_access_change: string | null;
+  blocking_rows: string[];
+  total_rows: number;
+}
 export interface RelationTemplate { id: string; patches: Record<string, unknown>[] }
 /** R2r: the four D-540 starter templates keyed by lowercase name (no duality). */
 export type RelationTemplates = Record<'contains' | 'dual' | 'equivalent' | 'overseer', RelationTemplate>;
@@ -131,6 +175,17 @@ let ready: Promise<void> | null = null;
 export function loadCore(bytes?: BufferSource): Promise<void> {
   if (!ready) ready = (bytes ? init({ module_or_path: bytes }) : init()).then(() => undefined);
   return ready;
+}
+
+/** `relationship_view::picker` in core. */
+export interface RelationshipPick {
+  kinds: string[]; swappable: boolean; role: 'from' | 'to' | 'peer' | null; many: boolean; left: number; groups: boolean;
+  needs: boolean; patches?: Record<string, unknown>[];
+}
+/** `relationship_view::rows` in core. */
+export interface RelationshipView {
+  id: string; role: string; outgoing: boolean; label: string; name: string; others: { kind: string; id: string }[]; other_id: string | null;
+  title: string; everyone: string; sides: [string, string] | null; members: string[]; groups: boolean; needs: boolean;
 }
 
 export const core = {
@@ -171,15 +226,31 @@ export const core = {
   /** The shipped Dual type (IDENTITY §5.4.1): its stable id, and the `reltype.set` payloads that
    *  write it, in order, when the account has none yet. */
   dualTemplate: (accountId: string): { id: string; patches: Record<string, unknown>[] } => JSON.parse(wasm.dualTemplate(accountId)),
+  /** The Advanced relationship picker: what may be picked, and what the draft writes. */
+  relationshipPicker: (input: unknown): RelationshipPick => JSON.parse(wasm.relationshipPicker(JSON.stringify(input))),
+  /** Stored relationships as read from one end. Only `lib/relationship-rows.ts` asks. */
+  relationshipRows: (input: unknown): RelationshipView[] => JSON.parse(wasm.relationshipRows(JSON.stringify(input))),
   /** Which of our alternates rest in lists and on each front, and the groups they form (IDENTITY
    *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
   identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),
   /** R2r: the device resolver DTO through core's one JSON entry point (IDENTITY_STEP2 row R2r). */
+  maybeRenewTimeRules: (input: object): {
+    delay: number; tz?: string; start?: number; end?: number;
+    payload?: { time_rules: { tz: string; tz_clock?: string; covered_until: number } };
+  } => JSON.parse(wasm.maybeRenewTimeRules(JSON.stringify(input))),
   identityResolve: (cfg: IdentityCfg, moment: IdentityMoment): IdentityResolution =>
     JSON.parse(wasm.identityResolve(JSON.stringify(cfg), JSON.stringify(moment))),
+  /** R2p: `change` is the whole proposed row, never a patch. Only `lib/identity-device.ts` asks (D-443). */
+  identityPreviewRelation: (cfg: IdentityCfg, moment: PreviewMoment, change: Json): ImpactPreview =>
+    JSON.parse(wasm.identityPreviewRelation(JSON.stringify(cfg), JSON.stringify(moment), JSON.stringify(change))),
   /** R2r: all four D-540 starter templates, keyed `contains`, `dual`, `equivalent`, `overseer`;
    *  each value is the existing `dualTemplate` shape `{id, patches: [v1, v2]}`. */
   relationTemplates: (accountId: string): RelationTemplates => JSON.parse(wasm.relationTemplates(accountId)),
+  /** IDENTITY_STEP2 §5: what saving this whole type snapshot would change (D-534, D-535, D-545).
+   *  `moment` carries `names` and `terminology` beside the resolver moment. Only the identity
+   *  bridge asks (D-443). */
+  identityPreviewType: (cfg: IdentityCfg, moment: IdentityMoment & { names: Record<string, string>; terminology: Record<string, string> }, change: Json): TypePreview =>
+    JSON.parse(wasm.identityPreviewType(JSON.stringify(cfg), JSON.stringify(moment), JSON.stringify(change))),
   /** R2r: capability names needed by prefix + ops, filtered to the exact names the server's
    *  welcome acknowledged (`[]` on an older server enables nothing; D-536). */
   needsForOps: (prefix: Json[], ops: Json[], enabledCaps: readonly string[]): string[] =>
@@ -222,6 +293,8 @@ export const core = {
     JSON.parse(wasm.searchFilter(JSON.stringify(query), JSON.stringify(candidates), JSON.stringify(context))),
   feedFilter: (ast: Json, items: Json[], context: Json): number[] =>
     JSON.parse(wasm.feedFilter(JSON.stringify(ast), JSON.stringify(items), JSON.stringify(context))),
+  /** Whether `name` is a valid `:name:` custom emoji token (`emoji::valid_name`). */
+  emojiValidName: (name: string): boolean => wasm.emojiValidName(name),
   /** One account's members → their handles (D-126, core handles.rs). */
   memberHandles: (input: Json): Record<string, { default: string; claimed: string[]; shown: string }> =>
     JSON.parse(wasm.memberHandles(JSON.stringify(input))),

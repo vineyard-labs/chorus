@@ -126,6 +126,11 @@ pub fn feed_filter(ast_json: &str, items_json: &str, context_json: &str) -> Resu
     wrap(api::feed_filter(ast_json, items_json, context_json))
 }
 
+#[wasm_bindgen(js_name = emojiValidName)]
+pub fn emoji_valid_name(name: &str) -> bool {
+    api::emoji_valid_name(name)
+}
+
 #[wasm_bindgen(js_name = defaultSpeaker)]
 pub fn default_speaker(context_json: &str) -> Result<String, JsError> {
     wrap(api::default_speaker(context_json))
@@ -219,6 +224,16 @@ pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
 #[wasm_bindgen(js_name = dualTemplate)]
 pub fn dual_template(account_id: &str) -> String {
     api::dual_template(account_id)
+}
+
+#[wasm_bindgen(js_name = relationshipPicker)]
+pub fn relationship_picker(input: &str) -> String {
+    api::relationship_picker(input)
+}
+
+#[wasm_bindgen(js_name = relationshipRows)]
+pub fn relationship_rows(input: &str) -> String {
+    api::relationship_rows(input)
 }
 
 /// D-132: Notes' `#tags`, per message and as chips (see `chorus_core::api::note_tags`).
@@ -803,11 +818,23 @@ impl WebReplica {
         wrap(self.0.create_records(new_op_json, device_now_json, random))
     }
 
+    #[wasm_bindgen(js_name = relationshipWarnings)]
+    pub fn relationship_warnings(&self, input: &str) -> Result<String, JsError> {
+        wrap(self.0.relationship_warnings(input))
+    }
+
     /// Ops that stand or fall together (`[{id, kind, scope, entity_id, payload}]`) →
     /// `{ids, frames: [wire string, …]}`; an error means none was added.
     #[wasm_bindgen(js_name = createBatch)]
     pub fn create_batch(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, JsError> {
         wrap(self.0.create_batch(ops_json, device_now_json))
+    }
+
+    /// [`createBatch`] for ops that must also arrive together (SYNC §6.5): one push batch, taken by
+    /// the server all or none.
+    #[wasm_bindgen(js_name = createUnit)]
+    pub fn create_unit(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, JsError> {
+        wrap(self.0.create_unit(ops_json, device_now_json))
     }
 
     /// Another tab's `local_ids` rows (saved-row JSON array) → wire strings to send.
@@ -829,6 +856,21 @@ impl WebReplica {
 }
 
 // ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
+
+#[wasm_bindgen(js_name = "maybeRenewTimeRules")]
+pub fn maybe_renew_time_rules(input: &str) -> Result<String, JsError> {
+    wrap(api::maybe_renew_time_rules(input))
+}
+
+#[wasm_bindgen(js_name = "identityPreviewType")]
+pub fn identity_preview_type(cfg: &str, moment: &str, change: &str) -> Result<String, JsError> {
+    wrap(api::identity_preview_type(cfg, moment, change))
+}
+
+#[wasm_bindgen(js_name = "identityPreviewRelation")]
+pub fn identity_preview_relation(cfg: &str, moment: &str, change: &str) -> Result<String, JsError> {
+    wrap(api::identity_preview_relation(cfg, moment, change))
+}
 
 /// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
 /// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.

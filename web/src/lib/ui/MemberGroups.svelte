@@ -8,6 +8,7 @@
   import { sync, type Projection } from '../sync/client';
   import { groupLine, groupMembers, listed } from '../member-directory';
   import { dualsOf } from '../duals';
+  import { screens } from '../lazy-screens';
   import { whoKey, whoMap, type Who } from '../fronting-subjects';
   import { core } from '../core';
   import AvatarImage from './AvatarImage.svelte';
@@ -15,6 +16,7 @@
   import GroupMembersSheet from './GroupMembersSheet.svelte';
   import GroupTile from './GroupTile.svelte';
   import Icon from './Icon.svelte';
+  import Lazy from './Lazy.svelte';
   import NewGroupSheet from './NewGroupSheet.svelte';
   import Sheet from './Sheet.svelte';
   import ConfirmSheet from './kit/ConfirmSheet.svelte';
@@ -30,6 +32,8 @@
   let open = $state(new Set<string>());
   let adding = $state<string | null>(null);
   let editing = $state<string | null>(null);
+  let relating = $state<string | null>(null);
+  const related = $derived(gs.find((g) => g.id === relating));
   const toggle = (id: string) => { const next = new Set(open); if (!next.delete(id)) next.add(id); open = next; };
 
   let name = $state('');
@@ -72,6 +76,7 @@
         {/each}
         <div class="foot">
           <button class="link" onclick={() => (adding = g.id)}><Icon name="user-plus" size={18} />{inside.length ? 'Add or remove' : 'Add members'}</button>
+          <button class="link" aria-label="Relationships of {g.name}" onclick={() => (relating = g.id)}><Icon name="members" size={18} />Relationships</button>
           <button class="icon" aria-label="Edit {g.name}" onclick={() => (editing = g.id)}><Icon name="pencil" size={18} /></button>
         </div>
       {/if}
@@ -82,6 +87,11 @@
 
 {#if creating}<NewGroupSheet {projection} onclose={() => (creating = false)} oncreated={(id) => { open = new Set([...open, id]); adding = id; }} />{/if}
 {#if adding}<GroupMembersSheet {projection} {dark} groupId={adding} onclose={() => (adding = null)} />{/if}
+{#if related}
+  <Sheet title={groupPath(related, gs)} subtitle="Relationships" onclose={() => (relating = null)}>
+    <Lazy load={screens.relationships} {projection} id={related.id} own {dark} layer={1} />
+  </Sheet>
+{/if}
 {#if editGroup}
   <Sheet title={editGroup.name} subtitle={groupLine(inGroup(editGroup.id).length, editGroup.visibility)} onclose={() => (editing = null)}>
     <TextField bind:value={name} aria-label="Name" maxlength={60} />

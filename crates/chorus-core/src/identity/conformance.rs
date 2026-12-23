@@ -33,7 +33,7 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
         let path = entry.expect("entry").path();
         // `lineage/records/` holds op-level record fixtures with their own runner (`remap_records.rs`)
-        // and `held/` the I2 ledger's op-level cases (`tests/identity_held.rs`)
+        // and `held/` the I2 ledger's op-level cases (`tests/suite/identity_held.rs`)
         if path.is_dir() && path.file_name().is_some_and(|n| n == "records" || n == "held") {
             continue;
         }

@@ -56,6 +56,40 @@ pub fn visit_present<'a>(expr: &'a Value, f: &mut impl FnMut(PresentRef<'a>)) {
     walk(expr, f);
 }
 
+/// Visit every `time` clause leaf (`{"time": {...}}`) of a condition.
+pub(super) fn visit_time<'a>(expr: &'a Value, f: &mut impl FnMut(&'a Value)) {
+    fn walk<'a>(e: &'a Value, f: &mut impl FnMut(&'a Value)) {
+        if e.get("time").is_some() {
+            f(e);
+        }
+        for k in ["all", "any"] {
+            for x in e.get(k).and_then(Value::as_array).into_iter().flatten() {
+                walk(x, f);
+            }
+        }
+        if let Some(x) = e.get("not") {
+            walk(x, f);
+        }
+    }
+    walk(expr, f);
+}
+
+/// Timezone offset in minutes from `rules` at `at`, or `None` when uncovered.
+pub(super) fn offset_at(rules: &TimeRules, at: i64) -> Option<i32> {
+    offset(rules, at)
+}
+
+/// Active member ids referenced by a `present` clause at `at` (sorted, deduplicated).
+pub(super) fn active_subjects(cfg: &Config, at: i64, member: Option<&str>, group: Option<&str>) -> Vec<String> {
+    let mut ids: Vec<String> = subjects(cfg, at, member, group)
+        .into_iter()
+        .filter(|id| cfg.members.get(id).is_some_and(|m| m.active()))
+        .collect();
+    crate::sort::by(&mut ids, Ord::cmp);
+    ids.dedup();
+    ids
+}
+
 /// What an external viewer is shown for one front: named entries plus the layer ids where an
 /// anonymous `Someone` entry is present. Anonymous presence carries no member id; it satisfies
 /// only `present(anyone)` in its layer and never a named member/group test.
@@ -239,6 +273,20 @@ impl PresenceSet<'_> {
     }
 }
 
+fn subjects(cfg: &Config, at: i64, member: Option<&str>, group: Option<&str>) -> Vec<String> {
+    if let Some(m) = member {
+        lineage::resolve_current(&cfg.lineage, &[m.to_owned()], at)
+    } else if let Some(g) = group {
+        cfg.groups
+            .get(g)
+            .filter(|g| !g.deleted)
+            .map(|g| lineage::resolve_current(&cfg.lineage, &g.members, at))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
 fn eval_valid_where<'a>(cfg: &Config, at: i64, e: &Value, find: &dyn Fn(&str) -> Option<PresenceSet<'a>>) -> bool {
     if let Some(b) = e.as_bool() {
         return b;
@@ -257,17 +305,7 @@ fn eval_valid_where<'a>(cfg: &Config, at: i64, e: &Value, find: &dyn Fn(&str) ->
         let Some(entries) = find(front) else { return false };
         let who = &p["who"];
         let anyone = who == "anyone";
-        let ids: Vec<String> = if let Some(m) = who["member"].as_str() {
-            lineage::resolve_current(&cfg.lineage, &[m.to_string()], at)
-        } else if let Some(g) = who["group"].as_str() {
-            cfg.groups
-                .get(g)
-                .filter(|g| !g.deleted)
-                .map(|g| lineage::resolve_current(&cfg.lineage, &g.members, at))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let ids = subjects(cfg, at, who["member"].as_str(), who["group"].as_str());
         let layer_ok = |layer: &str| {
             p.get("layers")
                 .is_none_or(|ls| ls.as_array().is_some_and(|xs| xs.iter().any(|l| l.as_str() == Some(layer))))

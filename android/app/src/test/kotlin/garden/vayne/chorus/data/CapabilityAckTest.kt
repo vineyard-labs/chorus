@@ -53,8 +53,8 @@ class CapabilityAckTest {
                 ack.acknowledges("ident2", server, deviceAccount),
             )
             // The editor writer gate also needs this build to state the capability: R2c states
-            // ident2 only, so ident4 stays disabled; with a build stating ident4 it is ack && writable.
-            assertFalse(name, ack.mayWrite("ident4", server, deviceAccount))
+            assertEquals(name, expect.getBoolean("ident4") && expect.getBoolean("writable"),
+                ack.mayWrite("ident4", server, deviceAccount))
             assertEquals(
                 name,
                 expect.getJSONArray("granted_caps").let { g -> strings(g).contains("ident2") } && expect.getBoolean("writable"),
@@ -141,7 +141,7 @@ class CapabilityAckTest {
         ack.welcome(writable, base, "a1")
         assertTrue(ack.writable(base, "a1"))
         assertTrue(ack.mayWrite("ident4", base, "a1", listOf("ident2", "ident4")))
-        assertFalse(ack.mayWrite("ident4", base, "a1"))
+        assertTrue(ack.mayWrite("ident4", base, "a1"))
         // Going offline keeps the acknowledgement and writable state for this server/account.
         assertTrue(ack.acknowledges("ident4", base, "a1"))
         assertTrue(ack.mayWrite("ident4", base, "a1", listOf("ident2", "ident4")))
@@ -223,13 +223,13 @@ class CapabilityAckTest {
         }
     }
 
-    @Test fun helloStatesIdent2OnlyAndChorusWiresTheGate() {
-        assertEquals(listOf("ident2"), CapabilityAck.STATED_CAPS)
+    @Test fun helloStatesIdent2AndIdent4AndChorusWiresTheGate() {
+        assertEquals(listOf("ident2", "ident4"), CapabilityAck.STATED_CAPS)
         val id = uniffi.chorus_ffi.newId(1765000000000uL, ByteArray(10).also { it[9] = 1.toByte() })
         uniffi.chorus_ffi.CoreReplica(id, 1u).use { r ->
             r.setCaps(JSONArray(CapabilityAck.STATED_CAPS).toString())
             val hello = JSONObject(r.connect("""{"wall":1765000000000,"mono":null,"boot_id":null}""", "test"))
-            assertEquals(setOf("ident2"), strings(hello.getJSONArray("caps")).toSet())
+            assertEquals(setOf("ident2", "ident4"), strings(hello.getJSONArray("caps")).toSet())
         }
         val src = requireNotNull(File(requireNotNull(System.getProperty("chorus.manifest"))).parentFile)
             .resolve("kotlin/garden/vayne/chorus/data/Chorus.kt").readText()

@@ -1,10 +1,9 @@
 <script lang="ts">
+  import RelationshipWarnings from './RelationshipWarnings.svelte';
+  import { ownMembers } from '../remap-input';
   import Pill from './kit/Pill.svelte';
   import Button from './kit/Button.svelte';
-  import FormCard from './kit/FormCard.svelte';
-  import Switch from './kit/Switch.svelte';
-  import TextField from './kit/TextField.svelte';
-  import { buckets, members, relationshipTypes, relationships } from '../data';
+  import { buckets, groups, members, storedRelationship, relationshipTypes, relationships } from '../data';
   import AudienceChip from './AudienceChip.svelte';
   import { audienceOf, type Audience } from '../profile-audience';
   import { apiFetch } from '../http';
@@ -18,12 +17,21 @@
   import { core } from '../core';
   import { dualsOf, endName, type Dual, type Past, type With } from '../duals';
   import { andNames, dateText } from '../lineage';
+  import { canWriteExclusions } from '../chat-exclusions';
+  import { relationshipRows } from '../relationship-rows';
   import { screens } from '../lazy-screens';
   import Lazy from './Lazy.svelte';
   import MenuRow from './kit/MenuRow.svelte';
   import MenuSheet from './kit/MenuSheet.svelte';
 
-  let { projection, id, own, dark = false }: { projection: Projection; id: string; own: boolean; dark?: boolean } = $props();
+  let { projection, id, own, dark = false, layer = 0 }: { projection: Projection; id: string; own: boolean; dark?: boolean; /** what is under this: a sheet it is inside of */ layer?: number } = $props();
+  const gs = $derived(groups(projection).filter(g => !g.deleted));
+  const group = $derived(gs.some(g => g.id === id));
+  const kind = $derived(group ? 'group' : 'member');
+  let writable = $state(canWriteExclusions(sync));
+  $effect(() => sync.subscribe(() => { writable = canWriteExclusions(sync); }));
+  const offline = "This can't be changed right now. Connect to your server and try again.";
+  const hint = "Friends can see a group here only if they can see the group and everyone in it.";
   const people = $derived(members(projection).filter((m) => !m.deleted));
   let remote = $state<{id: string; account_id: string; name: string; display_name?: string}[]>([]);
   let targetError = $state('');
@@ -35,30 +43,44 @@
       remote = (await r.json()).items;
     } catch (e) { targetError = e instanceof Error ? e.message : String(e); }
   }
-  $effect(() => { if (own) void loadTargets(); });
+  $effect(() => { if (own && !group) void loadTargets(); });
   const candidates = $derived([...people.filter((m) => !m.archived).map((m) => ({ id: m.id, name: m.display_name ?? m.name })),
     ...remote.filter((m) => !people.some((p) => p.id === m.id)).map((m) => ({ id: m.id, name: m.display_name ?? m.name }))]);
-  const byId = $derived(new Map(candidates.map((m) => [m.id, m.name])));
   const sharing = $derived(buckets(projection));
   // a dual is made in its own sheet (IDENTITY §5.4.1), never as a plain pair
   const dualType = $derived(own ? core.dualTemplate(sync.accountId).id : '');
   const types = $derived(relationshipTypes(projection).filter((t) => t.id !== dualType));
-  const all = $derived(relationships(projection));
-  const links = $derived(all.filter((r) => r.from_member_id === id || (r.to_kind === 'member' && r.to_id === id)));
-  const typeById = $derived(new Map(types.map((t) => [t.id, t])));
+  const listed = $derived(relationships(projection).filter((r) => r.type_id !== dualType
+    // someone else's profile shows the pairs their server sent us, and nothing about groups
+    && (own || (!group && r.from_member_id))));
+  const views = $derived(relationshipRows(projection, sync.accountId, listed.map((r) => r.id), { kind, id },
+    Object.fromEntries(remote.map((m) => [m.id, m.display_name ?? m.name]))));
+  const every = $derived(listed.flatMap((r) => {
+    const view = views.get(r.id);
+    return view ? [{ ...r, view, v2: storedRelationship(projection, r.id)!.fields.form === 'v2' }] : [];
+  }));
+  // one that ended stays as the record, folded with the ended duals (IDENTITY §5.5)
+  const over = (r: (typeof every)[number]) => r.until_at !== null && r.until_at <= Date.now();
+  const links = $derived(every.filter((r) => !over(r)));
+  const gone = $derived(every.filter(over).sort((a, b) => b.until_at! - a.until_at!));
 
   let tab = $state<'inside' | 'friends'>('inside');
   let adding = $state(false);
   let typesOpen = $state(false);
   let editLink = $state('');
+  let moreLink = $state('');
+  let editedNote = $state('');
   const ownIds = $derived(new Set(people.map((m) => m.id)));
-  const otherId = (r: (typeof links)[number]) => (r.from_member_id === id ? (r.to_kind === 'member' ? r.to_id ?? '' : '') : r.from_member_id);
-  const isInside = (r: (typeof links)[number]) => { const o = otherId(r); return !!o && ownIds.has(o); };
+  /** Everyone on the other side is ours, removed ones too: only such a row has More. */
+  const allOwn = $derived(new Set(members(projection).map((m) => m.id)));
+  const isInside = (r: (typeof links)[number]) => r.view.others.every((o) => o.kind === 'group' || (o.kind === 'member' && allOwn.has(o.id)));
   const inside = $derived(links.filter(isInside));
   const outside = $derived(links.filter((r) => !isInside(r)));
-  const viewHref = (r: (typeof links)[number]) => { const m = remote.find((x) => x.id === otherId(r)); return m ? '#/people/' + encodeURIComponent(m.account_id) + '/' + encodeURIComponent(m.id) : null; };
+  const viewHref = (r: (typeof links)[number]) => { const m = remote.find((x) => x.id === r.view.other_id); return m ? '#/people/' + encodeURIComponent(m.account_id) + '/' + encodeURIComponent(m.id) : null; };
+  // only what needs `ident4` waits for it (core says which): never Remove, never a plain edit
+  const locked = (r: (typeof links)[number]) => r.view.needs && !writable;
   // duals: one line each, naming the others, with since when each has been their alternate
-  const duals = $derived(own ? dualsOf(projection) : null);
+  const duals = $derived(own && !group ? dualsOf(projection) : null);
   const mine = $derived((duals?.of(id) ?? []).map((d) => ({ d, who: duals!.with(d, id) })));
   const ended = $derived(duals?.past(id) ?? []);
   const known = $derived(new Map(people.map((m) => [m.id, m.display_name ?? m.name])));
@@ -73,9 +95,8 @@
   let menu = $state(false);
   let dualOpen = $state<{ dual: Dual | null } | null>(null);
   let past = $state<Past | null>(null);
-  let typeName = $state('');
-  let inverseName = $state('');
-  let symmetric = $state(false);
+  /** the Basic type editor (IDENTITY_STEP2 §6.1): a type's id, or null for a new one */
+  let typeEdit = $state<{ id: string | null } | null>(null);
   let selectedType = $state('');
   let targetKind = $state<'member' | 'external'>('member');
   let targetMember = $state('');
@@ -84,19 +105,45 @@
   let error = $state('');
   let audience = $state<Audience>({ mode: 'private' });
 
-  function createType(e: SubmitEvent) {
-    e.preventDefault();
-    const name = typeName.trim();
-    if (!own || !name) return;
-    sync.create('reltype.set', sync.accountScope, sync.newId(), {
-      name, inverse_name: symmetric ? name : inverseName.trim() || null, is_symmetric: symmetric,
-    });
-    typeName = inverseName = '';
-    symmetric = false;
+  let advanced = $state(false);
+  let swap = $state(false);
+  let targets = $state<{kind:string;id:string}[]>([]);
+  const picking = $derived(group || advanced);
+  const picker = $derived(core.relationshipPicker({account:sync.accountId, type:projection.rows.relationship_type?.[selectedType]?.fields,
+    type_id:selectedType, kind, id, targets, swap, note:note.trim() || null, visibility:audience}));
+  const blocked = $derived(picker.needs && !writable);
+  const options = $derived([
+    ...ownMembers(projection, sync.accountId).filter(m => !m.archived && !m.deleted).map(m => ({kind:'member', id:m.id,name:m.display_name ?? m.name})),
+    ...gs.map(g => ({kind:'group',id:g.id,name:g.name})),
+  ].filter(o => picker.kinds.includes(o.kind) && o.id !== id));
+  function toggle(o: {kind:string;id:string}) {
+    if (targets.some(t => t.id === o.id)) targets = targets.filter(t => t.id !== o.id);
+    else targets = [...(picker.many ? targets : []), {kind:o.kind,id:o.id}];
   }
-
+  function add() {
+    audience = { mode: 'private' };
+    targetKind = 'member'; targetMember = targetLabel = '';
+    targets = []; swap = advanced = false; selectedType = ''; error = ''; note = '';
+    if (group) adding = true; else menu = true;
+  }
+  function patch(r: (typeof links)[number], fields: Record<string, unknown>) {
+    if (r.view.needs && !canWriteExclusions(sync)) return;
+    sync.create('relationship.set', sync.accountScope, r.id, r.v2 ? {form:'v2', ...fields} : fields);
+  }
+  function plan() {
+    const entity_id = sync.newId();
+    return (picker.patches ?? []).map(payload => ({id:sync.newId(),kind:'relationship.set',scope:sync.accountScope,entity_id,payload}));
+  }
   function createLink(e: SubmitEvent) {
     e.preventDefault();
+    if (picking) {
+      if (!own || !selectedType || !picker.patches || (picker.needs && !canWriteExclusions(sync))) return;
+      try {
+        sync.createBatch(plan());
+        adding = false;
+      } catch (cause) { error = String(cause); }
+      return;
+    }
     const type = selectedType || types[0]?.id;
     const to = targetKind === 'member' ? targetMember || people.find((m) => m.id !== id)?.id : targetLabel.trim();
     if (!own || !type || !to || (targetKind === 'member' && to === id)) return;
@@ -107,21 +154,14 @@
         to_label: targetKind === 'external' ? to : null, type_id: type, note: note.trim() || null,
         visibility: audience,
       });
-      targetLabel = note = '';
+      targetLabel = note = ''; adding = false;
     } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
   }
 
-  const relatedName = (r: (typeof links)[number]) => r.from_member_id === id
-    ? r.to_kind === 'member' ? byId.get(r.to_id ?? '') ?? 'Member' : r.to_label ?? r.to_id ?? 'Someone'
-    : byId.get(r.from_member_id) ?? 'Member';
-  const relatedType = (r: (typeof links)[number]) => {
-    const type = typeById.get(r.type_id);
-    return r.from_member_id === id || type?.is_symmetric ? type?.name ?? 'Relationship' : type?.inverse_name ?? `${type?.name ?? 'Relationship'} (incoming)`;
-  };
 </script>
 
 <section class="relations" aria-label="Relationships">
-  <UnderlineTabs label="Relationships" bind:value={tab} tabs={[{ id: 'inside', label: 'Inside', count: inside.length + mine.length }, { id: 'friends', label: 'Friends', count: outside.length }]} />
+  {#if !group}<UnderlineTabs label="Relationships" bind:value={tab} tabs={[{ id: 'inside', label: 'Inside', count: inside.length + mine.length }, { id: 'friends', label: 'Friends', count: outside.length }]} />{/if}
   <ul>
     {#if tab === 'inside'}{#each mine as { d, who } (d.rows[0].id)}
       <li class="link">
@@ -134,16 +174,16 @@
       </li>
     {/each}{/if}
     {#each tab === 'inside' ? inside : outside as link (link.id)}
-      {@const other = otherId(link)}
+      {@const other = link.view.other_id}
       <li class="link">
-        <span class="who"><strong>{relatedName(link)}</strong><Pill tone="accent">{relatedType(link)}</Pill>{#if link.note}<small>{link.note}</small>{/if}</span>
-        {#if tab === 'inside' && other && own}<button type="button" class="act" onclick={() => openMemberDm(projection, id, other)}>Message</button>
+        <span class="who"><strong>{link.view.name}</strong><Pill tone="accent">{link.view.label}</Pill>{#if !link.certain}<small>Uncertain</small>{/if}{#if link.note}<small>{link.note}</small>{/if}</span>
+        {#if tab === 'inside' && other && own && !group && ownIds.has(other)}<button type="button" class="act" onclick={() => openMemberDm(projection, id, other)}>Message</button>
         {:else if tab === 'friends' && viewHref(link)}<a class="act" href={viewHref(link)}>View</a>{/if}
-        {#if own}<button type="button" class="more" aria-label="Edit {relatedName(link)}" onclick={() => (editLink = link.id)}><Icon name="more" size={18} /></button>{/if}
+        {#if own}<button type="button" class="more" aria-label="Edit {link.view.name}" onclick={() => { editedNote = link.note ?? ''; editLink = link.id; }}><Icon name="more" size={18} /></button>{/if}
       </li>
-    {:else}{#if tab !== 'inside' || !mine.length}<EmptyState icon="members" label="No relationships yet" action={own ? 'Add relationship' : undefined} onaction={() => (menu = true)} />{/if}{/each}
+    {:else}{#if tab !== 'inside' || !mine.length}<EmptyState icon="members" label="No relationships yet" action={own ? 'Add relationship' : undefined} onaction={add} />{/if}{/each}
   </ul>
-  {#if tab === 'inside' && ended.length}
+  {#if tab === 'inside' && (ended.length || gone.length)}
     <details>
       <summary>Ended</summary>
       <ul>{#each ended as p (p.dual?.rows[0].id ?? `${p.until}:${p.who.map((w) => w.end.id).join()}`)}
@@ -153,67 +193,84 @@
             {:else}{#each p.who as w (w.end.id)}<small>{endName(w.end, nameOf)}, {spanText(w.since, p.until)}</small>{/each}{/if}</span>
           {#if p.dual && !p.wentOn}<button type="button" class="more" aria-label="Edit the ended dual with {whoText(p.who)}" onclick={() => (past = p)}><Icon name="more" size={18} /></button>{/if}
         </li>
+      {/each}{#each gone as link (link.id)}
+        <li class="link"><span class="who"><strong>{link.view.name}</strong><Pill>{link.view.label}</Pill><small>{spanText(link.since_at, link.until_at!)}</small></span></li>
       {/each}</ul>
     </details>
   {/if}
-  {#if own && (links.length || mine.length)}<button type="button" class="add" aria-haspopup="menu" onclick={() => (menu = true)}><Icon name="plus" size={20} />Add relationship</button>{/if}
+  {#if own && (links.length || mine.length)}<button type="button" class="add" aria-haspopup="menu" onclick={add}><Icon name="plus" size={20} />Add relationship</button>{/if}
 </section>
 
-{#snippet typeForm()}
-  <form class="editor" onsubmit={createType}>
-    <TextField bind:value={typeName} required maxlength={60} placeholder="New type, e.g. Friend" aria-label="New type" />
-    <FormCard><Switch label="Same in both directions" bind:checked={symmetric} /></FormCard>
-    {#if !symmetric}<TextField bind:value={inverseName} maxlength={60} placeholder="Reverse name, e.g. Friend of" aria-label="Reverse name" />{/if}
-    <Button variant="primary" block class="primary">Add type</Button>
-  </form>
-{/snippet}
-
 {#if menu}
-  <MenuSheet title="Add" onclose={() => (menu = false)}>
+  <MenuSheet title="Add" {layer} onclose={() => (menu = false)}>
     <MenuRow icon="swap" label="Dual" sub="Alternates of each other: one shows at a time" onclick={() => { menu = false; dualOpen = { dual: mine[0]?.d ?? null }; }} />
     <MenuRow icon="members" label="Relationship" sub="Someone here, a friend, or someone outside Chorus" onclick={() => { menu = false; adding = true; }} />
   </MenuSheet>
 {/if}
 {#if dualOpen}<Lazy load={screens.dual} {projection} {id} dual={dualOpen.dual} {dark} onclose={() => (dualOpen = null)} />{/if}
 {#if past}<Lazy load={screens.dualEnded} {projection} {past} title="Dual with {whoText(past.who)}" name={nameOf} onclose={() => (past = null)} />{/if}
-{#if adding}
-  <Sheet title="Add relationship" onclose={() => (adding = false)}>
+{#if adding && !types.length}
+  <Lazy load={screens.typeEditor} {projection} {layer} onclose={() => (adding = false)} />
+{:else if adding}
+  <Sheet title="Add relationship" {layer} onclose={() => (adding = false)}>
     {#if types.length}
-      <form class="editor" onsubmit={(e) => { createLink(e); adding = false; }}>
-        <label>Type <select bind:value={selectedType} required><option value="" disabled>Choose a type</option>{#each types as type (type.id)}<option value={type.id}>{type.name}</option>{/each}</select></label>
+      <form class="editor" onsubmit={createLink}>
+        <label>Type <select aria-label="Type" bind:value={selectedType} onchange={() => { targets = []; swap = false; }} required><option value="" disabled>Choose a type</option>{#each types as type (type.id)}<option value={type.id}>{type.name}</option>{/each}</select></label>
+        {#if !group}<label class="target"><input type="checkbox" bind:checked={advanced} />Advanced</label>{/if}
+        {#if picking}
+          {#if selectedType}
+            {#if picker.role === 'from' || picker.role === 'to'}<span>{picker.role === 'to' ? 'To' : 'From'} · {group ? gs.find(g => g.id === id)?.name : nameOf(id)}</span>{/if}
+            {#if picker.swappable}<button type="button" onclick={() => { swap = !swap; targets = []; }}>Swap direction</button>{/if}
+            {#each options as o (o.id)}
+              {@const checked = targets.some(t => t.id === o.id)}
+              <label class="target"><input type={picker.many ? 'checkbox':'radio'} {checked} disabled={!checked && picker.many && !picker.left} onchange={() => toggle(o)} />{o.name}</label>
+            {:else}<p>No matching members or groups.</p>{/each}
+          {/if}
+          {#if selectedType && picker.groups}<small>{hint}</small>{/if}
+          {#if picker.patches}<RelationshipWarnings {plan} />{/if}
+          {#if blocked}<p role="status">{offline}</p>{/if}
+        {:else}
         <label>With <select bind:value={targetKind}><option value="member">Someone on Chorus</option><option value="external">Someone outside Chorus</option></select></label>
         {#if targetKind === 'member'}<label>Profile <select bind:value={targetMember} required><option value="" disabled>Choose a profile</option>{#each candidates.filter((m) => m.id !== id) as person (person.id)}<option value={person.id}>{person.name}</option>{/each}</select></label>
         {#if targetError}<p role="status">{targetError}</p><button type="button" onclick={loadTargets}>Refresh shared profiles</button>{/if}
         {:else}<label>Name <input bind:value={targetLabel} required maxlength="100" /></label>{/if}
+        {/if}
         <label>Note <input bind:value={note} maxlength="300" /></label>
         <AudienceChip label="New relationship" value={audience} own buckets={sharing} onchange={(a) => (audience = a ?? { mode: 'private' })} />
         {#if error}<p class="error" role="alert">{error}</p>{/if}
-        <Button variant="primary" block class="primary" disabled={!(selectedType || types.length === 1)}>Add relationship</Button>
+        <Button variant="primary" block class="primary" disabled={picking ? blocked || !picker.patches : !(selectedType || types.length === 1)}>Add relationship</Button>
         <Button variant="quiet" block type="button" onclick={() => { adding = false; typesOpen = true; }}>Types</Button>
       </form>
-    {:else}
-      {@render typeForm()}
     {/if}
   </Sheet>
 {/if}
 {#if typesOpen}
-  <Sheet title="Types" onclose={() => (typesOpen = false)}>
-    {@render typeForm()}
+  <Sheet title="Types" {layer} onclose={() => (typesOpen = false)}>
     {#each types as type (type.id)}<div class="type">{type.name}{#if !type.is_symmetric && type.inverse_name} / {type.inverse_name}{/if}
-      <button type="button" disabled={all.some((l) => l.type_id === type.id)} onclick={() => sync.create('reltype.delete', sync.accountScope, type.id, {})}>Delete</button></div>{/each}
+      <button type="button" onclick={() => (typeEdit = { id: type.id })}>Edit</button></div>{/each}
+    <Button variant="primary" block class="primary" type="button" onclick={() => (typeEdit = { id: null })}>New relationship type</Button>
   </Sheet>
 {/if}
+{#if typeEdit}<Lazy load={screens.typeEditor} {projection} typeId={typeEdit.id} {layer} onclose={() => (typeEdit = null)} />{/if}
 {#if editLink}
   {@const link = links.find((l) => l.id === editLink)}
   {#if link}
-    <Sheet title={relatedName(link)} onclose={() => (editLink = '')}>
-      <AudienceChip label="Relationship" value={audienceOf(link.visibility)} own buckets={sharing} onchange={(a) => sync.create('relationship.set', sync.accountScope, link.id, { visibility: a ?? { mode: 'private' } })} />
+    <Sheet title={link.view.name} {layer} onclose={() => (editLink = '')}>
+      {#if link.view.groups}<small>{hint}</small>{/if}
+      {#if locked(link)}<p role="status">{offline}</p>{/if}
+      <label>Note <input bind:value={editedNote} maxlength="300" /></label>
+      <Button type="button" disabled={locked(link)} onclick={() => { patch(link,{note:editedNote.trim() || null}); editLink = ''; }}>Save</Button>
+      <AudienceChip label="Relationship" value={audienceOf(link.visibility)} own={!locked(link)} buckets={sharing} onchange={(a) => patch(link, { visibility: a ?? { mode: 'private' } })} />
+      {#if isInside(link)}<Button variant="quiet" block type="button" onclick={() => { moreLink = link.id; editLink = ''; }}>More</Button>{/if}
       <Button variant="danger-soft" type="button" class="danger" onclick={() => { sync.create('relationship.delete', sync.accountScope, link.id, {}); editLink = ''; }}>Remove</Button>
     </Sheet>
   {/if}
 {/if}
+{#if moreLink}<Lazy load={screens.relationMore} {projection} id={moreLink} {layer} onclose={() => (moreLink = '')} />{/if}
 
 <style>
+  .target { display:flex; align-items:center; gap:8px; }
+  .target input { width:auto; }
   .who { flex: 1; min-width: 0; display: grid; gap: 2px; }
   .act { padding: 6px 14px; border: 1px solid var(--line); border-radius: var(--r-full); color: var(--ink); text-decoration: none; background: none; font: inherit; font-weight: 600; font-size: var(--fs-sm); }
   .more { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; background: none; color: var(--ink-3); border-radius: 50%; }

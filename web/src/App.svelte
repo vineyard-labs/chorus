@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { maintainSchedule } from './lib/schedule';
+  $effect(() => maintainSchedule(sync));
   import { untrack } from 'svelte';
   import { router } from './lib/router.svelte';
   import { sync, type Projection, type Status } from './lib/sync/client';

@@ -14,7 +14,7 @@
   import { quoteView } from '../post-threads';
   import { savedPosts, socialIndex } from '../journal-social';
   import { router } from '../router.svelte';
-  import ProfileRelationships from './ProfileRelationships.svelte';
+  import { listedBeside, shownBody } from '../identity-device';
   import ProfileHeader from './ProfileHeader.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
   import { openMemberDm } from '../member-dm';
@@ -98,6 +98,13 @@
       {#if member.description}<p class="bio">{member.description}</p>{/if}
       {#if custom.length}<dl class="fields">{#each custom as field (field.name)}<div><dt>{field.name}</dt><dd>{shownValue(field.value)}</dd></div>{/each}</dl>{/if}
     </ProfileHeader>
+    {#if own}
+      {@const via = shownBody(projection, sync.accountId).via.get(id)}
+      {#if via}<p>Fronting with {memberName(via)}</p>{/if}
+      {#each listedBeside(projection, sync.accountId, id) as link}
+        <p>{link.name}: {memberName(link.member)}</p>
+      {/each}
+    {/if}
     <div class="stats" aria-label="Member stats">
       <span>Front: {weekHours} h this week · {monthHours} h in 28 days</span>
       <span>{lastFront ? `Last fronted ${new Date(lastFront).toLocaleDateString()}` : 'No front recorded'}</span>
@@ -109,7 +116,7 @@
       <Lazy load={screens.composer} c={composerFor('main')} {projection} {dark} surface="quick" authors={[writeAs]} onexpand={() => openComposer({ inline: true })} />
     {/if}
     <UnderlineTabs label="Profile sections" bind:value={tab} tabs={[{ id: 'posts', label: 'Posts' }, { id: 'replies', label: 'Replies' }, { id: 'highlights', label: 'Highlights' }, { id: 'relationships', label: 'Relationships' }]} />
-    {#if tab === 'relationships'}<ProfileRelationships {projection} {id} {own} {dark} />
+    {#if tab === 'relationships'}<Lazy load={screens.relationships} {projection} {id} {own} {dark} />
     {:else}<div class="list">{#each shown as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark} reactions={reacts.get(post.id) ?? new Map()} speaker={writeAs} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} onreact={(emoji, add, as) => react(post, emoji, add, as)} />{#if own}<div class="post-tools">{#if member.pinned_post_id !== post.id}<button onclick={() => pin(post.id)}>Pin to profile</button>{/if}<button onclick={() => highlight(post.id)}>{highlighted.has(post.id) ? 'Remove highlight' : 'Highlight post'}</button></div>{/if}{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>{/if}
   {:else}<p>This member is unavailable.</p>{/if}
 </section>

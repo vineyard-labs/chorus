@@ -14,15 +14,21 @@ android {
         applicationId = "garden.vayne.chorus"
         minSdk = 29
         targetSdk = 36
-        // every commit is a newer build, so in-app updates (M12.3) always move forward
-        val commits = providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }
-            .standardOutput.asText.get().trim().toIntOrNull() ?: 1
-        versionCode = commits
-        versionName = "0.1.$commits"
+        // Gate verification pins a constant dev version so non-Android commits keep manifest and
+        // lint tasks UP-TO-DATE; release and deploy builds stamp the commit count (M12.3).
+        if (providers.gradleProperty("chorus.devVersion").orNull == "true") {
+            versionCode = 1
+            versionName = "0.1.0-dev"
+        } else {
+            val commits = providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }
+                .standardOutput.asText.get().trim().toIntOrNull() ?: 1
+            versionCode = commits
+            versionName = "0.1.$commits"
+        }
         // FCM (D-096): the operator's Firebase project, read from their google-services.json (kept
         // out of the public repo) into the resource names Firebase looks for at startup. Without
         // the file the app builds as before and phones use a push app or the 5-minute check.
-        val fcmConfig = (providers.gradleProperty("chorus.fcmConfig").orNull ?: System.getenv("CHORUS_FCM_CONFIG"))
+        val fcmConfig = (providers.gradleProperty("chorus.fcmConfig").orNull ?: providers.environmentVariable("CHORUS_FCM_CONFIG").orNull)
             ?.let(::File) ?: File(System.getProperty("user.home"), "selfhost/fcm/google-services.json")
         if (fcmConfig.isFile) {
             @Suppress("UNCHECKED_CAST")
@@ -40,15 +46,15 @@ android {
     // The published APK (GitHub releases, D-072) is signed with the release key, which CI gets from
     // Infisical (`.github/workflows/release-android.yml`); other builds use this PC's debug key so
     // they stay upgradable in place (D-060).
-    val releaseStore = System.getenv("CHORUS_SIGNING_STORE")?.let(::file)?.takeIf { it.isFile }
+    val releaseStore = providers.environmentVariable("CHORUS_SIGNING_STORE").orNull?.let(::file)?.takeIf { it.isFile }
     signingConfigs {
         if (releaseStore != null) {
             create("release") {
                 storeFile = releaseStore
-                storeType = System.getenv("CHORUS_SIGNING_STORE_TYPE") ?: "pkcs12"
-                storePassword = System.getenv("CHORUS_SIGNING_PASSWORD")
-                keyAlias = System.getenv("CHORUS_SIGNING_ALIAS") ?: "chorus"
-                keyPassword = System.getenv("CHORUS_SIGNING_KEY_PASSWORD") ?: System.getenv("CHORUS_SIGNING_PASSWORD")
+                storeType = providers.environmentVariable("CHORUS_SIGNING_STORE_TYPE").orNull ?: "pkcs12"
+                storePassword = providers.environmentVariable("CHORUS_SIGNING_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("CHORUS_SIGNING_ALIAS").orNull ?: "chorus"
+                keyPassword = providers.environmentVariable("CHORUS_SIGNING_KEY_PASSWORD").orNull ?: providers.environmentVariable("CHORUS_SIGNING_PASSWORD").orNull
             }
         }
     }
@@ -95,8 +101,12 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
-    val cargoTarget = System.getenv("CARGO_TARGET_DIR")?.let { File(it) } ?: rootProject.file("../target")
-    val profile = if (System.getenv("CHORUS_FFI_PROFILE") == "release") "release" else "debug"
+    // A cached normal suite has no wall-clock measurement.
+    val perf = providers.environmentVariable("PERF").orElse("")
+    inputs.property("perf", perf)
+    outputs.upToDateWhen { perf.get() != "1" }
+    val cargoTarget = providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let { File(it) } ?: rootProject.file("../target")
+    val profile = if (providers.environmentVariable("CHORUS_FFI_PROFILE").orNull == "release") "release" else "debug"
     systemProperty("jna.library.path", cargoTarget.resolve(profile).absolutePath)
     val hostLibrary = when {
         System.getProperty("os.name").startsWith("Windows") -> "chorus_ffi.dll"

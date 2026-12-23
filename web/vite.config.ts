@@ -25,5 +25,10 @@ export default defineConfig({
     // with the opening into files of their own, which compress worse (about 3 KB a screen, SPEC §9)
     rolldownOptions: { output: { codeSplitting: { groups: [{ name: 'app', tags: ['$initial'] }] } } },
   },
-  test: { include: ['src/**/*.test.ts'], environment: 'node' },
+  test: {
+    include: ['src/**/*.test.ts'], environment: 'node',
+    // only a hang should hit these: vitest's 5 s fails the mounted (real browser) tests whenever another
+    // checkout is compiling. A test about speed asserts its own milliseconds.
+    testTimeout: 60_000, hookTimeout: 60_000,
+  },
 });

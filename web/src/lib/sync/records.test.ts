@@ -767,5 +767,5 @@ describe('reading the journals back, and what is at risk (r19)', () => {
     expect(held).toContain('aria-label="Setup"');
     expect(held).toContain(note);
     expect(held).toMatch(/role="status"[^>]*>\s*A change made here/);
-  }, 30_000); // App.svelte imports every screen: slow to load beside the other test files
+  }); // App.svelte imports every screen: slow to load beside the other test files
 });

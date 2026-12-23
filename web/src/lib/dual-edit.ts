@@ -1,8 +1,9 @@
 // What making, changing and ending a dual writes (IDENTITY §5.4.1, §5.5; slice D1b). Pure: ids and
 // the time come in, ops come out, written by the sheet as one batch. Android builds the same ops.
 import { core } from './core';
-import { membership } from './data';
+import { membership, storedRelationship } from './data';
 import { sameRows, type Dual, type Duals } from './duals';
+import type { ProposedRow } from './identity-device';
 import { andNames, dateText } from './lineage';
 import { linkLoops, subsystemOf } from './member-directory';
 import type { Projection } from './sync/client';
@@ -49,6 +50,29 @@ export function changeOf(d: Pick<Draft, 'from' | 'ends'>): 'new' | 'none' | 'ord
   return dual.rows[0].ends.includes(d.ends[0]) ? 'order' : 'replace';
 }
 
+/** The fresh row a new dual or a replacement starts (§5.5), without its form marker: what Save writes
+ *  and what "What this dual does" reads, so the two can never differ. */
+function successor(d: Pick<Draft, 'from' | 'ends' | 'since' | 'at'>, type: string, change: 'new' | 'replace'): Record<string, unknown> {
+  const rows = d.from.flatMap((x) => x.rows);
+  const since = change === 'new' ? d.since : d.at;
+  const until = d.from[0]?.until ?? null;
+  return {
+    visibility: { mode: 'private' }, ...d.from[0]?.keeps, type_id: type, ends: peers(d.ends),
+    ...(since === null ? {} : { since_at: since }), ...(until !== null && until > d.at ? { until_at: until } : {}), ...(rows.length ? { supersedes: rows[0].id } : {}),
+  };
+}
+
+/** The dual as Save would leave it, for core's sentences: the row Save writes (a fresh one, or the
+ *  leading row reordered in place); `type` is the template, for an account that has no dual yet. */
+export function proposedDual(p: Projection, account: string, d: Pick<Draft, 'from' | 'ends' | 'since' | 'at'>): { row: ProposedRow; type: ProposedRow } {
+  const { id, patches } = core.dualTemplate(account);
+  const type = { id, fields: Object.assign({}, ...patches) };
+  const change = changeOf(d);
+  if (change === 'new' || change === 'replace') return { row: { id: 'new', fields: successor(d, id, change) }, type };
+  const lead = d.from[0].rows[0].id;
+  return { row: { id: lead, fields: { ...storedRelationship(p, lead)?.fields, ends: peers(d.ends) } }, type };
+}
+
 export function writeDual(w: Writer, d: Draft): DualOp[] {
   if (d.ends.length < 2 || d.ends.length > MAX_ENDS || new Set(d.ends).size < d.ends.length) throw new Error(d.ends.length > MAX_ENDS ? TOO_MANY : PICK_ONE);
   const ops: DualOp[] = [];
@@ -57,12 +81,7 @@ export function writeDual(w: Writer, d: Draft): DualOp[] {
   if (change === 'new' || change === 'replace') {
     if (!w.hasType) for (const patch of w.template.patches) ops.push(op(w, 'reltype.set', w.template.id, patch));
     for (const r of rows) ops.push(op(w, 'relationship.set', r.id, { until_at: d.at }));
-    const since = change === 'new' ? d.since : d.at;
-    const until = d.from[0]?.until ?? null;
-    ops.push(op(w, 'relationship.set', w.newId(), {
-      visibility: { mode: 'private' }, ...d.from[0]?.keeps, form: 'v2', type_id: w.template.id, ends: peers(d.ends),
-      ...(since === null ? {} : { since_at: since }), ...(until !== null && until > d.at ? { until_at: until } : {}), ...(rows.length ? { supersedes: rows[0].id } : {}),
-    }));
+    ops.push(op(w, 'relationship.set', w.newId(), { ...successor(d, w.template.id, change), form: 'v2' }));
   } else if (change === 'order') {
     const { id, ends } = rows[0];
     ops.push(op(w, 'relationship.set', id, { ends: peers([d.ends[0], ...ends.filter((e) => e !== d.ends[0])]) }));
@@ -133,8 +152,6 @@ export const shareOne = (p: Projection, account: string, members: string[]): boo
 
 /** "San Tiago shares Foxglove's subsystem". */
 export const sharesText = (who: string[], owner: string): string => `${andNames(who)} ${who.length === 1 ? 'shares' : 'share'} ${owner}'s subsystem`;
-/** IDENTITY §13.1's fixed sentence. */
-export const laterText = (who: string[]): string => `${andNames(who)} share chats, speak in each other's chats, and count as each other for @front, reads and alerts.`;
 /** Said before saving a change that ends something. */
 export const replaceText = (who: string[], at: number | null): string =>
   `${at === null ? `The dual as it was ends now, and one with ${andNames(who)} starts.` : `The dual as it was ends on ${dateText(at)}, and one with ${andNames(who)} starts then.`} The old one stays in their records.`;

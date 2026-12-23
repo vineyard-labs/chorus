@@ -3103,6 +3103,7 @@ mod tests {
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             };
             let s = crate::ingest::Session {
                 account_id: acct.clone(),
@@ -3558,6 +3559,7 @@ mod tests {
                 payload,
                 occurred_at: Some(ms),
                 received_at: Some(ms),
+                unit: Vec::new(),
             };
             assert!(
                 matches!(chorus_core::op::validate_new(&op), Ok(chorus_core::op::Known::Yes(_))),
@@ -3927,6 +3929,7 @@ mod tests {
                 payload,
                 occurred_at: Some(ms),
                 received_at: Some(ms),
+                unit: Vec::new(),
             };
             assert!(
                 matches!(chorus_core::op::validate_new(&op), Ok(chorus_core::op::Known::Yes(_))),

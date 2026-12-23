@@ -318,7 +318,7 @@ export class SyncClient {
   }
 
   /** Editor-facing writer gate (D-536): acknowledged name, writable current welcome, stated by this
-   * build, active server/account and not signed out. False for ident4 until the writer-complete build. */
+   * build, active server/account and not signed out. */
   mayWriteCapability(cap: string): boolean {
     return this.capabilityState.mayWrite(cap);
   }
@@ -1228,6 +1228,11 @@ export class SyncClient {
     return this.device?.account_id ?? '';
   }
 
+  private caughtAccount = false;
+  get accountCaughtUp(): boolean {
+    return this.caughtAccount;
+  }
+
   get accountScope(): string {
     return `account:${this.accountId}`;
   }
@@ -1268,6 +1273,17 @@ export class SyncClient {
     this.writable();
     const now = { now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() };
     const out = JSON.parse(this.replica.createBatch(JSON.stringify(ops), JSON.stringify(now))) as { frames: string[] };
+    this.changed(out.frames);
+  }
+
+  /** Ops that must also *arrive* together (SYNC §6.5): one unit, sent in one batch and taken by the
+   * server all or none, wherever the outbox goes (a reload, another tab). A relationship's recorded
+   * change is one (IDENTITY §5.5). At most 64 ops; an error means none was added. */
+  createUnit(ops: { id: string; kind: string; scope: string; entity_id: string | null; payload: unknown }[]): void {
+    if (!this.replica) throw new Error('not set up');
+    this.writable();
+    const now = { now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() };
+    const out = JSON.parse(this.replica.createUnit(JSON.stringify(ops), JSON.stringify(now))) as { frames: string[] };
     this.changed(out.frames);
   }
 
@@ -1329,6 +1345,18 @@ export class SyncClient {
       check();
       this.changed(frames);
     });
+  }
+
+  async relationshipDevices(): Promise<unknown> {
+    const r = await apiFetch(`${apiBase()}/me`, { headers: { authorization: `Bearer ${this.device?.session ?? ''}` } });
+    return r.ok ? r.json() : null;
+  }
+
+  relationshipWarnings(me: unknown, ops: unknown[], snapshot: string): string[] {
+    if (!this.replica || !this.device || !ops.length) return [];
+    return JSON.parse(this.replica.relationshipWarnings(JSON.stringify({
+      me, ops, snapshot, device: this.device.device_id, enabled: this.enabledCaps, now: Date.now(),
+    })));
   }
 
   newId(): string {
@@ -1592,8 +1620,6 @@ export class SyncClient {
       this.replica!.setWindow(this.keepAll ? undefined : Date.now() - WINDOW_DAYS * 86_400_000);
       // the server keeps the newest generation it has seen for this device (D-481)
       this.replica!.setFence(this.fence && 'gen' in this.fence ? this.fence.gen : undefined);
-      // This build's screens can show the remap sheet only; ident4 stays unstated until the
-      // writer-complete R2d1/R2e1 integration (IDENTITY §11.2, D-536).
       this.replica!.setCaps(JSON.stringify(STATED_CAPS));
       // like every frame: after the save of what connecting changed (what the window dropped leaves
       // storage too), through the fenced send
@@ -1670,6 +1696,7 @@ export class SyncClient {
         this.acceptWelcomeCaps(frame);
         if (frame.reconcile) void this.reuploadAfterRestore();
       }
+      if (frame.t === 'caught' && frame.scope === this.accountScope) this.caughtAccount = true;
       this.changed(out);
       if (frame.t === 'caught') this.caughtWatch?.(frame.scope);
     };
@@ -1738,6 +1765,7 @@ export class SyncClient {
    * fresh start, sign-out/erase, account/server adoption, a lock handoff, a new syncing generation,
    * and before the core validates a welcome from the current socket (D-536). */
   private clearCaps(): void {
+    this.caughtAccount = false;
     const changed = this.capGrant !== null;
     this.capGrant = null;
     this.postCaps(null);

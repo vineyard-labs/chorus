@@ -321,14 +321,16 @@ impl Membership {
     }
 }
 
-struct Answer {
-    access: ChatAccess,
+pub(super) struct Answer {
+    pub(super) access: ChatAccess,
+    /// Root chat's listed members after lineage, before reachability.
+    pub(super) seeds: Pool,
     determined: bool,
     malformed: bool,
     /// Our members this chat is closed to (§5.7), the chain's exclusions included.
-    excluded: Vec<String>,
+    pub(super) excluded: Vec<String>,
     /// The root channel's space. A thread inherits whether the exclusions are hard.
-    space: SpaceKind,
+    pub(super) space: SpaceKind,
     /// D-098: the chat has a real speaker list, even if exclusions remove every speaker.
     speaker_limited: bool,
 }
@@ -338,6 +340,7 @@ impl Answer {
     fn unknown(why: Vec<Reason>) -> Answer {
         Answer {
             access: ChatAccess::hidden(why),
+            seeds: Vec::new(),
             determined: false,
             malformed: false,
             excluded: Vec::new(),
@@ -429,7 +432,11 @@ pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Ve
 
 /// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
 pub fn chat(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess {
-    chat_at(cfg, c, chats, channel, reader, &mut Descent::default(), Membership::Strict).access
+    chat_answer(cfg, c, chats, channel, reader).access
+}
+
+pub(super) fn chat_answer(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> Answer {
+    chat_at(cfg, c, chats, channel, reader, &mut Descent::default(), Membership::Strict)
 }
 
 /// One descent into a thread chain: the channels already visited (cycle safety) and how many thread
@@ -615,6 +622,7 @@ fn chat_at(
     };
     why.extend(decision);
     Answer {
+        seeds,
         access: ChatAccess { visible, kept, speakers, closed_for_us, why },
         determined: !indeterminate,
         malformed,
@@ -684,9 +692,11 @@ pub fn server_chat_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &st
 
 /// §1.3 stage 4: whether a member can speak under the strict, cross-language chat rules.
 pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member: &str) -> bool {
-    chat_at(cfg, c, chats, channel, None, &mut Descent::default(), Membership::Strict)
-        .into_speakers()
-        .allows(Some(member))
+    speaker_policy(cfg, c, chats, channel).allows(Some(member))
+}
+
+fn speaker_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Speakers {
+    chat_at(cfg, c, chats, channel, None, &mut Descent::default(), Membership::Strict).into_speakers()
 }
 
 /// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.
@@ -821,6 +831,8 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
 
 /// R2r device resolver's optional stage-4 query answers, one DTO field each.
 pub struct QueryAnswers {
+    pub device_speakers: Option<Vec<String>>,
+    pub device_excluded: Vec<String>,
     pub chat: Option<ChatAccess>,
     pub speak: Option<bool>,
     pub side: Option<BTreeSet<String>>,
@@ -833,6 +845,7 @@ pub struct QueryAnswers {
 /// (`Some(Some(list))`, where `[]` is restricted to nobody).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Query<'a> {
+    pub device_speakers: bool,
     /// §5.7: account-local lists and composer also respect internal exclusions.
     pub device_view: bool,
     pub channel: Option<&'a str>,
@@ -852,6 +865,7 @@ pub struct Query<'a> {
 /// `[]` is restricted to nobody).
 pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<&str>, q: Query<'_>) -> QueryAnswers {
     let mut composer_open = true;
+    let mut device_excluded = Vec::new();
     let chat_answer = q.channel.map(|ch| {
         let mut answer = chat_at(cfg, c, chats, ch, reader, &mut Descent::default(), Membership::Strict);
         if q.device_view {
@@ -860,26 +874,30 @@ pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<
             if answer.determined && answer.space == SpaceKind::Internal && !answer.excluded.is_empty() {
                 apply_exclusions(&mut answer, ch, &here_pool(cfg, c), false);
             }
-            composer_open = answer.determined
-                && !answer.malformed
-                && answer.access.visible
-                && !q.member.is_some_and(|id| answer.excluded.iter().any(|m| m == id));
+            composer_open = answer.determined && !answer.malformed && answer.access.visible;
+            device_excluded = answer.excluded;
         }
         answer.access
     });
-    let speak_answer = match (q.channel, q.member) {
-        (Some(ch), Some(m)) if composer_open && !m.is_empty() && cfg.members.contains_key(m) => {
-            Some(may_speak(cfg, c, chats, ch, m))
-        }
-        (Some(_), Some(_)) => Some(false),
-        _ => None,
+    let batch = q.device_view && q.device_speakers;
+    let policy = q.channel.filter(|_| batch || q.member.is_some()).map(|ch| speaker_policy(cfg, c, chats, ch));
+    let allows = |m: &str| {
+        composer_open
+            && !m.is_empty()
+            && cfg.members.contains_key(m)
+            && !device_excluded.iter().any(|id| id == m)
+            && policy.as_ref().is_some_and(|p| p.allows(Some(m)))
     };
+    let speak_answer = q.channel.and(q.member).map(allows);
+    let device_speakers = batch.then(|| cfg.members.keys().filter(|m| allows(m)).cloned().collect());
     let side_answer = q.speakers.map(|speakers| side(cfg, c, speakers));
     let posts_answer = q
         .member
         .map(|m| if m.is_empty() || !cfg.members.contains_key(m) { Vec::new() } else { profile_posts(cfg, c, m) });
     let audience_answer = q.listed.map(|listed| audience(cfg, c, listed));
     QueryAnswers {
+        device_speakers,
+        device_excluded,
         chat: chat_answer,
         speak: speak_answer,
         side: side_answer,

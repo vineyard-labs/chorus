@@ -28,6 +28,8 @@
   import AttachmentView from './AttachmentView.svelte';
   import AttachSheet from './AttachSheet.svelte';
   import { linkTo } from '../share-links';
+  import { deviceIdentity, shownBody, purposePool, audienceInfo } from '../identity-device';
+  import { hasRelationRows } from '../duals';
   import { chatMembers, expandFront } from '../subsystems';
   import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
@@ -42,15 +44,27 @@
   import ForwardSheet, { type Target } from './ForwardSheet.svelte';
   import { snapshotsFor, warning as forwardCard, withSaveToNotes } from '../chat-forward';
   import { defaultLevel, FROM_CHATS, isPersonHome, noteMatches, SPECIAL_LOOK, specialChannels, specialSubtitle } from '../special';
-  import { ackLines, ackPayload, bodyIntervals, handoverMessages, handoverView, sendDef, tickPayload } from '../handover';
+  import { ackLines, bodyIntervals, handoverMessages, handoverView, queueHandoverAckNow, sendDef, tickPayload } from '../handover';
   import HandoverBar from './HandoverBar.svelte';
   import HandoverList from './HandoverList.svelte';
   import NoteChips from './NoteChips.svelte';
   import { afterSend, everyone, offered as asideOffered, on as asideOn, placeholder as asidePlaceholder } from '../chat-aside';
+  import {
+    draftKey,
+    emojiCompletionQuery,
+    emojiDrawRect,
+    emojiInsertFrom,
+    extractRoomLinks,
+    formatHeadTitle,
+    formatTagOf,
+    parseStoredDraft,
+    sharingOutward as isSharingOutward,
+    slowModeLabel,
+  } from '../chat-view';
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
+  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatSpeakerCheck, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
   import { executeStagedSend, type SendSnapshot } from '../chat-send';
   import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
@@ -145,7 +159,10 @@
   const closedKey = $derived(closedForUs && closedIds.length ? (closedForUs.remapId ?? closedForUs.memberIds.join(',')) : null);
   let closedAnnouncementState: ClosedAnnouncementState = { closedKey: null };
   let liveClosed = $state('');
-  const allowedMine = $derived(sides?.mine.length ? chatMembers(projection, sync.accountId, lineage)(sides.mine) : []);
+  const acting = $derived(hasRelationRows(projection));
+  const allowedMine = $derived(!sides?.mine.length ? [] : acting && current
+    ? privateSpeakers(projection, sync.accountId, current.id, viewingAs)
+    : chatMembers(projection, sync.accountId, lineage)(sides.mine));
   // someone's private chat that isn't ours to look at now: its words stay out, and nothing is marked read
   const lockedOut = $derived(!!current && !shownNow(current));
   // only the newest pages are built and in the DOM; scrolling up adds older ones (SPEC §9: pages
@@ -191,7 +208,7 @@
   const self = $derived(selfMember(projection));
   const activeMembers = $derived(activeViewers(fronting, lineage));
   const canSeeMsg = (m: { visibility?: MessageRow['visibility'] }, homeKind: string | undefined) =>
-    memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id));
+    memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id), projection, sync.accountId);
   // a chat cleared for us (D-097) keeps its earlier messages out of view
   const clearedAt = $derived(current ? chatPrefs(projection.rows.pref ?? {}, sync.accountId).hidden.get(current.id) : undefined);
   const visibleMsgs = $derived(lockedOut ? [] : msgs.filter((m) => canSeeMsg(m, space?.kind) &&
@@ -209,10 +226,11 @@
   // the speaker chip before anyone picks: one rule in core (SPEC §5.2)
   // in a private chat only its members of ours speak (D-098; the server refuses anyone else)
   const liveTargets = $derived(lineage ? new Set(lineage.currentIds(members(projection).map((m) => m.id))) : null);
+  const speakerAllowed = $derived(chatSpeakerCheck(projection, sync.accountId, viewingAs));
   const ownSenders = $derived(closedForUs ? [] : members(projection).filter((m) =>
     canWriteAs(projection, m.id, sync.accountId) &&
     (sides?.mine.length ? allowedMine.includes(m.id) : !liveTargets || liveTargets.has(m.id)) &&
-    (!current || canSpeakInChat(projection, sync.accountId, current.id, m.id, { viewingAs }))));
+    (!current || speakerAllowed(current, m.id))));
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
   const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side
@@ -251,14 +269,18 @@
   const speakers = $derived(
     ownSenders.map((m) => ({ member_id: m.id, sigils: m.sigils, proxy_tags: m.proxy_tags })),
   );
-  // who sits on our side: the room's speakers and whoever speaks now, with everyone inside any of
-  // them that is a subsystem (D-102: the only place a subsystem's members count as fronting with it)
-  const alignedIds = $derived(new Set(expandFront(projection, sync.accountId,
-    [...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])].map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })),
+  // Core expands the room and current speakers for bubble alignment only.
+  const roomIds = $derived([...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])]);
+  const alignedIds = $derived(new Set(acting ? deviceIdentity(projection, sync.accountId).query({ speakers: roomIds }).side ?? [] : expandFront(projection, sync.accountId,
+    roomIds.map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })),
     lineage)
     .entries.filter((e) => e.subject_type === 'member').map((e) => e.subject_id)));
   // members by the name everyone may see (never a private full name, D-126), with their handles
   const ownHandles = $derived(memberHandles(projection, sync.accountId));
+  const mentionHint = $derived.by(() => {
+    const now = acting ? purposePool(projection, sync.accountId, channelFront, 'mentions') : [];
+    return now.length ? `Currently ${now.map(e => nameOf(e.member)).join(', ')}` : 'whoever fronts when it arrives';
+  });
   const mentionable = $derived([...known.values()].filter((m) => !m.deleted && !m.archived));
   const mentionOptions = $derived(mentionChoices(mentionable.map((m) => ({
     id: m.id, name: m.display_name ?? m.name, handle: shownHandle(m, ownHandles), foreign: !!m.account_id && m.account_id !== sync.accountId,
@@ -289,7 +311,9 @@
   const hoReady = $derived(hoItems.some((t) => t.trim()));
   function ackNewest() {
     const id = hoView?.unread.at(-1);
-    if (id && speaker) sync.create('handover.ack', scope, id, ackPayload(id, speaker));
+    if (!id) return;
+    queueHandoverAckNow((kind, opScope, entity, payload) => sync.create(kind, opScope, entity, payload),
+      projection, sync.accountId, current, id, speaker ?? undefined, { viewingAs });
   }
   function tickItem(id: string, item: string, done: boolean) {
     if (speaker) sync.create('checklist.set', scope, id, tickPayload(id, item, done, speaker));
@@ -310,16 +334,15 @@
   $effect(() => { draftDoc = draftProvenance; });
   let editingDocs = $state<ComposerDraft[]>([]);
   let beforeEdit: ComposerDraft | null = null;
-  const draftKey = (id: string) => `chorus.chat.draft:${sync.accountId}:${id}`;
+  const draftKeyFor = (id: string) => draftKey(sync.accountId, id);
   function restoreDraft(id: string | undefined): ComposerDraft {
     try {
-      const value = JSON.parse(id ? sessionStorage.getItem(draftKey(id)) ?? 'null' : 'null');
-      return value && typeof value.text === 'string' && Array.isArray(value.entities) ? value : { text: '', entities: [] };
+      return parseStoredDraft(id ? sessionStorage.getItem(draftKeyFor(id)) : null);
     } catch { return { text: '', entities: [] }; }
   }
   function saveDraft(id: string | undefined, value: ComposerDraft) {
     if (!id) return;
-    try { if (value.text) sessionStorage.setItem(draftKey(id), JSON.stringify(value)); else sessionStorage.removeItem(draftKey(id)); } catch { /* A full browser store must not interrupt typing. */ }
+    try { if (value.text) sessionStorage.setItem(draftKeyFor(id), JSON.stringify(value)); else sessionStorage.removeItem(draftKeyFor(id)); } catch { /* A full browser store must not interrupt typing. */ }
   }
   let cw = $state('');
   // an optional poll on the next message (Advanced, D-081)
@@ -428,26 +451,19 @@
     const image = emojiBitmap;
     const canvas = emojiCanvas;
     if (!image || !canvas) return;
-    const scale = Math.max(128 / image.width, 128 / image.height) * emojiZoom;
-    const width = image.width * scale;
-    const height = image.height * scale;
-    const x = (128 - width) / 2 + emojiX * (width - 128) / 2;
-    const y = (128 - height) / 2 + emojiY * (height - 128) / 2;
+    const { x, y, width, height } = emojiDrawRect(image.width, image.height, emojiZoom, emojiX, emojiY);
     const context = canvas.getContext('2d');
     context?.clearRect(0, 0, 128, 128);
     context?.drawImage(image, x, y, width, height);
   });
   const completion = $derived.by(() => {
-    const before = draft.slice(0, box?.selectionStart ?? draft.length);
-    const match = before.match(/(?:^|\s):([a-z0-9_]{1,32})$/);
-    return match ? activeEmoji.filter((e) => [e.name, ...e.aliases].some((name) => name.startsWith(match[1]))).slice(0, 8) : [];
+    const query = emojiCompletionQuery(draft, box?.selectionStart ?? draft.length);
+    return query ? activeEmoji.filter((e) => [e.name, ...e.aliases].some((name) => name.startsWith(query))).slice(0, 8) : [];
   });
 
   function insertEmoji(name: string) {
     const at = box?.selectionStart ?? draft.length;
-    const before = draft.slice(0, at);
-    const match = before.match(/(?:^|\s):([a-z0-9_]{1,32})$/);
-    const from = match ? at - match[1].length - 1 : at;
+    const from = emojiInsertFrom(draft, at);
     insertText(`:${name}: `, from, box?.selectionEnd ?? at);
     emojiPicker = false;
     queueMicrotask(() => { box?.focus(); box?.setSelectionRange(from + name.length + 3, from + name.length + 3); });
@@ -456,7 +472,7 @@
   async function addEmoji() {
     emojiError = '';
     const name = emojiName.trim();
-    if (!emojiFile || !/^[a-z0-9_]{2,32}$/.test(name)) { emojiError = 'Choose an image and a 2–32 character lowercase name.'; return; }
+    if (!emojiFile || !core.emojiValidName(name)) { emojiError = 'Choose an image and a 2–32 character lowercase name.'; return; }
     if (activeEmoji.some((e) => e.name === name)) { emojiError = 'That emoji name is already in use.'; return; }
     if (!['image/png', 'image/webp', 'image/gif'].includes(emojiFile.type)) { emojiError = 'Use PNG, WebP, or GIF.'; return; }
     try {
@@ -474,7 +490,7 @@
       const staged = await stageBlob(blob, blob.type, sync.accountId);
       sync.create('emoji.create', 'server', sync.newId(), {
         name,
-        aliases: emojiAliases.split(',').map((a) => a.trim()).filter((a) => /^[a-z0-9_]{2,32}$/.test(a)),
+        aliases: emojiAliases.split(',').map((a) => a.trim()).filter((a) => core.emojiValidName(a)),
         category: emojiCategory.trim() || 'Custom',
         blob_hash: staged.hash,
         is_animated: emojiFile.type === 'image/gif',
@@ -922,9 +938,7 @@
   }
 
   function sharingOutward(targetId: string, targetSpaceId: string, sourceSpaceId: string, sensitive: boolean): boolean {
-    if (targetId === current?.id) return false;
-    const sourceSpace = ss.find((s) => s.id === sourceSpaceId);
-    return (sourceSpace?.kind === 'internal' && targetSpaceId !== sourceSpaceId) || sensitive || !!privacyRoot?.member_ids?.length;
+    return isSharingOutward(targetId, current?.id, targetSpaceId, sourceSpaceId, ss, sensitive, !!privacyRoot?.member_ids?.length);
   }
 
   function moveQuote(targetId: string) {
@@ -994,7 +1008,7 @@
     void projection;
     return sync.syncIssues().filter((i) => ['message.send', 'message.forward'].includes(i.kind) && i.payload.channel_id === current?.id);
   });
-  const slowLabel = (s: number) => (s < 60 ? `${s} s` : s < 3600 ? `${s / 60} min` : `${s / 3600} h`);
+  const slowLabel = slowModeLabel;
   // a group's name, description and face: its owner and admins (D-099)
   const groupEditable = $derived(!!space && canEditSpace(space.kind, roleIn(projection.rows.space_member, space.id, directory.get(space.id), sync.accountId)));
   const canManage = $derived.by(() => {
@@ -1037,10 +1051,8 @@
   $effect(() => {
     if (current && grouped.length) performance.mark(`chorus:channel-shown:${current.id}`);
   });
-  // who reads as here, for display: members inside a fronting subsystem come with it (D-092);
-  // speakers, reads and visibility keep `fronting`, the front exactly as switched
-  // the front exactly as switched (D-102: subsystems expand only for which side a bubble sits on)
-  const shownFront = $derived({ entries: fronting, via: new Map<string, string>() });
+  // Inferred display entries never become recorded viewers of a kept message.
+  const shownFront = $derived(shownBody(projection, sync.accountId));
   // the conversation's face and words (Figma F5.21 header and info)
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
   const closedText = $derived(closedForUs ? closedLine(closedForUs.memberIds, nameOf) : null);
@@ -1059,7 +1071,7 @@
     : space?.kind === 'shared' && spaceChannels.length <= 1 ? space.name
     : current?.name ?? 'Chat');
   // a channel is named with its # (Figma F5.16); a chat that carries a person's or a space's name is not
-  const headTitle = $derived(!lockedOut && current && current.kind !== 'thread' && current.kind !== 'member_dm' && !current.special && roomTitle === current.name && space?.kind !== 'dm' ? `# ${roomTitle}` : roomTitle);
+  const headTitle = $derived(formatHeadTitle(lockedOut, current, space?.kind, roomTitle));
   const roomSubtitle = $derived.by(() => {
     if (current?.kind === 'thread') return parentChannel ? `in #${parentChannel.name}` : '';
     if (closedForUs) {
@@ -1118,15 +1130,7 @@
   // beside a name: the author's layer when they aren't in the innermost one, or another system's name
   const innermost = $derived(frontLayers(projection, sync.accountId)[0]?.id);
   function tagOf(m: MessageRow): string | undefined {
-    if (space?.kind !== 'internal') {
-      if (!m.account_id || m.account_id === sync.accountId) return undefined;
-      const a = directory.get(space?.id ?? '')?.accounts.find((x) => x.id === m.account_id);
-      return a?.display_name ?? (a?.handle ? `@${a.handle}` : undefined);
-    }
-    const authors = authorIds(lineage, m);
-    if (authors.length !== 1) return undefined;
-    const e = shownFront.entries.find((f) => f.subject_type === 'member' && f.subject_id === authors[0]);
-    return e && e.level !== innermost ? layerNames.get(e.level)?.toLowerCase() : undefined;
+    return formatTagOf(m, space?.kind, sync.accountId, directory.get(space?.id ?? '')?.accounts, authorIds(lineage, m), shownFront.entries, innermost, layerNames);
   }
   // members by where they are now (innermost layer first), with how far behind each one reads
   const byLayer = $derived.by(() => {
@@ -1140,7 +1144,7 @@
       const via = shownFront.via.get(m.id);
       const mark = perMember ? marks.get(m.id) : undefined;
       const behind = mark === undefined ? 0 : read.filter((x) => !x.deleted && x.occurred_at > mark && !x.authors.includes(m.id)).length;
-      return { m, rank: (e ? order.indexOf(e.level) : 99) * 2 + (via ? 1 : 0), layer: e ? `${layerNames.get(e.level)?.toLowerCase() ?? ''}${via ? ` with ${via}` : ''}` : undefined, unread: behind };
+      return { m, rank: (e ? order.indexOf(e.level) : 99) * 2 + (via ? 1 : 0), layer: e ? `${layerNames.get(e.level)?.toLowerCase() ?? ''}${via ? ` with ${nameOf(via)}` : ''}` : undefined, unread: behind };
     }).sort((a, b) => a.rank - b.rank || nameOf(a.m.id).localeCompare(nameOf(b.m.id)));
   });
   const roomMedia = $derived(visibleMsgs.filter((m) => !m.deleted && !m.cw).flatMap((m) => m.attachments.filter((a) => a.mime.startsWith('image/') && !a.is_spoiler)).reverse());
@@ -1162,11 +1166,7 @@
     const next = withCustom(folderSettings, setChat(folder, current.id, chatFolder, !holds(folder, current.id, chatFolder)));
     sync.create('pref.set', sync.accountScope, null, { device: '', key: FOLDERS_PREF, value: toJson(next) });
   }
-  const roomLinks = $derived(visibleMsgs.filter((m) => !m.deleted && !m.cw).flatMap((m) => m.entities.flatMap((e) => {
-    if (!['url', 'text_link'].includes(e.type) || m.entities.some((s) => s.type === 'spoiler' && s.offset < e.offset + e.length && s.offset + s.length > e.offset)) return [];
-    const url = e.type === 'url' ? m.text.slice(e.offset, e.offset + e.length) : String(e.url ?? '');
-    return /^https?:\/\//i.test(url) ? [{ id: `${m.id}:${e.offset}`, url, label: m.text.slice(e.offset, e.offset + e.length) }] : [];
-  })).reverse());
+  const roomLinks = $derived(extractRoomLinks(visibleMsgs));
 
   const infoTabs = $derived<{ id: InfoTab; label: string; count: number }[]>([
     ...(space?.kind === 'internal' && !homeHidden ? [{ id: 'members' as const, label: 'Members', count: byLayer.length }] : []),
@@ -1284,7 +1284,7 @@
     if (!latest) return;
     // the account, and with "track reading per member" whoever is fronting (core decides)
     const marks = new Map(marksHere.map((m) => [m.member, m.at]));
-    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, liveFronting, ownSenders.map((m) => m.id))) {
+    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, liveFronting, acting ? [...ownIds] : ownSenders.map((m) => m.id))) {
       const at = reader === '' ? lastRead(projection, current.id, sync.accountId) : marks.get(reader) ?? 0;
       const key = `${current.id}|${reader}`;
       if (latest.occurred_at <= at || marked.get(key) === latest.id) continue;
@@ -1734,6 +1734,14 @@
           {embedLookup}
           extra={pollFor}
         />
+        {#if m.visibility?.mode === 'members' && m.account_id === sync.accountId && !m.deleted}
+          {@const reasons = audienceInfo(projection, sync.accountId, m.visibility.member_ids ?? [], viewingAs ? [...activeMembers, viewingAs] : activeMembers)}
+          {#if reasons.length}
+            <details class="hint"><summary>Message info</summary>
+              {#each reasons as reason}<p>{nameOf(reason.reader)} reads messages kept to {nameOf(reason.target)} ({reason.name})</p>{/each}
+            </details>
+          {/if}
+        {/if}
         {/if}
       {:else}
         {#if !lockedOut}<EmptyState icon="chat" label="No messages yet" />{/if}
@@ -1841,7 +1849,7 @@
             {#if who}<span class="m-face" style="background: {color(who.id).ring}; color: {color(who.id).avatar_ink}"><AvatarImage hash={who.avatar_blob} glyph={who.sigils[0] ?? who.name[0]} name={who.name} /></span>
             {:else}<span class="m-face" class:front={mention.type === 'front'}>{mention.type === 'front' ? '@' : mention.name[0]?.toUpperCase()}</span>{/if}
             <strong>@{mention.name}</strong>
-            <small>{mention.type === 'front' ? 'whoever fronts when it arrives' : who ? (layer ? layerNames.get(layer.level)?.toLowerCase() ?? '' : mention.handle ? `@${mention.handle}` : '') : ''}</small>
+            <small>{mention.type === 'front' ? mentionHint : who ? (layer ? layerNames.get(layer.level)?.toLowerCase() ?? '' : mention.handle ? `@${mention.handle}` : '') : ''}</small>
           </button>
         {/each}
       </div>

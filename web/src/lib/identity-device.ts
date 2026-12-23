@@ -1,11 +1,12 @@
 // The thin client bridge to core's R2r resolver (`identityResolve`) for this device's own data.
-// The client caches per projection snapshot and reader; core owns every rule. Never use this
+// The client caches per identity input set and reader; core owns every rule. Never use this
 // device view as a server authorization decision (IDENTITY §11.5, D-536).
 import { createSubscriber } from 'svelte/reactivity';
-import { core, type IdentityCfg, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json } from './core';
+import { core, type IdentityCfg, type ImpactPreview, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json, type TypePreview } from './core';
 import { channels } from './data';
-import { wakeAt } from './lineage';
-import { identityRows } from './duals';
+import { remapRows, wakeAt } from './lineage';
+import { bodyPresence } from './front-view';
+import { hasRelationRows, identityRows, TABLES } from './duals';
 import type { Projection } from './sync/client';
 
 type Row = { exists?: boolean; fields: Record<string, unknown> };
@@ -87,18 +88,42 @@ export function deviceChats(p: Projection, ancestors?: Ancestors): Record<string
 
 interface CachedResolution {
   value: IdentityResolution;
+  at: number;
   expiresAt: number;
 }
 
 export interface DeviceIdentity {
+  composer(channel: string, now?: number): IdentityResolution;
   /** Ask the §5.7 device view for one channel (and optionally one member's composer). */
   resolution(channel: string | null, member?: string | null, now?: number): IdentityResolution;
-  /** The full counted answer (for the editor's inseparable notes), cached too. */
+  /** Additional stage-4 questions (audience, side and profile posts). */
+  query(query: IdentityQuery, now?: number): IdentityResolution;
+  /** The full counted answer, including the editor's inseparable notes. */
   counted(now?: number): IdentityResolution;
 }
 
-/** Per projection snapshot, account, reader and ancestor set; a new projection invalidates it. */
-const resolvers = new WeakMap<Projection, Map<string, DeviceIdentity>>();
+// Copy-on-write tables survive unrelated deltas. Messages are patched in place, so
+// snapshot only thread parent rows (including tombstones that shadow remote ancestors).
+type Answers = Map<string, DeviceIdentity>;
+const snapshots = new WeakMap<Projection, Answers>();
+const latest = new WeakMap<object, { inputs: unknown[]; answers: Answers }>();
+function resolverMap(p: Projection): Answers {
+  const hit = snapshots.get(p);
+  if (hit) return hit;
+  const inputs: unknown[] = [...TABLES.map(t => p.rows[t]), ...Object.values(remapRows(p)),
+    p.rows.system, p.rows.space, p.rows.channel, p.sets.group_membership, p.fronts, p.front_systems];
+  for (const c of Object.values(p.rows.channel ?? {})) {
+    const parent = c.fields.parent_message_id;
+    if (typeof parent === 'string') inputs.push(p.rows.message?.[parent]);
+  }
+  const key = p.rows.pref ?? p.fronts;
+  const prior = latest.get(key);
+  const answers = prior && inputs.length === prior.inputs.length && inputs.every((v, i) => v === prior.inputs[i])
+    ? prior.answers : new Map<string, DeviceIdentity>();
+  latest.set(key, { inputs, answers });
+  snapshots.set(p, answers);
+  return answers;
+}
 const ancestorIds = new WeakMap<object, number>();
 let ancestorSeq = 0;
 function ancestorKey(ancestors?: Ancestors): string {
@@ -141,11 +166,7 @@ export function deviceIdentity(
   const reader = opts.reader ?? null;
   const ancestors = opts.ancestors;
   const key = `${accountId}\u0000${reader}\u0000${ancestorKey(ancestors)}`;
-  let byKey = resolvers.get(p);
-  if (!byKey) {
-    byKey = new Map();
-    resolvers.set(p, byKey);
-  }
+  const byKey = resolverMap(p);
   let resolver = byKey.get(key);
   if (resolver) return resolver;
 
@@ -173,42 +194,151 @@ export function deviceIdentity(
     }
     wake();
   };
-  const ask = (now: number, key: string, channel: string | null, member: string | null): IdentityResolution => {
+  const ask = (now: number, key: string, query?: IdentityQuery): IdentityResolution => {
     syncEpoch();
     const hit = cache.get(key);
-    if (hit && now < hit.expiresAt) return hit.value;
+    if (hit && now >= hit.at && now < hit.expiresAt) return hit.value;
     presence ??= devicePresence(p, accountId);
-    chats ??= deviceChats(p, ancestors);
+    const needsChats = query?.channel || query?.deviceList;
+    if (needsChats) chats ??= deviceChats(p, ancestors);
     cfgProjection ??= identityProjection(p);
-    const query = channel == null ? undefined : ({
-      deviceView: true,
-      channel,
-      ...(member != null ? { member } : {}),
-    } as IdentityQuery & { deviceView: true });
-    const moment: IdentityMoment = { at: now, presence, reader, chats };
+    const moment: IdentityMoment = { at: now, presence, reader, chats: needsChats ? chats : undefined };
     if (query) moment.query = query;
     const cfg: IdentityCfg = { projection: cfgProjection, account: accountId };
     const value = core.identityResolve(cfg, moment);
     const expiry = value.nextExpiryMs;
     const expiresAt = typeof expiry === 'number' && Number.isFinite(expiry) ? expiry : Number.POSITIVE_INFINITY;
-    cache.set(key, { value, expiresAt });
+    cache.set(key, { value, expiresAt, at: now });
     return value;
   };
 
   resolver = {
+    composer(channel, now = Date.now()) {
+      return this.query({ channel, deviceView: true, deviceSpeakers: true }, now);
+    },
     resolution(channel, member = null, now = Date.now()) {
       resumeSub();
-      const value = ask(now, `${channel ?? ''}\u0000${member ?? ''}`, channel, member);
+      const value = ask(now, `${channel ?? ''}\u0000${member ?? ''}`, channel == null ? undefined : { deviceView: true, channel, member });
+      armWake(now);
+      return value;
+    },
+    query(query, now = Date.now()) {
+      resumeSub();
+      const value = ask(now, JSON.stringify(query), query);
       armWake(now);
       return value;
     },
     counted(now = Date.now()) {
       resumeSub();
-      const value = ask(now, '\u0000counted', null, null);
+      const value = ask(now, '\u0000counted');
       armWake(now);
       return value;
     },
   };
   byKey.set(key, resolver);
   return resolver;
+}
+
+interface Edge { from: string; to: string; reltype: string }
+interface Entry { member: string; primary?: boolean; layers?: string[]; why: { edge?: Edge; here?: { layers: string[] } }[] }
+interface Counted {
+  present: Record<string, Record<string, Entry[]>>;
+  edges?: { see_messages?: Edge[] };
+}
+
+export function purposePool(p: Projection, account: string, front: string, purpose: 'reading' | 'mentions' | 'authorship') {
+  const counted = deviceIdentity(p, account).counted().counted as Counted;
+  return counted.present[front]?.[purpose] ?? [];
+}
+
+export function authorshipPool(p: Projection, account: string, front: string) {
+  const { fronting, eligible_fronting } = deviceIdentity(p, account).query({ authorshipFront: front }).authorship!;
+  return { fronting, eligible_fronting };
+}
+
+export function shownBody(p: Projection, account: string) {
+  const entries = [...bodyPresence(p, account)];
+  const via = new Map<string, string>();
+  if (hasRelationRows(p)) {
+    for (const e of deviceIdentity(p, account).counted().shown as Entry[]) {
+      const source = e.why.find(r => r.edge)?.edge?.to;
+      if (!source || entries.some(r => r.subject_type === 'member' && r.subject_id === e.member)) continue;
+      const level = e.why.find(r => r.here)?.here?.layers[0] ?? 'front';
+      entries.push({ subject_type: 'member', subject_id: e.member, level, is_primary: false });
+      via.set(e.member, source);
+    }
+  }
+  return { entries, via };
+}
+
+function typeName(p: Projection, edge: Edge) {
+  return String(p.rows.relationship_type?.[edge.reltype]?.fields.name ?? 'Relationship');
+}
+
+export function listedBeside(p: Projection, account: string, id: string) {
+  if (!hasRelationRows(p)) return [];
+  return (deviceIdentity(p, account).counted().listed as Edge[])
+    .filter(edge => edge.to === id).map(edge => ({ member: edge.from, name: typeName(p, edge) }));
+}
+
+export function audienceReaders(p: Projection, account: string, listed: string[]) {
+  const answer = deviceIdentity(p, account).query({ listed }).audience;
+  return answer && answer !== 'any' ? answer.only : [];
+}
+
+// Only describe readers granted by core. Edges supply labels, never authorization.
+export function audienceInfo(p: Projection, account: string, listed: string[], readers: string[]) {
+  if (!hasRelationRows(p)) return [];
+  const allowed = audienceReaders(p, account, listed);
+  const counted = deviceIdentity(p, account).counted().counted as Counted;
+  return (counted.edges?.see_messages ?? []).filter(edge =>
+    readers.includes(edge.from) && !listed.includes(edge.from) && allowed.includes(edge.from) && allowed.includes(edge.to)
+  ).map(edge => ({ reader: edge.from, target: edge.to, name: typeName(p, edge) }));
+}
+
+/** IDENTITY_STEP2 §5 (D-534, D-535, D-545): what saving `change`, a whole relation type snapshot,
+ *  would do, over this device's own rows, presence and chats. Core words every line; the editor
+ *  shows them as returned. */
+export function previewType(
+  p: Projection,
+  account: string,
+  change: Json,
+  names: Record<string, string>,
+  terminology: Record<string, string>,
+  at: number = Date.now(),
+): TypePreview {
+  return core.identityPreviewType(
+    { projection: identityProjection(p), account },
+    { at, presence: devicePresence(p, account), chats: deviceChats(p), names, terminology },
+    change,
+  );
+}
+
+/** A relationship as it would stand: every projected field, edits laid over the stored ones. */
+export interface ProposedRow { id: string; fields: Record<string, unknown> }
+export interface PreviewWords { names: Record<string, string>; terminology: Record<string, string> }
+
+/** Core's account of what `row` does and what saving it changes (IDENTITY_STEP2 §5). Nothing is
+ *  judged here: a v1 row only gets the ends its own columns name, as core reads it from storage.
+ *  `type` stands in for one this account has not written yet (a template). */
+export function previewRelation(
+  p: Projection, account: string, row: ProposedRow, words: PreviewWords,
+  type: ProposedRow | null = null, at = Date.now(),
+): ImpactPreview {
+  const base = identityProjection(p) as { rows: Record<string, Record<string, unknown>>; sets: unknown };
+  const types = (base.rows.relationship_type ?? {}) as Record<string, Row>;
+  const stored = type && !types[type.id]?.exists ? { ...types, [type.id]: { exists: true, fields: type.fields } } : types;
+  const f = row.fields;
+  const same = stored[f.type_id as string]?.fields.is_symmetric;
+  const role = (side: string) => (same === true || same === 1 ? 'peer' : side);
+  const ends = Array.isArray(f.ends) ? f.ends : [
+    { role: role('from'), kind: 'member', id: f.from_member_id }, { role: role('to'), kind: 'member', id: f.to_id }];
+  const change = {
+    id: row.id, type_id: f.type_id, ends, since_at: f.since_at ?? null, until_at: f.until_at ?? null,
+    certain: f.certain !== false, priority: f.priority ?? null, condition: f.condition ?? null, effects: f,
+    created_seq: f.created_seq ?? null, created_hlc: f.created_hlc ?? null,
+  };
+  return core.identityPreviewRelation(
+    { projection: { ...base, rows: { ...base.rows, relationship_type: stored } }, account },
+    { at, presence: devicePresence(p, account), chats: deviceChats(p), ...words }, change);
 }

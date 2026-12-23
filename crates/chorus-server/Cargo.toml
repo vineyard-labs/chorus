@@ -25,7 +25,7 @@ futures-util = "0.3.34"
 hkdf = "0.12"
 http-body = "1.1.0"
 mimalloc = { version = "0.1.52", default-features = false }
-p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "pkcs8"] }
 rand = "0.10.3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
@@ -48,7 +48,6 @@ include_dir = { version = "0.7", optional = true }
 rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-winapi-util = "=0.1.11"
 windows-service = "0.8"
 windows-permissions = "=0.2.4"
 winsafe = { version = "=0.0.29", features = ["advapi"] }
@@ -64,5 +63,5 @@ test-hooks = []
 chorus-core = { path = "../chorus-core", features = ["access-reference"] }
 chorus-server = { path = ".", features = ["test-hooks"] }
 proptest = "1"
-reqwest = { version = "0.13.5", features = ["json"] }
-tokio-tungstenite = "0.30.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+tokio-tungstenite = "0.29.0"

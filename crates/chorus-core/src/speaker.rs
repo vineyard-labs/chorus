@@ -310,6 +310,29 @@ pub struct SpeakerContext {
     pub members: Vec<String>,
 }
 
+/// Stage 3 has already applied lineage and selected the layer pool. Keep inferred
+/// entries (no layer) and let default_speaker apply the legacy level preference
+/// only when the front has no explicit authorship selection.
+pub fn counted_authorship(counted: &crate::identity::expand::Counted, front: &str) -> SpeakerContext {
+    let candidates = counted
+        .present
+        .get(front)
+        .and_then(|p| p.get("authorship"))
+        .into_iter()
+        .flatten()
+        .map(|e| Fronter {
+            member_id: e.member.clone(),
+            is_primary: e.primary,
+            level: e.layers.first().cloned().unwrap_or_default(),
+        })
+        .collect();
+    if counted.authorship_layers_unset.contains(front) {
+        SpeakerContext { fronting: candidates, ..Default::default() }
+    } else {
+        SpeakerContext { eligible_fronting: Some(candidates), ..Default::default() }
+    }
+}
+
 /// Who the speaker chip shows before anyone picks (SPEC §5.2), as authors in order; empty =
 /// nobody (the composer asks). A person speaks as itself; else `member` → that member,
 /// `latch` → who spoke last here, `off` → nobody; and everything that finds nobody falls back to

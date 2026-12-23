@@ -120,6 +120,16 @@ pub fn feed_parse(query: String) -> Result<String, CoreError> {
     wrap(api::feed_parse(&query))
 }
 
+#[uniffi::export]
+pub fn feed_filter(ast_json: String, items_json: String, context_json: String) -> Result<String, CoreError> {
+    wrap(api::feed_filter(&ast_json, &items_json, &context_json))
+}
+
+#[uniffi::export]
+pub fn emoji_valid_name(name: String) -> bool {
+    api::emoji_valid_name(&name)
+}
+
 /// Who the speaker chip shows before anyone picks (SPEC §5.2, D-074): `{mode: off|front|latch|
 /// member, member?, fronting: [{member_id, is_primary, level}], self_member?, last_authors,
 /// members}` → member ids (JSON array; empty = nobody). The mode is the account's pref
@@ -236,6 +246,16 @@ pub fn contains_row_id(account_id: String, member_id: String) -> String {
 #[uniffi::export]
 pub fn dual_template(account_id: String) -> String {
     api::dual_template(&account_id)
+}
+
+#[uniffi::export]
+pub fn relationship_picker(input: String) -> String {
+    api::relationship_picker(&input)
+}
+
+#[uniffi::export]
+pub fn relationship_rows(input: String) -> String {
+    api::relationship_rows(&input)
 }
 
 /// D-132: Notes' `#tags`, per message and as chips (`chorus_core::api::note_tags`).
@@ -945,10 +965,20 @@ impl CoreReplica {
         wrap(self.lock().create_records(&new_op_json, &device_now_json, &random))
     }
 
+    pub fn relationship_warnings(&self, input: String) -> Result<String, CoreError> {
+        wrap(self.lock().relationship_warnings(&input))
+    }
+
     /// Ops that stand or fall together (`[{id, kind, scope, entity_id, payload}]`) →
     /// `{"ids": […], "frames": [wire string, …]}`; an error means none was added.
     pub fn create_batch(&self, ops_json: String, device_now_json: String) -> Result<String, CoreError> {
         wrap(self.lock().create_batch(&ops_json, &device_now_json))
+    }
+
+    /// [`create_batch`] for ops that must also arrive together (SYNC §6.5): one push batch, taken
+    /// by the server all or none.
+    pub fn create_unit(&self, ops_json: String, device_now_json: String) -> Result<String, CoreError> {
+        wrap(self.lock().create_unit(&ops_json, &device_now_json))
     }
 
     /// `{"remaps": […]}`: the account's remaps in order, each with its companion ops (IDENTITY §4.7).
@@ -973,6 +1003,21 @@ impl CoreReplica {
 }
 
 // ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
+
+#[uniffi::export]
+pub fn maybe_renew_time_rules(input: String) -> Result<String, CoreError> {
+    wrap(api::maybe_renew_time_rules(&input))
+}
+
+#[uniffi::export]
+pub fn identity_preview_type(cfg: String, moment: String, change: String) -> Result<String, CoreError> {
+    wrap(api::identity_preview_type(&cfg, &moment, &change))
+}
+
+#[uniffi::export]
+pub fn identity_preview_relation(cfg: String, moment: String, change: String) -> Result<String, CoreError> {
+    wrap(api::identity_preview_relation(&cfg, &moment, &change))
+}
 
 /// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
 /// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.

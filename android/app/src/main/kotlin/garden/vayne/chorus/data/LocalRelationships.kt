@@ -1,16 +1,22 @@
 package garden.vayne.chorus.data
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class RelationshipType(val id: String, val name: String, val inverseName: String?, val symmetric: Boolean)
 data class MemberRelationship(val id: String, val fromMemberId: String, val toKind: String,
     val toId: String?, val toLabel: String?, val typeId: String, val note: String?, val visibility: String = "{\"mode\":\"private\"}")
 data class ProfileLink(val id: String, val type: String, val target: String, val note: String?)
-/** One line of F6.5: who is on the other end of [memberId]'s link, and how. [inside] is one of our own members. */
-data class RelationshipRow(val id: String, val otherId: String?, val name: String, val inside: Boolean, val type: String, val note: String?, val outgoing: Boolean)
+/** One line of F6.5: who is on the other end of a link, and how. [inside] is one of our own members, or a group;
+ *  [groups]: a group is an end; [needs]: a note or visibility edit needs ident4. */
+data class RelationshipRow(val id: String, val otherId: String?, val name: String, val inside: Boolean, val type: String, val note: String?, val outgoing: Boolean,
+    val groups: Boolean = false, val needs: Boolean = false)
 
 /** Account-local relationship rows and their profile labels. */
 object LocalRelationships {
+    /** How many stored rows use type [typeId] (the type editor's Delete guard). Per type, never per member. */
+    fun usesOfType(rows: List<MemberRelationship>, typeId: String): Int = rows.count { it.typeId == typeId }
+
     fun typePayload(name: String, inverseName: String?, symmetric: Boolean): JSONObject = JSONObject()
         .put("name", name).put("inverse_name", if (symmetric) name else inverseName ?: JSONObject.NULL)
         .put("is_symmetric", symmetric)
@@ -42,37 +48,95 @@ object LocalRelationships {
         MemberRelationship(id, from, kind, toId, toLabel, type, f.string("note"), f.optJSONObject("visibility")?.toString() ?: "{\"mode\":\"private\"}")
     }
 
-    /** [memberId]'s links, ours first; [others] names members of other accounts by id (the server's targets). */
-    fun rows(model: Model, memberId: String, others: Map<String, String> = emptyMap()): List<RelationshipRow> {
-        val types = model.relationshipTypes.associateBy { it.id }
-        return model.relationships.mapNotNull { link ->
-            val outgoing = link.fromMemberId == memberId
-            if (!outgoing && !(link.toKind == "member" && link.toId == memberId)) return@mapNotNull null
-            val type = types[link.typeId]
-            val typeName = if (outgoing || type?.symmetric == true) type?.name ?: "Relationship"
-                else type?.inverseName ?: "${type?.name ?: "Relationship"} (incoming)"
-            val otherId = if (outgoing) link.toId.takeIf { link.toKind == "member" } else link.fromMemberId
-            val mine = otherId?.let { model.member(it) }
-            RelationshipRow(link.id, otherId, mine?.shownName ?: otherId?.let { others[it] } ?: link.toLabel ?: "Someone",
-                mine != null, typeName, link.note, outgoing)
-        }.sortedWith(compareByDescending<RelationshipRow> { it.inside }.thenBy { it.name.lowercase() }.thenBy { it.id })
+    /** A type as projected; before the identity rows load, what the type list knows of it. */
+    private fun typeFields(model: Model, id: String): JSONObject = RelationMore.fields(model.identityProjection, id, "relationship_type")
+        ?: model.relationshipTypes.find { it.id == id }?.let { typePayload(it.name, it.inverseName, it.symmetric) } ?: JSONObject()
+
+    internal data class View(val rows: List<RelationshipRow>, val pairs: List<RelationMore.PairRow>)
+
+    private val ROW = listOf("type_id", "form", "ends", "from_member_id", "to_kind", "to_id", "to_label")
+
+    /** Every row [id] is an end of, as core reads it from there (D-443, `relationship_view`): who is on
+     *  the other side, in which words, and whether changing it needs ident4. */
+    private fun described(model: Model, id: String, stored: Map<String, JSONObject?>, others: Map<String, String>): Map<String, JSONObject> {
+        val rows = JSONObject()
+        val types = JSONObject()
+        val current = JSONObject()
+        val names = JSONObject()
+        fun member(id: String) {
+            if (current.has(id)) return
+            val now = model.lineage?.current(id) ?: listOf(id)
+            current.put(id, JSONArray(now))
+            for (m in now + id) (model.member(m)?.shownName ?: others[m] ?: model.goneNames[m])?.let { names.put(m, it) }
+        }
+        for (link in model.relationships) {
+            val f = stored[link.id]
+            // a group row says nothing until its ends are here
+            if (f == null && link.toKind == "group") continue
+            val row = JSONObject()
+            if (f != null) for (key in ROW) f.opt(key)?.let { row.put(key, it) }
+            else row.put("type_id", link.typeId).put("from_member_id", link.fromMemberId).put("to_kind", link.toKind)
+                .put("to_id", link.toId ?: JSONObject.NULL).put("to_label", link.toLabel ?: JSONObject.NULL)
+            row.optJSONArray("ends")?.let { ends ->
+                for (i in 0 until ends.length()) ends.optJSONObject(i)?.let { e ->
+                    val end = e.optString("id")
+                    if (e.optString("kind") == "group") model.group(end)?.let { names.put(end, it.name) } else member(end)
+                }
+            }
+            row.string("from_member_id")?.let(::member)
+            if (row.optString("to_kind") == "member") row.string("to_id")?.let(::member)
+            rows.put(link.id, row)
+            if (!types.has(link.typeId)) types.put(link.typeId, typeFields(model, link.typeId))
+        }
+        if (rows.length() == 0) return emptyMap()
+        val input = JSONObject().put("account", model.viewerAccountId.orEmpty()).put("types", types).put("rows", rows)
+            .put("current", current).put("names", names)
+            .put("self", JSONObject().put("kind", if (model.group(id) != null) "group" else "member").put("id", id))
+        val out = JSONArray(uniffi.chorus_ffi.relationshipRows(input.toString()))
+        return (0 until out.length()).map(out::getJSONObject).associateBy { it.getString("id") }
     }
 
-    fun forMember(model: Model, memberId: String): List<ProfileLink> {
+    /** Resolve membership once for the profile, the ordinary editor and Advanced. Only direct ends appear here. */
+    internal fun view(model: Model, memberId: String, now: Long, others: Map<String, String> = emptyMap()): View {
         val types = model.relationshipTypes.associateBy { it.id }
-        return model.relationships.mapNotNull { link ->
-            val outgoing = link.fromMemberId == memberId
-            if (!outgoing && !(link.toKind == "member" && link.toId == memberId)) return@mapNotNull null
-            val type = types[link.typeId]
-            val name = if (outgoing || type?.symmetric == true) type?.name ?: "Relationship"
-                else type?.inverseName ?: "${type?.name ?: "Relationship"} (incoming)"
-            val target = if (outgoing) {
-                if (link.toKind == "member") model.member(link.toId.orEmpty())?.shownName ?: "Member"
-                else link.toLabel ?: link.toId ?: "Someone"
-            } else model.member(link.fromMemberId)?.shownName ?: "Member"
-            ProfileLink(link.id, name, target, link.note)
+        val fields = model.relationships.associate { it.id to RelationMore.fields(model.identityProjection, it.id) }
+        val replaced = fields.values.mapNotNullTo(hashSetOf()) { it?.string("supersedes") }
+        val pairs = mutableListOf<RelationMore.PairRow>()
+        val plain = mutableListOf<RelationshipRow>()
+        val views = described(model, memberId, fields, others)
+        for (link in model.relationships) {
+            val v = views[link.id] ?: continue
+            val f = fields[link.id]
+            val people = v.getJSONArray("members").let { a -> List(a.length(), a::getString) }
+            val opposite = v.getJSONArray("others").let { a -> List(a.length(), a::getJSONObject) }
+            val groups = v.getBoolean("groups")
+            val written = f?.optJSONArray("ends")
+            // a dual has its own sheet; only one of two members is edited here too, under Advanced
+            val dual = written != null &&
+                RelationMore.fields(model.identityProjection, link.typeId, "relationship_type")?.optString("template") == "dual"
+            if (dual && (groups || written!!.length() > 2)) continue
+            val until = f?.optLong("until_at")?.takeUnless { f.isNull("until_at") }
+            val ended = link.id in replaced || (until != null && until <= now)
+            if (f != null && people.all { it in model.ownMemberIds } && opposite.all { it.getString("kind") in setOf("member", "group") }) {
+                val sides = v.optJSONArray("sides")?.let { a -> List(a.length(), a::getString) }
+                pairs += RelationMore.PairRow(link.id, v.getString("title"), v.getString("everyone"), sides,
+                    types[link.typeId]?.name ?: "Relationship", people.firstOrNull().orEmpty(),
+                    f.optLong("since_at").takeUnless { f.isNull("since_at") }, until, ended, dual, !f.optBoolean("certain", true))
+            }
+            if (ended || dual) continue
+            plain += RelationshipRow(link.id, v.string("other_id"), v.getString("name"),
+                opposite.all { it.getString("kind") == "group" || model.member(it.getString("id")) != null },
+                v.getString("label"), link.note, v.getBoolean("outgoing"), groups, v.getBoolean("needs"))
         }
+        return View(plain.sortedWith(compareByDescending<RelationshipRow> { it.inside }
+            .thenBy { it.name.lowercase() }.thenBy { it.id }), pairs)
     }
+
+    fun rows(model: Model, memberId: String, others: Map<String, String> = emptyMap()): List<RelationshipRow> =
+        view(model, memberId, System.currentTimeMillis(), others).rows
+
+    fun forMember(model: Model, memberId: String): List<ProfileLink> =
+        rows(model, memberId).map { ProfileLink(it.id, it.type, it.name, it.note) }
 
     private fun JSONObject.string(key: String): String? =
         optString(key).takeIf { has(key) && !isNull(key) && it.isNotBlank() && it != "null" }

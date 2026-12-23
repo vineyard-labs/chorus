@@ -29,6 +29,7 @@ jobs:
           node scripts/gen-tokens.mjs --check
           python3 scripts/projection-check.py
           python3 scripts/api-check.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -38,8 +39,9 @@ jobs:
           key: rust
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # release: the convergence simulator and proptests are CPU-heavy (verify.py does the same)
-      - run: cargo test --workspace --release
+      - run: cargo test -p chorus-core --lib --profile gate
+      # gate: the convergence simulator and proptests are CPU-heavy (verify.py does the same)
+      - run: cargo test --workspace --profile gate
         env:
           CHORUS_SIM_SEEDS: "1000"
           # timing budgets hold on the reference machine (verify.py); shared runners get 2x

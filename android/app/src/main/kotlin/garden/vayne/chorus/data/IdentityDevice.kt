@@ -4,7 +4,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,19 +43,60 @@ private fun malformedMembership(fields: JSONObject): Boolean {
     return false
 }
 
+private val configTables = listOf("system", "member", "member_group", "pref", "relationship_type", "relationship")
+
+internal fun hasRelationRows(p: JSONObject?): Boolean {
+    val rows = p?.optJSONObject("rows") ?: return false
+    return rows.optJSONObject("relationship") != null && rows.optJSONObject("relationship_type") != null
+}
+
+// applyDelta replaces these tables on write. Reference equality is their revision, independent
+// of JSON key order. Message history stays mutable, so compare only the thread ancestry fields.
+internal fun identityTable(section: String, table: String) =
+    if (section == "sets") table == "group_membership"
+    else table in configTables || table in Lineage.remapTables || table == "channel" || table == "space"
+
+internal fun identityInputs(p: JSONObject, account: String, chats: Boolean): List<Any?> {
+    val rows = p.optJSONObject("rows")
+    return buildList {
+        add(account)
+        add(chats)
+        for (name in configTables) add(rows?.optJSONObject(name))
+        for (name in Lineage.remapTables) add(rows?.optJSONObject(name))
+        add(p.optJSONObject("sets")?.optJSONObject("group_membership"))
+        for (name in listOf("fronts", "front_systems")) add(p.optJSONObject(name)?.optJSONObject(account))
+        if (chats) {
+            add(rows?.optJSONObject("space"))
+            add(rows?.optJSONObject("channel"))
+        }
+    }
+}
+
+internal fun sameParents(p: JSONObject, snapshot: JSONObject): Boolean {
+    val rows = snapshot.getJSONObject("rows")
+    val channels = rows.optJSONObject("channel") ?: return true
+    val before = rows.optJSONObject("message")
+    val after = p.optJSONObject("rows")?.optJSONObject("message")
+    for (id in channels.keys()) {
+        val parent = rawString(rowFields(channels, id), "parent_message_id") ?: continue
+        val a = before?.optJSONObject(parent)
+        val b = after?.optJSONObject(parent)
+        if ((a == null) != (b == null) || a?.opt("exists") != b?.opt("exists") ||
+            a?.optJSONObject("fields")?.opt("channel_id") != b?.optJSONObject("fields")?.opt("channel_id")) return false
+    }
+    return true
+}
+
 /** The compact projection core's device config and the chat input need; never other tables. */
-internal fun identitySnapshot(p: JSONObject, accountId: String): JSONObject {
+internal fun identitySnapshot(p: JSONObject, accountId: String, chats: Boolean = true): JSONObject {
     val rows = JSONObject()
     val source = p.optJSONObject("rows")
     // Full rows for the tables core's device_config and lineage read.
-    val tables = listOf(
-        "system", "member", "member_group", "pref",
-        "relationship_type", "relation" + "ship",
-    )
-    for (table in tables) source?.optJSONObject(table)?.let { rows.put(table, JSONObject(it.toString())) }
+    for (table in configTables) source?.optJSONObject(table)?.let { rows.put(table, it) }
     // Guard-only tables: keep the fields the raw channel/member checks and thread chain read, never
     // message bodies or unrelated channel metadata.
     fun pruned(table: String, keep: Set<String>, ids: Set<String>? = null) {
+        if (!chats) return
         val tableRows = source?.optJSONObject(table) ?: return
         val out = JSONObject()
         for (id in ids?.iterator() ?: tableRows.keys()) {
@@ -68,7 +108,7 @@ internal fun identitySnapshot(p: JSONObject, accountId: String): JSONObject {
                 val kept = JSONObject()
                 for (key in keep) if (fields.has(key)) {
                     val value = fields.opt(key)
-                    kept.put(key, if (value is JSONArray) JSONArray(value.toString()) else value)
+                    kept.put(key, value)
                 }
                 copy.put("fields", kept)
             }
@@ -87,16 +127,16 @@ internal fun identitySnapshot(p: JSONObject, accountId: String): JSONObject {
     pruned("message", setOf("channel_id"), parents)
     val sets = JSONObject()
     p.optJSONObject("sets")?.optJSONObject("group_membership")
-        ?.let { sets.put("group_membership", JSONObject(it.toString())) }
+        ?.let { sets.put("group_membership", it) }
     val copied = JSONObject().put("rows", rows).put("sets", sets)
     val remaps = Lineage.remapRows(p, JSONObject().put("rows", JSONObject())).getJSONObject("rows")
-    for (key in remaps.keys()) rows.put(key, JSONObject(remaps.getJSONObject(key).toString()))
+    for (key in remaps.keys()) rows.put(key, remaps.getJSONObject(key))
     val snapshot = JSONObject().put("rows", copied.getJSONObject("rows")).put("sets", copied.getJSONObject("sets"))
     val fronts = JSONObject()
-    p.optJSONObject("fronts")?.optJSONObject(accountId)?.let { fronts.put(accountId, JSONObject(it.toString())) }
+    p.optJSONObject("fronts")?.optJSONObject(accountId)?.let { fronts.put(accountId, it) }
     snapshot.put("fronts", fronts)
     val named = JSONObject()
-    p.optJSONObject("front_systems")?.optJSONObject(accountId)?.let { named.put(accountId, JSONObject(it.toString())) }
+    p.optJSONObject("front_systems")?.optJSONObject(accountId)?.let { named.put(accountId, it) }
     snapshot.put("front_systems", named)
     return snapshot
 }
@@ -179,15 +219,11 @@ internal class DeviceIdentity(
     private val resolver: IdentityResolveFn,
     private val publish: (Long) -> Unit,
 ) {
-    private data class Cached(val value: JSONObject, val expiresAt: Long)
+    private data class Cached(val value: JSONObject, val at: Long, val expiresAt: Long)
     private val cache = ConcurrentHashMap<String, Cached>()
 
-    /** Ask the §5.7 device view for one channel and optionally one member's composer. */
-    fun resolution(channel: String, member: String? = null, now: Long): JSONObject =
-        ask(now, "$channel\u0000${member.orEmpty()}", channel, member)
-
     /** The full counted answer (for inseparable notes), cached too. */
-    fun counted(now: Long): JSONObject = ask(now, "\u0000counted", null, null)
+    fun counted(now: Long): JSONObject = ask(now, "\u0000counted", null)
 
     /** Earliest cached nextExpiryMs still ahead of [now], for rendered-state invalidation. */
     fun nextExpiry(now: Long): Long? = cache.values.asSequence()
@@ -195,24 +231,52 @@ internal class DeviceIdentity(
         .filter { it != Long.MAX_VALUE && it > now }
         .minOrNull()
 
-    private fun ask(now: Long, key: String, channel: String?, member: String?): JSONObject {
-        val hit = cache[key]
-        if (hit != null && now < hit.expiresAt) return hit.value
-        val moment = JSONObject()
-            .put("at", now)
-            .put("presence", presence)
-            .put("reader", reader ?: JSONObject.NULL)
-            .put("chats", chats)
-        if (channel != null) {
-            val query = JSONObject().put("deviceView", true).put("channel", channel)
-            if (member != null) query.put("member", member)
-            moment.put("query", query)
+    fun query(query: JSONObject, now: Long = System.currentTimeMillis()): JSONObject =
+        ask(now, query.toString(), query)
+
+    fun composer(channel: String, now: Long) = query(JSONObject().put("channel", channel)
+        .put("deviceView", true).put("deviceSpeakers", true), now)
+
+    fun aligned(ids: Collection<String>) = query(JSONObject().put("speakers", JSONArray(ids.distinct()))).ids("side")
+
+    fun privateSpeakers(channel: String) = composer(channel, System.currentTimeMillis())
+        .optJSONObject("chatAccess")?.ids("speakers").orEmpty().toList()
+
+    private var lastComposer: JSONObject? = null
+    private var allowed = emptySet<String>()
+
+    @Synchronized
+    fun speakers(channel: String, now: Long): Set<String> {
+        val answer = composer(channel, now)
+        if (lastComposer !== answer) {
+            allowed = answer.ids("deviceSpeakers")
+            lastComposer = answer
         }
+        return allowed
+    }
+
+    private fun moment(now: Long) = JSONObject()
+        .put("at", now)
+        .put("presence", presence)
+        .put("reader", reader ?: JSONObject.NULL)
+        .put("chats", chats)
+
+    fun previewType(draft: TypeDraft, names: JSONObject, terms: JSONObject): TypeImpact {
+        val input = moment(System.currentTimeMillis()).put("names", names).put("terminology", terms)
+        return TypeImpact(JSONObject(uniffi.chorus_ffi.identityPreviewType(cfgJson, input.toString(), draft.change().toString())))
+    }
+
+    @Synchronized
+    private fun ask(now: Long, key: String, query: JSONObject?): JSONObject {
+        val hit = cache[key]
+        if (hit != null && now >= hit.at && now < hit.expiresAt) return hit.value
+        val moment = moment(now)
+        if (query != null) moment.put("query", query)
         val raw = try { resolver(cfgJson, moment.toString()) } catch (_: Exception) { return JSONObject() }
         val value = try { JSONObject(raw) } catch (_: Exception) { return JSONObject() }
         val expiry = value.opt("nextExpiryMs")
         val expiresAt = if (expiry is Number) expiry.toLong() else Long.MAX_VALUE
-        cache[key] = Cached(value, expiresAt)
+        cache[key] = Cached(value, now, expiresAt)
         if (expiresAt != Long.MAX_VALUE) publish(expiresAt)
         return value
     }
@@ -227,6 +291,10 @@ object DeviceChatRefresh {
     private val epoch = AtomicLong(0L)
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision
+
+    internal suspend fun refreshRendered(current: () -> Model, render: (Model) -> Unit) {
+        revision.collect { current().takeIf { it.acting }?.let(render) }
+    }
 
     internal fun epoch(): Long = epoch.get()
 
@@ -285,13 +353,14 @@ internal fun deviceIdentity(
     reader: String? = null,
     ancestors: Map<String, ChatMessage> = emptyMap(),
     resolver: IdentityResolveFn = defaultIdentityResolver,
+    strict: Boolean = false,
 ): DeviceIdentity? {
-    val snapshot = model.identityProjection ?: return null
+    val snapshot = model.identityProjection ?: model.authorshipProjection ?: return null
     val ancestorKey = if (ancestors.isEmpty()) "" else ancestors.entries.sortedBy { it.key }
         .joinToString("\u0001") { "${it.key}:${it.value.channelId.orEmpty()}" }
     val resolverKey = if (resolver === defaultIdentityResolver) "" else "\u0000r${System.identityHashCode(resolver)}"
     val epoch = DeviceChatRefresh.epoch()
-    val key = "$accountId\u0000${reader.orEmpty()}\u0000$ancestorKey$resolverKey\u0000e$epoch"
+    val key = "$accountId\u0000${reader.orEmpty()}\u0000$ancestorKey$resolverKey:$strict\u0000e$epoch"
     synchronized(model.identityCache) {
         if (epoch != DeviceChatRefresh.epoch()) return null
         if (model.identityEpoch != epoch) {
@@ -305,7 +374,14 @@ internal fun deviceIdentity(
     val coreRows = JSONObject()
     for (table in rows.keys()) if (table !in setOf("message", "channel", "space"))
         coreRows.put(table, rows.get(table))
+    if (strict) {
+        val prefs = JSONObject(coreRows.optJSONObject("pref")?.toString() ?: "{}")
+        prefs.put("||${ChatOrganize.HIDE_PRIVATE}", JSONObject().put("exists", true)
+            .put("fields", JSONObject().put("value", true)))
+        coreRows.put("pref", prefs)
+    }
     val projection = JSONObject().put("rows", coreRows).put("sets", snapshot.getJSONObject("sets"))
+    val answers = model.answers
     val created = DeviceIdentity(
         cfgJson = JSONObject().put("projection", projection).put("account", accountId).toString(),
         presence = devicePresence(snapshot, accountId),
@@ -313,9 +389,9 @@ internal fun deviceIdentity(
         chats = deviceChats(snapshot, ancestors),
         resolver = resolver,
         publish = { at ->
-            synchronized(model.identityCache) {
-                if (model.identityEpoch == epoch)
-                    model.identityDeadline.update { current -> minOf(current ?: Long.MAX_VALUE, at) }
+            synchronized(answers.cache) {
+                if (answers.epoch == epoch)
+                    answers.deadline.update { current -> minOf(current ?: Long.MAX_VALUE, at) }
             }
         },
     )
@@ -431,11 +507,12 @@ private fun ownMemberIds(snapshot: JSONObject?, model: Model, accountId: String)
     return out
 }
 
-/** The one client adapter for §5.7 list/composer visibility. Without any active exclusion it never
- * asks core, preserving today's behavior; otherwise core's `identityResolve` `deviceView` answers.
+/** The one client adapter for §5.7 list/composer visibility. Acting rows and saved exclusions
+ * use core's batched answers. Other accounts retain the legacy membership fast path.
  * Malformed membership, unknown channels and non-own/unknown members fail closed on every path,
  * including unaffected channels and the no-exclusion fast path. */
 internal class DeviceChatGuard(
+    val acting: Boolean,
     private val affected: Set<String>,
     private val snapshot: JSONObject?,
     private val identity: DeviceIdentity?,
@@ -444,7 +521,7 @@ internal class DeviceChatGuard(
     private val now: Long?,
     private val ancestors: Map<String, ChatMessage>,
 ) {
-    val hasExclusions: Boolean get() = affected.isNotEmpty()
+    val hasExclusions: Boolean get() = acting || affected.isNotEmpty()
 
     private fun at(): Long = now ?: System.currentTimeMillis()
 
@@ -464,6 +541,7 @@ internal class DeviceChatGuard(
     }
 
     private fun mayBeAffected(info: RawChannelInfo): Boolean {
+        if (acting) return true
         if (info.id in affected) return true
         if (info.kind != "thread") return false
         val raw = snapshot ?: return true
@@ -477,8 +555,8 @@ internal class DeviceChatGuard(
         if (!hasExclusions) return true
         if (!mayBeAffected(info)) return true
         val id = identity ?: return false
-        val access = id.resolution(info.id, null, at()).optJSONObject("chatAccess")
-        return access?.optBoolean("visible", false) == true
+        return id.query(JSONObject().put("deviceList", true), at())
+            .optJSONObject("deviceList")?.optBoolean(info.id, false) == true
     }
 
     fun maySpeak(channel: ChatChannel?, member: String?): Boolean {
@@ -488,25 +566,33 @@ internal class DeviceChatGuard(
         if (!hasExclusions) return true
         if (!mayBeAffected(info)) return true
         val id = identity ?: return false
-        return id.resolution(info.id, member, at()).optBoolean("maySpeak", false)
+        return member in id.speakers(info.id, at())
     }
 
-    /** Resolve the picker once for both compose and react. Stop between native calls on a model change. */
+    fun readers(channel: ChatChannel, candidates: List<String>): List<String> {
+        val answer = identity?.composer(info(channel)?.id ?: return emptyList(), at()) ?: return emptyList()
+        val access = answer.optJSONObject("chatAccess") ?: return emptyList()
+        if (!access.optBoolean("visible")) return emptyList()
+        val kept = access.ids("kept")
+        val excluded = answer.ids("deviceExcluded")
+        return candidates.filter { it in ownIds && (kept.isEmpty() || it in kept) && it !in excluded }
+    }
+
+    /** Resolve the picker once for both compose and react. */
     suspend fun speakers(channel: ChatChannel, candidates: List<Member>,
         onPartial: (List<Member>) -> Unit = {}): List<Member> {
         if (!hasExclusions) return candidates
-        val allowed = ArrayList<Member>()
-        for (batch in candidates.chunked(16)) {
-            val next = withContext(Dispatchers.Default) {
-                if (!visible(channel)) return@withContext null
-                batch.filter {
-                    ensureActive()
-                    maySpeak(channel, it.id)
-                }
-            } ?: return emptyList()
-            allowed.addAll(next)
-            if (next.isNotEmpty()) onPartial(allowed.toList())
+        val raw = info(channel) ?: return emptyList()
+        if (!mayBeAffected(raw)) return candidates.filter { it.id in ownIds }
+        val allowed = withContext(Dispatchers.Default) {
+            val id = identity ?: return@withContext emptyList<Member>()
+            val now = at()
+            val answer = id.composer(raw.id, now)
+            if (answer.optJSONObject("chatAccess")?.optBoolean("visible") != true) return@withContext emptyList()
+            val speakers = id.speakers(raw.id, now)
+            candidates.filter { it.id in ownIds && it.id in speakers }
         }
+        if (allowed.isNotEmpty()) onPartial(allowed)
         return allowed
     }
 
@@ -525,14 +611,71 @@ internal fun deviceChatGuard(
     now: Long? = null,
     ancestors: Map<String, ChatMessage> = emptyMap(),
     resolver: IdentityResolveFn = defaultIdentityResolver,
+    strict: Boolean = false,
 ): DeviceChatGuard {
     val affected = model.accountPrefs.chatExclusions.entries
         .filter { !it.value.isNullOrEmpty() }.mapTo(LinkedHashSet()) { it.key }
     val snapshot = model.identityProjection
-    val identity = if (affected.isNotEmpty() && snapshot != null) {
-        deviceIdentity(model, accountId, viewingAs, ancestors, resolver)
+    val identity = if ((model.acting || affected.isNotEmpty()) && snapshot != null) {
+        deviceIdentity(model, accountId, viewingAs, ancestors, resolver, strict && !model.accountPrefs.hidePrivate)
     } else null
     val channels = if (snapshot != null) emptyMap() else model.channels.associateBy { it.id }
-    return DeviceChatGuard(affected, snapshot, identity, channels,
+    return DeviceChatGuard(model.acting, affected, snapshot, identity, channels,
         ownMemberIds(snapshot, model, accountId), now, ancestors)
+}
+
+internal fun JSONObject.inseparableClasses() = optJSONObject("counted")?.optJSONObject("inseparable")
+
+internal fun JSONObject.ids(key: String): Set<String> {
+    val a = optJSONArray(key) ?: return emptySet()
+    return (0 until a.length()).mapNotNull { a.opt(it) as? String }.toSet()
+}
+
+internal fun Model.countedAnswer() = if (acting) identity()?.counted(System.currentTimeMillis()) else null
+
+private fun JSONArray?.objects() = (0 until (this?.length() ?: 0)).mapNotNull { this?.optJSONObject(it) }
+
+internal fun Model.shownEntries(front: String, recorded: List<Entry>): List<Entry> {
+    val answer = countedAnswer() ?: return recorded
+    val hidden = answer.optJSONObject("hiddenFronts")?.ids(front).orEmpty()
+    val result = recorded.filterNot { it.subjectType == "member" && it.subjectId in hidden }.toMutableList()
+    if (front == viewerAccountId) for (item in answer.optJSONArray("shown").objects()) {
+        val member = item.optString("member")
+        val reasons = item.optJSONArray("why").objects()
+        if (member in hidden || reasons.none { it.has("edge") } ||
+            recorded.any { it.subjectType == "member" && it.subjectId == member }) continue
+        val layer = reasons.firstNotNullOfOrNull { it.optJSONObject("here")?.optJSONArray("layers")?.optString(0) }
+        result.add(Entry("member", member, layer ?: "front", false))
+    }
+    return result
+}
+
+private fun Model.edgeLabel(edge: JSONObject): String {
+    val name = identityProjection?.optJSONObject("rows")?.optJSONObject("relationship_type")
+        ?.optJSONObject(edge.optString("reltype"))?.optJSONObject("fields")?.optString("name") ?: "Relationship"
+    return "$name: ${member(edge.optString("from"))?.shownName ?: "Someone"}"
+}
+
+internal fun Model.listedBeside(id: String) = countedAnswer()?.optJSONArray("listed").objects()
+    .filter { it.optString("to") == id }.map { edgeLabel(it) }
+
+internal fun Model.messageReasons(listed: Set<String>, reader: String?): List<String> {
+    if (!acting) return emptyList()
+    val allowed = audience(listed)
+    val readers = activeViewers(current, lineage) + listOfNotNull(reader)
+    return countedAnswer()?.optJSONObject("counted")?.optJSONObject("edges")?.optJSONArray("see_messages").objects()
+        .filter { it.optString("from") in readers && it.optString("from") !in listed &&
+            it.optString("from") in allowed && it.optString("to") in allowed }
+        .map { "${edgeLabel(it)} can read through ${member(it.optString("to"))?.shownName ?: "Someone"}." }
+}
+
+internal fun Model.identity() = viewerAccountId?.let { deviceIdentity(this, it) }
+
+internal fun Model.audience(listed: Set<String>) = identity()?.query(JSONObject()
+    .put("listed", JSONArray(listed.filter { it in knownMemberIds })))?.optJSONObject("audience")?.ids("only").orEmpty()
+
+internal fun Model.pool(front: String, purpose: String): List<JSONObject> {
+    val entries = identity()?.counted(System.currentTimeMillis())?.optJSONObject("counted")
+        ?.optJSONObject("present")?.optJSONObject(front)?.optJSONArray(purpose) ?: return emptyList()
+    return (0 until entries.length()).mapNotNull(entries::optJSONObject)
 }

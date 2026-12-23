@@ -4,7 +4,8 @@
 // Mirrors Android's MemberDirectory.kt.
 import { groups, members, membership, type GroupRow, type MemberRow } from './data';
 import { dualsOf } from './duals';
-import { bodyPresence, frontLayers } from './front-view';
+import { shownBody } from './identity-device';
+import { frontLayers } from './front-view';
 import { orderedMembers } from './member-order';
 import { audienceLabel, audienceOf, isPrivate } from './profile-audience';
 import { memberSubsystems, subsystemParts } from './subsystems';
@@ -24,7 +25,7 @@ export function eligible(p: Projection, accountId: string | null | undefined, ar
 
 /** Members in the front as switched (D-102): a fronting subsystem's parts aren't counted. */
 export function frontingIds(p: Projection, accountId: string): Set<string> {
-  return new Set(bodyPresence(p, accountId).filter((e) => e.subject_type === 'member').map((e) => e.subject_id));
+  return new Set(shownBody(p, accountId).entries.filter((e) => e.subject_type === 'member').map((e) => e.subject_id));
 }
 
 /** What each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1); `everyone`
@@ -40,7 +41,7 @@ export function counts(p: Projection, accountId: string, everyone = false): { al
 export function layerName(p: Projection, accountId: string, memberId: string): string | null {
   const layers = frontLayers(p, accountId);
   let best: { rank: number; name: string } | null = null;
-  for (const e of bodyPresence(p, accountId)) {
+  for (const e of shownBody(p, accountId).entries) {
     if (e.subject_type !== 'member' || e.subject_id !== memberId) continue;
     const i = layers.findIndex((l) => l.id === e.level);
     const rank = i < 0 ? layers.length : i;

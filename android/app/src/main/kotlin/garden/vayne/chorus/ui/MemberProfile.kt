@@ -1,5 +1,7 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.listedBeside
+
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -347,6 +349,7 @@ private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>,
         Text(member.shownName, color = p.ink, fontWeight = FontWeight.Bold,
             style = MaterialTheme.typography.headlineSmall.copy(fontSize = 26.sp, lineHeight = 32.sp))
         StatusLineText(status, fontSize = 14.sp)
+        for (label in model.listedBeside(member.id)) Text(label, fontSize = 13.sp)
         LineageMarker(model, member.id, 14.sp)
         val secondary = member.name.takeIf { member.displayName != null && it != member.displayName }
         val sigils = member.sigils.filter(String::isNotBlank)
@@ -531,6 +534,7 @@ private fun ProfileAbout(chorus: Chorus, model: Model, member: Member, bundle: P
         }
         if (linkError != null) Text(linkError.orEmpty(), color = p.danger, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(top = 8.dp))
-        AboutRow("Relationships", (LocalRelationships.rows(model, member.id).size + (model.duals?.of(member.id)?.size ?: 0)).toString(), onRelationships)
+        val related = remember(model, member.id) { LocalRelationships.rows(model, member.id).size }
+        AboutRow("Relationships", (related + (model.duals?.of(member.id)?.size ?: 0)).toString(), onRelationships)
     }
 }

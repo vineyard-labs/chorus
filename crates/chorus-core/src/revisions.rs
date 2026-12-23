@@ -96,6 +96,7 @@ mod tests {
             device_id: Some("d".into()),
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 

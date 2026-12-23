@@ -94,6 +94,23 @@ pub async fn release(state: chorus_server::app::AppState, dir: &std::path::Path)
     }
 }
 
+/// Run [check] for every case, a few at a time: for generated worlds that share nothing. A failing case
+/// panics on its own thread, which prints its message and then fails the test.
+pub fn in_parallel<T: Send>(cases: impl IntoIterator<Item = T>, check: impl Fn(T) + Sync) {
+    let cases = std::sync::Mutex::new(cases.into_iter().collect::<Vec<_>>().into_iter());
+    let workers = std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 6);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let Some(case) = cases.lock().unwrap().next() else { break };
+                    check(case);
+                }
+            });
+        }
+    });
+}
+
 // ─── shared by the chaos and load harnesses ──────────────────────────────────
 
 pub struct Rng(pub u64);

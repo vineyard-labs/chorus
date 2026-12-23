@@ -1,7 +1,8 @@
-"""Command-line tests for verify.py's changed-stage selection and bundle budgets."""
+"""Command-line tests for verify.py's changed-stage selection, artifact parsing and bundle budgets."""
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -10,6 +11,18 @@ import unittest
 from unittest.mock import patch
 
 import verify
+
+
+@contextlib.contextmanager
+def rust_stage_patches(timing=()):
+    """Stand-ins for the compiled-binaries step, so main() never runs cargo in these tests."""
+    with (
+        patch.object(verify, "build_test_binaries", return_value=[]),
+        patch.object(verify, "list_test_binaries", return_value={}),
+        patch.object(verify, "validate_timing_tests", return_value=list(timing)),
+        patch.object(verify, "run_rust_binaries"),
+    ):
+        yield
 
 
 class WebBuildTests(unittest.TestCase):
@@ -34,6 +47,45 @@ class WebBuildTests(unittest.TestCase):
 
 
 class ChangedBaseTests(unittest.TestCase):
+    def test_perf_android_forwards_budget_flag(self):
+        with (
+            patch.object(sys, "argv", ["verify.py", "--perf", "--android"]),
+            patch.object(verify, "run") as run,
+            rust_stage_patches(),
+            patch.object(verify, "bundle_budgets"),
+            patch.object(verify, "has_node_modules", return_value=False),
+            patch.object(os.path, "exists", return_value=True),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.main()
+            gradle = next(c for c in run.call_args_list if "testDebugUnitTest" in c.args[0])
+            self.assertEqual(gradle.kwargs["env"].get("PERF"), "1")
+
+    def test_web_perf_runs_once_for_web_only_and_core_changes(self):
+        for path in ("web/src/app.ts", "crates/chorus-core/src/lib.rs"):
+            for installed in (True, False):
+                with (
+                    self.subTest(path=path, installed=installed),
+                    patch.object(sys, "argv", ["verify.py", "--perf", "--changed=HEAD"]),
+                    patch.object(verify, "changed_paths", return_value=[path]),
+                    patch.object(verify, "run") as run,
+                    rust_stage_patches(),
+                    patch.object(verify, "bundle_budgets"),
+                    patch.object(verify, "has_node_modules", return_value=installed),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                ):
+                    verify.main()
+                    commands = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(commands.count(["node", "web/build-core.mjs"]), int(installed))
+                    perf = [c for c in run.call_args_list if "acting-perf.test.ts" in c.args[0]]
+                    self.assertEqual(len(perf), int(installed))
+                    if installed:
+                        self.assertEqual(perf[0].kwargs["env"]["PERF"], "1")
+                        self.assertNotIn(["npm", "test"], [c.args[0] for c in run.call_args_list
+                                                          if c.kwargs.get("cwd") == os.path.join(verify.ROOT, "web")])
+                    else:
+                        self.assertIn("skipped", output.getvalue())
+
     def test_web_rebuilds_bindings_before_checking_and_bundling(self):
         for path in ("web/src/app.ts", "crates/chorus-core/src/lib.rs"):
             with (
@@ -41,9 +93,9 @@ class ChangedBaseTests(unittest.TestCase):
                 patch.object(sys, "argv", ["verify.py", "--changed=HEAD"]),
                 patch.object(verify, "changed_paths", return_value=[path]),
                 patch.object(verify, "run") as run,
-                patch.object(verify, "timing_tests", return_value=[]),
+                rust_stage_patches(),
                 patch.object(verify, "bundle_budgets") as budgets,
-                patch.object(os.path, "isdir", return_value=True),
+                patch.object(verify, "has_node_modules", return_value=True),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 verify.main()
@@ -86,11 +138,108 @@ class ChangedBaseTests(unittest.TestCase):
         self.assertIn([sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], commands)
 
 
+class TestBinaryTests(unittest.TestCase):
+    def test_parse_artifact_executables_and_perf_exe_cmd(self):
+        messages = "\n".join([
+            json.dumps({
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///C:/repo/crates/chorus-core#0.1.0",
+                "manifest_path": "C:/repo/crates/chorus-core/Cargo.toml",
+                "profile": {"test": True},
+                "target": {"kind": ["lib"], "name": "chorus_core"},
+                "executable": "F:/DunBuild/chorus-target/gate/deps/chorus_core-111.exe",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///C:/repo/crates/chorus-server#0.1.0",
+                "manifest_path": "C:/repo/crates/chorus-server/Cargo.toml",
+                "profile": {"test": True},
+                "target": {"kind": ["test"], "name": "sync"},
+                "executable": "F:/DunBuild/chorus-target/gate/deps/sync-222.exe",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///C:/repo/crates/chorus-server#0.1.0",
+                "manifest_path": "C:/repo/crates/chorus-server/Cargo.toml",
+                "profile": {"test": False},
+                "target": {"kind": ["bin"], "name": "chorus-server"},
+                "executable": "F:/DunBuild/chorus-target/gate/chorus-server.exe",
+            }),
+        ])
+        bins = verify.parse_artifact_executables(messages)
+        self.assertEqual(len(bins), 2)
+        self.assertEqual(bins[0]["pkg"], "chorus-core")
+        self.assertEqual(bins[0]["target"], ("chorus-core", ("--lib",)))
+        self.assertEqual(bins[1]["pkg"], "chorus-server")
+        self.assertEqual(bins[1]["target"], ("chorus-server", ("--test", "sync")))
+        self.assertEqual(
+            verify.perf_exe_cmd(bins[1], "chaos::chaos"),
+            ["F:/DunBuild/chorus-target/gate/deps/sync-222.exe", "--include-ignored", "--exact", "--nocapture", "chaos::chaos"],
+        )
+
+    def test_validate_timing_tests_rejects_stale_and_ambiguous(self):
+        listed = {}
+        for i, name in enumerate((*verify.TIMING_TESTS, *verify.LOAD_SENSITIVE_TESTS)):
+            listed[f"mod_{i}::{name}"] = (("chorus-server", ("--lib",)), {"exe": "x.exe"})
+        matched = verify.validate_timing_tests(listed)
+        self.assertEqual(len(matched), len(verify.TIMING_TESTS) + len(verify.LOAD_SENSITIVE_TESTS))
+
+        missing = dict(listed)
+        del missing["mod_0::sparse_current_view_50k_first_screen_stays_within_budget"]
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                verify.validate_timing_tests(missing)
+
+        ambiguous = dict(listed)
+        ambiguous["dup::chaos"] = (("chorus-server", ("--lib",)), {"exe": "y.exe"})
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                verify.validate_timing_tests(ambiguous)
+
+
 class PerfArgsTests(unittest.TestCase):
     def test_perf_pass_runs_ignored_benches(self):
         # resolve_500_members and the front benches are #[ignore]d; the perf pass must still run them
         self.assertIn('--include-ignored', verify.perf_args('resolve_500_members'))
         self.assertEqual(verify.perf_args('x')[-1], 'x')
+
+    def test_perf_pass_warms_up_before_timed_tests(self):
+        order = []
+        first = {"exe": "first.exe", "manifest_dir": verify.ROOT, "pkg": "chorus-core", "name": "lib"}
+        second = {"exe": "second.exe", "manifest_dir": verify.ROOT, "pkg": "chorus-server", "name": "sync"}
+        timing = [("first_budget", (None, first)), ("second_budget", (None, second))]
+
+        def record_run(cmd, *args, **kw):
+            if cmd and cmd[0] in ("first.exe", "second.exe"):
+                order.append(("run", cmd))
+
+        with (
+            patch.object(sys, "argv", ["verify.py", "--perf", "--changed=HEAD"]),
+            patch.object(verify, "changed_paths", return_value=["crates/chorus-core/src/lib.rs"]),
+            rust_stage_patches(timing),
+            patch.object(verify, "run_perf_warmup",
+                         side_effect=lambda b, n, env=None: order.append(("warmup", b["exe"], n))),
+            patch.object(verify, "run", side_effect=record_run),
+            patch.object(verify, "has_node_modules", return_value=False),
+            patch.object(verify, "bundle_budgets"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.main()
+        self.assertEqual(order[0], ("warmup", "first.exe", "first_budget"))
+        self.assertEqual(order[1], ("run", verify.perf_exe_cmd(first, "first_budget")))
+        self.assertEqual(order[2], ("run", verify.perf_exe_cmd(second, "second_budget")))
+
+    def test_perf_warmup_discards_exit_code(self):
+        fake = unittest.mock.Mock(returncode=101)
+        binary = {"exe": "first.exe", "manifest_dir": verify.ROOT}
+        with (
+            patch.object(verify.subprocess, "run", return_value=fake) as sub,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.run_perf_warmup(binary, "first_budget")
+        sub.assert_called_once()
+        self.assertEqual(sub.call_args.kwargs["stdout"], verify.subprocess.DEVNULL)
+        self.assertEqual(sub.call_args.kwargs["stderr"], verify.subprocess.DEVNULL)
 
 
 class WasmBudgetTests(unittest.TestCase):
@@ -124,5 +273,5 @@ class WasmBudgetTests(unittest.TestCase):
                 verify.bundle_budgets(dist)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

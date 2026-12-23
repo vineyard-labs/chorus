@@ -17,7 +17,11 @@ export const screens = {
   lineage: () => import('./ui/ProfileLineage.svelte'),
   dual: () => import('./ui/DualSheet.svelte'),
   dualEnded: () => import('./ui/DualEnded.svelte'),
+  relationships: () => import('./ui/ProfileRelationships.svelte'),
+  relationMore: () => import('./ui/RelationMore.svelte'),
   remap: () => import('./ui/RemapList.svelte'),
+  relationshipTypes: () => import('./ui/RelationshipTypes.svelte'),
+  typeEditor: () => import('./ui/RelationshipTypeEditor.svelte'),
 };
 
 /**

@@ -67,6 +67,7 @@ fn make_op(
         device_id: Some("dev1".into()),
         occurred_at: Some(received_at),
         received_at: Some(received_at),
+        unit: Vec::new(),
     }
 }
 

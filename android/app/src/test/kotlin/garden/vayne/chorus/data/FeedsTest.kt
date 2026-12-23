@@ -28,4 +28,15 @@ class FeedsTest {
         assertEquals(listOf("p"), page.posts.map { it.id })
         assertEquals("abc", page.nextCursor)
     }
+
+    @Test fun feedFilterMatchesItemsUsingCoreEvaluator() {
+        val ast = uniffi.chorus_ffi.feedParse("from:@kai kind:entry -tag:vent")
+        val items = """[
+            {"kind":"entry","author_ids":["m1"],"tags":[],"occurred_at":10},
+            {"kind":"entry","author_ids":["m1"],"tags":["vent"],"occurred_at":11},
+            {"kind":"note","author_ids":["m1"],"tags":[],"occurred_at":12}
+        ]"""
+        val ctx = """{"now":20,"members":{"kai":["m1"]}}"""
+        assertEquals("[0]", uniffi.chorus_ffi.feedFilter(ast, items, ctx))
+    }
 }

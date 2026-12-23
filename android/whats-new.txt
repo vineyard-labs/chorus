@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-Add a dual from a member's Relationships: alternates who share one place
-Lists and the front card show one of them, marked with ⇄; history shows who it really was
-End a dual when it's over; it stays under Ended and can be brought back
+Relationships can now include groups, including one group to another
+Each group's card has a Relationships button to see and add them
+One-way relationships with several people show who is on which side

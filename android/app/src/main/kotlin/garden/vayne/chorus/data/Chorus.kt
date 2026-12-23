@@ -21,6 +21,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -79,6 +80,9 @@ class Chorus private constructor(private val ctx: Context) {
     private val _status = MutableStateFlow(Status.Loading)
     val status: StateFlow<Status> = _status
     private val capabilityAck = CapabilityAck()
+    private val scheduleGate = ScheduleGate()
+    private val schedule = Schedule({ store.get(it) }, { key, value -> store.put(key, value) }, { store.remove(it) })
+    private var scheduleTimer: Job? = null
     private val _capabilities = MutableStateFlow(CapabilityAck.Snapshot())
     /** Reactive capability snapshot (D-536): exact server ack, writable state, stated caps. */
     val capabilities: StateFlow<CapabilityAck.Snapshot> = _capabilities
@@ -173,6 +177,12 @@ class Chorus private constructor(private val ctx: Context) {
     val keptAccount: String? get() = if (signedOut) device?.accountId else null
 
     init {
+        scope.launch {
+            _model.collectLatest { model -> if (model.acting) DeviceChatRefresh.watch(model) }
+        }
+        scope.launch {
+            DeviceChatRefresh.refreshRendered({ _model.value }) { rebuild() }
+        }
         scope.launch {
             try { start() } catch (e: Exception) { storageFailed(e) }
         }
@@ -383,45 +393,87 @@ class Chorus private constructor(private val ctx: Context) {
 
     /** The record-aware batch validates before mutation. Save once, before sending any frame. */
     internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
-        withContext(dispatcher) {
-            check(!signedOut && owner == editorOwner && _status.value != Status.StorageError)
-            check(!rebuildPending.get() && snapshot === _model.value) { RemapDraft.CHANGED }
-            val account = checkNotNull(device).accountId
-            val live = checkNotNull(replica)
-            val ops = plan(::newId)
-            val json = JSONArray(ops.map { it.json(account) })
-            val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
-            try {
-                store.save(live.takeRecordChanges())
-            } catch (e: Exception) {
-                storageFailed(e)
-                throw e
-            }
-            rebuild()
-            refreshHeld(live)
-            sendAll(out.getJSONArray("frames"))
-            syncReady.value = false
-            SyncWork.enqueue(ctx)
+        saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan = plan)
+
+    /** Plan Save and Apply in the same store turn as the batch, including a queued rebuild. */
+    internal suspend fun saveRelationshipType(owner: String, draft: TypeDraft, delete: Boolean,
+        reviewed: TypeImpact?, advanced: Boolean): TypePlan = withContext(dispatcher) {
+        check(!signedOut && owner == editorOwner && _status.value != Status.StorageError)
+        val account = checkNotNull(device).accountId
+        val pending = rebuildPending.get()
+        val p = projectionCache.takeUnless { pending } ?: JSONObject(checkNotNull(replica).projection())
+        val model = (if (pending) Model.parse(p, account) else _model.value).forExclusionEditor(p, account)
+        val current = model.typeFields(draft.id)
+        if (delete) {
+            check(current.has("name") && draft.canDelete(LocalRelationships.usesOfType(model.relationships, draft.id)))
+            commitEditorBatch(listOf(RemapOp(newId(), "reltype.delete", draft.id)))
+            return@withContext TypePlan.Write(emptyList())
         }
+        val plan = draft.plan(current, mayWriteCapability("ident4"), reviewed, advanced) { model.previewType(account, it) }
+        if (plan is TypePlan.Write && plan.patches.isNotEmpty()) {
+            if (plan.needsIdent4 && !mayWriteCapability("ident4")) return@withContext TypePlan.Refused
+            commitEditorBatch(plan.patches.map { RemapOp(newId(), "reltype.set", draft.id, it) })
+        }
+        plan
+    }
+
+    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String,
+        plan: (nextId: () -> String) -> List<RemapOp>) =
+        withContext(dispatcher) {
+            check(!signedOut && owner == editorOwner && _status.value != Status.StorageError) { changed }
+            check(!rebuildPending.get() && snapshot === _model.value) { changed }
+            commitEditorBatch(plan(::newId))
+        }
+
+    private fun commitEditorBatch(ops: List<RemapOp>) {
+        val account = checkNotNull(device).accountId
+        val live = checkNotNull(replica)
+        val json = JSONArray(ops.map { it.json(account) })
+        val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
+        try {
+            store.save(live.takeRecordChanges())
+        } catch (e: Exception) {
+            storageFailed(e)
+            throw e
+        }
+        rebuild()
+        refreshHeld(live)
+        sendAll(out.getJSONArray("frames"))
+        syncReady.value = false
+        SyncWork.enqueue(ctx)
+    }
 
     /** A dual's batch (IDENTITY §5.4.1): [problem] is asked of the latest model on the store thread, right
      * before writing, so rows that changed on another device are never written over. Throws with its
      * words; nothing is written then. */
+    internal fun dualWriter(p: JSONObject?, account: String): DualEdit.Writer {
+        val template = DualEdit.Template.parse(uniffi.chorus_ffi.dualTemplate(account))
+        val hasType = p?.optJSONObject("rows")?.optJSONObject("relationship_type")?.optJSONObject(template.id)?.optBoolean("exists") == true
+        return DualEdit.Writer(account, template, hasType, ::newId)
+    }
+
     internal suspend fun saveDual(problem: (Duals?) -> String?, plan: (DualEdit.Writer) -> List<DualOp>) =
+        saveRelationshipBatch { p, account, now ->
+            val latest = Duals.of(p, account, now, Lineage.of(p, account, now, _model.value.lineage), _model.value.duals)
+            problem(latest)?.let { throw IllegalStateException(it) }
+            plan(dualWriter(p, account))
+        }
+
+    internal suspend fun saveRelationshipBatch(plan: (JSONObject, String, Long) -> List<DualOp>) =
         withContext(dispatcher) {
             check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
-            val account = checkNotNull(device).accountId
+            val dev = checkNotNull(device)
+            val account = dev.accountId
             val live = checkNotNull(replica)
             // the rows as they are this moment, also when the model has not caught up yet
             val p = projectionCache.takeUnless { rebuildPending.get() } ?: JSONObject(live.projection())
-            val now = System.currentTimeMillis()
-            val latest = Duals.of(p, account, now, Lineage.of(p, account, now, _model.value.lineage), _model.value.duals)
-            problem(latest)?.let { throw IllegalStateException(it) }
-            val template = DualEdit.Template.parse(uniffi.chorus_ffi.dualTemplate(account))
-            val hasType = p.optJSONObject("rows")?.optJSONObject("relationship_type")?.optJSONObject(template.id)?.optBoolean("exists") == true
-            val ops = plan(DualEdit.Writer(account, template, hasType, ::newId))
-            if (ops.isEmpty()) return@withContext
-            val out = JSONObject(live.createBatch(JSONArray(ops.map { it.json(account) }).toString(), deviceNow()))
+            val at = System.currentTimeMillis()
+            val planned = plan(p, account, at)
+            if (planned.isEmpty()) return@withContext
+            val system = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(account)?.optJSONObject("fields")
+            val ops = schedule.forRelationships("${dev.base}|$account", account, scheduleReady(), system, at, planned, p, ::newId)
+            if (RelationMore.replaces(ops)) check(mayWriteCapability("ident4")) { RelationMore.OFFLINE }
+            val out = JSONObject(RelationMore.write(live, ops, account, deviceNow()))
             try {
                 store.save(live.takeRecordChanges())
             } catch (e: Exception) {
@@ -657,7 +709,29 @@ class Chorus private constructor(private val ctx: Context) {
         frontHistories.lastLeaves(account, _frontHistoryRevision.value) { r.lastLeaves(account) }
     }
 
-    /** Coalesced: at most one pending rebuild of the typed model. */
+    private fun scheduleReady(): Boolean {
+        val socket = scheduleGate.socket ?: return false
+        return current(socket) && scheduleGate.ready(socket, mayWriteCapability("ident4"))
+    }
+
+    private fun maintainSchedule() {
+        scheduleTimer?.cancel()
+        if (scheduleGate.socket == null) return
+        val dev = device ?: return
+        val p = projectionCache ?: return
+        if (rebuildPending.get()) return
+        val fields = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(dev.accountId)?.optJSONObject("fields")
+        val wait = schedule.check("${dev.base}|${dev.accountId}", scheduleReady(), fields, System.currentTimeMillis()) {
+            check(scheduleReady())
+            createOnDispatcher("system.set", dev.accountId, it, accountScope, null, null, null)
+        }
+        scheduleTimer = scope.launch {
+            delay(wait.coerceIn(1L, 86_400_000L))
+            maintainSchedule()
+        }
+    }
+
+    /** At most one pending rebuild of the typed model. */
     private fun rebuild() {
         if (!rebuildPending.compareAndSet(false, true)) return
         scope.launch {
@@ -678,9 +752,10 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals)
+            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals, previous = _model.value)
             _model.value = next
             wakeAt(next)
+            maintainSchedule()
             if (cached == null || d.optBoolean("full") ||
                 d.optJSONObject("front_systems")?.has(dev.accountId) == true ||
                 d.optJSONObject("fronts")?.has(dev.accountId) == true) {
@@ -708,6 +783,12 @@ class Chorus private constructor(private val ctx: Context) {
     private var projectionCache: JSONObject? = null
 
     // Snapshot on the store dispatcher. applyDelta mutates projectionCache in place.
+    internal suspend fun typeEditorModel(shown: Model, account: String): Model? = withContext(dispatcher) {
+        val current = _model.value
+        if (signedOut || device?.accountId != account || shown.typeEditorKey !== current.typeEditorKey) null
+        else projectionCache?.let { current.forExclusionEditor(it, account) }
+    }
+
     internal suspend fun exclusionEditorModel(shown: Model, account: String): Model? = withContext(dispatcher) {
         if (signedOut || device?.accountId != account || _model.value !== shown) null
         else projectionCache?.let { shown.forExclusionEditor(it, account) }
@@ -729,7 +810,7 @@ class Chorus private constructor(private val ctx: Context) {
         val accountId = device?.accountId.orEmpty()
         val currentModel = _model.value
         Model.channelWindow(p, channelId, limit) { message ->
-            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) && accountVisible(message, spaceKind, accountId)
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds, currentModel) && accountVisible(message, spaceKind, accountId)
         }
     }
 
@@ -745,10 +826,10 @@ class Chorus private constructor(private val ctx: Context) {
         val accountId = device?.accountId.orEmpty()
         val parentMsg = currentModel.chatMessages[home.id].orEmpty().find {
             it.id == thread.parentMessageId &&
-                memberVisible(it, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+                memberVisible(it, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds, currentModel) &&
                 accountVisible(it, spaceKind, accountId)
         } ?: Model.channelWindow(p, home.id, 10_000) { message ->
-            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds, currentModel) &&
                 accountVisible(message, spaceKind, accountId)
         }.messages.find { it.id == thread.parentMessageId }
         home to parentMsg
@@ -891,6 +972,15 @@ class Chorus private constructor(private val ctx: Context) {
     }
 
     /** This account's devices, this one first (F1.6). */
+    internal suspend fun relationshipWarnings(me: JSONObject, snapshot: String, ops: List<DualOp>): List<String> = withContext(dispatcher) {
+        val dev = device ?: return@withContext emptyList()
+        if (ops.isEmpty() || me.getJSONObject("account").getString("id") != dev.accountId) return@withContext emptyList()
+        val input = JSONObject().put("me", me).put("snapshot", snapshot).put("device", dev.deviceId).put("enabled", JSONArray(enabledCaps.value))
+            .put("now", System.currentTimeMillis()).put("ops", JSONArray(ops.map { it.json(dev.accountId) }))
+        val lines = JSONArray(checkNotNull(replica).relationshipWarnings(input.toString()))
+        List(lines.length()) { lines.getString(it) }
+    }
+
     suspend fun linkedDevices(): List<LinkedDevice> = DeviceLinks.devices(authedCall("GET", "/me"), device?.deviceId)
 
     /** Sign out another device of this account (`POST /devices/{id}/revoke`); with [wipe] its copy is
@@ -942,6 +1032,7 @@ class Chorus private constructor(private val ctx: Context) {
         main.post {
             foreground = active
             if (active) DeviceChatRefresh.resume()
+            if (active) scope.launch { maintainSchedule() }
             if (active && until(_model.value) <= System.currentTimeMillis()) rebuild()
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }
@@ -1069,6 +1160,7 @@ class Chorus private constructor(private val ctx: Context) {
                     var welcomeLive = false
                     val out = try {
                         if (kind == "welcome") {
+                            scheduleGate.reset()
                             // Current socket welcome (D-536, SYNC §6.2): invalidate the previous grant
                             // before core validates it, install only after core accepts and it is live,
                             // and always publish (the UI/reactive snapshot sees the change either way).
@@ -1125,6 +1217,10 @@ class Chorus private constructor(private val ctx: Context) {
                     }
                     if (kind == "scope") refreshTypingNames()
                     for (i in 0 until out.length()) webSocket.send(out.getString(i))
+                    if (kind == "caught" && current(n)) {
+                        scheduleGate.caught(n, frame?.optString("scope"), accountScope)
+                        maintainSchedule()
+                    }
                     if (kind == "caught") recheckWatch?.invoke(frame?.optString("scope").orEmpty())
                     // core counts what it still waits for (catch-up, checks, repairs, restore copies):
                     // a check the last restore ack asks for keeps the lease until its answer (D-467)
@@ -1194,6 +1290,7 @@ class Chorus private constructor(private val ctx: Context) {
 
     /** Drop the grant on sign-out, erase, account/server change, storage loss or a fresh local start. */
     private fun clearCapabilities() {
+        scheduleGate.reset()
         capabilityAck.clear()
         publishCapabilities()
     }

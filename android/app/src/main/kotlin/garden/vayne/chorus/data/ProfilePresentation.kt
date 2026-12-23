@@ -70,12 +70,13 @@ object ProfilePresentation {
     fun counts(model: Model, memberId: String): Counts =
         Counts(profilePosts(model, memberId, replies = false).size,
             model.posts.count { memberId in it.authors && it.repostOf == null && it.kind == "entry" },
-            model.relationships.count { it.fromMemberId == memberId } + (model.duals?.of(memberId)?.size ?: 0))
+            LocalRelationships.rows(model, memberId).count { it.outgoing } + (model.duals?.of(memberId)?.size ?: 0))
 
     /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs: [memberId] plus
      * active direct members when [memberId] is a subsystem (one level down only; D-092, D-441). */
     fun postAuthorIds(model: Model, memberId: String): Set<String> =
-        buildSet { add(memberId); Subsystems.parts(model, memberId).forEach { add(it.id) } }
+        if (model.acting) model.identity()?.query(org.json.JSONObject().put("member", memberId))?.ids("profilePosts").orEmpty()
+        else buildSet { add(memberId); Subsystems.parts(model, memberId).forEach { add(it.id) } }
 
     /** Non-repost posts shown on [memberId]'s own Posts or Replies tab, newest first (D-441). */
     fun profilePosts(model: Model, memberId: String, replies: Boolean): List<JournalPost> {

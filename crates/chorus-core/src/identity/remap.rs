@@ -70,6 +70,9 @@ pub struct Preview {
     pub swapped: Vec<String>,
     pub gains: Vec<Gain>,
     pub losses: Vec<Loss>,
+    /// Private DMs where speaking changes independently of seeing. Before and after ids.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub speaker_changes: BTreeMap<String, (Vec<String>, Vec<String>)>,
     pub dangling: Vec<Dangling>,
     pub converging: Vec<Converging>,
     pub handles: Vec<HandleChoice>,
@@ -434,11 +437,9 @@ impl Side<'_> {
     /// Everyone of ours who can see `chat` (D-097, D-098): the members it lists and everyone inside
     /// them, however deep (D-110). Stage 4 answers it (`ChatAccess.kept`), reading `chat.listed`
     /// through lineage itself (I3f).
-    fn seers(&self, chat: &Chat, remap: &str, at: i64) -> Vec<(String, String)> {
+    fn seers(&self, chat: &Chat, remap: &str, at: i64, answer: &access::ChatAccess) -> Vec<(String, String)> {
         let Ok(stored) = &chat.listed else { return Vec::new() };
         let listed = reach(&self.cfg.lineage, remap, stored, at);
-        let chats = Chats::from([(chat.id.clone(), chat.clone())]);
-        let answer = access::chat(self.cfg, self.counted, &chats, &chat.id, None);
         let via = |h: &String| self.came_through(h, &listed, &answer.why);
         answer.kept.iter().map(|h| (h.clone(), via(h))).collect()
     }
@@ -494,6 +495,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         gains: Vec::new(),
         losses: Vec::new(),
     };
+    let mut speaker_changes = BTreeMap::new();
     let mut dangling: Vec<Dangling> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
 
@@ -531,8 +533,16 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         if listed.is_empty() {
             continue;
         }
-        let had = was.seers(chat, &remap.id, at);
-        let has = now_reads.seers(chat, &remap.id, at);
+        let old = access::chat(cfg, was.counted, chats, id, None);
+        let new = access::chat(&after, now_reads.counted, chats, id, None);
+        let had = was.seers(chat, &remap.id, at, &old);
+        let has = now_reads.seers(chat, &remap.id, at, &new);
+        if chat.space == SpaceKind::Dm
+            && old.speakers != new.speakers
+            && (old.kept != old.speakers || new.kept != new.speakers)
+        {
+            speaker_changes.insert(id.clone(), (old.speakers, new.speakers));
+        }
         let (before, after_ids) = diff.sets(what, id, &had, &has);
         if !before.is_empty() && after_ids.is_empty() {
             dangling.push(Dangling { what, id: id.clone(), members: before, fate: Fate::NoLongerPresent });
@@ -682,6 +692,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         conflicts,
         fronting,
         export_first: true,
+        speaker_changes,
     }
 }
 
@@ -903,6 +914,30 @@ mod tests {
         let system = System::default();
         let presence = Current { resolved: system.resolve(), system };
         preview(cfg, &Moment { at, presence: &presence, reader: None }, &chats(), &Inputs::default(), remap)
+    }
+
+    #[test]
+    fn preview_distinguishes_speaking_from_seeing() {
+        let mut cfg = account();
+        cfg.members.insert("ash".into(), Member { id: "ash".into(), ..Default::default() });
+        cfg.types.insert(
+            "t".into(),
+            serde_json::from_value(serde_json::json!({"id":"t","directional":true,"effects":{"act":"forward"}}))
+                .unwrap(),
+        );
+        cfg.relations.push(serde_json::from_value(serde_json::json!({"id":"r","type_id":"t","ends":[{"role":"from","kind":"member","id":"ash"},{"role":"to","kind":"member","id":"ember"}]})).unwrap());
+        let mut dm = chats();
+        dm.get_mut("c").unwrap().space = SpaceKind::Dm;
+        let system = System::default();
+        let presence = Current { resolved: system.resolve(), system };
+        let p = preview(
+            &cfg,
+            &Moment { at: 0, presence: &presence, reader: None },
+            &dm,
+            &Inputs::default(),
+            &wren_to_ember(0),
+        );
+        assert!(p.speaker_changes["c"].1.contains(&"ash".to_string()));
     }
 
     #[test]

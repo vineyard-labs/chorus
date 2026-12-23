@@ -22,12 +22,28 @@ pub fn me(conn: &Connection, p: &Principal) -> Result<Value, DataError> {
             }))
         },
     )?;
+    // Advisory only. A damaged gate must still fail closed on writes, but leave device
+    // management available to the owner.
+    let needs = if p.is_device() {
+        match crate::accounts::needs(conn, &p.account_id) {
+            Ok(names) => Some(names),
+            Err(error) => {
+                tracing::warn!(%error, "omitting unavailable capability requirements from /me");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let devices = if p.is_device() {
         let mut st = conn.prepare(
-            "SELECT id, name, platform, created_at, last_seen_at, seal_key, seal_alg, approve FROM device
+            "SELECT id, name, platform, created_at, last_seen_at, seal_key, seal_alg, approve, caps FROM device
              WHERE account_id = ?1 AND revoked_at IS NULL AND platform != 'token' ORDER BY created_at",
         )?;
         let rows = st.query_map([&p.account_id], |r| {
+            let caps: Vec<String> = serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default();
+            let seal_blocked =
+                needs.as_ref().is_some_and(|n| crate::accounts::gate(&caps, n) == crate::accounts::Gate::Seal);
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -39,6 +55,8 @@ pub fn me(conn: &Connection, p: &Principal) -> Result<Value, DataError> {
                 "seal_key": r.get::<_, Option<String>>(5)?,
                 "seal_alg": r.get::<_, Option<String>>(6)?,
                 "approve": r.get::<_, Option<String>>(7)?,
+                "caps": caps,
+                "seal_blocked": seal_blocked,
             }))
         })?;
         Some(rows.collect::<Result<Vec<_>, _>>()?)
@@ -46,6 +64,7 @@ pub fn me(conn: &Connection, p: &Principal) -> Result<Value, DataError> {
         None
     };
     Ok(json!({
+        "needs": needs,
         "account": account,
         "via": if p.is_device() { "device" } else { "token" },
         "scopes": p.scopes(),
