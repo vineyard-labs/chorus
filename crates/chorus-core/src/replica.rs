@@ -974,10 +974,12 @@ impl Replica {
         self.store.held_sync.is_some() || self.held_view.is_some()
     }
 
-    /// Whether the account scope this device syncs as is being pulled or repaired: until its
-    /// `caught`, the device does not hold what the server holds there.
+    /// Whether the account scope this device syncs as is not caught up on a live connection: offline
+    /// or not welcomed yet, or being pulled or repaired. Until its `caught`, the device may not hold
+    /// what the server holds there (an operator's purge while it was away), so nothing is erasable.
     pub fn own_scope_pulling(&self) -> bool {
-        self.store.account.as_ref().is_some_and(|a| self.engine.is_pulling(&format!("account:{a}")))
+        self.engine.state != ClientState::Live
+            || self.store.account.as_ref().is_some_and(|a| self.engine.is_pulling(&format!("account:{a}")))
     }
 
     /// What changed in [`Replica::projection`] since the last call (`full` the first time).

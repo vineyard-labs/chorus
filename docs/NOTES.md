@@ -994,7 +994,8 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **Stale mode ends** only once a new-epoch snapshot is adopted *and* no restore copy of a
   ledger-moving op is on its way or acked above what it covers (`settle`).
 - **`canEraseHeld` is advisory** (`can_erase`): no while a snapshot is staged, the own scope is
-  being pulled, a restore copy is on its way, rule 1 keeps anything out, or stale mode lasts. The
+  not caught up on a live connection (offline, not welcomed yet, pulled or repaired: an operator's
+  purge while the device was away is not known to it), a restore copy is on its way, rule 1 keeps anything out, or stale mode lasts. The
   server decides (I2a2c's admission folds the whole ledger again).
 - **While stale, a local Apply, Discard or Place does nothing visible** (review L2): there is no
   adopted snapshot, so no ledger to fold the resolution into, and the stale overlay is a fixed set.

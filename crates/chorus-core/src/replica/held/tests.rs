@@ -422,8 +422,8 @@ fn a_first_catch_up_keeps_out_what_no_snapshot_covers_yet() {
     assert_eq!(remaps(&mut r), 1, "no held review: the split shows");
 }
 
-/// M3: while a newer snapshot is staged, or the account scope is being pulled, the device does not
-/// know the server's answer yet: nothing may be erased. Both end, and the answer comes back.
+/// M3: while a newer snapshot is staged, the account scope is being pulled, or the device is offline,
+/// it does not know the server's answer yet: nothing may be erased. Both end, and the answer comes back.
 #[test]
 fn nothing_is_erasable_while_a_snapshot_is_staged_or_the_scope_is_pulled() {
     let ops = history();
@@ -440,6 +440,12 @@ fn nothing_is_erasable_while_a_snapshot_is_staged_or_the_scope_is_pulled() {
     assert!(!erasable(&mut r, &item), "the account scope is being pulled");
     caught(&mut r, &ops);
     assert!(erasable(&mut r, &item), "caught up");
+    // offline, or connected but not welcomed yet, what it holds may be behind (an operator's purge)
+    r.disconnect();
+    assert!(!erasable(&mut r, &item), "offline");
+    r.on_frame(welcome("E", false, true), 0);
+    caught(&mut r, &ops);
+    assert!(erasable(&mut r, &item), "caught up again");
     let a = account();
     let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
     let mut more = ops.clone();
