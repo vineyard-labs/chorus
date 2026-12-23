@@ -388,8 +388,8 @@ clears `quarantined`, and refreshes derived projections. It does nothing to an a
   say what was held (another front or remap change was purged too, or several records may have been the
   turn-on), everything after the turn-on is marked that way.
 - **It can refuse.** If something would still come out, the account stays (or becomes) quarantined and
-  the command fails and says so. Backups of the server go on; only an older backup brings that
-  account's sharing back.
+  the command fails and says so. It changes nothing else, so running it again is safe. Backups of the
+  server go on; only an older backup brings that account's sharing back.
 
 ### Offsite backups are parked (D-466)
 

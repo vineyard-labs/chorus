@@ -833,6 +833,22 @@ fn insert_quarantined_shell(conn: &Connection, account: &str, reason: &str) -> a
     Ok(())
 }
 
+/// The evidence of these rows, if they are signed and fit the log. Says nothing of the quarantine mark.
+fn check_rows(
+    conn: &Connection,
+    account: &str,
+    cp: &CheckpointRow,
+    held_rows: &[HeldRow],
+    win_rows: &[String],
+    overrides: Option<&PurgeOverrides>,
+) -> anyhow::Result<Result<Evidence, &'static str>> {
+    let prov = load_provenance_tuples(conn, account)?;
+    if compute_digest(cp, held_rows, win_rows, &prov) != cp.integrity_hash {
+        return Ok(Err("integrity_hash mismatch"));
+    }
+    validate_bindings(conn, account, cp, held_rows, win_rows, overrides)
+}
+
 fn inspect_account(
     conn: &Connection,
     account: &str,
@@ -858,15 +874,7 @@ fn inspect_account(
     if cp.quarantined {
         return Ok(AccountState::Quarantined);
     }
-    let prov = load_provenance_tuples(conn, account)?;
-    let expected = compute_digest(&cp, &held_rows, &win_rows, &prov);
-    if expected != cp.integrity_hash {
-        if persist_quarantine {
-            mark_quarantined_existing(conn, account, "integrity_hash mismatch")?;
-        }
-        return Ok(AccountState::Quarantined);
-    }
-    match validate_bindings(conn, account, &cp, &held_rows, &win_rows, overrides)? {
+    match check_rows(conn, account, &cp, &held_rows, &win_rows, overrides)? {
         Ok(ev) => Ok(AccountState::Valid { evidence: Box::new(ev), rules: cp.rules }),
         Err(why) => {
             if persist_quarantine {

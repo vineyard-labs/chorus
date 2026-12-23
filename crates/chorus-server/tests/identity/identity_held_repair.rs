@@ -221,12 +221,26 @@ fn a_repair_that_cannot_hide_something_quarantines() {
         ),
     );
     assert!(published_body_ids(&w.conn, &w.acct).is_empty());
-    let report = held::repair_account(&w.conn, &w.acct).unwrap();
-    assert!(!report.repaired && report.still_quarantined.is_some(), "{report:?}");
-    assert!(is_quarantined(&w.conn, &w.acct));
-    assert!(published_body_ids(&w.conn, &w.acct).is_empty());
-    assert_eq!(own_body_ids(&w.conn, &w.acct), [w.kit.clone()]);
-    w.backup_ok();
+    let kept = items(&w.conn);
+    // an operator tries a command that failed again, and a server may have run in between
+    for attempt in ["first", "second", "after a rebuild", "after another op"] {
+        match attempt {
+            "after a rebuild" => {
+                project::rebuild(&mut w.conn).unwrap();
+            }
+            "after another op" => {
+                push(&w.conn, &w.s1, resolve_op(&w.s1, 34, &restored, "apply"), T + 2, true);
+            }
+            _ => {}
+        }
+        let report = held::repair_account(&w.conn, &w.acct).unwrap();
+        assert!(!report.repaired && report.still_quarantined.is_some(), "{attempt}: {report:?}");
+        assert!(is_quarantined(&w.conn, &w.acct), "{attempt}");
+        assert_eq!(items(&w.conn), kept, "{attempt}: the evidence it refused for is still there");
+        assert!(published_body_ids(&w.conn, &w.acct).is_empty(), "{attempt}");
+        assert_eq!(own_body_ids(&w.conn, &w.acct), [w.kit.clone()], "{attempt}");
+        w.backup_ok();
+    }
 }
 
 /// Rows that failed their check prove nothing, but they can still say that something was held.
