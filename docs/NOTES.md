@@ -942,3 +942,36 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **The follower's view moves only on a delivered reveal.** A test of what a follower sees must run
   `notifier::process_due` first, or it checks nothing. The e2e tests deliver everything planned, a
   day ahead, at every step.
+
+### Held evidence on devices: what no snapshot covers yet (I2a2a step 4 fixes, 2026-12-24, Claude Opus)
+
+- **Rule 1 (`replica/held.rs`, `kept_out`):** until an adopted snapshot covers it, a ledger-moving
+  own op is kept out of the view (never out of the store) unless it is a genuine local write of this
+  device: no seq and not a restore copy, or acked with this device's `device_id` and not a restore
+  copy. A restore copy is remembered by id in `HeldSync::restored` (saved), so it stays out after its
+  ack: the server took it unproven and may hold it as `Restored`, while the device's own fold would
+  judge it fresh. Which ops it concerns: the newest snapshot's turn-on (`t_held`); a turn-on newer
+  than an inactive snapshot, from where it is; no snapshot at all, everything (unsure, hidden);
+  held review off and no turn-on, nothing. It ends when a covering snapshot is adopted (after every
+  Welcome, before each own `caught`, ahead of every live batch that moves the ledger), when the op
+  leaves the store (refused, purged, a copy given up), or when held sync ends (a Welcome without
+  `ident3` or of another account). Offline it lasts until the next connection.
+- **A restored switch shows on its own timeline at once** (D-544): what the device must hold back
+  after a restore is a restored remap (it always waits for review) and set-aside or placed switches,
+  not the switch itself. A test of rule 1 that checks a restored switch is hidden after the covering
+  snapshot checks the wrong thing; check the device against `restore_evidence` of that snapshot.
+- **Stale mode ends** only once a new-epoch snapshot is adopted *and* no restore copy of a
+  ledger-moving op is on its way or acked above what it covers (`settle`).
+- **`canEraseHeld` is advisory** (`can_erase`): no while a snapshot is staged, the own scope is
+  being pulled, a restore copy is on its way, rule 1 keeps anything out, or stale mode lasts. The
+  server decides (I2a2c's admission folds the whole ledger again).
+- **While stale, a local Apply, Discard or Place does nothing visible** (review L2): there is no
+  adopted snapshot, so no ledger to fold the resolution into, and the stale overlay is a fixed set.
+  Rule 1 does not give it cheaply: it would need the old epoch's evidence with the new epoch's
+  seqs. The resolution is sent, and shows once the new snapshot is adopted (bounded by the pull).
+- **Evidence that changes with no held-relevant batch is not pushed** (review L1): a quarantine set
+  by a reader or startup check, or a `held/repair.rs` rewrite, reaches devices at their next
+  held-relevant op or reconnect. The server's readers already fail closed meanwhile.
+- **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
+  (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
+  over-hiding next to the server.
