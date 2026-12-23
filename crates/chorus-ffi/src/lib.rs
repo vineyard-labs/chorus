@@ -835,6 +835,18 @@ impl CoreReplica {
         self.lock().last_leaves(&account_id)
     }
 
+    /// The account's held review items this device knows (JSON array; I2a2a step 4): empty unless
+    /// the server sent held evidence.
+    pub fn held_items(&self) -> Result<String, CoreError> {
+        wrap(self.lock().held_answer(r#"{"items":true}"#))
+    }
+
+    /// Whether the held item `item_id` may be erased (D-262 as this device can tell; I2a2a step 4).
+    pub fn can_erase_held(&self, item_id: String) -> Result<bool, CoreError> {
+        let question = serde_json::json!({ "can_erase": item_id }).to_string();
+        Ok(wrap(self.lock().held_answer(&question))? == "true")
+    }
+
     /// After a `welcome` with `reconcile: true`: the blobs (hashes, JSON array) this device's
     /// restoring ops name. Upload the ones it has a copy of; the restored server lost newer files.
     pub fn restoring_blobs(&self) -> String {
