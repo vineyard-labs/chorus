@@ -476,3 +476,39 @@ fn a_decision_that_arrives_before_its_target_does_not_stop_backups() {
         w.backup_ok();
     }
 }
+
+/// The owner's export says what the app says (review round 3, M3): a switch in Trash was not
+/// fronting, a placed one was. In the CSV tables and in the SQLite copy.
+#[test]
+fn the_owners_export_applies_the_held_ledger() {
+    use chorus_server::exports;
+    let _g = held::enable_ident3_for_test();
+    let w = world("fx-export", &[]);
+    push(&w.conn, &w.s1, w.define(31, &uid(40), json!({"name": "Work"})), T, false);
+    push(&w.conn, &w.s1, switch_op(&w.s1, 32, &w.rin, T), T, false);
+    push(&w.conn, &w.s2, split_op(&w.s2, 33, &uid(50), &w.kit, &w.kb, &w.kc, 99), T + 1, false);
+    // two switches to someone with two heirs: one is placed on kb, one is set aside
+    let placed = push(&w.conn, &w.s1, switch_op(&w.s1, 34, &w.kit, T + HOUR), T + HOUR, false);
+    let aside = push(&w.conn, &w.s1, switch_op(&w.s1, 35, &w.kit, T + 2 * HOUR), T + 2 * HOUR, false);
+    let lineage = |o: &Op| core_held::item_id(&o.id, &core_held::Part::Lineage);
+    place(&w, 60, &lineage(&placed), &w.kb, T + HOUR);
+    push(&w.conn, &w.s1, resolve_op(&w.s1, 36, &lineage(&aside), "discard"), T + 2 * HOUR, false);
+    assert_eq!(own_body_ids(&w.conn, &w.acct), [w.kb.clone()]);
+
+    let check = |table: &str, text: &str| {
+        assert!(text.contains(&w.kb), "{table}: the placed switch is missing: {text}");
+        assert!(text.contains(&w.rin), "{table}: {text}");
+        assert!(!text.contains(&w.kit), "{table}: a switch in Trash is shown as fronting: {text}");
+    };
+    for table in ["named_switches", "named_front_intervals"] {
+        check(table, &String::from_utf8(exports::csv(&w.conn, &w.acct, table).unwrap().unwrap()).unwrap());
+    }
+    let bytes = exports::sqlite_copy(&w.conn, &w.acct, &w.env.root.join("work")).unwrap();
+    let file = w.env.root.join("copy.sqlite");
+    std::fs::write(&file, bytes).unwrap();
+    let copy = Connection::open(&file).unwrap();
+    for table in ["v_named_switch", "v_named_front_interval"] {
+        check(table, &held::table_text_for_test(&copy, table).unwrap());
+    }
+    assert!(!crate::identity_held::is_quarantined(&copy, &w.acct), "the copy has the whole ledger");
+}

@@ -210,7 +210,8 @@ pub const TABLES: &[Table] = &[
         // Single-op purge must never clear the checkpoint (keeps t_held pinned); Account purge deletes it.
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: crate::held::PURGE_CHECKPOINT_ACCOUNT }]),
         unreached: &[],
-        export: None,
+        // with `front_held`: without its checkpoint the copy's ledger would count as damaged
+        export: Some("account_id = ?1"),
     },
     Table {
         name: "front_held",
@@ -245,7 +246,7 @@ pub const TABLES: &[Table] = &[
             Rule { targets: &[TargetKind::Op], sql: crate::held::PURGE_WIN_OP },
         ]),
         unreached: &[],
-        export: None,
+        export: Some("account_id = ?1"),
     },
     Table {
         name: "op",

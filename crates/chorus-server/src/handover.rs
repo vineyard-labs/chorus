@@ -101,7 +101,7 @@ pub fn body_intervals(
     use chorus_core::handover::Interval;
     if crate::fronts::current(conn, account)?.is_some() {
         let ops = crate::fronts::account_ops(conn, account)?;
-        let mask = crate::held::load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default();
+        let mask = crate::held::own_mask(conn, account)?;
         let history = chorus_core::front_effective::fold_masked(account, account, &ops, &mask);
         return Ok(history
             .intervals

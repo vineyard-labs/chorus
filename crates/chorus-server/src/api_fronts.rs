@@ -82,7 +82,7 @@ fn load(conn: &Connection, p: &Principal, selection: &Selection) -> Result<Optio
     if !exists {
         return Err(DataError::Bad("no such front in this account".into()));
     }
-    let mask = crate::held::load_ledger(conn, &p.account_id)?.map(|l| l.mask).unwrap_or_default();
+    let mask = crate::held::own_mask(conn, &p.account_id)?;
     Ok(Some(Log { front: front.into(), ops: fronts::account_ops(conn, &p.account_id)?, mask }))
 }
 

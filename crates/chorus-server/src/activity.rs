@@ -989,7 +989,7 @@ fn own_switch_text(conn: &Connection, account: &str, p: &Value) -> anyhow::Resul
         // legacy switch row nor a scan of only new-kind retracts can answer this alone.
         // Mask held ops through the account's held ledger (I2a2a, D-544).
         let ops = crate::fronts::account_ops(conn, account)?;
-        let mask = crate::held::load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default();
+        let mask = crate::held::own_mask(conn, account)?;
         chorus_core::front_history::fold_masked(account, &ops, &mask)
             .histories
             .get(account)

@@ -223,7 +223,7 @@ fn named_rows(conn: &Connection, account: &str, name: &str, now: i64) -> anyhow:
     if !crate::fronts::any_named(account, &ops) {
         return Ok(Some((columns, Vec::new())));
     }
-    let folded = chorus_core::front_history::fold(account, &ops);
+    let folded = chorus_core::front_history::fold_masked(account, &ops, &crate::held::own_mask(conn, account)?);
     let flag = |b: bool| if b { "1" } else { "0" }.to_string();
     let mut rows = Vec::new();
     for (front, history) in &folded.histories {

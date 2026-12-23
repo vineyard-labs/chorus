@@ -1379,6 +1379,13 @@ pub fn load_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Le
     }
 }
 
+/// How the account's **own** readers fold its front history (`front_history::fold_masked`,
+/// `front_effective::fold_masked`): without what is held or set aside, with what was placed. Empty
+/// while held review is off. Followers and spaces never read this (`notifier::published_snapshot`).
+pub fn own_mask(conn: &Connection, account: &str) -> anyhow::Result<chorus_core::front_history::Mask> {
+    Ok(load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default())
+}
+
 fn account_has_purged_held_op(conn: &Connection, account: &str, t_held_op: Option<&str>) -> anyhow::Result<bool> {
     let scope = format!("account:{account}");
     let purged_sql = crate::data_locations::is_purged_sql("op");

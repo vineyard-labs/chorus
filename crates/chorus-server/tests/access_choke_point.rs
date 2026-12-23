@@ -2104,9 +2104,10 @@ fn clients_never_read_the_remap_rows_themselves() {
 ///    lives in `remap::load`, whose own function body calls `filter_lineage`.
 /// 3. `held::publication_fold`: only `notifier::published_snapshot` calls it, `notifier::front_presence`'s
 ///    own body routes through `published_snapshot`, and §8.4 surfaces (`space_fronts.rs`, `feeds.rs`,
-///    `access/blob.rs`, `activity.rs`, `handover.rs`, `api_data.rs`) never bypass it or call unmasked
-///    front folds; every effective history goes through `front_effective::fold_masked` (`fold` drops
-///    the replacements a ledger selected).
+///    `access/blob.rs`, `activity.rs`, `handover.rs`, `api_data.rs`) never bypass it.
+///    No server module, a new one included, folds front history without the ledger's mask: the bare
+///    `fold`/`from_ops` show held switches and drop placed ones, and only [`UNMASKED_FOLDS`] may
+///    name them (`fold_masked` with `held::own_mask` is the owner's reading).
 /// 4. Held tables (`front_held`, `identity_ledger_checkpoint`, `identity_ledger_win`) and banning
 ///    `Event::from_op` on `"front.review_resolve"` in `ingest.rs`.
 #[test]
@@ -2125,6 +2126,14 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         }
         None
     }
+
+    /// Where a bare front fold is right, and why.
+    const UNMASKED_FOLDS: &[(&str, &str)] = &[
+        // the branch for an account without a ledger
+        ("crates/chorus-server/src/fronts.rs", "index_from_ops"),
+        // the legacy fold has no masked form: the held ops are taken out before it
+        ("crates/chorus-server/src/project.rs", "account_front"),
+    ];
 
     fn scan_held_rules(rel: &str, src: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -2147,8 +2156,6 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 | "crates/chorus-server/src/access/blob.rs"
                 | "crates/chorus-server/src/activity.rs"
         );
-        let all_front_surfaces = pub_surface
-            || matches!(rel, "crates/chorus-server/src/handover.rs" | "crates/chorus-server/src/api_data.rs");
 
         // Function-body contract checks for the choke points themselves:
         if rel == "crates/chorus-server/src/remap.rs" {
@@ -2176,6 +2183,19 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             let fallback_pos = body.find("front_presence_from_current");
             if pub_pos.is_none() || fallback_pos.is_some_and(|fb| pub_pos.unwrap() > fb) {
                 out.push(format!("{rel}: fn `front_presence` bypassed `published_snapshot` / `publication_fold`"));
+            }
+        }
+
+        // Any use of the names counts, an import or an alias too; `.fold(` is the iterator's, and
+        // `search::fold` folds the case of text.
+        for word in ["fold", "from_ops"] {
+            for at in keyword_at(&lexed.code, word) {
+                let func = enclosing_fn(&fns, at).unwrap_or("<module>");
+                let before: String = lexed.code[at.saturating_sub(8)..at].iter().collect();
+                let other = before.trim_end().ends_with('.') || before == "search::";
+                if !other && !in_test(at) && !UNMASKED_FOLDS.contains(&(rel, func)) {
+                    out.push(format!("{rel}: front history folded without the ledger's mask (`{word}`, fn `{func}`)"));
+                }
             }
         }
 
@@ -2234,13 +2254,6 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                     idx + 1
                 ));
             }
-            if all_front_surfaces
-                && (code.contains("front_history::fold(")
-                    || code.contains("front::fold(")
-                    || code.contains("Index::from_ops("))
-            {
-                out.push(format!("{rel}:{}: front surface called unmasked fold directly (fn `{func}`)", idx + 1));
-            }
             let legacy_own_front_interval_allowed = (rel == "crates/chorus-server/src/activity.rs"
                 && matches!(func, "legacy_mentions_raw" | "legacy_chat_alerts_raw" | "legacy_front_text"))
                 || (rel == "crates/chorus-server/src/feeds.rs" && func == "any");
@@ -2260,12 +2273,6 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             {
                 out.push(format!(
                     "{rel}:{}: follower/space/activity surface read raw front table directly (fn `{func}`)",
-                    idx + 1
-                ));
-            }
-            if code.contains("front_effective::fold(") {
-                out.push(format!(
-                    "{rel}:{}: front_effective::fold instead of fold_masked with the ledger's mask (fn `{func}`)",
                     idx + 1
                 ));
             }
@@ -2372,6 +2379,21 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             "planted unmasked effective fold in notifier.rs",
         ),
         (
+            "crates/chorus-server/src/a_new_module.rs",
+            "fn bad() { let _ = chorus_core::front_history::fold(a, &ops); }",
+            "planted unmasked fold in a file no list names",
+        ),
+        (
+            "crates/chorus-server/src/a_new/module.rs",
+            "use chorus_core::front_effective::{History, fold as history};",
+            "planted unmasked fold, imported under another name",
+        ),
+        (
+            "crates/chorus-server/src/fronts.rs",
+            "fn bad() { let _ = Index::from_ops(a, &ops); }",
+            "planted unmasked index beside the one that may",
+        ),
+        (
             "crates/chorus-server/src/handover.rs",
             "fn bad() { ops.retain(|o| !mask.out.contains(&o.id)); }",
             "planted inline mask filter duplicate in handover.rs",
@@ -2385,4 +2407,6 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
     for (file, snippet, label) in planted {
         assert!(!scan_held_rules(file, snippet).is_empty(), "planted bypass not caught: {label}");
     }
+    let sums = "fn fine() -> i64 { [1].iter().fold(0, |a, b| a + b) } // fold(a, &ops)";
+    assert!(scan_held_rules("crates/chorus-server/src/a_new_module.rs", sums).is_empty(), "an iterator's fold");
 }

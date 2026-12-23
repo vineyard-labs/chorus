@@ -155,7 +155,7 @@ fn refold(conn: &Connection, account: &str, trusted: Option<Evidence>) -> anyhow
     let mut still_quarantined = None;
 
     if let Some(first_on) = candidates.first() {
-        let fold = |unproven: &BTreeSet<String>| {
+        let judge = |unproven: &BTreeSet<String>| {
             core_held::fold_with_unproven(account, &ops, &empty_evidence(&ops, unproven, fence), unproven)
         };
         // what the ledger answered until now, if it still answers
@@ -166,7 +166,7 @@ fn refold(conn: &Connection, account: &str, trusted: Option<Evidence>) -> anyhow
         let unknowable = live.is_none()
             && (account_has_purged_held_op(conn, account, None)?
                 || (candidates.len() > 1 && core_held::is_purged_holds_on_pref(first_on)));
-        let mut hidden = kept_back(&fold(&unproven), &ops);
+        let mut hidden = kept_back(&judge(&unproven), &ops);
         hidden.extend(match &live {
             Some(live) => kept_back(live, &ops),
             None => {
@@ -189,7 +189,7 @@ fn refold(conn: &Connection, account: &str, trusted: Option<Evidence>) -> anyhow
         // Holding one op can let out another (a switch waits only while its split is applied), so until
         // nothing more comes out. Each round marks at least one more op of a finite log.
         let ledger = loop {
-            let ledger = fold(&unproven);
+            let ledger = judge(&unproven);
             let back = kept_back(&ledger, &ops);
             let out: BTreeSet<String> = hidden.difference(&back).cloned().collect();
             let fresh: BTreeSet<String> = out.difference(&unproven).cloned().collect();
