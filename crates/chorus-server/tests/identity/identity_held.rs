@@ -2302,8 +2302,11 @@ fn an_op_stored_past_the_checkpoint_is_judged_not_skipped() {
 /// everything a switch screen asks (own front, publication, lineage), after 10,000 switches.
 ///
 /// `off` is the cost before held review: the cap is off, which is what every account pays today.
-/// `inactive` and `clean` are the ordinary accounts and must stay near it. `item`, `restored` and
-/// `quarantined` have evidence to weigh, so every op folds their whole log again.
+/// `inactive` and `clean` are the ordinary accounts and are held to it. The I6 target is 10 % over it
+/// (IDENTITY §13); `clean` misses that today, because the publication reads the front cache a second
+/// time, so the limit here only catches a fold of the whole log coming back. `item`, `restored` and
+/// `quarantined` have evidence to weigh, every op folds their whole log again, and nothing limits them
+/// yet: that must be settled before `CAP_IDENT3` is released.
 ///
 /// Run with: `cargo test -p chorus-server --profile gate --test identity
 /// identity_held::held_hot_path_long_history_budget -- --exact --ignored --nocapture`
@@ -2355,7 +2358,7 @@ fn held_hot_path_long_history_budget() {
             _ => {}
         }
 
-        let mut us = [Vec::new(), Vec::new()];
+        let mut us = [Vec::new(), Vec::new(), Vec::new()];
         for i in 0..100u64 {
             let t = base + 30_000_000 + (i as i64) * 1000;
             let op = switch_op(&s1, 30_000 + i, if i % 2 == 0 { &kit } else { &rin }, t);
@@ -2368,18 +2371,23 @@ fn held_hot_path_long_history_budget() {
             let _ = chorus_server::notifier::front_presence(&conn, &acct, cur.as_ref(), "").unwrap();
             let _ = chorus_server::remap::load(&conn, &acct).unwrap();
             us[1].push(st.elapsed().as_micros());
+
+            let st = std::time::Instant::now();
+            let _ = held::load_ledger(&conn, &acct).unwrap();
+            us[2].push(st.elapsed().as_micros());
         }
         us.iter_mut().for_each(|v| v.sort_unstable());
-        let [sw, rd] = &us;
+        let [sw, rd, led] = &us;
         println!(
-            "§13 {HISTORY} switches, {kind:<11} switch p50={:>7}us p95={:>7}us | read p50={:>7}us p95={:>7}us",
-            sw[50], sw[95], rd[50], rd[95]
+            "§13 {HISTORY} switches, {kind:<11} switch p50={:>7}us p95={:>7}us | read p50={:>7}us p95={:>7}us | ledger p50={:>7}us",
+            sw[50], sw[95], rd[50], rd[95], led[50]
         );
         p50.insert(kind, [sw[50], rd[50]]);
     }
     for kind in ["inactive", "clean"] {
         for (what, i) in [("switch", 0), ("read", 1)] {
-            assert!(p50[kind][i] < 5_000, "{kind}: a {what} took {}us (off: {}us)", p50[kind][i], p50["off"][i]);
+            let (cost, off) = (p50[kind][i], p50["off"][i]);
+            assert!(cost < 4 * off.max(500), "{kind}: a {what} took {cost}us, against {off}us before held review");
         }
     }
 }

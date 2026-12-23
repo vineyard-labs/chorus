@@ -2113,7 +2113,7 @@ fn clients_never_read_the_remap_rows_themselves() {
 fn held_lineage_filter_and_publication_caller_bypass_scan() {
     let root = workspace_root();
 
-    fn fn_body<'a>(src: &'a str, fn_name: &str) -> Option<String> {
+    fn fn_body(src: &str, fn_name: &str) -> Option<String> {
         let lexed = lex(src);
         let test_ranges = test_module_ranges(&lexed.code);
         let fns = fn_ranges(&lexed.code);

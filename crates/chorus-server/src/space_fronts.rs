@@ -260,7 +260,9 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<usize> {
         "SELECT space_id, account_id, entries, pending, due_at FROM space_front_view
          WHERE due_at IS NOT NULL AND due_at <= ?1",
     )?;
-    let rows: Vec<(String, String, Option<String>, Option<String>, i64)> = st
+    // space, account, shown entries, pending entries, due
+    type Due = (String, String, Option<String>, Option<String>, i64);
+    let rows: Vec<Due> = st
         .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<Result<_, _>>()?;
     if rows.is_empty() {

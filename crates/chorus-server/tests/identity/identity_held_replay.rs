@@ -21,7 +21,7 @@ use chorus_core::op::Op;
 use chorus_server::config::Config;
 use chorus_server::ingest::Session;
 use chorus_server::{db, held, ingest, notifier, project, purge, space_fronts};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::identity_held::{holds_on_op, make_account, mk_op, resolve_op, seed_members, split_op, uid};
@@ -200,7 +200,7 @@ impl Run {
                 self.change(s, n, 2, &self.acct, p)
             }
             _ if !self.items.is_empty() => {
-                resolve_op(s, n, &r.pick(&self.items).clone(), *r.pick(&["apply", "apply", "discard", "hold"]))
+                resolve_op(s, n, &r.pick(&self.items).clone(), r.pick(&["apply", "apply", "discard", "hold"]))
             }
             _ => self.change(s, n, 1, &front, json!({"action": "switch", "effective_at": at, "entries": [entry]})),
         }
@@ -297,7 +297,7 @@ impl Run {
         let tag = || format!("seed {} {when}", self.seed);
         let (ops, unproven) = self.log();
         let ledger = held::load_ledger(&self.conn, &self.acct).unwrap();
-        let on = ops.iter().any(|o| held::turns_holds_on(o));
+        let on = ops.iter().any(held::turns_holds_on);
         // the fold every shortcut stands in for. After a purge the pinned evidence knows more than the
         // log does, so there the ledger itself is the reference and only its readers are compared.
         let full: Option<Ledger> = if self.purged {
