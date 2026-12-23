@@ -1090,7 +1090,11 @@ rebuildable current-state tables: `front_layer`, `named_front`, `named_front_pur
 `named_front_presence` (ordered own/effective/purpose pools) and `front_system_cache` (versioned
 core state and append guards, with an applied-front sequence watermark). Every key includes
 `account_id`; `v_named_front_current` exposes confirmed effective presence, excluding deleted
-fronts and unavailable recovery fallbacks. This is own-account data, never a follower view.
+fronts and unavailable recovery fallbacks. This is own-account data, never a follower view. While
+held review is on, what followers and spaces may see is `front_publication_cache` (0049, I2a2a S2):
+per account, the two publication folds (without and with unconfirmed restored ops; `with_unproven`
+NULL while their masks agree), each in `front_system_cache`'s shape, with the last front seq and a
+digest of both masks. Derived and holding names; quarantined accounts have no row.
 Startup/backfill and full rebuild regenerate it without rewriting the log. Ingestion validates
 and updates this current state atomically; migration 0011 indexes the named-kind existence check
 for legacy-only accounts. Runtime projections expose an optional `front_systems` account map.

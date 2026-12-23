@@ -856,8 +856,16 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   `front_effective::fold_masked` with the ledger's mask. The bare `front_effective::fold` drops placed
   replacements and shows held switches; `access_choke_point.rs` refuses it in the server.
 - **What followers and spaces see comes only from `notifier::published_snapshot`**: entries, layer
-  names and visibility. Its cached path is allowed only while both publication masks equal the
-  ledger's own mask; otherwise core folds both.
+  names and visibility. It asks `held::publication`, the one module that keeps
+  `front_publication_cache` (I2a2a S2): the two publication folds, each stored as an `Index`, appended
+  to with that side's mask in the ledger's transaction (`held::after_op`), made again when an append
+  is refused, the ledger shifted, or a refresh, rebuild, import or repair ran. A row answers only when
+  its version, the last front seq **and a digest of both masks** match, so a path that forgets the row
+  costs a fold, never a stale answer. Readers fold and save nothing; a quarantined account answers
+  empty before any op is read and has no row. The row holds names: it is in `project::DERIVED`, so a
+  purge rebuilds it in its transaction and the backup check compares it byte for byte with a rebuild,
+  which is why the write paths must leave exactly what a rebuild makes (the replay test checks it after
+  every op). A front op the fold takes no event from (a resolution) only moves both watermarks.
 - **Projected rows must be a pure function of the log and the ledger.** A `remap` row left behind by a
   reversal whose create is purged, or a review card the fold no longer makes, is harmless to look at
   but makes `verify_for_backup` fail, and one such account stops every backup of the server.
@@ -881,6 +889,18 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   the split rewrites; the frontier stays small, but the stored rows are parsed, hashed and masked on
   each read and switch. A split of a member with 5,000 switches costs about 8 ms a switch (the bench's
   `bigitem`), against about 1 ms for one with a single switch.
+- **A legacy-only switch grows with its history, held review or not.** With only `front.switch` ops,
+  `project::append_front` reloads the timeline's intervals and rewrites its daily rows
+  (`load_intervals`, `write_daily`): about 3 ms a switch at 1,000 switches and 25 to 30 ms at 10,000,
+  the same with held review off. The bench's `legacy` row therefore checks what held review adds, not
+  the switch's own growth. A bench that inserts ops raw must project them (`project::account_front`)
+  before it measures, or the first cap-off switch pays for the whole timeline.
+- **An unproven remap can keep the frontier from answering.** An unproven op is never pinned, so each
+  frontier fold replays its step. A `remap.create` that is unproven but not held as restored (as when
+  the turn-on itself came back from a restore) reaches the clash scan in every fold and stops with
+  `NeedsWhole`: replay seed 543 folds the whole log 5 to 40 times per op after its second restored
+  remap. A live turn-on with a restored split, applied or not, does not (0 whole-log loads in the
+  bench). Fixing it means a frontier rule for unproven remaps (S1's rules), or S3.
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.
