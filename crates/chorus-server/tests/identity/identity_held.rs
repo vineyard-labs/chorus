@@ -1478,6 +1478,7 @@ fn d546_unrelated_purged_pref_and_pre0049_tombstone_do_not_quarantine_and_repair
     {
         let (_l, conn) = env.open_server();
         assert!(!is_quarantined(&conn, &acct), "D-546: unrelated/pre-0049 purged prefs must not quarantine");
+        assert!(held::load_ledger(&conn, &acct).unwrap().is_none(), "a read finds held review simply off");
         assert_eq!(own_body_ids(&conn, &acct), vec![kit.clone()]);
 
         // Now enable holds_on, switch to Kit, and corrupt checkpoint to trigger quarantine.
@@ -1491,7 +1492,8 @@ fn d546_unrelated_purged_pref_and_pre0049_tombstone_do_not_quarantine_and_repair
                 chorus_core::sync::CAP_IDENT4.into(),
             ],
         };
-        let on = push(&conn, &s1, holds_on_op(&s1, 35), now + 3000, false);
+        push(&conn, &s1, holds_on_op(&s1, 35), now + 3000, false);
+        assert!(!is_quarantined(&conn, &acct), "the first turn-on is not taken for a lost one");
         conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'corrupt' WHERE account_id = ?1", [&acct])
             .unwrap();
         // Record a new live switch while corrupt -> quarantines sticky, owner still sees it privately,
@@ -1500,7 +1502,6 @@ fn d546_unrelated_purged_pref_and_pre0049_tombstone_do_not_quarantine_and_repair
         assert!(is_quarantined(&conn, &acct));
         assert_eq!(own_body_ids(&conn, &acct), vec![rin.clone()], "D-546: owner still sees new private switches");
         assert!(published_body_ids(&conn, &acct).is_empty(), "D-546: followers/spaces see nothing uncertain");
-        let _ = on;
     }
 
     // Phase 3: offline operator repair (`held::repair_account`) clears quarantine, raises erase fence,
@@ -1650,6 +1651,9 @@ fn repeated_activation_during_quarantine_exposes_nothing() {
             true,
         );
         push(&conn, &s1, switch_op(&s1, 33, &kit, now + 4000), now + 4000, false);
+        // a live split of someone else: nothing but the untrusted first activation makes it uncertain
+        push(&conn, &s1, split_op(&s1, 35, &uid(41), &rin, &kb, &kc, 0), now + 4500, false);
+        assert_eq!(chorus_server::remap::load(&conn, &acct).unwrap().remaps.len(), 1, "the live split applies");
         push(&conn, &s1, holds_on_op(&s1, 34), now + 5000, false);
         // Lose checkpoint!
         conn.execute("DELETE FROM identity_ledger_checkpoint WHERE account_id = ?1", [&acct]).unwrap();
