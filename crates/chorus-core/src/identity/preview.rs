@@ -1122,11 +1122,11 @@ fn find_cover(
     (selected.len() <= MAX_CUBES_PER_FACT).then_some(selected)
 }
 
-fn edited_rows(effective_relations: &[Relation], ty: &RelType, row_id: &Option<String>) -> Vec<Relation> {
+fn edited_rows<'a>(effective_relations: &'a [Relation], ty: &RelType, row_id: &Option<String>) -> Vec<&'a Relation> {
     effective_relations
         .iter()
+        // Every row of an edited type, or the one edited row.
         .filter(|r| r.type_id == ty.id && row_id.as_ref().is_none_or(|id| *id == r.id))
-        .cloned()
         .collect()
 }
 
@@ -1155,9 +1155,9 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
         return None;
     }
     let live = |r: &Relation| r.until_at.is_none_or(|u| u > at);
-    let is_edited = |r: &Relation| r.type_id == ty.id;
+    let selected = edited_rows(rows, ty, &None);
     let mut seeds = BTreeSet::new();
-    for r in rows.iter().filter(|r| is_edited(r)) {
+    for r in &selected {
         let mut one_member = true;
         if let Some(expr) = &r.condition {
             condition::visit_present(expr, &mut |p| one_member &= p.who_member.is_some());
@@ -1169,9 +1169,13 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
             seeds.extend(r.ends.iter().map(|e| e.id.as_str()));
         }
     }
+    // The usual large edit is of the account's only type: then there is nothing to tell apart.
+    let all_edited = selected.len() == rows.len();
+    let edited: BTreeSet<&str> =
+        if all_edited { BTreeSet::new() } else { crate::sort::set(selected.iter().map(|r| r.id.as_str())) };
     let mut ids = Vec::with_capacity(rows.len());
     for r in rows.iter().filter(|r| live(r)) {
-        if !is_edited(r) {
+        if !all_edited && !edited.contains(r.id.as_str()) {
             if !row_can_act(cfg, r) {
                 continue;
             }
@@ -1187,13 +1191,11 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
         return None;
     }
     let ids = ids.into_iter().map(str::to_owned).collect();
-    if rows.iter().all(is_edited) {
+    if all_edited {
         return Some(OverRowCap { counts: None, ids });
     }
-    let mut edited = BTreeSet::new();
     let mut members = BTreeSet::new();
-    for r in rows.iter().filter(|r| is_edited(r)) {
-        edited.insert(r.id.clone());
+    for r in &selected {
         members.extend(r.ends.iter().map(|e| e.id.clone()));
         if let Some(expr) = &r.condition {
             condition::visit_present(expr, &mut |p| members.extend(p.who_member.map(str::to_owned)));
@@ -1201,7 +1203,7 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
     }
     let counts = restrict_config(
         cfg,
-        &edited,
+        &edited.into_iter().map(str::to_owned).collect(),
         &members,
         &members,
         &BTreeSet::new(),
@@ -1313,7 +1315,7 @@ fn impact_by(
     }
     let old = lookup_type(cfg, &ty.id).unwrap_or_default();
     let eff_after = expand::preview_rows(&after);
-    let rows = edited_rows(&eff_after, &ty, &row_id);
+    let rows: Vec<Relation> = edited_rows(&eff_after, &ty, &row_id).into_iter().cloned().collect();
     p.total_rows = rows.len();
     let row = row_id.as_ref().and_then(|_| rows.first());
     let effects = row.map_or_else(|| ty.effects.clone(), |r| r.effects.merged_over(&ty.effects));
