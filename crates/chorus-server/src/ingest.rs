@@ -257,9 +257,8 @@ fn accept_op(
     //
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
     // The wire flag alone must not let a fresh write bypass today's value rules.
-    let restoring = restore && restore_open(conn, now)?;
-    let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
-    let mode = Replay { restoring, preserved, flagged: restore };
+    let mode = Replay::of(conn, &o, now, restore)?;
+    let preserved = mode.preserved;
     let gate = if by_server { Gate::Met } else { crate::accounts::gate_of(conn, &s.account_id, &s.caps)? };
     let text = gate.upgrade_text();
     match gate {
@@ -292,8 +291,8 @@ fn accept_op(
 }
 
 /// How a push marked `restore: true` is taken.
-#[derive(Clone, Copy)]
-struct Replay {
+#[derive(Clone, Copy, Debug)]
+pub struct Replay {
     /// Marked, and the restore window is open.
     restoring: bool,
     /// Restoring, and the op carries its original stamp, which is kept (SYNC §7.3).
@@ -302,8 +301,17 @@ struct Replay {
     flagged: bool,
 }
 
-/// Everything [`accept_op`] asks once the device itself may push: the op's shape, its gates, and
-/// storing it.
+impl Replay {
+    /// How `o` is taken when pushed now with `restore` set or not.
+    pub fn of(conn: &Connection, o: &Op, now: i64, restore: bool) -> anyhow::Result<Replay> {
+        let restoring = restore && restore_open(conn, now)?;
+        let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
+        Ok(Replay { restoring, preserved, flagged: restore })
+    }
+}
+
+/// Everything [`accept_op`] asks once the device itself may push: [`refusal_of`] (the op's shape
+/// and its gates), then storing it.
 fn judge(
     conn: &Connection,
     s: &Session,
@@ -312,266 +320,10 @@ fn judge(
     mode: Replay,
     id_taken: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    let Replay { restoring, preserved, flagged } = mode;
-    let checked =
-        if restoring && (preserved || o.kind != "reltype.delete") { op::validate(&o) } else { op::validate_new(&o) };
-    if let Err(e) = checked {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing_with_code(
-                crate::perms::StandingSite::Validate,
-                e.code(),
-                e.to_string(),
-            ),
-        ));
+    if let Some(ack) = refusal_of(conn, s, &o, now, mode)? {
+        return Ok((ack, None));
     }
-    // ENCRYPTION §4.8 (E2a): a key record's own shape, D-504's algorithm checks first (§4.9
-    // "Algorithm checks", steps 1 to 3), before anything reads stored state. Both modes (G0).
-    let key_record = match crate::keys::shape(&o) {
-        Ok(record) => record,
-        Err(denial) => return Ok(refused(&o, denial)),
-    };
-    if !preserved && let Some(why) = op::subject_mismatch(&o) {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::live(
-                crate::perms::LiveSite::SubjectMismatch,
-                "bad_request",
-                format!("invalid payload: {why}"),
-            ),
-        ));
-    }
-    let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
-    // speaking as someone else's member (impersonation): G0 reads it from the payload alone, so it
-    // comes before G1's scope check (ACCESS.md §2.1, as the reference orders it)
-    if let Some(why) = foreign_speaker(conn, &author, &o)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignSpeaker, why)));
-    }
-    let allowed = Scope::parse(&o.scope).is_some()
-        && can_write(conn, &author, &o.scope)?
-        && can_access(conn, &s.account_id, &o.scope)?;
-    if !allowed {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing(
-                crate::perms::StandingSite::ScopeWritable,
-                format!("{} not writable", o.scope),
-            ),
-        ));
-    }
-    // A key record is a device of the owning account's, in its own scope: never the server's or a
-    // token's (§4.8). The op's own device counts in a restore replay too (G1, both modes).
-    let writer =
-        if preserved { o.device_id.clone().unwrap_or_else(|| s.device_id.clone()) } else { s.device_id.clone() };
-    if let Some(denial) = crate::keys::author(&o, &author, &[s.device_id.as_str(), writer.as_str()]) {
-        return Ok(refused(&o, denial));
-    }
-    // D-003: a person's only member is their writing identity, never an archivable/deletable
-    // system member. Check account kind even if this op arrives before the member projection.
-    if !preserved
-        && matches!(o.kind.as_str(), "member.archive" | "member.delete")
-        && conn.query_row("SELECT kind = 'person' FROM account WHERE id = ?1", [&author], |r| r.get::<_, bool>(0))?
-    {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::live(
-                crate::perms::LiveSite::SelfMember,
-                "forbidden",
-                "a person's self profile must stay active",
-            ),
-        ));
-    }
-    if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::FrontOwnership, why)));
-    }
-    // Poll totals are derived by the server from account-private votes (D-086); a device that
-    // pushed one could publish made-up totals. Refused before any target check so a tally can
-    // never probe a message's existence, visibility or erasure (round 6 finding 2). A restore may
-    // carry the server's own original tally op back with it.
-    let server_authored = s.device_id == SERVER_DEVICE || (preserved && o.device_id.as_deref() == Some(SERVER_DEVICE));
-    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") && !server_authored {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing(
-                crate::perms::StandingSite::ServerOnlyTally,
-                "poll totals are computed by the server",
-            ),
-        ));
-    }
-    // Follow requests and a follower's prefs are written by the server on the follower's behalf
-    // (follows.rs); a client forging one could make someone else receive its switches. Refused
-    // before any target check so a device can never probe another account's follow ids.
-    if matches!(o.kind.as_str(), "follow.request" | "follow.set_prefs") && !server_authored {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing(
-                crate::perms::StandingSite::ServerOnlyFollow,
-                format!("{} goes through /api/v1/follows", o.kind),
-            ),
-        ));
-    }
-    // ACCESS.md §2.3: a hold-eligible write naming a message its author may not see, another
-    // account's erased message or an id never seen gets one answer, before anything else reads the
-    // target (`view`, asides, same space, authorship, state), so no text tells them apart. The
-    // hold is live-only and `target_hold` reads the mode itself (§2.2), so a restore replay passes
-    // through here.
-    if let Some(denial) = crate::perms::target_hold(conn, &author, &o, preserved)? {
-        return Ok((denial_ack(&o, denial), None));
-    }
-    // Early channel reach (`view`, plus `send` on a referenced send) checked BEFORE the
-    // related-write rule, so a caller without permission in the target chat cannot probe
-    // `reply_to`/`forward_of_id` or aside existence/ownership inside a hidden channel.
-    if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, &o)? {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::live(crate::perms::LiveSite::PreRelatedChannel, "forbidden", why),
-        ));
-    }
-    if let Some(refusal) = crate::visibility::related_write_refusal(conn, &author, &o, preserved)? {
-        // the typed answer reads §2.2's mode itself: a post hold passes a restore replay
-        if let Some(denial) = crate::perms::related_refusal_denial(conn, &author, &o, refusal, preserved)? {
-            return Ok((denial_ack(&o, denial), None));
-        }
-    }
-    // another scope's entity, or a payload naming another account's member, field or file
-    if let Some(why) = foreign_scope(conn, &author, &o, preserved)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignScope, why)));
-    }
-    if let Some(why) = foreign_reference(conn, &author, &o, preserved)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignReference, why)));
-    }
-    // A key record against what the server applied and registered (§4.8: references, `stale_key`,
-    // `conflict`; G5, both modes). Plain fields only.
-    if let Some(record) = &key_record {
-        let push = chorus_core::keys::records::Push { account: &author, device: &writer, replay: preserved };
-        if let Some(denial) = crate::keys::against(conn, record, push)? {
-            return Ok(refused(&o, denial));
-        }
-    }
-    // a file someone else stored: the device holds the op until it has uploaded the bytes itself
-    if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {
-        return Ok((AckResult::later(o.id, "blob_pending", why, 30_000), None));
-    }
-    // speaking as someone else's member (impersonation in a shared space); for space-scoped
-    // `message.send`/`message.forward` on an existing projected space, `perms::write_decision`
-    // enforces message ownership AFTER checking channel `view` so hidden channels never leak
-    // message existence (D3 r8 / Opus 5).
-    let defer_message_owner = o.scope.starts_with("space:")
-        && matches!(o.kind.as_str(), "message.send" | "message.forward")
-        && conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?
-            .query_row([o.scope.strip_prefix("space:").unwrap_or_default()], |r| r.get::<_, bool>(0))?;
-    if !preserved
-        && !defer_message_owner
-        && let Some(why) = foreign_item(conn, &author, &o)?
-    {
-        return Ok(refused(&o, crate::perms::WriteDenial::live(crate::perms::LiveSite::ForeignItem, "forbidden", why)));
-    }
-    if !crate::profiles::relationship_write_allowed(conn, &author, &o)? {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing(
-                crate::perms::StandingSite::RelationshipTarget,
-                "relationship target unavailable",
-            ),
-        ));
-    }
-    // a handle another account or member already has (D-126)
-    if let Some(why) = crate::handles::refused(conn, &author, &o)? {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing_with_code(crate::perms::StandingSite::HandleConflict, "conflict", why),
-        ));
-    }
-    // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
-    if !preserved && let Some(denial) = crate::perms::write_decision_at(conn, &author, &o, now)? {
-        return Ok((denial_ack(&o, denial), None));
-    }
-    // ACCESS.md §2.2: a restore replay asks only G5's same-space and reference checks (the
-    // reference's `eval_write_replay`); every reach rule, hold and G6-G8 above/below is skipped,
-    // because the op was judged when first written and re-deciding it would lose it.
-    if let Some(denial) = crate::perms::replay_refusal(conn, &author, &o, preserved)? {
-        return Ok((denial_ack(&o, denial), None));
-    }
-    // slow mode (perms.rs, R22.7 default): on when the server receives it, not when it was written
-    // slow mode (D-076): not refused, held: the device sends it again when the wait is over
-    if !preserved && let Some((why, wait_ms)) = crate::perms::slow_mode(conn, &author, &o, now)? {
-        return Ok((AckResult::later(o.id, "slow_mode", why, wait_ms), None));
-    }
-    // a vote must be one of the author's members, on a poll its account can read (D-081)
-    if let Some((why, early)) = match crate::polls::vote_denied(conn, &author, &o, now)? {
-        None => crate::polls::close_denied(conn, &author, &o)?,
-        other => other,
-    } {
-        // §2.3: a poll the server hasn't seen yet holds live and passes a restore replay (§2.2);
-        // every other poll refusal is this rule's (G6–G8), so a replay does not answer it either.
-        if early {
-            if let Some(denial) = crate::perms::WriteDenial::hold(preserved, crate::perms::UNKNOWN_PARENT, why, 30_000)
-            {
-                return Ok((denial_ack(&o, denial), None));
-            }
-        } else if let Some(denial) =
-            crate::perms::WriteDenial::live_if(preserved, crate::perms::LiveSite::PollVote, "forbidden", why)
-        {
-            return Ok((denial_ack(&o, denial), None));
-        }
-    }
-    // a nudge names our own members on an open poll, and not too often (D-136)
-    if let Some(denial) = crate::polls::nudge_denied(conn, &author, &o, now, preserved)? {
-        return Ok((denial_ack(&o, denial), None));
-    }
-    // Poll totals are derived by the server from account-private votes (D-086); a device that
-    // pushed one could publish made-up totals.
-    if !preserved && o.kind.ends_with(".restore") {
-        let related = oplog::for_entity(conn, o.entity().unwrap_or_default())?;
-        if !restore::allowed(&o.kind, &o.scope, o.entity().unwrap_or_default(), &author, related.iter()) {
-            return Ok(refused(
-                &o,
-                crate::perms::WriteDenial::live(
-                    crate::perms::LiveSite::RestoreAllowed,
-                    "forbidden",
-                    "only the creator or deleting account may restore this item",
-                ),
-            ));
-        }
-    }
-    // The SQL partial unique index is the last line of defense. Return a normal rejected ack
-    // before inserting the op so concurrent admin edits cannot abort the ingest transaction.
-    // `ACCESS.md` §2.2: this is G8, so a restore replay does not ask it. A restored emoji whose name
-    // a live one took meanwhile is stored under the first free `name_2`, `name_3`, … and the server
-    // records the rename (D-485, `project::emoji_name_in_force`, `emoji_renamed`).
-    if !preserved && matches!(o.kind.as_str(), "emoji.create" | "emoji.set" | "emoji.restore") {
-        let candidate = if let Some(name) = o.payload.get("name").and_then(serde_json::Value::as_str) {
-            Some(name.to_string())
-        } else if o.kind == "emoji.restore" {
-            conn.query_row("SELECT name FROM custom_emoji WHERE id = ?1", [o.entity().unwrap_or_default()], |r| {
-                r.get(0)
-            })
-            .optional()?
-        } else {
-            None
-        };
-        if let Some(name) = candidate {
-            let mut stmt = conn
-                .prepare_cached("SELECT id, name, deleted_at IS NOT NULL FROM custom_emoji WHERE name IS NOT NULL")?;
-            let rows: Vec<(String, String, bool)> =
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
-            if !chorus_core::emoji::name_available(
-                &name,
-                o.entity().unwrap_or_default(),
-                rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2)),
-            ) {
-                return Ok(refused(
-                    &o,
-                    crate::perms::WriteDenial::live(
-                        crate::perms::LiveSite::EmojiName,
-                        "conflict",
-                        format!("emoji name :{name}: is already in use"),
-                    ),
-                ));
-            }
-        }
-    }
+    let Replay { preserved, flagged, .. } = mode;
     let mut suspect = false;
     if !preserved {
         let t = time::OpTime {
@@ -610,6 +362,275 @@ fn judge(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Everything [`judge`] refuses or holds before it stores an op, in its order: the op's shape, its
+/// gates, and the rules that read stored state (`None` when the op may be stored). D-548: the
+/// server's unpack of a remap's plan asks each entry the same, through this one function (D-443).
+pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay) -> anyhow::Result<Option<AckResult>> {
+    let Replay { restoring, preserved, .. } = mode;
+    // a refusal here is only its ack: nothing was stored
+    let refused = |o: &Op, denial: crate::perms::WriteDenial| Some(denial_ack(o, denial));
+    let checked =
+        if restoring && (preserved || o.kind != "reltype.delete") { op::validate(o) } else { op::validate_new(o) };
+    if let Err(e) = checked {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing_with_code(
+                crate::perms::StandingSite::Validate,
+                e.code(),
+                e.to_string(),
+            ),
+        ));
+    }
+    // ENCRYPTION §4.8 (E2a): a key record's own shape, D-504's algorithm checks first (§4.9
+    // "Algorithm checks", steps 1 to 3), before anything reads stored state. Both modes (G0).
+    let key_record = match crate::keys::shape(o) {
+        Ok(record) => record,
+        Err(denial) => return Ok(refused(o, denial)),
+    };
+    if !preserved && let Some(why) = op::subject_mismatch(o) {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::live(
+                crate::perms::LiveSite::SubjectMismatch,
+                "bad_request",
+                format!("invalid payload: {why}"),
+            ),
+        ));
+    }
+    let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
+    // speaking as someone else's member (impersonation): G0 reads it from the payload alone, so it
+    // comes before G1's scope check (ACCESS.md §2.1, as the reference orders it)
+    if let Some(why) = foreign_speaker(conn, &author, o)? {
+        return Ok(refused(o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignSpeaker, why)));
+    }
+    let allowed = Scope::parse(&o.scope).is_some()
+        && can_write(conn, &author, &o.scope)?
+        && can_access(conn, &s.account_id, &o.scope)?;
+    if !allowed {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::StandingSite::ScopeWritable,
+                format!("{} not writable", o.scope),
+            ),
+        ));
+    }
+    // A key record is a device of the owning account's, in its own scope: never the server's or a
+    // token's (§4.8). The op's own device counts in a restore replay too (G1, both modes).
+    let writer =
+        if preserved { o.device_id.clone().unwrap_or_else(|| s.device_id.clone()) } else { s.device_id.clone() };
+    if let Some(denial) = crate::keys::author(o, &author, &[s.device_id.as_str(), writer.as_str()]) {
+        return Ok(refused(o, denial));
+    }
+    // D-003: a person's only member is their writing identity, never an archivable/deletable
+    // system member. Check account kind even if this op arrives before the member projection.
+    if !preserved
+        && matches!(o.kind.as_str(), "member.archive" | "member.delete")
+        && conn.query_row("SELECT kind = 'person' FROM account WHERE id = ?1", [&author], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::live(
+                crate::perms::LiveSite::SelfMember,
+                "forbidden",
+                "a person's self profile must stay active",
+            ),
+        ));
+    }
+    if let Some(why) = crate::fronts::write_denied(conn, &author, o)? {
+        return Ok(refused(o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::FrontOwnership, why)));
+    }
+    // Poll totals are derived by the server from account-private votes (D-086); a device that
+    // pushed one could publish made-up totals. Refused before any target check so a tally can
+    // never probe a message's existence, visibility or erasure (round 6 finding 2). A restore may
+    // carry the server's own original tally op back with it.
+    let server_authored = s.device_id == SERVER_DEVICE || (preserved && o.device_id.as_deref() == Some(SERVER_DEVICE));
+    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") && !server_authored {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::StandingSite::ServerOnlyTally,
+                "poll totals are computed by the server",
+            ),
+        ));
+    }
+    // Follow requests and a follower's prefs are written by the server on the follower's behalf
+    // (follows.rs); a client forging one could make someone else receive its switches. Refused
+    // before any target check so a device can never probe another account's follow ids.
+    if matches!(o.kind.as_str(), "follow.request" | "follow.set_prefs") && !server_authored {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::StandingSite::ServerOnlyFollow,
+                format!("{} goes through /api/v1/follows", o.kind),
+            ),
+        ));
+    }
+    // ACCESS.md §2.3: a hold-eligible write naming a message its author may not see, another
+    // account's erased message or an id never seen gets one answer, before anything else reads the
+    // target (`view`, asides, same space, authorship, state), so no text tells them apart. The
+    // hold is live-only and `target_hold` reads the mode itself (§2.2), so a restore replay passes
+    // through here.
+    if let Some(denial) = crate::perms::target_hold(conn, &author, o, preserved)? {
+        return Ok(Some(denial_ack(o, denial)));
+    }
+    // Early channel reach (`view`, plus `send` on a referenced send) checked BEFORE the
+    // related-write rule, so a caller without permission in the target chat cannot probe
+    // `reply_to`/`forward_of_id` or aside existence/ownership inside a hidden channel.
+    if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, o)? {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::live(crate::perms::LiveSite::PreRelatedChannel, "forbidden", why),
+        ));
+    }
+    if let Some(refusal) = crate::visibility::related_write_refusal(conn, &author, o, preserved)? {
+        // the typed answer reads §2.2's mode itself: a post hold passes a restore replay
+        if let Some(denial) = crate::perms::related_refusal_denial(conn, &author, o, refusal, preserved)? {
+            return Ok(Some(denial_ack(o, denial)));
+        }
+    }
+    // another scope's entity, or a payload naming another account's member, field or file
+    if let Some(why) = foreign_scope(conn, &author, o, preserved)? {
+        return Ok(refused(o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignScope, why)));
+    }
+    if let Some(why) = foreign_reference(conn, &author, o, preserved)? {
+        return Ok(refused(o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignReference, why)));
+    }
+    // A key record against what the server applied and registered (§4.8: references, `stale_key`,
+    // `conflict`; G5, both modes). Plain fields only.
+    if let Some(record) = &key_record {
+        let push = chorus_core::keys::records::Push { account: &author, device: &writer, replay: preserved };
+        if let Some(denial) = crate::keys::against(conn, record, push)? {
+            return Ok(refused(o, denial));
+        }
+    }
+    // a file someone else stored: the device holds the op until it has uploaded the bytes itself
+    if !preserved && let Some(why) = unproven_blob(conn, &author, o)? {
+        return Ok(Some(AckResult::later(o.id.clone(), "blob_pending", why, 30_000)));
+    }
+    // speaking as someone else's member (impersonation in a shared space); for space-scoped
+    // `message.send`/`message.forward` on an existing projected space, `perms::write_decision`
+    // enforces message ownership AFTER checking channel `view` so hidden channels never leak
+    // message existence (D3 r8 / Opus 5).
+    let defer_message_owner = o.scope.starts_with("space:")
+        && matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?
+            .query_row([o.scope.strip_prefix("space:").unwrap_or_default()], |r| r.get::<_, bool>(0))?;
+    if !preserved
+        && !defer_message_owner
+        && let Some(why) = foreign_item(conn, &author, o)?
+    {
+        return Ok(refused(o, crate::perms::WriteDenial::live(crate::perms::LiveSite::ForeignItem, "forbidden", why)));
+    }
+    if !crate::profiles::relationship_write_allowed(conn, &author, o)? {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::StandingSite::RelationshipTarget,
+                "relationship target unavailable",
+            ),
+        ));
+    }
+    // a handle another account or member already has (D-126)
+    if let Some(why) = crate::handles::refused(conn, &author, o)? {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing_with_code(crate::perms::StandingSite::HandleConflict, "conflict", why),
+        ));
+    }
+    // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
+    if !preserved && let Some(denial) = crate::perms::write_decision_at(conn, &author, o, now)? {
+        return Ok(Some(denial_ack(o, denial)));
+    }
+    // ACCESS.md §2.2: a restore replay asks only G5's same-space and reference checks (the
+    // reference's `eval_write_replay`); every reach rule, hold and G6-G8 above/below is skipped,
+    // because the op was judged when first written and re-deciding it would lose it.
+    if let Some(denial) = crate::perms::replay_refusal(conn, &author, o, preserved)? {
+        return Ok(Some(denial_ack(o, denial)));
+    }
+    // slow mode (perms.rs, R22.7 default): on when the server receives it, not when it was written
+    // slow mode (D-076): not refused, held: the device sends it again when the wait is over
+    if !preserved && let Some((why, wait_ms)) = crate::perms::slow_mode(conn, &author, o, now)? {
+        return Ok(Some(AckResult::later(o.id.clone(), "slow_mode", why, wait_ms)));
+    }
+    // a vote must be one of the author's members, on a poll its account can read (D-081)
+    if let Some((why, early)) = match crate::polls::vote_denied(conn, &author, o, now)? {
+        None => crate::polls::close_denied(conn, &author, o)?,
+        other => other,
+    } {
+        // §2.3: a poll the server hasn't seen yet holds live and passes a restore replay (§2.2);
+        // every other poll refusal is this rule's (G6–G8), so a replay does not answer it either.
+        if early {
+            if let Some(denial) = crate::perms::WriteDenial::hold(preserved, crate::perms::UNKNOWN_PARENT, why, 30_000)
+            {
+                return Ok(Some(denial_ack(o, denial)));
+            }
+        } else if let Some(denial) =
+            crate::perms::WriteDenial::live_if(preserved, crate::perms::LiveSite::PollVote, "forbidden", why)
+        {
+            return Ok(Some(denial_ack(o, denial)));
+        }
+    }
+    // a nudge names our own members on an open poll, and not too often (D-136)
+    if let Some(denial) = crate::polls::nudge_denied(conn, &author, o, now, preserved)? {
+        return Ok(Some(denial_ack(o, denial)));
+    }
+    // Poll totals are derived by the server from account-private votes (D-086); a device that
+    // pushed one could publish made-up totals.
+    if !preserved && o.kind.ends_with(".restore") {
+        let related = oplog::for_entity(conn, o.entity().unwrap_or_default())?;
+        if !restore::allowed(&o.kind, &o.scope, o.entity().unwrap_or_default(), &author, related.iter()) {
+            return Ok(refused(
+                o,
+                crate::perms::WriteDenial::live(
+                    crate::perms::LiveSite::RestoreAllowed,
+                    "forbidden",
+                    "only the creator or deleting account may restore this item",
+                ),
+            ));
+        }
+    }
+    // The SQL partial unique index is the last line of defense. Return a normal rejected ack
+    // before inserting the op so concurrent admin edits cannot abort the ingest transaction.
+    // `ACCESS.md` §2.2: this is G8, so a restore replay does not ask it. A restored emoji whose name
+    // a live one took meanwhile is stored under the first free `name_2`, `name_3`, … and the server
+    // records the rename (D-485, `project::emoji_name_in_force`, `emoji_renamed`).
+    if !preserved && matches!(o.kind.as_str(), "emoji.create" | "emoji.set" | "emoji.restore") {
+        let candidate = if let Some(name) = o.payload.get("name").and_then(serde_json::Value::as_str) {
+            Some(name.to_string())
+        } else if o.kind == "emoji.restore" {
+            conn.query_row("SELECT name FROM custom_emoji WHERE id = ?1", [o.entity().unwrap_or_default()], |r| {
+                r.get(0)
+            })
+            .optional()?
+        } else {
+            None
+        };
+        if let Some(name) = candidate {
+            let mut stmt = conn
+                .prepare_cached("SELECT id, name, deleted_at IS NOT NULL FROM custom_emoji WHERE name IS NOT NULL")?;
+            let rows: Vec<(String, String, bool)> =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+            if !chorus_core::emoji::name_available(
+                &name,
+                o.entity().unwrap_or_default(),
+                rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2)),
+            ) {
+                return Ok(refused(
+                    o,
+                    crate::perms::WriteDenial::live(
+                        crate::perms::LiveSite::EmojiName,
+                        "conflict",
+                        format!("emoji name :{name}: is already in use"),
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn store_and_project(

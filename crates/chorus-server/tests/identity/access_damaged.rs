@@ -1770,18 +1770,49 @@ struct RefusalRow {
     device: Option<&'static str>,
 }
 
-/// Review r8 (Kimi) high 1 widened, review r9 (Kimi) medium 3, `ACCESS.md` §2.2: every **classified
-/// refusal site** answers in a restore replay exactly what the reference's `Mode::Replay` answers.
-/// The rows are not a hand list: the loop iterates `perms::RefusalSite::ALL` (the registry the
-/// constructors name), and `row_for` is a `match` over every variant, so a new site without a row
-/// does not compile. A live-only site passes (its rule was applied when the op was first written); a
-/// standing site refuses in both modes. Each row proves its live answer first, so a row that stops
-/// reaching its site fails too.
-#[test]
-fn every_refusal_site_answers_like_the_reference_in_replay() {
+/// One op that two refusal sites both answer, for `refusal_of_answers_as_judge_did`: `first` is the
+/// earlier site's answer, which the op must get; `later` is the same op without the earlier fault,
+/// and `later_answer` the later site's, so the row proves that both rules apply and only the order
+/// decides.
+struct OrderRow {
+    label: &'static str,
+    who: &'static str,
+    op: Op,
+    first: (String, String, bool),
+    later: Op,
+    later_answer: (String, String, bool),
+}
+
+/// Every classified site's rows (`row_for`), the order rows, and the world they run in. Shared by
+/// `every_refusal_site_answers_like_the_reference_in_replay` and `refusal_of_answers_as_judge_did`.
+struct RefusalTable {
+    w: FixtureWorld,
+    rows: Vec<(chorus_server::perms::RefusalSite, RefusalRow)>,
+    order: Vec<OrderRow>,
+    echo: String,
+    now: i64,
+    replay_ids: Vec<String>,
+}
+
+impl RefusalTable {
+    fn account(&self, who: &str) -> String {
+        match who {
+            "alpha" => self.w.alpha.clone(),
+            "charlie" => self.w.charlie.clone(),
+            "delta" => self.w.delta.clone(),
+            "echo" => self.echo.clone(),
+            _ => self.w.bravo.clone(),
+        }
+    }
+}
+
+/// The world and the rows: one poll of each poll-refusal flavour, an aside, a second shared space,
+/// a thread, key records, a sealed account, an account below its identity level, and the open
+/// restore window both sides judge `preserved` by.
+fn refusal_table(label: &str) -> RefusalTable {
     use chorus_server::perms::RefusalSite;
 
-    let mut w = FixtureWorld::new("r9ref");
+    let mut w = FixtureWorld::new(label);
     let a = w.alpha.clone();
     let b = w.bravo.clone();
     let c = w.charlie.clone();
@@ -1997,8 +2028,8 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     w.reflog.accounts.insert(echo.clone(), echo_facts);
     let shape_text = chorus_core::keys::records::shape("key.wrap", &c, &bad_wrap).unwrap_err().message;
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
-    let mut next_replay = replay_ids.into_iter();
-    let mut replay_id = || next_replay.next().expect("enough replay ids");
+    // the order rows' ops, allocated after every id above so none of those moves
+    let order_ids: Vec<String> = (0..12).map(|_| w.next_id(970)).collect();
 
     assert!(w.world().relationship_types.contains_key(&rt_b), "the reference sees Bravo's relationship type");
     // the replay window both sides judge `preserved` by
@@ -2530,6 +2561,104 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         "the standing/live split changed; update ACCESS.md §2.2 and the report"
     );
 
+    // two sites one op meets, in the order `judge` asks them: the earlier answers
+    let forbidden3 = |text: String| ("forbidden".to_string(), text, false);
+    let oid = |i: usize| order_ids[i].clone();
+    let edit = |id: String, entity: &str, payload: Value| {
+        make_op(id, "message.edit", &sc_fresh, Some(entity), now, 2, 1, payload)
+    };
+    let send = |id: String, author: &str| {
+        let payload = json!({"channel_id": ch, "authors": [author], "text": "x", "entities": [], "attachments": []});
+        make_op(id.clone(), "message.send", &sc_fresh, Some(&id), now, 2, 3, payload)
+    };
+    let switch = |id: String, scope: &str| {
+        let entries = json!([{"subject_type": "member", "subject_id": m_c, "level": "front", "is_primary": true}]);
+        make_op(id.clone(), "front.switch", scope, Some(&id), now, 2, 6, json!({ "entries": entries }))
+    };
+    let relationship =
+        |id: String, payload: Value| make_op(id.clone(), "relationship.set", &sc_a, Some(&id), now, 2, 12, payload);
+    let not_writable = forbidden3(format!("{sc_fresh} not writable"));
+    let order = vec![
+        OrderRow {
+            label: "validate before scope_writable",
+            who: "bravo",
+            op: edit(oid(0), "short", json!({"text": "x", "entities": []})),
+            first: ("bad_request".into(), "invalid id: short".into(), false),
+            later: edit(oid(1), &oid(1), json!({"text": "x", "entities": []})),
+            later_answer: not_writable.clone(),
+        },
+        OrderRow {
+            label: "subject_mismatch before scope_writable",
+            who: "bravo",
+            op: edit(oid(2), &healthy, json!({"message_id": aside, "text": "x", "entities": []})),
+            first: (
+                "bad_request".into(),
+                "invalid payload: message_id must be the op's entity, the message it changes".into(),
+                false,
+            ),
+            later: edit(oid(3), &healthy, json!({"text": "x", "entities": []})),
+            later_answer: not_writable.clone(),
+        },
+        OrderRow {
+            label: "foreign_speaker before scope_writable",
+            who: "alpha",
+            op: send(oid(4), &m_b),
+            first: forbidden3("that member belongs to another account".into()),
+            later: send(oid(5), &m_a1),
+            later_answer: not_writable.clone(),
+        },
+        OrderRow {
+            label: "scope_writable before front_ownership",
+            who: "bravo",
+            op: switch(oid(6), &sc_a),
+            first: forbidden3(format!("{sc_a} not writable")),
+            later: switch(oid(7), &sc_b),
+            later_answer: forbidden3("front subjects belong to the owning account".into()),
+        },
+        OrderRow {
+            label: "server_only_tally before target_hold",
+            who: "charlie",
+            op: make_op(
+                oid(8),
+                "message.poll_tally",
+                &sc,
+                Some(&unknown),
+                now,
+                2,
+                7,
+                json!({"channel_id": ch, "counts": []}),
+            ),
+            first: forbidden3("poll totals are computed by the server".into()),
+            later: make_op(oid(9), "message.delete", &sc, Some(&unknown), now, 2, 16, json!({})),
+            later_answer: forbidden3("no such message".into()),
+        },
+        OrderRow {
+            label: "foreign_reference before relationship_target",
+            who: "alpha",
+            op: relationship(oid(10), json!({"type_id": rt_b, "to_kind": "member", "to_id": unknown})),
+            first: forbidden3("that relationship type belongs to another account".into()),
+            later: relationship(oid(11), json!({"to_kind": "member", "to_id": unknown})),
+            later_answer: forbidden3("relationship target unavailable".into()),
+        },
+    ];
+
+    RefusalTable { w, rows, order, echo, now, replay_ids }
+}
+
+/// Review r8 (Kimi) high 1 widened, review r9 (Kimi) medium 3, `ACCESS.md` §2.2: every **classified
+/// refusal site** answers in a restore replay exactly what the reference's `Mode::Replay` answers.
+/// The rows are not a hand list: the loop iterates `perms::RefusalSite::ALL` (the registry the
+/// constructors name), and `row_for` is a `match` over every variant, so a new site without a row
+/// does not compile. A live-only site passes (its rule was applied when the op was first written); a
+/// standing site refuses in both modes. Each row proves its live answer first, so a row that stops
+/// reaching its site fails too.
+#[test]
+fn every_refusal_site_answers_like_the_reference_in_replay() {
+    let RefusalTable { w, rows, echo, now, replay_ids, .. } = refusal_table("r9ref");
+    let (a, b, c) = (w.alpha.clone(), w.bravo.clone(), w.charlie.clone());
+    let mut next_replay = replay_ids.into_iter();
+    let mut replay_id = || next_replay.next().expect("enough replay ids");
+
     let owner_questions: Vec<&'static str> = rows.iter().filter_map(|(_, r)| r.owner_question).collect();
     assert!(owner_questions.is_empty(), "no row waits on an owner question (Q60 is D-485): {owner_questions:?}");
 
@@ -2583,6 +2712,82 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         // a standing site must refuse in the replay as it does live, never quietly pass
         if site.stands() {
             assert!(server.0 != "ok", "{label}: a standing site refuses in a replay too");
+        }
+    }
+}
+
+/// `ingest::refusal_of`'s answer for `op` pushed by `who`'s `dev`: what `judge` refuses or holds
+/// before it stores anything, `"ok"` when nothing does. Nothing is written.
+fn refusal_of_answer(
+    w: &FixtureWorld,
+    who: &str,
+    dev: &str,
+    op: &Op,
+    now: i64,
+    restore: bool,
+) -> (String, String, bool) {
+    let ack = db_op(&w.env, |conn| {
+        let s = make_session(who, dev, now, 0);
+        with_savepoint(conn, "refusal_of", || {
+            let mode = ingest::Replay::of(conn, op, now, restore).unwrap();
+            ingest::refusal_of(conn, &s, op, now, mode).unwrap()
+        })
+    });
+    ack.and_then(|a| a.error).map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false))
+}
+
+/// D-548 (I2a2b step 1, plan §1 M2): the unpack judges each entry with the checks a pushed op
+/// gets, so `judge`'s checks became one function, `ingest::refusal_of`, with no change in what is
+/// answered. Every classified refusal row `judge` reaches gives the same answer through
+/// `refusal_of` as through `accept`, live and in a restore replay, and the pinned live answer of
+/// each row is today's. The order rows meet two sites at once: the earlier answers, and the same
+/// op without the earlier fault gets the later one, so the order of the checks is pinned too.
+/// The two version gates (`SealGate`, `LevelGate`) are `accept_op`'s, asked before `judge`.
+#[test]
+fn refusal_of_answers_as_judge_did() {
+    use chorus_server::perms::RefusalSite;
+
+    let t = refusal_table("rofjud");
+    let mut replay_ids = t.replay_ids.clone().into_iter();
+    let mut asked = 0;
+    for (site, row) in &t.rows {
+        if matches!(site, RefusalSite::SealGate | RefusalSite::LevelGate) {
+            continue;
+        }
+        let label = format!("{} ({})", row.label, site.label());
+        let who = t.account(row.who);
+        let dev = row.device.unwrap_or_else(|| t.w.dev_for(&who)).to_string();
+        let live = live_answer_as(&t.w, &who, &dev, &row.op, t.now);
+        assert_eq!(live, row.live, "{label}: the live answer is today's");
+        assert_eq!(refusal_of_answer(&t.w, &who, &dev, &row.op, t.now, false), live, "{label}: live");
+
+        let mut op = row.op.clone();
+        op.id = replay_ids.next().expect("enough replay ids");
+        op.account_id = Some(who.clone());
+        op.device_id = Some(dev.clone());
+        op.occurred_at = Some(t.now - 10);
+        op.received_at = Some(t.now - 5);
+        let (replay, _, _) = replay_answer_as(&t.w, &who, &dev, &op, t.now);
+        let direct = refusal_of_answer(&t.w, &who, &dev, &op, t.now, true);
+        // a replay that passes every check is stored (or refused by its projection), after them
+        let expected = if matches!(replay.0.as_str(), "ok" | "unprocessable") { "ok" } else { replay.0.as_str() };
+        assert_eq!(direct.0, expected, "{label}: replay code ({replay:?} through accept, {direct:?} directly)");
+        if expected != "ok" {
+            assert_eq!(direct, replay, "{label}: replay answer");
+        }
+        asked += 1;
+    }
+    assert!(asked >= 29, "every site judge asks has a row ({asked})");
+
+    for row in &t.order {
+        let who = t.account(row.who);
+        let dev = t.w.dev_for(&who).to_string();
+        for (op, want, what) in
+            [(&row.op, &row.first, "both faults"), (&row.later, &row.later_answer, "the later alone")]
+        {
+            let live = live_answer_as(&t.w, &who, &dev, op, t.now);
+            assert_eq!(&live, want, "{}: {what}, through accept", row.label);
+            assert_eq!(&refusal_of_answer(&t.w, &who, &dev, op, t.now, false), want, "{}: {what}, directly", row.label);
         }
     }
 }
