@@ -2030,6 +2030,8 @@ fn refusal_table(label: &str) -> RefusalTable {
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
     // the order rows' ops, allocated after every id above so none of those moves
     let order_ids: Vec<String> = (0..12).map(|_| w.next_id(970)).collect();
+    // D-548's marker, after those
+    let (e_marker, e_marker_remap) = (w.next_id(990), w.next_id(991));
 
     assert!(w.world().relationship_types.contains_key(&rt_b), "the reference sees Bravo's relationship type");
     // the replay window both sides judge `preserved` by
@@ -2142,6 +2144,22 @@ fn refusal_table(label: &str) -> RefusalTable {
                     json!({"channel_id": ch, "counts": []}),
                 ),
                 ("forbidden".into(), "poll totals are computed by the server".into(), false),
+                None,
+            ),
+            RefusalSite::ServerOnlyMarker => one(
+                "server_only_marker: a device pushes a remap's unpacking record",
+                "alpha",
+                make_op(
+                    e_marker.clone(),
+                    "remap.unpacked",
+                    &sc_a,
+                    None,
+                    now,
+                    1,
+                    29,
+                    json!({"remap_op_id": e_marker_remap, "part": "edits", "outcomes": []}),
+                ),
+                ("forbidden".into(), "a remap's plan is unpacked by the server".into(), false),
                 None,
             ),
             RefusalSite::ServerOnlyFollow => one(
@@ -2555,9 +2573,9 @@ fn refusal_table(label: &str) -> RefusalTable {
             rows.push((*site, row));
         }
     }
-    assert_eq!(RefusalSite::ALL.len(), 31, "the classified sites changed; update this count and §2.2's report");
+    assert_eq!(RefusalSite::ALL.len(), 32, "the classified sites changed; update this count and §2.2's report");
     assert!(
-        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 18,
+        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 19,
         "the standing/live split changed; update ACCESS.md §2.2 and the report"
     );
 
@@ -2777,7 +2795,7 @@ fn refusal_of_answers_as_judge_did() {
         }
         asked += 1;
     }
-    assert!(asked >= 29, "every site judge asks has a row ({asked})");
+    assert!(asked >= 30, "every site judge asks has a row ({asked})");
 
     for row in &t.order {
         let who = t.account(row.who);
@@ -2790,6 +2808,49 @@ fn refusal_of_answers_as_judge_did() {
             assert_eq!(&refusal_of_answer(&t.w, &who, &dev, op, t.now, false), want, "{}: {what}, directly", row.label);
         }
     }
+}
+
+/// D-548: `remap.unpacked` is the server's record of the plan entries it did not make. A device's
+/// push is refused live and in a restore replay (standing G1, as a poll tally), on the server and
+/// in the reference alike; the server's own copy, pushed back preserved by a restore, is stored, and
+/// the server writes one.
+#[test]
+fn remap_unpacked_refused_from_devices() {
+    let mut w = FixtureWorld::new("unpk");
+    let a = w.alpha.clone();
+    let sc_a = format!("account:{a}");
+    let now = w.now + 400;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let remap_op = w.next_id(980);
+    let marker = |id: String| {
+        let outcomes = json!([{"index": 0, "result": "refused", "why": "gone"}]);
+        let payload = json!({"remap_op_id": remap_op, "part": "trash", "outcomes": outcomes});
+        make_op(id, "remap.unpacked", &sc_a, None, now, 1, 1, payload)
+    };
+    let refusal = ("forbidden".to_string(), "a remap's plan is unpacked by the server".to_string(), false);
+
+    // a device's live push, on both sides
+    let live = marker(w.next_id(981));
+    assert_eq!(server_and_reference(&w, &w.world(), &a, &live, now), refusal, "a device's live push");
+    // a device's push marked as a restore copy and preserved with its own device: still refused
+    let dev = w.dev_for(&a).to_string();
+    let mut forged = marker(w.next_id(982));
+    forged.account_id = Some(a.clone());
+    forged.device_id = Some(dev.clone());
+    forged.occurred_at = Some(now - 10);
+    forged.received_at = Some(now - 5);
+    let (server, reference, stored) = replay_answer_as(&w, &a, &dev, &forged, now);
+    assert_eq!((&server, &reference, stored), (&refusal, &refusal, false), "a device's preserved copy");
+    // the server's own copy, pushed back by a restore: stored, as the reference allows it
+    let mut copy = forged.clone();
+    copy.id = w.next_id(983);
+    copy.device_id = Some(ingest::SERVER_DEVICE.into());
+    let (server, reference, stored) = replay_answer_as(&w, &a, &dev, &copy, now);
+    assert_eq!((server.0.as_str(), reference.0.as_str(), stored), ("ok", "ok", true), "the server's own copy");
+    // the server writes one
+    let own = marker(w.next_id(984));
+    assert_eq!(live_answer_as(&w, &a, ingest::SERVER_DEVICE, &own, now).0, "ok", "the server's own marker");
 }
 
 /// Review r9 (Kimi) high 1, `ACCESS.md` §2.2: replay's G5 same-space and foreign-scope checks are

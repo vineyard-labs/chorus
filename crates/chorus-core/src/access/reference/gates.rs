@@ -343,7 +343,8 @@ fn g0_write_shape(
         && w.spaces.contains_key(op.scope.strip_prefix("space:").unwrap_or(""));
     let defer_post_poll_close = !preserved && op.kind == "post.poll_close";
     let defer_server_only =
-        matches!(op.kind.as_str(), "message.poll_tally" | "post.poll_tally" | "follow.request" | "follow.set_prefs");
+        matches!(op.kind.as_str(), "message.poll_tally" | "post.poll_tally" | "follow.request" | "follow.set_prefs")
+            || op.kind == "remap.unpacked";
     if !defer_space_entity
         && !defer_post_poll_close
         && !defer_server_only
@@ -502,6 +503,16 @@ fn g1_write_standing(
             "server_only_tally",
             "forbidden",
             "poll totals are computed by the server".into(),
+        );
+    }
+    // D-548: a plan is unpacked by the server, and only it records what it did not make
+    if op.kind == "remap.unpacked" && !server_authored {
+        return record_write_fail(
+            trace,
+            Gate::G1Standing,
+            "server_only_marker",
+            "forbidden",
+            "a remap's plan is unpacked by the server".into(),
         );
     }
     trace.push(TraceStep {

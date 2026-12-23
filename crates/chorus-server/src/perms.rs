@@ -425,6 +425,8 @@ mod denial {
             ServerOnlyFollow => G1,
             // A server-only poll tally pushed by a device (`message.poll_tally`, `post.poll_tally`).
             ServerOnlyTally => G1,
+            // A remap's unpacking record pushed by a device (`remap.unpacked`, D-548).
+            ServerOnlyMarker => G1,
             // The version gate (ENCRYPTION §9.1, D-487): a device below what its sealed account
             // needs writes nothing, plain spaces included; standing, so a restore replay is refused
             // too (D-503). Checked right after a suspension's hold, before every other rule.

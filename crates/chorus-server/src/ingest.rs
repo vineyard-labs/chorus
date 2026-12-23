@@ -456,6 +456,17 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
             ),
         ));
     }
+    // D-548: only the server unpacks a remap's plan and records what it did not make; a restore may
+    // carry the server's own record back with it, as a tally
+    if o.kind == "remap.unpacked" && !server_authored {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::StandingSite::ServerOnlyMarker,
+                "a remap's plan is unpacked by the server",
+            ),
+        ));
+    }
     // Follow requests and a follower's prefs are written by the server on the follower's behalf
     // (follows.rs); a client forging one could make someone else receive its switches. Refused
     // before any target check so a device can never probe another account's follow ids.
