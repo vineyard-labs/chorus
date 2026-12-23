@@ -73,6 +73,19 @@ pub fn is_enabled() -> bool {
     chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&chorus_core::sync::CAP_IDENT3)
 }
 
+/// The capability names a Welcome acknowledges (D-536, SYNC §6.2): the release's, and `ident3`
+/// whenever held review runs here ([`is_enabled`]), since a device folds held evidence only under a
+/// Welcome that names it. In a build without test hooks this is exactly the release's set.
+pub fn welcome_caps() -> Vec<String> {
+    let mut caps = chorus_core::sync::release_enabled_caps();
+    let ident3 = chorus_core::sync::CAP_IDENT3;
+    if is_enabled() && !caps.iter().any(|c| c == ident3) {
+        caps.push(ident3.to_string());
+        caps.sort();
+    }
+    caps
+}
+
 /// Non-`Send` RAII guard enabling `CAP_IDENT3` held-ledger paths on the current thread for tests
 /// (gated behind `cfg(test)` / `feature = "test-hooks"` so production builds carry no override).
 #[cfg(any(test, feature = "test-hooks"))]

@@ -1315,7 +1315,7 @@ fn hello_start(
     let read_only =
         chorus_core::sync::read_only_value(gate != crate::accounts::Gate::Met, suspended).map(str::to_string);
     // D-536 / SYNC §6.2: the sorted exact names this release enables, acknowledged in both welcomes.
-    let enabled_caps = chorus_core::sync::release_enabled_caps();
+    let enabled_caps = crate::held::welcome_caps();
     // the device's latest caps, which its REST writes are judged by (`accounts::device_caps`)
     conn.execute(
         "UPDATE device SET clock_offset_ms = ?2, caps = ?3 WHERE id = ?1",
