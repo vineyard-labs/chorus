@@ -493,7 +493,7 @@ fn the_owners_export_applies_the_held_ledger() {
     let lineage = |o: &Op| core_held::item_id(&o.id, &core_held::Part::Lineage);
     place(&w, 60, &lineage(&placed), &w.kb, T + HOUR);
     push(&w.conn, &w.s1, resolve_op(&w.s1, 36, &lineage(&aside), "discard"), T + 2 * HOUR, false);
-    assert_eq!(own_body_ids(&w.conn, &w.acct), [w.kb.clone()]);
+    assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.kb));
 
     let check = |table: &str, text: &str| {
         assert!(text.contains(&w.kb), "{table}: the placed switch is missing: {text}");
