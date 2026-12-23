@@ -2102,7 +2102,9 @@ fn clients_never_read_the_remap_rows_themselves() {
 ///    no second Rust winner outside `remap::write_reversal`, which every recompute goes through).
 /// 2. `held::Ledger::filter_lineage`: every server `lineage::from_rows`/`from_projection` call
 ///    lives in `remap::load`, whose own function body calls `filter_lineage`.
-/// 3. `held::publication_fold`: only `notifier::published_snapshot` calls it, `notifier::front_presence`'s
+/// 3. The publication (I2a2a S2): only `held/publication.rs` folds it (`publication_fold`,
+///    `Publication::of_folds`) or touches `front_publication_cache`, only `notifier::published_snapshot`
+///    asks it (`publication::published`), `notifier::front_presence`'s
 ///    own body routes through `published_snapshot`, and §8.4 surfaces (`space_fronts.rs`, `feeds.rs`,
 ///    `access/blob.rs`, `activity.rs`, `handover.rs`, `api_data.rs`) never bypass it.
 ///    No server module, a new one included, folds front history without the ledger's mask: the bare
@@ -2136,6 +2138,7 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
     ];
 
     const HELD: &str = "crates/chorus-server/src/held.rs";
+    const PUBLICATION: &str = "crates/chorus-server/src/held/publication.rs";
     const REPAIR: &str = "crates/chorus-server/src/held/repair.rs";
     /// Who reads an account's whole log for its ledger.
     const WHOLE_LOG: &[(&str, &str)] = &[
@@ -2301,12 +2304,28 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 out.push(format!("{rel}:{}: unfiltered lineage reader outside remap::load (fn `{func}`)", idx + 1));
             }
 
-            // 4. Publication fold choke point & §8.4 surface scans.
-            if code.contains("publication_fold")
+            // 4. Publication choke point (I2a2a S2) & §8.4 surface scans: one module folds the publication
+            //    and keeps its row (`project.rs` only lists the table as derived), one function asks it.
+            if (code.contains("publication_fold") || code.contains("of_folds")) && rel != PUBLICATION {
+                out.push(format!(
+                    "{rel}:{}: the publication folded outside held/publication.rs (fn `{func}`)",
+                    idx + 1
+                ));
+            }
+            if code.contains("front_publication_cache")
+                && rel != PUBLICATION
+                && !(rel == "crates/chorus-server/src/project.rs" && func == "DERIVED")
+            {
+                out.push(format!(
+                    "{rel}:{}: front_publication_cache outside held/publication.rs (fn `{func}`)",
+                    idx + 1
+                ));
+            }
+            if code.contains("publication::published")
                 && !(rel == "crates/chorus-server/src/notifier.rs" && func == "published_snapshot")
             {
                 out.push(format!(
-                    "{rel}:{}: publication_fold called outside notifier::published_snapshot (fn `{func}`)",
+                    "{rel}:{}: the publication asked outside notifier::published_snapshot (fn `{func}`)",
                     idx + 1
                 ));
             }
@@ -2493,6 +2512,36 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             "crates/chorus-server/src/a_new_module.rs",
             "fn bad() { let _ = core_held::restore_evidence(a, &ops, &ev, &u); }",
             "planted ledger fold outside held.rs",
+        ),
+        (
+            "crates/chorus-server/src/notifier.rs",
+            "fn bad(c: &Connection) { c.prepare(\"SELECT without_unproven FROM front_publication_cache\"); }",
+            "planted publication row read outside held/publication.rs",
+        ),
+        (
+            "crates/chorus-server/src/held.rs",
+            "fn bad(c: &Connection) { c.execute(\"DELETE FROM front_publication_cache\", []); }",
+            "planted publication row write in held.rs",
+        ),
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn bad(c: &Connection) { c.execute(\"UPDATE front_publication_cache SET masks = ''\", []); }",
+            "planted publication row write in a project.rs function",
+        ),
+        (
+            "crates/chorus-server/src/a_new_module.rs",
+            "fn bad() { let _ = chorus_core::identity::held::publication_fold(a, &ops, &l); }",
+            "planted publication fold outside held/publication.rs",
+        ),
+        (
+            "crates/chorus-server/src/space_fronts.rs",
+            "fn bad() { let _ = Publication::of_folds(a, None); }",
+            "planted publication combined outside held/publication.rs",
+        ),
+        (
+            "crates/chorus-server/src/space_fronts.rs",
+            "fn bad(c: &Connection) { let _ = crate::held::publication::published(c, a); }",
+            "planted publication asked past notifier::published_snapshot",
         ),
     ];
     for (file, snippet, label) in planted {
