@@ -364,6 +364,36 @@ pub fn eligibility(cfg: &Config, fronts: &Recorded<'_>, at: i64) -> Vec<bool> {
     cfg.relations.iter().map(|r| r.condition.as_ref().is_none_or(|e| eval(cfg, fronts, at, e))).collect()
 }
 
+/// The distinct conditions of several row lists, so a caller that tries many presences asks each
+/// one once per presence, whichever rows (and copies of the config) carry it.
+#[derive(Default)]
+pub(super) struct Questions<'a> {
+    exprs: Vec<&'a Value>,
+    by_text: crate::map::Map<String, usize>,
+}
+
+impl<'a> Questions<'a> {
+    /// Each row's place in [`Questions::answer`], or `None` for a row without a condition.
+    pub(super) fn slots(&mut self, rows: &'a [super::Relation]) -> Vec<Option<usize>> {
+        let mut slot = |e: &'a Value| {
+            *self.by_text.entry(e.to_string()).or_insert_with(|| {
+                self.exprs.push(e);
+                self.exprs.len() - 1
+            })
+        };
+        rows.iter().map(|r| r.condition.as_ref().map(&mut slot)).collect()
+    }
+
+    pub(super) fn answer(&self, cfg: &Config, fronts: &Recorded<'_>, at: i64) -> Vec<bool> {
+        self.exprs.iter().map(|e| eval(cfg, fronts, at, e)).collect()
+    }
+
+    /// [`eligibility`] of the rows `slots` came from.
+    pub(super) fn eligibility(slots: &[Option<usize>], answers: &[bool]) -> Vec<bool> {
+        slots.iter().map(|s| s.is_none_or(|i| answers[i])).collect()
+    }
+}
+
 /// External `one_shown` eligibility (§1.6): a row condition must name nothing hidden from the
 /// viewer and be true against the viewer's released views. This is the only reader of
 /// `Relation.condition` for that pass; callers pass their shared `visit_present` visibility test.

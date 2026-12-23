@@ -4,7 +4,7 @@ use super::*;
 use crate::front::SubjectType;
 use crate::front_system::{Front, Presence, System};
 use access::Chats;
-use expand::{Counted, Entry, Walk};
+use expand::{ActingRows, Counted, Entry, PairScopes, Walk};
 use explain::{Copy, Words};
 use std::collections::VecDeque;
 
@@ -168,8 +168,8 @@ impl ImpactPreview {
 type Fact = (Effect, String, String, String);
 type Facts = BTreeSet<Fact>;
 type Delta = BTreeSet<(bool, Fact)>;
-type ChatMap = BTreeMap<(Effect, bool, String, String), BTreeSet<String>>;
-type ExclEntry = (String, Vec<String>, Vec<String>);
+/// Chats by their place in the relevant chats' order, ascending.
+type ChatSet = Vec<usize>;
 
 fn diff_facts(a: &Facts, b: &Facts) -> Delta {
     a.difference(b).map(|f| (false, f.clone())).chain(b.difference(a).map(|f| (true, f.clone()))).collect()
@@ -179,9 +179,9 @@ fn display(effect: Effect) -> bool {
     matches!(effect, Effect::Listed | Effect::Shown | Effect::Side | Effect::Posts | Effect::OneShown)
 }
 
-fn facts(cfg: &Config, c: &Counted, cache: &GraphCache) -> Facts {
+fn facts(cfg: &Config, c: &Counted, scopes: PairScopes) -> Facts {
     let mut result = Facts::new();
-    for ((a, b), scopes) in cache.preview_scopes() {
+    for ((a, b), scopes) in scopes {
         for scope in scopes {
             let key = match scope {
                 ShowScope::Fronts => "fronts",
@@ -286,35 +286,204 @@ fn component_from(adj: &BTreeMap<String, BTreeSet<String>>, seeds: &BTreeSet<Str
 #[derive(Clone, Debug)]
 struct Assignment {
     interval_idx: usize,
+    /// Which atoms are here.
     bits: u32,
-    at: i64,
-    p_mask: usize,
     eval_idx: usize,
 }
 
-struct EvalResult {
-    delta: Delta,
-    changed_chats: ChatMap,
-    exclusions: Vec<ExclEntry>,
+/// What stage 3 enumerates: every presence of `atoms` in every interval, before and after.
+struct Enumerable<'a> {
+    before: &'a Config,
+    after: &'a Config,
+    presence: &'a System,
+    interval_starts: &'a [i64],
+    atoms: &'a [String],
+    chats: &'a Chats,
+    /// The edited rows, whose conditions are checked for ever holding.
+    edited: &'a [Relation],
 }
 
-impl EvalResult {
-    fn chats_for(&self, (gain, (effect, u, v, _)): &(bool, Fact)) -> BTreeSet<String> {
-        match effect {
-            Effect::See | Effect::Act => {
-                self.changed_chats.get(&(*effect, *gain, u.clone(), v.clone())).cloned().unwrap_or_default()
+struct Enumeration<'a> {
+    assignments: Vec<Assignment>,
+    /// The edited rows whose condition holds in some assignment.
+    matched: BTreeSet<String>,
+    evals: Box<dyn Evals + 'a>,
+}
+
+/// The answers of an enumeration, by [`Assignment::eval_idx`].
+trait Evals {
+    fn delta(&self, eval: usize) -> &Delta;
+    /// The chats in which a fact of `delta(eval)` changes something.
+    fn chats_for(&self, eval: usize, change: &(bool, Fact)) -> ChatSet;
+    /// `(id, type id)` of every row acting before or after.
+    fn live(&self, eval: usize) -> BTreeSet<(String, String)>;
+}
+
+/// One side under one set of acting rows. Presence reaches the preview's facts only by deciding
+/// which rows act, so assignments with the same acting rows share this.
+struct World<'a> {
+    rows: ActingRows<'a>,
+    facts: Facts,
+    classes: access::Classes,
+    /// The graph itself, for [`Compared::check`].
+    #[cfg(debug_assertions)]
+    counted: Counted,
+}
+
+impl World<'_> {
+    /// Everyone `member` reaches through `effect`.
+    fn reached(&self, effect: Effect, member: &str) -> Vec<&str> {
+        let start: Fact = (effect, member.to_owned(), String::new(), String::new());
+        self.facts
+            .range(start..)
+            .take_while(|(e, from, ..)| *e == effect && from == member)
+            .map(|(_, _, to, _)| to.as_str())
+            .collect()
+    }
+}
+
+/// The worlds of one side so far, by [`ActingRows::key`].
+struct Side<'a> {
+    cfg: &'a Config,
+    slots: Vec<Option<usize>>,
+    by_rows: BTreeMap<Vec<usize>, usize>,
+    worlds: Vec<World<'a>>,
+}
+
+impl<'a> Side<'a> {
+    fn new(cfg: &'a Config, questions: &mut condition::Questions<'a>) -> Self {
+        Side { cfg, slots: questions.slots(&cfg.relations), by_rows: BTreeMap::new(), worlds: Vec::new() }
+    }
+
+    fn world(&mut self, answers: &[bool], at: i64) -> usize {
+        let rows = ActingRows::of(self.cfg, at, &condition::Questions::eligibility(&self.slots, answers));
+        *self.by_rows.entry(rows.key()).or_insert_with(|| {
+            let (counted, scopes) = rows.graph(self.cfg, at);
+            let facts = facts(self.cfg, &counted, scopes);
+            self.worlds.push(World {
+                rows,
+                facts,
+                #[cfg(debug_assertions)]
+                counted: counted.clone(),
+                classes: counted.inseparable,
+            });
+            self.worlds.len() - 1
+        })
+    }
+}
+
+/// [`Evals`] over shared [`World`]s. A changed chat is read off the changed facts: who reaches a
+/// listed member, and who is inseparable from an excluded one, is exactly what the facts say.
+struct Compared<'a> {
+    before: Vec<World<'a>>,
+    after: Vec<World<'a>>,
+    chats: Vec<access::ChatBase>,
+    evals: Vec<(usize, usize, Delta)>,
+}
+
+#[cfg(debug_assertions)]
+impl Compared<'_> {
+    /// [`access::ChatBase`] gives the lists of [`access::chat_answer`], the one owner of the rule
+    /// (D-443), in every world and chat.
+    fn check(&self, e: &Enumerable<'_>) {
+        for (cfg, worlds) in [(e.before, &self.before), (e.after, &self.after)] {
+            for world in worlds {
+                for (chat, id) in self.chats.iter().zip(e.chats.keys()) {
+                    let answer = access::chat_answer(cfg, &world.counted, e.chats, id, None);
+                    let (kept, speakers) = (&answer.access.kept, &answer.access.speakers);
+                    for m in cfg.members.keys().chain(kept).chain(speakers) {
+                        let now = (
+                            chat.keeps(m, &world.reached(Effect::See, m)),
+                            chat.speaks(m, &world.reached(Effect::Act, m), &world.classes),
+                            chat.excludes(m, &world.classes),
+                        );
+                        let own = answer.space == access::SpaceKind::Internal;
+                        let rule = (kept.contains(m), speakers.contains(m), !own && answer.excluded.contains(m));
+                        assert_eq!(now, rule, "ChatBase and chat_answer differ (kept, speaks, excluded): {id}, {m}");
+                    }
+                }
             }
-            Effect::Inseparable => self
-                .exclusions
-                .iter()
-                .filter_map(|(id, old, new)| {
-                    let (from, to) = if *gain { (old, new) } else { (new, old) };
-                    ((from.contains(u) != from.contains(v)) && to.contains(u) && to.contains(v)).then(|| id.clone())
-                })
-                .collect(),
-            _ => BTreeSet::new(),
         }
     }
+}
+
+impl Evals for Compared<'_> {
+    fn delta(&self, eval: usize) -> &Delta {
+        &self.evals[eval].2
+    }
+
+    fn chats_for(&self, eval: usize, (gain, (effect, u, v, _)): &(bool, Fact)) -> ChatSet {
+        let (b, a, _) = &self.evals[eval];
+        let (b, a) = (&self.before[*b], &self.after[*a]);
+        let (from, to) = if *gain { (b, a) } else { (a, b) };
+        let chosen = |test: &dyn Fn(&access::ChatBase) -> bool| {
+            self.chats.iter().enumerate().filter(|(_, chat)| test(chat)).map(|(i, _)| i).collect()
+        };
+        match effect {
+            Effect::See | Effect::Act => {
+                let (was, now) = (from.reached(*effect, u), to.reached(*effect, u));
+                let has = |chat: &access::ChatBase, world: &World<'_>, reached: &[&str]| match effect {
+                    Effect::See => chat.keeps(u, reached),
+                    _ => chat.speaks(u, reached, &world.classes),
+                };
+                chosen(&|chat| chat.has_seed(v) && has(chat, to, &now) && !has(chat, from, &was))
+            }
+            Effect::Inseparable => chosen(&|chat| {
+                chat.excludes(u, &from.classes) != chat.excludes(v, &from.classes)
+                    && chat.excludes(u, &to.classes)
+                    && chat.excludes(v, &to.classes)
+            }),
+            _ => ChatSet::new(),
+        }
+    }
+
+    fn live(&self, eval: usize) -> BTreeSet<(String, String)> {
+        let (b, a, _) = &self.evals[eval];
+        crate::sort::set(self.before[*b].rows.ids().chain(self.after[*a].rows.ids()))
+    }
+}
+
+/// Stage 3: exhaustive enumeration over every (interval, presence bits) assignment on the
+/// sub-configs. `None` when one assignment changes more than [`MAX_CHANGED_FACTS`] facts.
+///
+/// The supported-input gate comes first: the conditions of relevant rows read Body alone, and no
+/// remap starts or ends after `interval_starts[0]`. An edited row that has ended is not relevant, so
+/// its condition may still read another front: every assignment keeps the whole presence.
+fn enumerate<'a>(e: &Enumerable<'a>) -> Option<Enumeration<'a>> {
+    let mut questions = condition::Questions::default();
+    let edited = questions.slots(e.edited);
+    let mut before = Side::new(e.before, &mut questions);
+    let mut after = Side::new(e.after, &mut questions);
+    let mut assignments = Vec::with_capacity(e.interval_starts.len() << e.atoms.len());
+    let mut matched = BTreeSet::new();
+    let mut evals = Vec::new();
+    let mut by_worlds: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (interval_idx, &at) in e.interval_starts.iter().enumerate() {
+        for p_mask in 0..(1usize << e.atoms.len()) {
+            let fronts = build_system(e.before, e.presence, at, e.atoms, p_mask).resolve();
+            let answers = questions.answer(e.before, &condition::recorded(&fronts), at);
+            for (r, slot) in e.edited.iter().zip(&edited) {
+                if slot.is_some_and(|i| answers[i]) && r.since_at.is_none_or(|s| s <= at) {
+                    matched.insert(r.id.clone());
+                }
+            }
+            let (b, a) = (before.world(&answers, at), after.world(&answers, at));
+            let eval_idx = *by_worlds.entry((b, a)).or_insert_with(|| {
+                evals.push((b, a, diff_facts(&before.worlds[b].facts, &after.worlds[a].facts)));
+                evals.len() - 1
+            });
+            if evals[eval_idx].2.len() > MAX_CHANGED_FACTS {
+                return None;
+            }
+            assignments.push(Assignment { interval_idx, bits: p_mask as u32, eval_idx });
+        }
+    }
+    let (bare, _) = ActingRows::none().graph(e.before, e.interval_starts[0]);
+    let chats = e.chats.keys().map(|id| access::ChatBase::of(e.before, &bare, e.chats, id)).collect();
+    let compared = Compared { before: before.worlds, after: after.worlds, chats, evals };
+    #[cfg(debug_assertions)]
+    compared.check(e);
+    Some(Enumeration { assignments, matched, evals: Box::new(compared) })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -336,60 +505,32 @@ impl Cube {
     }
 }
 
-fn chat_compare(
-    cfg: &Config,
-    x: &Counted,
-    after: &Config,
-    y: &Counted,
-    chats: &Chats,
-    record_deltas: bool,
-) -> (BTreeMap<String, ChatDelta>, ChatMap, Vec<ExclEntry>) {
-    let mut changed_chats: ChatMap = BTreeMap::new();
-    let mut exclusions: Vec<ExclEntry> = Vec::new();
+/// The chats whose answer differs, as the client's scenario lists them.
+fn chat_deltas(cfg: &Config, x: &Counted, after: &Config, y: &Counted, chats: &Chats) -> BTreeMap<String, ChatDelta> {
     let mut deltas = BTreeMap::new();
     for id in chats.keys() {
-        let old = access::chat_answer(cfg, x, chats, id, None);
-        let new = access::chat_answer(after, y, chats, id, None);
-        if old.space != access::SpaceKind::Internal && old.excluded != new.excluded {
-            exclusions.push((id.clone(), old.excluded, new.excluded));
-        }
-        let (a, b) = (old.access, new.access);
+        let a = access::chat(cfg, x, chats, id, None);
+        let b = access::chat(after, y, chats, id, None);
         if a.visible == b.visible && a.kept == b.kept && a.speakers == b.speakers {
             continue;
         }
-        if record_deltas {
-            let added = |new: &[String], old: &[String]| {
-                let old_set: BTreeSet<&str> = old.iter().map(String::as_str).collect();
-                new.iter().filter(|m| !old_set.contains(m.as_str())).cloned().collect()
-            };
-            deltas.insert(
-                id.clone(),
-                ChatDelta {
-                    visible_before: a.visible,
-                    visible_after: b.visible,
-                    kept_added: added(&b.kept, &a.kept),
-                    kept_removed: added(&a.kept, &b.kept),
-                    speakers_added: added(&b.speakers, &a.speakers),
-                    speakers_removed: added(&a.speakers, &b.speakers),
-                },
-            );
-        } else {
-            for (effect, was, now) in [(Effect::See, a.kept, b.kept), (Effect::Act, a.speakers, b.speakers)] {
-                for (gain, from, to, seeds) in [(true, &was, &now, &new.seeds), (false, &now, &was, &old.seeds)] {
-                    let from_set: BTreeSet<&str> = from.iter().map(String::as_str).collect();
-                    for member in to.iter().filter(|m| !from_set.contains(m.as_str())) {
-                        for seed in seeds {
-                            changed_chats
-                                .entry((effect, gain, member.clone(), seed.member.clone()))
-                                .or_default()
-                                .insert(id.clone());
-                        }
-                    }
-                }
-            }
-        }
+        let added = |new: &[String], old: &[String]| {
+            let old_set: BTreeSet<&str> = old.iter().map(String::as_str).collect();
+            new.iter().filter(|m| !old_set.contains(m.as_str())).cloned().collect()
+        };
+        deltas.insert(
+            id.clone(),
+            ChatDelta {
+                visible_before: a.visible,
+                visible_after: b.visible,
+                kept_added: added(&b.kept, &a.kept),
+                kept_removed: added(&a.kept, &b.kept),
+                speakers_added: added(&b.speakers, &a.speakers),
+                speakers_removed: added(&a.speakers, &b.speakers),
+            },
+        );
     }
-    (deltas, changed_chats, exclusions)
+    deltas
 }
 
 fn push_line(
@@ -421,19 +562,18 @@ fn render_fact_line(
     copy: &Copy<'_>,
     prefix: &str,
     fact_delta: &(bool, Fact),
-    chat_ids: &BTreeSet<String>,
+    ids: &[String],
     cube_delta: &Delta,
 ) {
     let (gain, (effect, u, v, key)) = fact_delta;
     let gain = *gain;
     let will = if gain { "will" } else { "will no longer" };
     let (a, b, fronting) = (copy.name(u), copy.name(v), copy.term("fronting"));
-    let ids: Vec<String> = chat_ids.iter().cloned().collect();
     let line = match effect {
         Effect::See => {
             let while_here = if gain && prefix.is_empty() { format!("While {a} is here, ") } else { String::new() };
             let count = if gain || ids.is_empty() {
-                copy.chats(&ids, false)
+                copy.chats(ids, false)
             } else {
                 format!(" ({} chat{})", ids.len(), if ids.len() == 1 { "" } else { "s" })
             };
@@ -443,7 +583,7 @@ fn render_fact_line(
             if ids.is_empty() {
                 format!("{a} {} speak in private chats kept to {b}.", if gain { "can" } else { "can no longer" })
             } else {
-                format!("{a} {will} be able to speak in {}.", copy.chats(&ids, true))
+                format!("{a} {will} be able to speak in {}.", copy.chats(ids, true))
             }
         }
         Effect::SeeMessages => {
@@ -452,7 +592,7 @@ fn render_fact_line(
         Effect::Inseparable => {
             format!(
                 "{a} and {b} {will} both be excluded from chats where either is excluded{}.",
-                copy.chats(&ids, false)
+                copy.chats(ids, false)
             )
         }
         Effect::Present => {
@@ -535,13 +675,21 @@ fn has_any_effect_or_veto(e: &Effects) -> bool {
 
 /// True when a non-edited row can affect any resolved fact, exclusivity winner, or reciprocal unit.
 fn row_can_act(cfg: &Config, row: &Relation) -> bool {
-    let Some(ty) = lookup_type(cfg, &row.type_id) else {
-        return false;
+    let acts = |ty: &RelType| {
+        !ty.deleted
+            && (ty.reciprocal
+                || ty.exclusive != Exclusive::Off
+                || if row.effects.is_all_inherit() {
+                    has_any_effect_or_veto(&ty.effects)
+                } else {
+                    has_any_effect_or_veto(&row.effects.merged_over(&ty.effects))
+                })
     };
-    !ty.deleted
-        && (ty.reciprocal
-            || ty.exclusive != Exclusive::Off
-            || has_any_effect_or_veto(&row.effects.merged_over(&ty.effects)))
+    // Asked of every row of the account: borrow the type, and leave the shipped fallback to the rest.
+    match cfg.types.get(&row.type_id) {
+        Some(ty) => acts(ty),
+        None => lookup_type(cfg, &row.type_id).is_some_and(|ty| acts(&ty)),
+    }
 }
 
 /// Weighted count of active effects on `e` for deterministic work estimation (fox r10 M1):
@@ -1006,19 +1154,28 @@ fn find_cover(
     (selected.len() <= MAX_CUBES_PER_FACT).then_some(selected)
 }
 
-fn edited_rows(effective_relations: &[Relation], ty: &RelType, row_id: &Option<String>) -> Vec<Relation> {
+fn edited_rows<'a>(effective_relations: &'a [Relation], ty: &RelType, row_id: &Option<String>) -> Vec<&'a Relation> {
     effective_relations
         .iter()
+        // Every row of an edited type, or the one edited row.
         .filter(|r| r.type_id == ty.id && row_id.as_ref().is_none_or(|id| *id == r.id))
-        .cloned()
         .collect()
+}
+
+/// An edit proved over the row cap before any adjacency is built.
+struct OverRowCap {
+    /// The part of the config the edited rows' counts need, when that is less than all of it.
+    counts: Option<Config>,
+    /// Every relevant row, sorted.
+    ids: Vec<String>,
 }
 
 /// Prove the row cap before building adjacency when every acting row already touches
 /// an edited end. Otherwise only the full component walk can establish the warning ids.
 /// For counts, reciprocal units and exclusive claims compete within a type. Keep every
-/// edited row, and leave conditions, bridge preferences and remaps to the normal path.
-fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<String>)> {
+/// edited row and every member its condition names, and leave group ends, conditions with a
+/// `present` clause that names no member, bridge preferences and remaps to the normal path.
+fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
     let Change::Type(ty) = change else { return None };
     if cfg.relations.len() <= MAX_ROW_EVALS || !cfg.prefs.member_subsystem.is_empty() || !cfg.lineage.remaps.is_empty()
     {
@@ -1029,34 +1186,34 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<S
     if rows.iter().any(|r| r.deleted) {
         return None;
     }
-    let mut edited = BTreeSet::new();
-    let mut members = BTreeSet::new();
-    let mut seeds = BTreeSet::new();
     let live = |r: &Relation| r.until_at.is_none_or(|u| u > at);
     let selected = edited_rows(rows, ty, &None);
-    if selected.len() > MAX_ROW_EVALS {
-        return None;
-    }
+    let mut seeds = BTreeSet::new();
     for r in &selected {
-        if r.condition.is_some() || r.ends.iter().any(|e| e.kind != EndKind::Member) {
+        let mut named = true;
+        if let Some(expr) = &r.condition {
+            condition::visit_present(expr, &mut |p| named &= p.who_member.is_some());
+        }
+        if !named || r.ends.iter().any(|e| e.kind != EndKind::Member) {
             return None;
         }
-        edited.insert(r.id.clone());
-        for e in &r.ends {
-            members.insert(e.id.clone());
-            if live(r) {
-                seeds.insert(e.id.as_str());
-            }
+        if live(r) {
+            seeds.extend(r.ends.iter().map(|e| e.id.as_str()));
         }
     }
+    // The usual large edit is of the account's only type: then there is nothing to tell apart.
+    let all_edited = selected.len() == rows.len();
+    let edited: BTreeSet<&str> =
+        if all_edited { BTreeSet::new() } else { crate::sort::set(selected.iter().map(|r| r.id.as_str())) };
     let mut ids = Vec::with_capacity(rows.len());
-    for r in rows {
-        let is_edited = edited.contains(&r.id);
-        if !live(r) || (!is_edited && !row_can_act(cfg, r)) {
-            continue;
-        }
-        if !is_edited && !r.ends.iter().any(|e| seeds.contains(e.id.as_str())) {
-            return None;
+    for r in rows.iter().filter(|r| live(r)) {
+        if !all_edited && !edited.contains(r.id.as_str()) {
+            if !row_can_act(cfg, r) {
+                continue;
+            }
+            if !r.ends.iter().any(|e| seeds.contains(e.id.as_str())) {
+                return None;
+            }
         }
         ids.push(r.id.as_str());
     }
@@ -1065,16 +1222,73 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<S
     if ids.len() <= MAX_ROW_EVALS {
         return None;
     }
+    let ids = ids.into_iter().map(str::to_owned).collect();
+    if all_edited {
+        return Some(OverRowCap { counts: None, ids });
+    }
+    let mut members = BTreeSet::new();
+    for r in &selected {
+        members.extend(r.ends.iter().map(|e| e.id.clone()));
+        if let Some(expr) = &r.condition {
+            condition::visit_present(expr, &mut |p| members.extend(p.who_member.map(str::to_owned)));
+        }
+    }
     let counts = restrict_config(
         cfg,
-        &edited,
+        &edited.into_iter().map(str::to_owned).collect(),
         &members,
         &members,
         &BTreeSet::new(),
         &Chats::new(),
         &BTreeSet::from([ty.id.clone()]),
     );
-    Some((counts, ids.into_iter().map(str::to_owned).collect()))
+    Some(OverRowCap { counts: Some(counts), ids })
+}
+
+/// The banner's current-moment counts of the edited `rows`, from recorded presence. `old` is the
+/// edited type before and after, when the edit is of a type.
+fn count_rows(
+    p: &mut ImpactPreview,
+    after: &Config,
+    m: &Moment<'_>,
+    rows: &[Relation],
+    old: Option<(&RelType, &RelType)>,
+) {
+    let fronting = after.prefs.fronting_layers();
+    let presence = presence::resolve(&m.presence.system, &after.layer_follow, &after.locks, after.limit, &fronting);
+    let recorded = condition::recorded(&presence.value().fronts);
+    let (active, aside) = expand::row_views_with_presence(after, m.at, &recorded);
+    let active_keys: BTreeSet<(&str, &str)> = active
+        .iter()
+        .filter(|v| !expand::inactive_after_expansion(&v.expanded))
+        .map(|v| (v.id.as_str(), v.type_id.as_str()))
+        .collect();
+    let aside: BTreeSet<&str> = crate::sort::set(aside.iter().map(String::as_str));
+    for r in rows {
+        if let Some((old, new)) = old {
+            let (partial, full) = overrides(r, old, new);
+            p.partially_overridden += usize::from(partial);
+            p.fully_overridden += usize::from(full);
+        }
+        if active_keys.contains(&(r.id.as_str(), r.type_id.as_str())) {
+            p.active_now += 1;
+        }
+        let future = r.since_at.is_some_and(|at| at > m.at);
+        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(after, &recorded, m.at, e));
+        let lost = aside.contains(r.id.as_str());
+        if future {
+            p.future.push(r.id.clone());
+        }
+        if conditional {
+            p.false_condition.push(r.id.clone());
+        }
+        if lost {
+            p.set_aside.push(r.id.clone());
+        }
+        if future || conditional || lost {
+            p.conditional_or_future += 1;
+        }
+    }
 }
 
 pub fn impact(
@@ -1085,9 +1299,25 @@ pub fn impact(
     names: &Words,
     terminology: &Words,
 ) -> ImpactPreview {
-    let mut p = ImpactPreview::default();
     let capped = over_row_cap(cfg, &change, m.at);
-    let cfg = capped.as_ref().map_or(cfg, |(counts, _)| counts);
+    impact_by(cfg, m, chats, change, names, terminology, capped, enumerate)
+}
+
+/// [`impact`] given its two shortcuts, which the tests also run without: the row cap's early proof
+/// and stage 3.
+#[allow(clippy::too_many_arguments)]
+fn impact_by(
+    cfg: &Config,
+    m: &Moment<'_>,
+    chats: &Chats,
+    change: Change,
+    names: &Words,
+    terminology: &Words,
+    capped: Option<OverRowCap>,
+    enumerate: for<'a> fn(&Enumerable<'a>) -> Option<Enumeration<'a>>,
+) -> ImpactPreview {
+    let mut p = ImpactPreview::default();
+    let cfg = capped.as_ref().and_then(|c| c.counts.as_ref()).unwrap_or(cfg);
     let copy = Copy { names, terms: terminology };
     let mut after = cfg.clone();
     let mut row_id = None;
@@ -1116,9 +1346,8 @@ pub fn impact(
         return p;
     }
     let old = lookup_type(cfg, &ty.id).unwrap_or_default();
-    let eff_before = expand::preview_rows(cfg);
     let eff_after = expand::preview_rows(&after);
-    let rows = edited_rows(&eff_after, &ty, &row_id);
+    let rows: Vec<Relation> = edited_rows(&eff_after, &ty, &row_id).into_iter().cloned().collect();
     p.total_rows = rows.len();
     let row = row_id.as_ref().and_then(|_| rows.first());
     let effects = row.map_or_else(|| ty.effects.clone(), |r| r.effects.merged_over(&ty.effects));
@@ -1142,6 +1371,16 @@ pub fn impact(
         return p;
     }
 
+    let type_edit = row_id.is_none().then_some((&old, &ty));
+    if let Some(OverRowCap { ids, .. }) = capped {
+        count_rows(&mut p, &after, m, &rows, type_edit);
+        p.incomplete = ids;
+        p.banner();
+        p.set_warning(false);
+        return p;
+    }
+
+    let eff_before = expand::preview_rows(cfg);
     // Stage 1: relevant effective rows, chats, and remaps via connected component closure.
     // An effectless partner can complete a reciprocal unit or claim an exclusive slot.
     let is_edited = |r: &Relation| row_id.as_ref().map_or(r.type_id == ty.id, |id| r.id == *id);
@@ -1252,56 +1491,12 @@ pub fn impact(
 
     // Current-moment counts (uses recorded presence "now" without running stage-3 graph expansion
     // before the Stage-2 work budget gate).
-    let fronting_now = sub_after.prefs.fronting_layers();
-    let presence_now = presence::resolve(
-        &m.presence.system,
-        &sub_after.layer_follow,
-        &sub_after.locks,
-        sub_after.limit,
-        &fronting_now,
-    );
-    let recorded_now = condition::recorded(&presence_now.value().fronts);
-    let (active, aside) = expand::row_views_with_presence(&sub_after, m.at, &recorded_now);
-    let active_keys: BTreeSet<(&str, &str)> = active
-        .iter()
-        .filter(|v| !expand::inactive_after_expansion(&v.expanded))
-        .map(|v| (v.id.as_str(), v.type_id.as_str()))
-        .collect();
+    count_rows(&mut p, &sub_after, m, &rows, type_edit);
     let mut ends = BTreeSet::new();
     for r in &rows {
-        if row_id.is_none() {
-            let (partial, full) = overrides(r, &old, &ty);
-            p.partially_overridden += usize::from(partial);
-            p.fully_overridden += usize::from(full);
-        }
-        if active_keys.contains(&(r.id.as_str(), r.type_id.as_str())) {
-            p.active_now += 1;
-        }
-        let future = r.since_at.is_some_and(|at| at > m.at);
-        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(&sub_after, &recorded_now, m.at, e));
-        let lost = aside.contains(&r.id);
-        if future {
-            p.future.push(r.id.clone());
-        }
-        if conditional {
-            p.false_condition.push(r.id.clone());
-        }
-        if lost {
-            p.set_aside.push(r.id.clone());
-        }
-        if future || conditional || lost {
-            p.conditional_or_future += 1;
-        }
         for (_, ids) in expand::expanded_ends(&sub_before, &r.ends, m.at) {
             ends.extend(ids);
         }
-    }
-
-    if let Some((_, ids)) = capped {
-        p.incomplete = ids;
-        p.banner();
-        p.set_warning(false);
-        return p;
     }
 
     let cond_or_timed = |r: &Relation| {
@@ -1413,94 +1608,31 @@ pub fn impact(
     let interval_renderable: Vec<bool> =
         (0..interval_starts.len()).map(|j| j == 0 || interval_dates[j].is_some()).collect();
 
-    // Stage 3: exhaustive enumeration over every (interval, presence_bits) assignment on sub-config.
-    let mut eval_results: Vec<EvalResult> = Vec::new();
-    let mut eval_cache: BTreeMap<(usize, Vec<bool>, Vec<bool>), usize> = BTreeMap::new();
-    let mut assignments: Vec<Assignment> = Vec::with_capacity(total_assignments.unwrap());
-    let mut ever_matched: BTreeMap<String, bool> =
-        rows.iter().filter(|r| r.condition.is_some()).map(|r| (r.id.clone(), false)).collect();
-    let (mut l_enum, mut r_enum) = (GraphCache::default(), GraphCache::default());
     let p_count = pres_atoms.len();
-    let mut fact_cap_hit = false;
-
-    'enum_loop: for (interval_idx, &at) in interval_starts.iter().enumerate() {
-        for p_mask in 0..(1usize << p_count) {
-            let sys = build_system(&sub_before, &m.presence.system, at, &pres_atoms, p_mask);
-            let cur = crate::front_projection::Current { resolved: sys.resolve(), system: sys };
-            let mom = Moment { at, presence: &cur, reader: None };
-            let rec = condition::recorded(&cur.resolved);
-            let eb = condition::eligibility(&sub_before, &rec, at);
-            let ea = condition::eligibility(&sub_after, &rec, at);
-
-            for r in &rows {
-                if let Some(e) = &r.condition
-                    && !ever_matched.get(&r.id).copied().unwrap_or(true)
-                    && r.since_at.is_none_or(|s| s <= at)
-                    && condition::eval(&sub_after, &rec, at, e)
-                {
-                    ever_matched.insert(r.id.clone(), true);
-                }
-            }
-
-            let eval_idx = *eval_cache.entry((interval_idx, eb, ea)).or_insert_with(|| {
-                let rx = resolve_reusing(&sub_before, &mom, "enum", &mut l_enum);
-                let ry = resolve_reusing(&sub_after, &mom, "enum", &mut r_enum);
-                let delta = diff_facts(
-                    &facts(&sub_before, rx.counted.value(), &l_enum),
-                    &facts(&sub_after, ry.counted.value(), &r_enum),
-                );
-                if delta.len() > MAX_CHANGED_FACTS {
-                    fact_cap_hit = true;
-                    let idx = eval_results.len();
-                    eval_results.push(EvalResult {
-                        delta: Delta::new(),
-                        changed_chats: BTreeMap::new(),
-                        exclusions: Vec::new(),
-                    });
-                    return idx;
-                }
-                let (changed_chats, exclusions) = if !relevant_chats.is_empty() && !delta.is_empty() {
-                    let (_, cc, ex) = chat_compare(
-                        &sub_before,
-                        rx.counted.value(),
-                        &sub_after,
-                        ry.counted.value(),
-                        &relevant_chats,
-                        false,
-                    );
-                    (cc, ex)
-                } else {
-                    (BTreeMap::new(), Vec::new())
-                };
-                let idx = eval_results.len();
-                eval_results.push(EvalResult { delta, changed_chats, exclusions });
-                idx
-            });
-            if fact_cap_hit {
-                break 'enum_loop;
-            }
-            assignments.push(Assignment { interval_idx, bits: p_mask as u32, at, p_mask, eval_idx });
-        }
-    }
-
-    if fact_cap_hit {
+    let enumeration = enumerate(&Enumerable {
+        before: &sub_before,
+        after: &sub_after,
+        presence: &m.presence.system,
+        interval_starts: &interval_starts,
+        atoms: &pres_atoms,
+        chats: &relevant_chats,
+        edited: &rows,
+    });
+    let Some(Enumeration { assignments, matched, evals }) = enumeration else {
         p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
         p.banner();
         p.set_warning(false);
         return p;
-    }
+    };
 
-    p.impossible_conditions.extend(
-        rows.iter()
-            .filter(|r| r.condition.is_some() && !ever_matched.get(&r.id).copied().unwrap_or(true))
-            .map(|r| r.id.clone()),
-    );
+    p.impossible_conditions
+        .extend(rows.iter().filter(|r| r.condition.is_some() && !matched.contains(&r.id)).map(|r| r.id.clone()));
     p.banner();
 
     // Stage 5a: collect changed-fact sets before Stage 4 so an over-cap fact explosion bails cleanly.
     let mut change_sets: BTreeMap<(bool, Fact), Vec<usize>> = BTreeMap::new();
     for (idx, a) in assignments.iter().enumerate() {
-        for d in &eval_results[a.eval_idx].delta {
+        for d in evals.delta(a.eval_idx) {
             change_sets.entry(d.clone()).or_default().push(idx);
             if change_sets.len() > MAX_CHANGED_FACTS {
                 p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
@@ -1517,7 +1649,7 @@ pub fn impact(
         let x_now = resolve_reusing(&sub_before, m, "now", &mut left);
         let y_now = resolve_reusing(&sub_after, m, "now", &mut right);
         let push_situation = |scenarios: &mut Vec<Situation>, x: &Counted, y: &Counted| {
-            let (deltas, _, _) = chat_compare(&sub_before, x, &sub_after, y, &relevant_chats, true);
+            let deltas = chat_deltas(&sub_before, x, &sub_after, y, &relevant_chats);
             if !deltas.is_empty() {
                 scenarios.push(Situation {
                     at: y.at,
@@ -1558,7 +1690,7 @@ pub fn impact(
     // Stage 5: exact §6.3 cube cover for every changed fact AND its per-assignment chat deltas.
     let renderable_mask = if p_count == 0 { 0 } else { (1u32 << p_count) - 1 };
 
-    let mut rendered: Vec<(Cube, (bool, Fact), BTreeSet<String>)> = Vec::new();
+    let mut rendered: Vec<(Cube, (bool, Fact), ChatSet)> = Vec::new();
     let mut by_cube_facts: BTreeMap<Cube, Delta> = BTreeMap::new();
     let mut uncovered: Vec<((bool, Fact), Vec<usize>)> = Vec::new();
 
@@ -1568,28 +1700,25 @@ pub fn impact(
             continue;
         };
         for cube in cubes {
-            let matching: Vec<usize> =
-                assignments.iter().enumerate().filter(|(_, a)| cube.matches(a)).map(|(i, _)| i).collect();
-            let mut common: Option<BTreeSet<String>> = None;
-            let mut union: BTreeSet<String> = BTreeSet::new();
-            for &idx in &matching {
-                let cset = eval_results[assignments[idx].eval_idx].chats_for(&d);
-                union.extend(cset.iter().cloned());
-                common = Some(match common {
-                    None => cset,
-                    Some(prev) => prev.intersection(&cset).cloned().collect(),
-                });
+            // The changed chats in every assignment the cube covers, and those in all of them.
+            let matching: Vec<(usize, ChatSet)> = assignments
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| cube.matches(a))
+                .map(|(i, a)| (i, evals.chats_for(a.eval_idx, &d)))
+                .collect();
+            let mut common = matching.first().map(|(_, cset)| cset.clone()).unwrap_or_default();
+            for (_, cset) in &matching {
+                common.retain(|c| cset.binary_search(c).is_ok());
             }
-            let common = common.unwrap_or_default();
             by_cube_facts.entry(cube).or_default().insert(d.clone());
             rendered.push((cube, d.clone(), common.clone()));
 
             // If some assignments matching this cube lose/gain extra chats not present in all of
             // them, split those extra chat sets under their own exact §6.3 conditions (or warn).
-            if common != union {
-                let mut by_chat_set: BTreeMap<BTreeSet<String>, Vec<usize>> = BTreeMap::new();
-                for &idx in &matching {
-                    let cset = eval_results[assignments[idx].eval_idx].chats_for(&d);
+            if matching.iter().any(|(_, cset)| *cset != common) {
+                let mut by_chat_set: BTreeMap<ChatSet, Vec<usize>> = BTreeMap::new();
+                for (idx, cset) in matching {
                     if cset != common {
                         by_chat_set.entry(cset).or_default().push(idx);
                     }
@@ -1610,25 +1739,20 @@ pub fn impact(
         }
     }
 
+    let chat_names: Vec<&String> = relevant_chats.keys().collect();
     let mut conditional_access = false;
-    for (cube, fact_delta, chat_ids) in &rendered {
+    for (cube, fact_delta, chat_set) in &rendered {
         let prefix = describe_cube(*cube, &interval_dates, &pres_atoms, &copy);
         let cube_delta = &by_cube_facts[cube];
-        render_fact_line(&mut p, &mut conditional_access, &copy, &prefix, fact_delta, chat_ids, cube_delta);
+        let ids: Vec<String> = chat_set.iter().map(|&i| chat_names[i].clone()).collect();
+        render_fact_line(&mut p, &mut conditional_access, &copy, &prefix, fact_delta, &ids, cube_delta);
     }
 
     // Lazily attribute any uncoverable fact to the relevant rows causing/gating it.
     if !uncovered.is_empty() {
-        let mut live_by_eval: Vec<Option<BTreeSet<(String, String)>>> = vec![None; eval_results.len()];
+        let mut live_by_eval: BTreeMap<usize, BTreeSet<(String, String)>> = BTreeMap::new();
         for a in &assignments {
-            if live_by_eval[a.eval_idx].is_none() {
-                let sys = build_system(&sub_before, &m.presence.system, a.at, &pres_atoms, a.p_mask);
-                let resolved = sys.resolve();
-                let rec = condition::recorded(&resolved);
-                let mut live = expand::active_row_ids(&sub_before, a.at, &rec);
-                live.extend(expand::active_row_ids(&sub_after, a.at, &rec));
-                live_by_eval[a.eval_idx] = Some(live);
-            }
+            live_by_eval.entry(a.eval_idx).or_insert_with(|| evals.live(a.eval_idx));
         }
         let mut row_node_map: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for (src, r) in &relevant_entries {
@@ -1642,7 +1766,7 @@ pub fn impact(
             }
             let (mut active_in, mut active_out) = (BTreeSet::new(), BTreeSet::new());
             for (idx, a) in assignments.iter().enumerate() {
-                let live = live_by_eval[a.eval_idx].as_ref().unwrap();
+                let live = &live_by_eval[&a.eval_idx];
                 if in_set[idx] {
                     active_in.extend(live.iter().cloned());
                 } else {
@@ -1689,29 +1813,27 @@ pub fn impact(
     // assignment is covered by a rendered line true in that assignment or the warning is on.
     #[cfg(debug_assertions)]
     {
-        for (cube, d, chat_ids) in &rendered {
+        for (cube, d, chat_set) in &rendered {
             for a in &assignments {
                 if cube.matches(a) {
-                    let ev = &eval_results[a.eval_idx];
                     debug_assert!(
-                        ev.delta.contains(d),
+                        evals.delta(a.eval_idx).contains(d),
                         "unsound preview cube {cube:?} for fact {d:?} at assignment {a:?}"
                     );
-                    let actual_chats = ev.chats_for(d);
+                    let actual_chats = evals.chats_for(a.eval_idx, d);
                     debug_assert!(
-                        chat_ids.is_subset(&actual_chats),
-                        "unsound chat annotation {chat_ids:?} (actual {actual_chats:?}) on cube {cube:?} for {d:?} at {a:?}"
+                        chat_set.iter().all(|c| actual_chats.contains(c)),
+                        "unsound chat annotation {chat_set:?} (actual {actual_chats:?}) on cube {cube:?} for {d:?} at {a:?}"
                     );
                 }
             }
         }
         if p.incomplete_warning.is_none() {
             for a in &assignments {
-                let ev = &eval_results[a.eval_idx];
-                for d in &ev.delta {
+                for d in evals.delta(a.eval_idx) {
                     let fact_ok = rendered.iter().any(|(cube, rd, _)| rd == d && cube.matches(a));
                     debug_assert!(fact_ok, "uncovered preview fact {d:?} at assignment {a:?} with no warning");
-                    for ch in ev.chats_for(d) {
+                    for ch in evals.chats_for(a.eval_idx, d) {
                         let chat_ok =
                             rendered.iter().any(|(cube, rd, cids)| rd == d && cube.matches(a) && cids.contains(&ch));
                         debug_assert!(
@@ -1726,3 +1848,8 @@ pub fn impact(
 
     p
 }
+
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
+mod tests;

@@ -98,15 +98,21 @@
   `impossible_conditions`.
 - For very large type edits, the row cap alone can be conclusive before building the
   adjacency map. If every acting row directly touches an edited end or is itself edited,
-  the set of warning ids is already complete. In that case `over_row_cap` keeps only the
-  edited type for the banner counts (reciprocal units and exclusive claims are per type).
-  It defers to the ordinary component walk for remaps, subsystem preferences, edited group
-  ends or edited conditions, and whenever any acting row might be outside the component.
+  the set of warning ids is already complete, and only the banner counts are left to do.
+  `over_row_cap` then keeps only the edited type for them (reciprocal units and exclusive
+  claims are per type). It defers to the ordinary component walk for remaps, subsystem
+  preferences, edited group ends or an edited condition with a `present` clause that names no member,
+  and whenever any acting row might be outside the component.
 - Exact §6.3 guarantee, first local midnight dates, and per-line chat annotations (D-545,
   asserted in debug builds over all enumerated assignments; the gate guarantees those
-  assignments cover the supported input space): for every enumerated assignment (cached by
-  `(interval_idx, eligibility_before, eligibility_after)`), preview diffs before and after facts
-  and exact affected chat sets per `(assignment, fact)`. Future boundaries render
+  assignments cover the supported input space): for every enumerated assignment, preview diffs before and after facts
+  and exact affected chat sets per `(assignment, fact)`. Stage 3 never resolves an assignment by
+  itself: presence reaches the enumerated answer only through which conditional rows hold, so
+  each condition is asked once per presence, each set of acting rows is expanded once, and what a
+  chat answers with no relation acting is read once (`ChatBase`, which debug builds compare with
+  `chat_answer` in every world). `preview/reference.rs` keeps the
+  slow way (a full resolve and `chat_answer` per assignment) for the random equality test. A new
+  way for presence or time to change a fact must reach both. Future boundaries render
   `"Starting <date>"` only when `cfg.time_rules` covers both sides of the boundary, the
   boundary falls on exact local midnight of a later civil day, and `boundary - 1 ms` lies on an
   earlier local day (rejecting repeated 00:00 midnights on DST fall-back); mid-day boundaries,
