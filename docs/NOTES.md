@@ -904,3 +904,115 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.
+
+### Held evidence on the account's own devices (I2a2a step 4, 2026-12-23, Claude Opus)
+
+- **The pusher never gets an Ops frame for its own op**, only its ack (`fan_out`'s `skip`). Evidence
+  that covers that op arrives before the ack, and the device's cursor stays below its `covered`. A
+  device therefore adopts a staged snapshot when its cursor reaches `covered` or, while the scope is
+  not being pulled, when the highest seq it holds in the scope does (`replica/held.rs`, `try_adopt`):
+  live ops reach a device in seq order before the evidence that follows them.
+- **Held-out ops leave the device projection like refused ops**, so every reader of the projection
+  (lineage rows, fronts, the front system) needs no mask of its own. Two things are not covered by
+  that: replacements the ledger *selects* must be folded in (`Projector::set_selected`), and an
+  account whose every named front op is held out still has a front system, as the server's front
+  cache does (an empty one): replay seed 4 found it.
+- **The device folds its frontier, not its whole log** (step 4 fixes, review M4): `held::frontier_of`
+  chooses from the device's own ops what `held::load_frontier` chooses from the server's indexes
+  (S1's property test holds the two to the same set), and `restore_frontier_refs` folds it, over
+  borrowed ops. `NeedsWhole` falls back to the whole fold, and `canEraseHeld` alone asks the whole
+  fold (`held::complete`, through `Replica::held_view_for_erase`), since a frontier fold leaves
+  `never_applied` empty. Measured native (`held_evidence_device_budget`): a live switch at 10,000
+  switches with one held item went from 131 ms to about 3.8 ms, and with 1,000 held items from 6 s to
+  about 19 ms (the items themselves are in the frontier, as on the server). It is not flat yet: one
+  pass over the store's visible ops builds the fold input, and `frontier_of` makes one more over the
+  account's ops (about 0.3 ms at 1,000 switches). Flat needs an index of the account's
+  ledger-moving ops by seq kept by the replica (a candidate for S3).
+- **The held fold is now in the web core.** It was dead code to the wasm exports before; reaching it
+  from the replica costs about 37 KB gzip-9 (637,479 bytes at step 4, against 655,360).
+
+### Held review end to end (I2a2a step 5, 2026-12-24, Claude Opus)
+
+- **A device folds held evidence only under a Welcome that names `ident3`.** The Welcome's caps come
+  from `held::welcome_caps`, which adds `ident3` wherever `held::is_enabled` is true. A test server
+  with the per-server switch on otherwise sent evidence that real devices dropped (step 5's first
+  find). In a release build it is exactly `release_enabled_caps`.
+- **Held evidence waits in one slot per socket, outside the byte bound** (`Queue::held`; step 4
+  fixes, replacing step 5's `Queue::snapshot` with its two waiting snapshots). Evidence grows with
+  the account's held history, so a snapshot larger than `sync_queue_bytes` would otherwise close the
+  socket on every Welcome. A newer snapshot replaces one still waiting, at the older one's place: a
+  slow device holds one waiting and one being written, and is never closed for it. Arriving ahead of
+  the ops it covers is safe, because the device stages it and keeps out what no adopted snapshot
+  covers (rule 1). The writer decides at write time: lists unchanged since the last snapshot written
+  on this socket go as a head-only advance (`held_wire::advance_frame`, a few hundred bytes); other
+  lists, the first snapshot of a socket, and anything after a catch-up prefix (which may carry
+  evidence the slot did not see) go whole. A device applies an advance only over a snapshot whose
+  `lists_id` it names, and drops it otherwise (it then keeps its evidence until the next whole one).
+- **The fan-out reads each moved account's evidence before it takes the peers lock**
+  (`HeldOwed::new`). It still runs under the writer, so nothing commits in between, and frames are
+  queued under the lock in the same order. A device of an account that connected in between is read
+  for under the lock.
+- **Tests that back up or restore with held review on hold `held::enable_ident3_for_test`** around
+  `backup::create`, `check_restorable` and `restore`: they rebuild and verify on the calling thread,
+  and with the switch off there the rebuilt front projections differ from the live ones
+  ("projection mismatch after rebuild: named_front_presence").
+- **A purged front op takes its author's follower rows** (D-461): a follower sees nothing of the
+  account until its next live switch. Expected, not a held-review effect.
+- **The follower's view moves only on a delivered reveal.** A test of what a follower sees must run
+  `notifier::process_due` first, or it checks nothing. The e2e tests deliver everything planned, a
+  day ahead, at every step.
+
+### Held evidence on devices: what no snapshot covers yet (I2a2a step 4 fixes, 2026-12-24, Claude Opus)
+
+- **Rule 1 (`replica/held.rs`, `kept_out`):** until an adopted snapshot covers it, a ledger-moving
+  own op is kept out of the view (never out of the store) unless it is a genuine local write of this
+  device: no seq and not a restore copy, or acked with this device's `device_id` and not a restore
+  copy. A restore copy is remembered by id in `HeldSync::restored` (saved), so it stays out after its
+  ack: the server took it unproven and may hold it as `Restored`, while the device's own fold would
+  judge it fresh. Which ops it concerns: the newest snapshot's turn-on (`t_held`); a turn-on newer
+  than an inactive snapshot, from where it is; no snapshot at all, everything (unsure, hidden);
+  held review off and no turn-on, nothing. It ends when a covering snapshot is adopted (after every
+  Welcome, before each own `caught`, ahead of every live batch that moves the ledger), when the op
+  leaves the store (refused, purged, a copy given up), or when held sync ends (a Welcome without
+  `ident3` or of another account). Offline it lasts until the next connection.
+- **A restored switch shows on its own timeline at once** (D-544): what the device must hold back
+  after a restore is a restored remap (it always waits for review) and set-aside or placed switches,
+  not the switch itself. A test of rule 1 that checks a restored switch is hidden after the covering
+  snapshot checks the wrong thing; check the device against `restore_evidence` of that snapshot.
+- **A staged snapshot fails closed** (found by the random device check): during a catch-up the device
+  holds only part of the log a newer snapshot was read from, so neither the adopted snapshot nor a
+  fold of the staged one can be trusted for ops it already shows (a restored `hold` still on its way
+  makes an earlier restored switch wait; a later resolution unselects a replacement). While a
+  snapshot is staged, the op of every item it names stays out, so does what a fold of it holds out,
+  and no replacement is taken. It ends when the snapshot is adopted (the cursor reaches `covered`);
+  live batches adopt at once, so only a catch-up sees it.
+- **A CLI purge (D-053) reaches a device only as tombstones from a repair or a pull from zero.**
+  Until then the device folds the old body. If evidence read after the purge arrives first (a purged
+  `apply` of a restored remap), the device shows what the server now holds. The random check sends
+  the tombstones before any evidence read after the purge; the window is not closed (open question
+  in the step 4 fixes report).
+- **Stale mode ends** only once a new-epoch snapshot is adopted *and* no restore copy of a
+  ledger-moving op is on its way or acked above what it covers (`settle`).
+- **`canEraseHeld` is advisory** (`can_erase`): no while a snapshot is staged, the own scope is
+  not caught up on a live connection (offline, not welcomed yet, pulled or repaired: an operator's
+  purge while the device was away is not known to it), a restore copy is on its way, rule 1 keeps anything out, or stale mode lasts. The
+  server decides (I2a2c's admission folds the whole ledger again).
+- **While stale, a local Apply, Discard or Place does nothing visible** (review L2): there is no
+  adopted snapshot, so no ledger to fold the resolution into, and the stale overlay is a fixed set.
+  Rule 1 does not give it cheaply: it would need the old epoch's evidence with the new epoch's
+  seqs. The resolution is sent, and shows once the new snapshot is adopted (bounded by the pull).
+- **Evidence that changes with no held-relevant batch is not pushed** (review L1): a quarantine set
+  by a reader or startup check, or a `held/repair.rs` rewrite, reaches devices at their next
+  held-relevant op or reconnect. The server's readers already fail closed meanwhile.
+- **An older snapshot is dropped, not adopted** (`on_chunk`). The slot and a catch-up's tail are not
+  ordered against each other, so an older snapshot can land last. Within an epoch `covered` never goes
+  down; the same `covered` with other lists is news (a repair, a quarantine) and is taken.
+- **A device that drains slowly stays on a staged snapshot for its whole backlog.** Staged fails closed,
+  so resolved items and selected replacements can drop out of its own front until it has caught up. It
+  hides too much, never too little, and always ends.
+- **An operator purge changes no scope digest** (digests are over op ids; D-463 lets devices keep their
+  copy). So a device can fold a copy the server folds as purged, for good, not just until the next
+  repair. Own devices only. I2a2c closes it: the evidence names the account's purged ledger ops.
+- **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
+  (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
+  over-hiding next to the server.

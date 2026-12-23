@@ -309,6 +309,34 @@ pub enum Frame {
         #[serde(default)]
         remove: Vec<String>,
     },
+    /// One chunk of an account's held evidence, for its own devices only (IDENTITY §8.3, I2a2a
+    /// step 4; [`crate::identity::held_wire`]): ids, enums and numbers. A server sends it only when
+    /// it enables `ident3` ([`CAP_IDENT3`]) and the device stated it in `hello.caps`.
+    HeldEvidence {
+        /// Names the snapshot the chunk belongs to.
+        snapshot: String,
+        chunk: u32,
+        /// More chunks of this snapshot follow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+        /// Chunk 0 only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<Box<crate::identity::held_wire::Head>>,
+        #[serde(default, skip_serializing_if = "crate::map::Map::is_empty")]
+        items: BTreeMap<String, crate::identity::held::Pinned>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        applied: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ever_won: Vec<String>,
+        /// The account's unproven (restored or imported) ops, as inclusive seq ranges.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unproven: Vec<(i64, i64)>,
+        /// A head-only advance ([`crate::identity::held_wire::advance_frame`]): the lists are those
+        /// of the snapshot whose [`crate::identity::held_wire::lists_id`] this names; only the head
+        /// moved. Set only on a single chunk 0 with no lists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
     Ping {
         clock: ClockReading,
     },
@@ -2017,6 +2045,11 @@ impl ClientEngine {
             && !store.restore_pending()
     }
 
+    /// Whether `scope` is being pulled or repaired: its live delivery is paused until `caught`.
+    pub(crate) fn is_pulling(&self, scope: &str) -> bool {
+        self.pulls_out.contains_key(scope) || self.repairing.contains_key(scope)
+    }
+
     /// A `caught` of the engine's own is now due for `scope`.
     fn asked(&mut self, scope: &str) {
         *self.pulls_out.entry(scope.to_string()).or_insert(0) += 1;
@@ -2466,6 +2499,10 @@ pub struct MemStore {
     /// ([`MemStore::take_authored`]). Never saved: a restart has nothing newly authored.
     #[serde(skip)]
     pub(crate) authored: BTreeSet<String>,
+    /// The account's held evidence (I2a2a step 4, [`crate::replica::held`]): only on a connection
+    /// where this device and the server both said `ident3`, so absent (and not saved) otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_sync: Option<Box<crate::replica::held::HeldSync>>,
 }
 
 /// Whether `op` carries a stamp of the server's: an op this device made and never had accepted has
@@ -2838,6 +2875,12 @@ impl MemStore {
     /// device must not show what only its own old copy says. It stays on the device (D-467 rule 2)
     /// and is shown again once the server accepts it or sends its own copy. Otherwise a refused op
     /// is shown as an issue and not as content, and every other copy as content.
+    /// Whether `account` is the one this device syncs as (the last Welcome's). Not an op's author:
+    /// [`MemStore::admits`] alone asks that.
+    pub fn is_own_account(&self, account: &str) -> bool {
+        self.account.as_deref() == Some(account)
+    }
+
     pub fn readable(&self, id: &str, read: Read) -> Option<&Op> {
         self.ops.get(id).map(Record::op).filter(|o| self.admits(o, read))
     }

@@ -2596,6 +2596,168 @@ fn held_hot_path_long_history_budget() {
     assert!(over.is_empty(), "{}", over.join("\n"));
 }
 
+/// M4 of the step 4 review: what held evidence costs per live switch and per catch-up page, on the
+/// server (reading the snapshot a push owes, and its bytes per device) and on a device (native: the
+/// evidence frames, the `Ops` frame and the projection delta), after a long history. `item` holds
+/// one late split, `items` 1,000 held switches.
+///
+/// Run with: `cargo test -p chorus-server --profile gate --test identity
+/// identity_held::held_evidence_device_budget -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "release-mode held evidence budget (device and fan-out)"]
+fn held_evidence_device_budget() {
+    use chorus_core::replica::Replica;
+    use chorus_core::sync::{Digest, Frame};
+    let base = 1_795_000_000_000i64;
+    let epoch = "E";
+    // device per live switch p50 and p95, device per 100-op page, server read p50 (µs), bytes per device
+    let measure = |kind: &str, history: u64| -> [u128; 5] {
+        let _g = held::enable_ident3_for_test();
+        let env = Env::new(&format!("devbench-{history}-{kind}"));
+        let (_l, conn) = env.open_server();
+        let acct = uid(1);
+        let scope = format!("account:{acct}");
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        let (kit, rin, kb, kc, ash) = (uid(10), uid(11), uid(12), uid(13), uid(14));
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin"), (&kb, "Kb"), (&kc, "Kc"), (&ash, "Ash")], 20);
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..history {
+                let t = base + (i as i64) * 1000;
+                let mut o = switch_op(&s1, 100 + i, if i % 2 == 0 { &kit } else { &rin }, t);
+                o.account_id = Some(acct.clone());
+                o.occurred_at = Some(t);
+                o.received_at = Some(t);
+                chorus_server::oplog::insert_with_unproven(&tx, &o, false, false, false).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        chorus_server::fronts::rebuild_account(&conn, &acct).unwrap();
+        project::account_front(&conn, &scope).unwrap();
+        let t = base + 20_000_000;
+        push(&conn, &s1, holds_on_op(&s1, 20_000), t, false);
+        match kind {
+            "item" => {
+                push(&conn, &s1, switch_op(&s1, 20_001, &ash, t + 1000), t + 1000, false);
+                push(&conn, &s2, split_op(&s2, 20_002, &uid(40), &ash, &kb, &kc, 0), t + 2000, false);
+            }
+            "items" => {
+                push(&conn, &s1, split_op(&s1, 20_001, &uid(40), &kit, &kb, &kc, i64::MAX), t + 1000, false);
+                for i in 0..1000 {
+                    push(&conn, &s1, switch_op(&s1, 21_000 + i, &kit, t + 2000 + i as i64), t + 2000, false);
+                }
+            }
+            _ => {}
+        }
+        let budget = held::evidence::budget(128 * 1024);
+        let chunks = |conn: &Connection| held::evidence::chunks(conn, &acct, epoch, budget).unwrap();
+        let welcome = Frame::Welcome {
+            server_time: 0,
+            epoch: epoch.into(),
+            account_id: acct.clone(),
+            offset_ms: 0,
+            scopes: vec![scope.clone()],
+            max_seq: Default::default(),
+            reconcile: false,
+            core_min: String::new(),
+            read_only: None,
+            enabled_caps: vec![chorus_core::sync::CAP_IDENT3.into()],
+        };
+        let all = |conn: &Connection| chorus_server::oplog::scope_after(conn, &scope, 0, usize::MAX).unwrap();
+        let caught = |ops: &[Op]| Frame::Caught {
+            scope: scope.clone(),
+            to: ops.last().and_then(|o| o.seq).unwrap_or(0),
+            digest: Digest::of(ops.iter().map(|o| o.id.as_str())),
+        };
+        // a device that caught up: the Welcome's snapshot, the log in pages, the handoff snapshot
+        let mut dev = Replica::new("tab", 3);
+        dev.set_caps(vec![chorus_core::sync::CAP_IDENT3.into()]);
+        dev.on_frame(welcome.clone(), 0);
+        for f in chunks(&conn) {
+            dev.on_frame(f, 0);
+        }
+        let log = all(&conn);
+        for page in log.chunks(1000) {
+            let to = page.last().and_then(|o| o.seq).unwrap();
+            dev.on_frame(Frame::Ops { scope: scope.clone(), ops: page.to_vec(), to }, 0);
+        }
+        dev.on_frame(caught(&log), 0);
+        let _ = dev.projection_delta();
+        assert!(dev.held_view().is_some(), "held review is on");
+
+        // what the socket's held slot writes (`Queue::held`): the head only while the lists stay
+        let mut written =
+            chorus_core::identity::held_wire::lists_id(&held::evidence::snapshot(&conn, &acct, epoch).unwrap());
+        let (mut live, mut reads, mut bytes) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..40u64 {
+            let at = base + 30_000_000 + (i as i64) * 1000;
+            let op = push(&conn, &s1, switch_op(&s1, 30_000 + i, if i % 2 == 0 { &kit } else { &rin }, at), at, false);
+            let st = std::time::Instant::now();
+            let snap = held::evidence::snapshot(&conn, &acct, epoch).unwrap();
+            let (lists, full, advance) = held::evidence::package(&snap, budget);
+            reads.push(st.elapsed().as_micros());
+            let frames = if lists == written { vec![advance] } else { full };
+            written = lists;
+            bytes.push(frames.iter().map(|f| serde_json::to_string(f).unwrap().len()).sum::<usize>());
+            let to = op.seq.unwrap();
+            let st = std::time::Instant::now();
+            for f in frames {
+                dev.on_frame(f, 0);
+            }
+            dev.on_frame(Frame::Ops { scope: scope.clone(), ops: vec![op], to }, 0);
+            let _ = dev.projection_delta();
+            live.push(st.elapsed().as_micros());
+        }
+        // a reconnect after 100 switches: the Welcome's snapshot, one page, the handoff snapshot
+        let from = all(&conn).last().and_then(|o| o.seq).unwrap();
+        for i in 0..100u64 {
+            let at = base + 40_000_000 + (i as i64) * 1000;
+            push(&conn, &s1, switch_op(&s1, 40_000 + i, if i % 2 == 0 { &kit } else { &rin }, at), at, false);
+        }
+        let st = std::time::Instant::now();
+        dev.on_frame(welcome.clone(), 0);
+        for f in chunks(&conn) {
+            dev.on_frame(f, 0);
+        }
+        let page = chorus_server::oplog::scope_after(&conn, &scope, from, 1000).unwrap();
+        let to = page.last().and_then(|o| o.seq).unwrap();
+        dev.on_frame(Frame::Ops { scope: scope.clone(), ops: page, to }, 0);
+        let _ = dev.projection_delta();
+        for f in chunks(&conn) {
+            dev.on_frame(f, 0);
+        }
+        dev.on_frame(caught(&all(&conn)), 0);
+        let _ = dev.projection_delta();
+        let paged = st.elapsed().as_micros();
+        live.sort_unstable();
+        reads.sort_unstable();
+        bytes.sort_unstable();
+        [live[20], live[38], paged, reads[20], bytes[20] as u128]
+    };
+    let only: Option<String> = std::env::var("HELD_BENCH_ONLY").ok();
+    let mut over = Vec::new();
+    for kind in ["item", "items"] {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|k| k == kind)) {
+            continue;
+        }
+        for history in [1_000u64, 10_000] {
+            let [sw, sw95, page, read, bytes] = measure(kind, history);
+            // the limit: an ordinary live switch of an account with one held item, at 10,000 switches,
+            // costs a device at most 5 ms native, and its evidence travels as the head alone
+            if kind == "item" && history == 10_000 && sw > 5_000 {
+                over.push(format!("a live switch cost the device {sw}us at {history} switches"));
+            }
+            if kind == "item" && bytes > 1024 {
+                over.push(format!("a switch that moved no list sent {bytes} bytes of evidence"));
+            }
+            println!(
+                "held evidence {history:>6} switches, {kind:<6} device live switch p50={sw:>7}us p95={sw95:>7}us | reconnect + 100-op page {page:>8}us | server snapshot read p50={read:>6}us, {bytes:>7} bytes per device p50"
+            );
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
 /// `front_publication_cache` holds front and layer names (I2a2a S2): the backup check compares it
 /// with a rebuild and refuses a row that answers otherwise, the export makes it as a rebuild does,
 /// and a purge of the op that gave a name takes the name out of the row and the file.

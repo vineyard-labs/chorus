@@ -11,6 +11,7 @@ mod condition_choke_point;
 mod deps_choke_point;
 mod device_read_choke_point;
 mod fenced_writes_choke_point;
+mod held_evidence_choke_point;
 mod identity_release_writers;
 mod saved_state_choke_point;
 mod unit_choke_point;

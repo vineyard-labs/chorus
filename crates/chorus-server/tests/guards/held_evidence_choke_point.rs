@@ -1,0 +1,197 @@
+//! D-443 guard for I2a2a step 4 (IDENTITY §8.3): which held evidence a device is sent, and whether
+//! it is sent any, is answered in one module, `src/held/evidence.rs`. No other shipped server source
+//! builds a `HeldEvidence` frame, cuts a snapshot with core's `held_wire`, or reads `CAP_IDENT3` to
+//! decide it (the release switch itself, `held::is_enabled`, is the one other reader). The three
+//! delivery points (the Welcome in `app/sync.rs`, the live fan-out there, the paged hand-off in
+//! `app/paged.rs`) reach the module; nothing else does. The caller matrix is the server's
+//! `sync::tests::held` and `held::evidence::tests`.
+
+use crate::common;
+
+use common::source_scan::{collect_prod_rs_files, lex, test_module_ranges};
+use std::path::{Path, PathBuf};
+
+const HOME: &str = "src/held/evidence.rs";
+/// The release switch reads the cap list once, for every held path.
+const SWITCH: &str = "src/held.rs";
+const CALLERS: &[&str] = &["src/app/paged.rs", "src/app/sync.rs"];
+
+/// The code of a shipped source: comments, string contents and inline test modules blanked.
+fn code(text: &str) -> String {
+    let lexed = lex(text);
+    let mut code = lexed.code.clone();
+    for (from, to) in test_module_ranges(&lexed.code) {
+        common::source_scan::blank(&mut code, from, to);
+    }
+    code.into_iter().collect()
+}
+
+fn word(code: &str, w: &str) -> bool {
+    code.match_indices(w).any(|(at, _)| {
+        let before = code[..at].chars().next_back();
+        let after = code[at + w.len()..].chars().next();
+        !before.is_some_and(common::source_scan::is_ident) && !after.is_some_and(common::source_scan::is_ident)
+    })
+}
+
+/// What `rel` (a path under the crate, `/`-separated) may not do; empty when it is clean.
+fn violations(rel: &str, text: &str) -> Vec<String> {
+    let code = code(text);
+    let mut out = Vec::new();
+    if rel != HOME {
+        for w in ["HeldEvidence", "held_wire", "to_frames", "assemble"] {
+            if word(&code, w) {
+                out.push(format!("{rel} names `{w}` outside {HOME}"));
+            }
+        }
+        if rel != SWITCH && word(&code, "CAP_IDENT3") {
+            out.push(format!("{rel} reads CAP_IDENT3 outside {HOME} and the release switch"));
+        }
+        let calls = code.contains("evidence::frames(")
+            || code.contains("evidence::chunks(")
+            || code.contains("evidence::snapshot(")
+            || code.contains("evidence::package(")
+            || code.contains("evidence::welcome(");
+        if calls && !CALLERS.contains(&rel) {
+            out.push(format!("{rel} sends held evidence outside the three delivery points"));
+        }
+        // a cached snapshot is sent only to a device the module says reads it
+        if (code.contains("evidence::chunks(") || code.contains("evidence::package("))
+            && !code.contains("evidence::wanted(")
+        {
+            out.push(format!("{rel} sends held chunks without asking `evidence::wanted`"));
+        }
+    }
+    out
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn rel(path: &Path) -> String {
+    path.strip_prefix(root()).unwrap().to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn held_evidence_is_answered_in_one_module() {
+    let mut files = Vec::new();
+    collect_prod_rs_files(&root().join("src"), &mut files);
+    let mut found = Vec::new();
+    let mut reached = Vec::new();
+    for path in &files {
+        let rel = rel(path);
+        // a test helper file below a module's `tests/` folder is not shipped
+        if rel.split('/').any(|part| part == "tests") {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        found.extend(violations(&rel, &text));
+        if code(&text).contains("held::evidence::") {
+            reached.push(rel);
+        }
+    }
+    assert!(files.iter().any(|p| rel(p) == HOME), "the module is where the guard says");
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(reached, CALLERS, "every delivery point reaches the module, and nothing else does");
+}
+
+#[test]
+fn planted_bypass() {
+    for planted in [
+        "fn f() { q.frame(Frame::HeldEvidence { snapshot: s, chunk: 0 }); }",
+        "use chorus_core::identity::held_wire;",
+        "fn f() { let f = to_frames(&s, 512); }",
+        "fn f() -> bool { caps.iter().any(|c| c == CAP_IDENT3) }",
+    ] {
+        assert!(!violations("src/app/routes.rs", planted).is_empty(), "accepted {planted}");
+    }
+    assert!(!violations("src/notifier.rs", "fn f() { crate::held::evidence::frames(c, a, e, k, 1)?; }").is_empty());
+    let unasked = "fn f() { crate::held::evidence::chunks(c, a, e, 1)?; }";
+    assert!(!violations("src/app/sync.rs", unasked).is_empty());
+    let unasked = "fn f() { q.held(crate::held::evidence::package(&s, 1)); }";
+    assert!(!violations("src/app/sync.rs", unasked).is_empty());
+    let elsewhere = "fn f() { crate::held::evidence::welcome(c, a, e, k, 1)?; }";
+    assert!(!violations("src/app/routes.rs", elsewhere).is_empty());
+    // the same words in a comment, a string or a test module are not code
+    let quiet = "// Frame::HeldEvidence\nfn f() { let s = \"held_wire CAP_IDENT3\"; }\n#[cfg(test)]\nmod tests { fn g() { to_frames(); } }\n";
+    assert_eq!(violations("src/app/routes.rs", quiet), Vec::<String>::new());
+    assert_eq!(violations(HOME, "fn f() { held_wire::to_frames(&s, 1); CAP_IDENT3; }"), Vec::<String>::new());
+}
+
+/// The device side: a device folds its held evidence in one place (`replica/held.rs`, through
+/// core's shared `held::restore_evidence`), puts chunks together there, and the hosts read its
+/// answer through one function (`api`'s `held_answer`, as `heldItems` and `canEraseHeld`).
+fn device_violations(rel: &str, text: &str) -> Vec<String> {
+    let code = code(text);
+    let mut out = Vec::new();
+    let device = rel.starts_with("chorus-core/src/replica") || rel.starts_with("chorus-core/src/api");
+    let host = rel.starts_with("chorus-wasm/") || rel.starts_with("chorus-ffi/");
+    if rel != "chorus-core/src/replica/held.rs" {
+        if word(&code, "assemble") && rel != "chorus-core/src/identity/held_wire.rs" {
+            out.push(format!("{rel} puts held chunks together outside replica/held.rs"));
+        }
+        if device || host {
+            for w in ["restore_evidence", "fold_with_unproven", "fold_frontier"] {
+                if word(&code, w) {
+                    out.push(format!("{rel} folds held evidence outside replica/held.rs"));
+                }
+            }
+        }
+    }
+    if host && code.contains("held::") {
+        out.push(format!("{rel} reads the held view past `held_answer`"));
+    }
+    if rel == "chorus-core/src/api.rs" {
+        let reads = code.matches("replica::held::").count();
+        let inside = code
+            .split("fn held_answer(")
+            .nth(1)
+            .map_or(0, |rest| rest.split("\n    }\n").next().unwrap_or_default().matches("replica::held::").count());
+        if reads != inside {
+            out.push(format!("{rel} reads the held view outside `held_answer`"));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_device_folds_and_answers_held_evidence_in_one_place() {
+    let crates = root().join("..");
+    let mut found = Vec::new();
+    let mut hosts = 0;
+    for krate in ["chorus-core", "chorus-wasm", "chorus-ffi"] {
+        let mut files = Vec::new();
+        collect_prod_rs_files(&crates.join(krate).join("src"), &mut files);
+        for path in files {
+            let rel = format!(
+                "{krate}/{}",
+                path.strip_prefix(crates.join(krate)).unwrap().to_string_lossy().replace('\\', "/")
+            );
+            if rel.split('/').any(|part| part == "tests") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            found.extend(device_violations(&rel, &text));
+            if krate != "chorus-core" {
+                hosts += usize::from(text.contains("held_answer(r#\"{\"items\":true}\"#)"));
+                hosts += usize::from(text.contains("held_answer(&question)"));
+            }
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(hosts, 4, "wasm and FFI each export heldItems and canEraseHeld through `held_answer`");
+}
+
+#[test]
+fn planted_device_bypass() {
+    let fold = "fn f() { held::restore_evidence(a, &ops, &e, &s); }";
+    assert!(!device_violations("chorus-core/src/replica.rs", fold).is_empty());
+    assert!(!device_violations("chorus-wasm/src/lib.rs", "fn f() { replica::held::items(None); }").is_empty());
+    assert!(!device_violations("chorus-core/src/sync.rs", "fn f() { held_wire::assemble(&mut s, f); }").is_empty());
+    let api = "impl X {\n    fn held_answer(&mut self) {\n        replica::held::items(v);\n    }\n    fn other(&self) {\n        replica::held::can_erase(v, i);\n    }\n}\n";
+    assert!(!device_violations("chorus-core/src/api.rs", api).is_empty());
+    let good = "impl X {\n    fn held_answer(&mut self) {\n        replica::held::items(v);\n    }\n}\n";
+    assert_eq!(device_violations("chorus-core/src/api.rs", good), Vec::<String>::new());
+    assert_eq!(device_violations("chorus-core/src/replica/held.rs", fold), Vec::<String>::new());
+}

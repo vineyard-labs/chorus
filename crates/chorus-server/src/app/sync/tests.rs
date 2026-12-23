@@ -3,6 +3,8 @@ use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::time::TimeSource;
 
+mod held;
+
 fn id(n: u8) -> String {
     new_id(1, [n; 10])
 }
@@ -118,7 +120,15 @@ impl Fixture {
             while let Ok(queued) = device.rx.try_recv() {
                 let (item, written) = queued.take(&counters);
                 written();
-                frames.push(serde_json::to_value(&item).unwrap());
+                match item {
+                    // the socket writer's expansion of the held slot (`queue::Counters::take_held`)
+                    Outgoing::Held => {
+                        for f in counters.take_held() {
+                            frames.push(serde_json::to_value(Outgoing::Sync(Box::new(f))).unwrap());
+                        }
+                    }
+                    item => frames.push(serde_json::to_value(&item).unwrap()),
+                }
             }
             out.insert(device.id.clone(), frames);
         }

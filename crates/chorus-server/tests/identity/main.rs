@@ -19,6 +19,7 @@ mod identity_consumers_search;
 mod identity_cost;
 mod identity_fast_path;
 mod identity_held;
+mod identity_held_device;
 mod identity_held_effects;
 mod identity_held_repair;
 mod identity_held_replay;

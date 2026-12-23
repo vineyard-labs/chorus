@@ -1,0 +1,423 @@
+//! Held evidence on the account's own devices (IDENTITY §8.3, I2a2a step 4).
+//!
+//! A device that states `ident3` to a release that enables it is sent its account's held evidence
+//! ([`crate::identity::held_wire`]): after each Welcome, before the account scope's `caught`, and
+//! ahead of every live batch that moves the ledger. The device keeps it in [`HeldSync`] (saved with
+//! the store's metadata), **stages** a snapshot until it holds the account scope up to the seq the
+//! snapshot covers, then **adopts** it and folds its own log with the one shared fold
+//! ([`held::restore_evidence`]). What the fold holds out leaves the projection like a refused op
+//! ([`View::hidden`]); replacements it selects go into the front-system fold ([`View::selected`]).
+//!
+//! The rules, so that no held switch shows and no op is lost:
+//! - evidence of another epoch, another account, or a broken chunk run is dropped, never folded;
+//! - **rule 1** ([`kept_out`]): until an adopted snapshot covers it, a ledger-moving op of the
+//!   account is kept out of the view (never out of the store) unless it is a genuine local write of
+//!   this device. A restore copy never is, also after its ack ([`HeldSync::restored`]). Which ops
+//!   this concerns, the newest snapshot's turn-on decides; before any snapshot, all of them (when
+//!   unsure, hide); with held review never on, none. It ends when a snapshot covering the op is
+//!   adopted, when the op leaves the store, or when held sync ends (a Welcome without `ident3`, or
+//!   of another account). The server sends a covering snapshot after every Welcome, before every
+//!   own scope's `caught` and ahead of every live batch that moves the ledger, so it lasts at most
+//!   until the catch-up ends, or until the device reconnects;
+//! - a new epoch or a reconcile forgets the adopted snapshot, and keeps what it held out
+//!   ([`HeldSync::stale`]) until a snapshot of the new epoch is adopted **and** no restore copy of a
+//!   ledger-moving op is still on its way or above what that snapshot covers;
+//! - evidence the device's log cannot bind (an op it lacks) folds fail-closed, as the server folds a
+//!   quarantined account;
+//! - without `ident3` on both sides there is no [`HeldSync`] at all: frames, saved data and every
+//!   fold are exactly as before.
+
+use serde::{Deserialize, Serialize};
+
+use crate::identity::held::{self, Evidence, Ledger};
+use crate::identity::held_wire::{self, Assembly, Snapshot};
+use crate::map::Set as BTreeSet;
+use crate::op::Op;
+use crate::sync::{CAP_IDENT3, ClientEngine, ClientStore, Frame, MemStore};
+
+/// What a device keeps of its account's held evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSync {
+    /// The server epoch of the snapshots below (the last Welcome's).
+    pub epoch: String,
+    /// The snapshot the device folds with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Snapshot>,
+    /// A newer snapshot, staged until the device holds the account scope up to its `covered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<Snapshot>,
+    /// What the device held out before a new epoch: kept out until a snapshot of it is adopted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<Overlay>,
+    /// Own ledger-moving ops that came back as restore copies (rule 1): never a genuine local
+    /// write of this device, also after their ack, until an adopted snapshot covers them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub restored: BTreeSet<String>,
+    /// Chunks of a snapshot still arriving (not saved: the server sends whole ones again).
+    #[serde(skip)]
+    pub assembling: Option<Assembly>,
+}
+
+/// The ops a device's projection leaves out, and the replacements it takes in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overlay {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub selected: BTreeSet<String>,
+}
+
+impl Overlay {
+    pub fn is_empty(&self) -> bool {
+        self.hidden.is_empty() && self.selected.is_empty()
+    }
+}
+
+/// The device's held answer, recomputed when its own ledger-moving ops or its evidence change.
+#[derive(Clone, Debug, Default)]
+pub struct View {
+    pub overlay: Overlay,
+    /// The fold of the adopted snapshot; `None` while none is (a new epoch, or never sent).
+    pub ledger: Option<Ledger>,
+    /// Ops held out only until the server has them again (restore copies), or until a snapshot of
+    /// a new epoch is adopted: while any is, nothing may be erased.
+    pub settling: bool,
+    /// The ops of held items that never applied, from the whole fold: `None` until asked
+    /// ([`complete`]), since an ordinary change folds only the frontier (step 4 review M4).
+    pub never_applied: Option<BTreeSet<String>>,
+}
+
+/// Whether this device reads held evidence on this connection: it said `ident3` and so did the
+/// server's Welcome.
+pub fn wanted(engine: &ClientEngine, enabled_caps: &[String]) -> bool {
+    engine.caps.iter().any(|c| c == CAP_IDENT3) && enabled_caps.iter().any(|c| c == CAP_IDENT3)
+}
+
+/// The account scope this device syncs as.
+fn own_scope(store: &MemStore) -> Option<String> {
+    store.account.as_ref().map(|a| format!("account:{a}"))
+}
+
+/// A Welcome, before the engine takes it: start, keep, or end held sync. True when anything changed.
+pub fn on_welcome(store: &mut MemStore, wanted: bool, epoch: &str, reconcile: bool, view: Option<&View>) -> bool {
+    if !wanted {
+        return store.held_sync.take().is_some();
+    }
+    let hs = store.held_sync.get_or_insert_with(Default::default);
+    if hs.epoch == epoch && !reconcile {
+        hs.assembling = None;
+        return false;
+    }
+    // seqs of another epoch mean nothing: fold nothing with that evidence, and keep out what was
+    if hs.stale.is_none() {
+        hs.stale = view.map(|v| v.overlay.clone()).filter(|o| !o.is_empty());
+    }
+    hs.epoch = epoch.to_string();
+    hs.adopted = None;
+    hs.staged = None;
+    hs.assembling = None;
+    true
+}
+
+/// A chunk of held evidence: staged once whole, if it is this epoch's and this account's. True when
+/// a snapshot was staged.
+pub fn on_chunk(store: &mut MemStore, frame: Frame) -> bool {
+    let Some(hs) = store.held_sync.as_mut() else { return false };
+    let advanced = match &frame {
+        // a head-only advance moves the newest snapshot's head; on other lists it is dropped
+        Frame::HeldEvidence { base: Some(_), .. } => {
+            hs.assembling = None;
+            let Some(snap) = hs.staged.as_ref().or(hs.adopted.as_ref()).and_then(|b| held_wire::advance(b, &frame))
+            else {
+                return false;
+            };
+            Some(snap)
+        }
+        _ => None,
+    };
+    let assembled = match advanced {
+        Some(snap) => Some(snap),
+        None => held_wire::assemble(&mut hs.assembling, frame),
+    };
+    let Some(snap) = assembled else { return false };
+    if snap.epoch != hs.epoch {
+        return false;
+    }
+    // Within an epoch the covered seq only grows, and the server's two ways to send evidence (the
+    // socket's slot, a catch-up's tail) are not ordered against each other: an older snapshot can
+    // land last. Taking it would hide what only the newer one covers until the next evidence.
+    if hs.staged.as_ref().or(hs.adopted.as_ref()).is_some_and(|newest| snap.covered < newest.covered) {
+        return false;
+    }
+    let own = store.is_own_account(&snap.account_id);
+    let hs = store.held_sync.as_mut().expect("checked above");
+    if own {
+        hs.staged = Some(snap);
+    }
+    own
+}
+
+/// Adopt the staged snapshot once the device holds the account scope up to what it covers: its
+/// cursor reached it, or (live, nothing being pulled) the scope's ops up to it are all here, since
+/// a live batch's ops reach a device before the evidence that follows them and the pusher holds its
+/// own. Then forget the restore copies it covers, and end stale mode once none is left on its way or
+/// above it. True when anything changed.
+pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
+    let Some(scope) = own_scope(store) else { return false };
+    let Some(hs) = store.held_sync.as_ref() else { return false };
+    let mut changed = false;
+    if let Some(covered) = hs.staged.as_ref().map(|s| s.covered) {
+        let mut held_to = store.cursor(&scope);
+        // the scan is for the pusher (its own op moves no cursor), only while the cursor is short
+        if held_to < covered && !engine.is_pulling(&scope) {
+            let top = store.visible().filter(|o| o.scope == scope).filter_map(|o| o.seq).max().unwrap_or(0);
+            held_to = held_to.max(top);
+        }
+        if held_to >= covered {
+            let hs = store.held_sync.as_mut().expect("checked above");
+            hs.adopted = hs.staged.take();
+            changed = true;
+        }
+    }
+    changed | settle(store)
+}
+
+/// Forget the restore copies an adopted snapshot covers or the store no longer shows, and end stale
+/// mode once one is adopted and no restore copy of a ledger-moving op is on its way or above it.
+fn settle(store: &mut MemStore) -> bool {
+    let Some(hs) = store.held_sync.as_ref() else { return false };
+    let Some(covered) = hs.adopted.as_ref().map(|s| s.covered) else { return false };
+    let gone: Vec<String> = hs
+        .restored
+        .iter()
+        .filter(|id| match store.shown(id) {
+            // a copy given up, refused or gone is on its way nowhere
+            None => true,
+            Some(o) => o.seq.map_or(!store.restoring.contains(id), |s| s <= covered),
+        })
+        .cloned()
+        .collect();
+    let on_way = hs.restored.len() > gone.len();
+    let hs = store.held_sync.as_mut().expect("checked above");
+    let mut changed = !gone.is_empty();
+    for id in gone {
+        hs.restored.remove(&id);
+    }
+    if hs.stale.is_some() && !on_way {
+        hs.stale = None;
+        changed = true;
+    }
+    changed
+}
+
+/// Remember every restore copy of a ledger-moving op of the account (rule 1): it is never a genuine
+/// local write, also once it is acked and leaves the restore queue. Called after the engine took a
+/// frame (a reconcile makes copies, an ack or a page takes them off the queue). True when any is new.
+pub fn note_restore_copies(store: &mut MemStore) -> bool {
+    if store.held_sync.is_none() || store.restoring.is_empty() {
+        return false;
+    }
+    let new: Vec<String> = store
+        .restoring
+        .iter()
+        .filter(|id| store.held_sync.as_ref().is_some_and(|h| !h.restored.contains(*id)))
+        .filter(|id| store.shown(id).is_some_and(|o| concerns(store, o)))
+        .map(str::to_string)
+        .collect();
+    let hs = store.held_sync.as_mut().expect("checked above");
+    let changed = !new.is_empty();
+    hs.restored.extend(new);
+    changed
+}
+
+/// Whether `o` is in the part of the log the held view depends on.
+pub fn concerns(store: &MemStore, o: &Op) -> bool {
+    store.held_sync.is_some()
+        && o.scope.strip_prefix("account:").is_some_and(|a| store.is_own_account(a))
+        && held::is_relevant(o)
+}
+
+/// Rule 1, the one answer to "does the device keep this own op out until evidence covers it":
+/// a ledger-moving op of the account that no adopted snapshot covers, that is not a genuine local
+/// write of `device` (a restore copy never is), and that the newest evidence says could be held.
+/// `turn_on` is the lowest seq of a turn-on above that evidence (`Some(None)`: one not yet acked).
+fn kept_out(store: &MemStore, hs: &HeldSync, device: &str, turn_on: Option<Option<i64>>, o: &Op) -> bool {
+    if !held::is_relevant(o) {
+        return false;
+    }
+    let covered = hs.adopted.as_ref().map(|s| s.covered);
+    if o.seq.is_some_and(|seq| covered.is_some_and(|c| seq <= c)) {
+        // an adopted snapshot covers it: the fold decides (with its unproven ranges for a copy)
+        return false;
+    }
+    let copy = hs.restored.contains(&o.id) || store.restoring.contains(&o.id);
+    let genuine = !copy && (o.seq.is_none() || o.device_id.as_deref() == Some(device));
+    if genuine {
+        return false;
+    }
+    match hs.staged.as_ref().or(hs.adopted.as_ref()) {
+        // no evidence at all yet: unsure, so hidden
+        None => true,
+        Some(s) if s.evidence.quarantined => true,
+        Some(s) if s.evidence.t_held_op.is_some() => o.seq.is_none_or(|seq| s.evidence.t_held.is_none_or(|t| seq > t)),
+        // held review was off when the evidence was read: only a later turn-on, below this op, counts
+        Some(_) => match turn_on {
+            None => false,
+            Some(None) => true,
+            Some(Some(t)) => o.seq.is_none_or(|seq| seq > t),
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread asked for a held view (the cap-off test: never).
+    pub(crate) static VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The device's held view now; `None` when nothing is held out (and nothing could be).
+pub fn view(store: &MemStore, device: &str) -> Option<View> {
+    #[cfg(test)]
+    VIEWS.with(|n| n.set(n.get() + 1));
+    let hs = store.held_sync.as_ref()?;
+    let scope = own_scope(store)?;
+    let account = store.account.as_deref()?;
+    let newest = hs.staged.as_ref().or(hs.adopted.as_ref());
+    // a turn-on the newest evidence has not seen (it was read with held review off)
+    let turn_on = match newest {
+        Some(s) if !s.active() => store
+            .visible()
+            .filter(|o| o.scope == scope && o.kind == "pref.set" && held::is_relevant(o))
+            .filter(|o| o.seq.is_none_or(|seq| seq > s.covered))
+            .map(|o| o.seq)
+            .min_by_key(|seq| seq.unwrap_or(i64::MAX)),
+        _ => None,
+    };
+    let (ops, withheld, restoring) = fold_input(store, hs, device, &scope, turn_on);
+    let active = hs.adopted.as_ref().is_some_and(Snapshot::active);
+    let staged = hs.staged.as_ref().filter(|s| s.active());
+    if !active && staged.is_none() && hs.stale.is_none() && withheld.is_empty() {
+        return None;
+    }
+    let settling = hs.stale.is_some() || hs.staged.is_some() || restoring || !withheld.is_empty();
+    let mut v = View { settling, ..View::default() };
+    if let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) {
+        let (ledger, whole) = fold(account, &ops, &snap.evidence);
+        v.never_applied = whole.then(|| ledger.never_applied.clone());
+        v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
+        v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
+        v.overlay.selected.extend(ledger.mask.selected.iter().cloned());
+        v.ledger = Some(ledger);
+    }
+    if let Some(stale) = &hs.stale {
+        v.overlay.hidden.extend(stale.hidden.iter().cloned());
+        v.overlay.selected.extend(stale.selected.iter().cloned());
+    }
+    // newer evidence, staged until the ops it covers are here: the device holds only part of what
+    // it was read from, so a fold of it cannot be trusted either way. Fail closed while the catch-up
+    // runs: the op of every item it names stays out (an earlier op a later remap now holds, say),
+    // and so does what a fold of it holds out; no replacement is taken.
+    if let Some(snap) = staged {
+        v.overlay.hidden.extend(snap.evidence.items.values().map(|p| p.op_id.clone()));
+        let (ledger, _) = fold(account, &ops, &snap.evidence);
+        v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
+        v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
+        v.overlay.selected.clear();
+    }
+    v.overlay.hidden.extend(withheld);
+    Some(v)
+}
+
+/// What the held view folds: the account's own ops the store shows, without what rule 1 keeps out
+/// and without restore copies not yet acked; also what rule 1 keeps out, and whether a restore copy
+/// of a ledger-moving op is on its way.
+fn fold_input<'a>(
+    store: &'a MemStore,
+    hs: &HeldSync,
+    device: &str,
+    scope: &str,
+    turn_on: Option<Option<i64>>,
+) -> (Vec<&'a Op>, BTreeSet<String>, bool) {
+    let mut ops: Vec<&Op> = Vec::new();
+    let mut withheld: BTreeSet<String> = BTreeSet::new();
+    let mut restoring = false;
+    for o in store.visible().filter(|o| o.scope == scope) {
+        if kept_out(store, hs, device, turn_on, o) {
+            withheld.insert(o.id.clone());
+            continue;
+        }
+        // restore copies not yet acked: out of the fold until the server has them
+        if o.seq.is_none() && store.restoring.contains(&o.id) {
+            restoring |= held::is_relevant(o);
+            continue;
+        }
+        ops.push(o);
+    }
+    (ops, withheld, restoring)
+}
+
+/// The one shared fold, as the server's readers fold: its frontier ([`held::frontier_of`],
+/// [`held::restore_frontier_refs`]), the whole log where the frontier cannot answer
+/// ([`held::restore_evidence_refs`]). Evidence the log cannot bind folds as the server folds a
+/// quarantined account (fail closed). True when the whole log was folded (`never_applied` is then
+/// the erase answer; a frontier fold leaves it empty).
+fn fold(account: &str, ops: &[&Op], evidence: &Evidence) -> (Ledger, bool) {
+    let none = BTreeSet::new();
+    match held::restore_frontier_refs(account, &held::frontier_of(ops, evidence, &none), evidence, &none) {
+        Ok(Ok(ledger)) => (ledger, false),
+        Ok(Err(held::NeedsWhole)) => (whole(account, ops, evidence), true),
+        Err(_) => (closed(account, ops, evidence), true),
+    }
+}
+
+fn whole(account: &str, ops: &[&Op], evidence: &Evidence) -> Ledger {
+    held::restore_evidence_refs(account, ops, evidence, &BTreeSet::new())
+        .unwrap_or_else(|_| closed(account, ops, evidence))
+}
+
+fn closed(account: &str, ops: &[&Op], evidence: &Evidence) -> Ledger {
+    let closed = Evidence {
+        quarantined: true,
+        erase_fence_seq: evidence.erase_fence_seq,
+        unproven_ranges: evidence.unproven_ranges.clone(),
+        ..Evidence::default()
+    };
+    held::fold_with_unproven(account, ops.iter().copied(), &closed, &BTreeSet::new())
+}
+
+/// Fill `view.never_applied` from the whole fold, for an erase question: the only reader that needs
+/// every op of the log.
+pub fn complete(store: &MemStore, device: &str, view: &mut View) {
+    if view.never_applied.is_some() || view.ledger.is_none() {
+        return;
+    }
+    let (Some(hs), Some(scope), Some(account)) = (store.held_sync.as_ref(), own_scope(store), store.account.as_deref())
+    else {
+        return;
+    };
+    let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) else { return };
+    let turn_on = None; // an active snapshot decides alone
+    let (ops, ..) = fold_input(store, hs, device, &scope, turn_on);
+    view.never_applied = Some(whole(account, &ops, &snap.evidence).never_applied);
+}
+
+/// `{items, settling}` for the held review screen, and whether one item may be erased: the one
+/// reader of a device's held answer ([`crate::api`]'s `heldItems` and `canEraseHeld`).
+pub fn items(view: Option<&View>) -> Vec<held::HeldItem> {
+    view.and_then(|v| v.ledger.as_ref()).map(|l| l.items.clone()).unwrap_or_default()
+}
+
+/// Whether `item_id` may be erased: its op never applied in the whole fold, nothing is settling (a
+/// snapshot staged, a restore copy on its way, an op kept out by rule 1, stale mode) and the account
+/// scope is not being pulled (`pulling`). The answer is advisory: the server decides (I2a2c).
+pub fn can_erase(view: Option<&View>, item_id: &str, pulling: bool) -> bool {
+    if pulling {
+        return false;
+    }
+    let Some(v) = view.filter(|v| !v.settling) else { return false };
+    let (Some(l), Some(never)) = (v.ledger.as_ref(), v.never_applied.as_ref()) else { return false };
+    l.items.iter().any(|i| i.item_id == item_id && never.contains(&i.op_id))
+}
+
+#[cfg(test)]
+mod tests;

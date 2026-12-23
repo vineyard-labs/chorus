@@ -394,19 +394,33 @@ impl WebReplica {
     }
 
     #[wasm_bindgen(js_name = frontSystemHistory)]
-    pub fn front_system_history(&self, account_id: &str) -> String {
+    pub fn front_system_history(&mut self, account_id: &str) -> String {
         self.0.front_system_history(account_id)
     }
 
     #[wasm_bindgen(js_name = effectiveFrontHistory)]
-    pub fn effective_front_history(&self, account_id: &str, front_id: &str) -> String {
+    pub fn effective_front_history(&mut self, account_id: &str, front_id: &str) -> String {
         self.0.effective_front_history(account_id, front_id)
     }
 
     /// `{member id: ms}`: when each of our members last stopped fronting, over all our fronts (D-527).
     #[wasm_bindgen(js_name = lastLeaves)]
-    pub fn last_leaves(&self, account_id: &str) -> String {
+    pub fn last_leaves(&mut self, account_id: &str) -> String {
         self.0.last_leaves(account_id)
+    }
+
+    /// The account's held review items this device knows (JSON array; I2a2a step 4): empty unless
+    /// the server sent held evidence.
+    #[wasm_bindgen(js_name = heldItems)]
+    pub fn held_items(&mut self) -> Result<String, JsError> {
+        wrap(self.0.held_answer(r#"{"items":true}"#))
+    }
+
+    /// Whether the held item `item_id` may be erased (D-262 as this device can tell; I2a2a step 4).
+    #[wasm_bindgen(js_name = canEraseHeld)]
+    pub fn can_erase_held(&mut self, item_id: &str) -> Result<bool, JsError> {
+        let question = serde_json::json!({ "can_erase": item_id }).to_string();
+        Ok(wrap(self.0.held_answer(&question))? == "true")
     }
 
     /// After a `welcome` with `reconcile: true`: blobs (JSON array of hashes) named by the ops

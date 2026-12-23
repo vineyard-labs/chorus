@@ -17,6 +17,7 @@ use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+pub mod evidence;
 pub(crate) mod publication;
 mod repair;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -70,6 +71,19 @@ pub fn is_enabled() -> bool {
         return v;
     }
     chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&chorus_core::sync::CAP_IDENT3)
+}
+
+/// The capability names a Welcome acknowledges (D-536, SYNC §6.2): the release's, and `ident3`
+/// whenever held review runs here ([`is_enabled`]), since a device folds held evidence only under a
+/// Welcome that names it. In a build without test hooks this is exactly the release's set.
+pub fn welcome_caps() -> Vec<String> {
+    let mut caps = chorus_core::sync::release_enabled_caps();
+    let ident3 = chorus_core::sync::CAP_IDENT3;
+    if is_enabled() && !caps.iter().any(|c| c == ident3) {
+        caps.push(ident3.to_string());
+        caps.sort();
+    }
+    caps
 }
 
 /// Non-`Send` RAII guard enabling `CAP_IDENT3` held-ledger paths on the current thread for tests
@@ -241,10 +255,7 @@ pub fn released_causes(
 
 /// Whether an op kind/payload can affect an account's held ledger.
 pub fn is_held_relevant_op(o: &Op) -> bool {
-    if !o.scope.starts_with("account:") {
-        return false;
-    }
-    o.kind.starts_with("front.") || o.kind.starts_with("remap.") || turns_holds_on(o)
+    core_held::is_relevant(o)
 }
 
 /// Whether `o` is an account-wide `identity.holds_on = true`, the op that can set `T_held` (§8.2).

@@ -1392,20 +1392,65 @@ impl JsonReplica {
     /// On-demand own-account histories from locally visible ops, including pending offline
     /// edits and excluding rejected/removed copies. Cache by the account front dependency;
     /// never call this full fold from current-state rendering or a composer.
-    pub fn front_system_history(&self, account_id: &str) -> String {
-        js(&crate::front_history::fold(account_id, self.0.store.visible()))
+    ///
+    /// Under the account's held view (I2a2a step 4), when there is one: held ops out, selected
+    /// replacements in, as the server's histories fold ([`ReplicaApi::held_mask`]).
+    pub fn front_system_history(&mut self, account_id: &str) -> String {
+        match self.held_mask(account_id) {
+            Some(mask) => js(&crate::front_history::fold_masked(account_id, self.0.store.visible(), &mask)),
+            None => js(&crate::front_history::fold(account_id, self.0.store.visible())),
+        }
     }
 
     /// Effective history is distinct from saved entries. Its synthetic change IDs are not
     /// amend/retract targets. Raw sources/causes are private owner data, never a follower view.
-    pub fn effective_front_history(&self, account_id: &str, front_id: &str) -> String {
-        js(&crate::front_effective::fold(account_id, front_id, self.0.store.visible()))
+    pub fn effective_front_history(&mut self, account_id: &str, front_id: &str) -> String {
+        match self.held_mask(account_id) {
+            Some(mask) => js(&crate::front_effective::fold_masked(account_id, front_id, self.0.store.visible(), &mask)),
+            None => js(&crate::front_effective::fold(account_id, front_id, self.0.store.visible())),
+        }
     }
 
     /// `{member id: ms}`: when each of our members last stopped fronting, over all of our fronts
     /// (D-527), in one pass: cheap enough to ask again on every front change.
-    pub fn last_leaves(&self, account_id: &str) -> String {
-        js(&crate::front_effective::last_leaves(account_id, self.0.store.visible()))
+    pub fn last_leaves(&mut self, account_id: &str) -> String {
+        match self.held_mask(account_id) {
+            Some(mask) => js(&crate::front_effective::last_leaves_masked(account_id, self.0.store.visible(), &mask)),
+            None => js(&crate::front_effective::last_leaves(account_id, self.0.store.visible())),
+        }
+    }
+
+    /// The mask the on-demand front histories of `account_id` fold under: the held view's, for the
+    /// account this device syncs as; `None` (today's fold) otherwise.
+    fn held_mask(&mut self, account_id: &str) -> Option<crate::front_history::Mask> {
+        if !self.0.has_held() || !self.0.store.is_own_account(account_id) {
+            return None;
+        }
+        let o = &self.0.held_view()?.overlay;
+        Some(crate::front_history::Mask { out: o.hidden.clone(), selected: o.selected.clone() })
+    }
+
+    /// The account's held review, as this device knows it (I2a2a step 4; JSON). The one reader of a
+    /// device's held answer: `heldItems` asks `{"items": true}`, `canEraseHeld` asks
+    /// `{"can_erase": "<item id>"}`.
+    pub fn held_answer(&mut self, question: &str) -> Result<String, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Question {
+            #[serde(default)]
+            items: bool,
+            #[serde(default)]
+            can_erase: Option<String>,
+        }
+        let q: Question = parse("held question", question)?;
+        let pulling = self.0.own_scope_pulling();
+        match (q.items, q.can_erase) {
+            (true, None) => Ok(js(&crate::replica::held::items(self.0.held_view()))),
+            (false, Some(item)) => {
+                Ok(js(&crate::replica::held::can_erase(self.0.held_view_for_erase(), &item, pulling)))
+            }
+            _ => Err("ask for items or one item to erase".into()),
+        }
     }
 
     /// Blobs to upload again after a reconcile (JSON array of hashes; SYNC.md §7.3).

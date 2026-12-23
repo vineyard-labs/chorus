@@ -284,6 +284,15 @@ pub fn last_leaves<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>) -> 
     leaves_of(account, &front_history::parse_events(account, ops))
 }
 
+/// [`last_leaves`] under a held ledger's mask (IDENTITY §8.3): held ops out, selected replacements in.
+pub fn last_leaves_masked<'a>(
+    account: &str,
+    ops: impl IntoIterator<Item = &'a Op>,
+    mask: &front_history::Mask,
+) -> BTreeMap<String, i64> {
+    leaves_of(account, &front_history::parse_events_masked(account, ops, mask))
+}
+
 fn leaves_of(account: &str, events: &[Event]) -> BTreeMap<String, i64> {
     let points = points(events);
     let mut replay = Replay::new(account, events);

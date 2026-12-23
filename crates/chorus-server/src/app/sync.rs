@@ -710,7 +710,22 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                 crate::metrics::get().queue_seen(waiting);
                 let (item, written) = queued.take(&counters);
                 let sent = match item {
-                    Outgoing::Paged(prefix) => prefix.deliver(&mut sink).await.is_ok(),
+                    Outgoing::Paged(prefix) => {
+                        counters.forget_held_written();
+                        prefix.deliver(&mut sink).await.is_ok()
+                    }
+                    Outgoing::Held => {
+                        let mut ok = true;
+                        for f in counters.take_held() {
+                            let item = Outgoing::Sync(Box::new(f));
+                            let Ok(text) = serde_json::to_string(&item) else { continue };
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    }
                     item => match serde_json::to_string(&item) {
                         Ok(text) => sink.send(Message::Text(text.into())).await.is_ok(),
                         Err(_) => true,
@@ -1315,7 +1330,7 @@ fn hello_start(
     let read_only =
         chorus_core::sync::read_only_value(gate != crate::accounts::Gate::Met, suspended).map(str::to_string);
     // D-536 / SYNC §6.2: the sorted exact names this release enables, acknowledged in both welcomes.
-    let enabled_caps = chorus_core::sync::release_enabled_caps();
+    let enabled_caps = crate::held::welcome_caps();
     // the device's latest caps, which its REST writes are judged by (`accounts::device_caps`)
     conn.execute(
         "UPDATE device SET clock_offset_ms = ?2, caps = ?3 WHERE id = ?1",
@@ -1355,7 +1370,7 @@ fn hello_start(
             queue,
             Frame::Welcome {
                 server_time: now,
-                epoch: server_epoch,
+                epoch: server_epoch.clone(),
                 account_id: who.account_id.clone(),
                 offset_ms: offset,
                 scopes: scopes.clone(),
@@ -1366,6 +1381,7 @@ fn hello_start(
                 enabled_caps: enabled_caps.clone(),
             },
         );
+        send_held_evidence(queue, &conn, &who.account_id, &server_epoch, &h.caps)?;
         register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window, h.caps.clone(), gone);
         drop(conn);
         let m = crate::metrics::get();
@@ -1390,6 +1406,7 @@ fn hello_start(
             enabled_caps: enabled_caps.clone(),
         },
     );
+    send_held_evidence(queue, &conn, &who.account_id, &server_epoch, &h.caps)?;
     if let Err(e) = crate::reconcile::hello(&conn, &who.device_id, h.outbox, now) {
         tracing::warn!(error = %e, "can't note a reconciled device");
     }
@@ -1400,6 +1417,22 @@ fn hello_start(
     catchup.caps = session.caps.clone();
     Ok(HelloStart::Ready { session, gated, catchup: Some(catchup) })
 }
+/// The device's own held evidence, right after its `Welcome` (I2a2a step 4, `held::evidence`): its
+/// pages need not wait for the handoff's to be folded. Nothing unless the device reads it.
+fn send_held_evidence(
+    queue: &queue::Queue,
+    conn: &Connection,
+    account: &str,
+    epoch: &str,
+    caps: &[String],
+) -> anyhow::Result<()> {
+    let budget = crate::held::evidence::budget(queue.max_bytes());
+    if let Some(waiting) = crate::held::evidence::welcome(conn, account, epoch, caps, budget)? {
+        queue.held(waiting);
+    }
+    Ok(())
+}
+
 /// Whether a `Hello` must trigger `Welcome { reconcile: true }` (SYNC §7.3, I2a2a D-544):
 /// - `hello_epoch` is present and differs from `server_epoch` (catches single & double restores,
 ///   even with equal maxima);
@@ -1859,6 +1892,7 @@ pub(crate) fn fan_out(
     // Only a permission that names `view`/`history` can have moved a predicate (D8's audit).
     let rechecked: BTreeSet<&str> =
         fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
+    let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     // The caller holds the db lock, so scopes cannot change during this fan-out.
     //
@@ -1938,6 +1972,7 @@ pub(crate) fn fan_out(
                 by_scope.entry(o.scope.as_str()).or_default().push(o.clone());
             }
         }
+        owed.queue(conn, p)?;
         for (scope, ops) in by_scope {
             queue_scope_ops(p, scope, ops, &weights);
         }
@@ -1977,6 +2012,78 @@ pub(crate) fn fan_out(
     m.fanout_index.store(peers.index_size() as u64, Relaxed);
     m.fanout_seconds.since(started);
     Ok(())
+}
+
+/// The held evidence a batch owes the devices of the accounts whose own scope it moved (I2a2a step
+/// 4, `held::evidence`): queued before the batch's `Ops`, on every device of such an account that
+/// reads it, the pusher among them (it gets no `Ops` of its own ops, but its `Ack` is already queued).
+/// Read once per account and chunk size.
+struct HeldOwed<'a> {
+    moved: BTreeSet<&'a str>,
+    epoch: String,
+    /// Each moved account's evidence, read once: before the peers lock for the accounts a device
+    /// then read it for (the fan-out runs under the writer, so nothing commits in between, and the
+    /// queue order is the order the lock gives), under it for one that connected meanwhile.
+    read: HashMap<String, crate::held::evidence::Snapshot>,
+    packed: HashMap<(String, usize), queue::HeldWaiting>,
+}
+
+impl<'a> HeldOwed<'a> {
+    fn new(s: &AppState, conn: &Connection, fresh: &'a [Op]) -> anyhow::Result<Self> {
+        let moved: BTreeSet<&str> = if crate::held::is_enabled() {
+            fresh
+                .iter()
+                .filter(|o| crate::held::is_held_relevant_op(o))
+                .filter_map(|o| o.scope.strip_prefix("account:"))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let epoch = if moved.is_empty() { String::new() } else { s.epoch(conn) };
+        let mut owed = Self { moved, epoch, read: HashMap::new(), packed: HashMap::new() };
+        if owed.moved.is_empty() {
+            return Ok(owed);
+        }
+        let readers: Vec<String> = {
+            let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+            owed.moved
+                .iter()
+                .filter(|a| {
+                    peers
+                        .holders(&format!("account:{a}"))
+                        .filter_map(|d| peers.get(d))
+                        .any(|p| p.account == **a && crate::held::evidence::wanted(&p.caps))
+                })
+                .map(|a| a.to_string())
+                .collect()
+        };
+        for account in readers {
+            let snap = crate::held::evidence::snapshot(conn, &account, &owed.epoch)?;
+            owed.read.insert(account, snap);
+        }
+        Ok(owed)
+    }
+
+    fn queue(&mut self, conn: &Connection, p: &Peer) -> anyhow::Result<()> {
+        if !self.moved.contains(p.account.as_str())
+            || !crate::held::evidence::wanted(&p.caps)
+            || p.paused.contains(&format!("account:{}", p.account))
+        {
+            return Ok(());
+        }
+        if !self.read.contains_key(&p.account) {
+            let snap = crate::held::evidence::snapshot(conn, &p.account, &self.epoch)?;
+            self.read.insert(p.account.clone(), snap);
+        }
+        let budget = crate::held::evidence::budget(p.queue.max_bytes());
+        let key = (p.account.clone(), budget);
+        if !self.packed.contains_key(&key) {
+            let waiting = crate::held::evidence::package(&self.read[&p.account], budget);
+            self.packed.insert(key.clone(), waiting);
+        }
+        p.queue.held(self.packed[&key].clone());
+        Ok(())
+    }
 }
 
 /// Queue one scope's ops for one device, split so that a single frame never exceeds the socket's
@@ -2038,6 +2145,7 @@ fn fan_out_reference(
         .collect();
     let rechecked: BTreeSet<&str> =
         fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
+    let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     let mut scopes_by_account: HashMap<&str, BTreeSet<String>> = HashMap::new();
     for (device, p) in peers.iter_mut() {
@@ -2067,6 +2175,7 @@ fn fan_out_reference(
                 by_scope.entry(o.scope.as_str()).or_default().push(o.clone());
             }
         }
+        owed.queue(conn, p)?;
         for (scope, ops) in by_scope {
             queue_scope_ops(p, scope, ops, &weights);
         }
