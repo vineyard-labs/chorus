@@ -309,6 +309,29 @@ pub enum Frame {
         #[serde(default)]
         remove: Vec<String>,
     },
+    /// One chunk of an account's held evidence, for its own devices only (IDENTITY §8.3, I2a2a
+    /// step 4; [`crate::identity::held_wire`]): ids, enums and numbers. A server sends it only when
+    /// it enables `ident3` ([`CAP_IDENT3`]) and the device stated it in `hello.caps`.
+    HeldEvidence {
+        /// Names the snapshot the chunk belongs to.
+        snapshot: String,
+        chunk: u32,
+        /// More chunks of this snapshot follow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+        /// Chunk 0 only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<Box<crate::identity::held_wire::Head>>,
+        #[serde(default, skip_serializing_if = "crate::map::Map::is_empty")]
+        items: BTreeMap<String, crate::identity::held::Pinned>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        applied: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ever_won: Vec<String>,
+        /// The account's unproven (restored or imported) ops, as inclusive seq ranges.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unproven: Vec<(i64, i64)>,
+    },
     Ping {
         clock: ClockReading,
     },

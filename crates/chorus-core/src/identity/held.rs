@@ -1056,6 +1056,19 @@ fn is_deciding_kind(kind: &str) -> bool {
     kind.starts_with("front.") || kind.starts_with("remap.")
 }
 
+/// Whether an op can move its account's held ledger: an account-scope front or remap op, or an
+/// account-wide `identity.holds_on = true` (§8.2). The one answer (D-443): the server's ledger hook
+/// and evidence frames, and a device's staging (I2a2a step 4) ask it.
+pub fn is_relevant(o: &Op) -> bool {
+    o.scope.starts_with("account:")
+        && (is_deciding_kind(&o.kind)
+            || (o.kind == "pref.set"
+                && o.v == 1
+                && o.payload.get("key").and_then(Value::as_str) == Some(HOLDS_ON)
+                && o.payload.get("value") == Some(&Value::Bool(true))
+                && o.payload.get("device").and_then(Value::as_str) == Some("")))
+}
+
 fn is_holds_on_pref(o: &Op) -> bool {
     !crate::op::is_purged(&o.payload)
         && o.kind == "pref.set"

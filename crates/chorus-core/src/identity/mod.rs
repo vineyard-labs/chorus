@@ -24,6 +24,7 @@ pub mod condition;
 pub mod expand;
 pub mod explain;
 pub mod held;
+pub mod held_wire;
 pub mod preview;
 mod relations;
 pub use expand::{GraphCache, Released, Surface};
