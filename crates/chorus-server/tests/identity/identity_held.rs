@@ -2571,3 +2571,63 @@ fn held_hot_path_long_history_budget() {
     }
     assert!(over.is_empty(), "{}", over.join("\n"));
 }
+
+/// `front_publication_cache` holds front and layer names (I2a2a S2): the backup check compares it
+/// with a rebuild and refuses a row that answers otherwise, the export makes it as a rebuild does,
+/// and a purge of the op that gave a name takes the name out of the row and the file.
+#[test]
+fn the_publication_row_is_checked_exported_and_purged_like_its_ops() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("publication-row");
+    let (acct, front, kit) = (uid(1), uid(5), uid(10));
+    let name = "Zqxpubname";
+    let row = |conn: &Connection| held::table_text_for_test(conn, "front_publication_cache").unwrap();
+    let define = {
+        let (lock, conn) = env.open_server();
+        let (s1, _) = make_account(&conn, &acct, "alice");
+        seed_members(&conn, &s1, &[(&kit, "Kit")], 20);
+        let now = 1_795_000_100_000i64;
+        push(&conn, &s1, holds_on_op(&s1, 30), now, false);
+        let define =
+            push(&conn, &s1, mk_op(&s1, 31, "front.define", 1, Some(&front), 0, json!({"name": name})), now, false);
+        let mut switch = switch_op(&s1, 32, &kit, now + 2000);
+        switch.entity_id = Some(front.clone());
+        push(&conn, &s1, switch, now + 2000, false);
+        assert!(row(&conn).contains(name), "the row names the front");
+        assert!(held::publication_row_is_current_for_test(&conn, &acct).unwrap());
+
+        // the export's copy makes the same row from the account's ops and ledger
+        let work = env.root.join("export");
+        let bytes = chorus_server::exports::sqlite_copy(&conn, &acct, &work).unwrap();
+        let copy = work.join("copy.sqlite");
+        fs::write(&copy, bytes).unwrap();
+        assert_eq!(row(&Connection::open(&copy).unwrap()), row(&conn), "the export's row");
+        drop((conn, lock));
+        define
+    };
+    // a row the rebuild agrees with passes the backup check and the restore's
+    let snap = backup::create(&env.cfg, None).unwrap();
+    backup::check_restorable(&snap, &env.root).unwrap();
+    // a row that answers otherwise, though it looks current, stops the backup
+    {
+        let (lock, conn) = env.open_server();
+        conn.execute(
+            "UPDATE front_publication_cache SET without_unproven = replace(without_unproven, ?1, 'Zqxother')",
+            [name],
+        )
+        .unwrap();
+        assert!(held::publication_row_is_current_for_test(&conn, &acct).unwrap());
+        drop((conn, lock));
+        let err = backup::create(&env.cfg, None).expect_err("a stale row passed the backup check");
+        assert!(format!("{err:#}").contains("front_publication_cache"), "{err:#}");
+    }
+    // the purge rebuilds the row without the name, and scrubs the file
+    let (lock, mut conn) = env.open_server();
+    purge::run(&env.cfg, &mut conn, &purge::Target::Op(define.id.clone()), "test").unwrap();
+    let after = row(&conn);
+    assert!(!after.is_empty() && !after.contains(name) && !after.contains("Zqxother"), "{after}");
+    assert!(held::publication_row_is_current_for_test(&conn, &acct).unwrap());
+    drop((conn, lock));
+    let file = fs::read(env.cfg.db_path()).unwrap();
+    assert!(!file.windows(name.len()).any(|w| w == name.as_bytes()), "the name is still in the database file");
+}
