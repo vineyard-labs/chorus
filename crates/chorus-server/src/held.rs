@@ -20,7 +20,9 @@ use sha2::{Digest, Sha256};
 pub(crate) mod publication;
 mod repair;
 #[cfg(any(test, feature = "test-hooks"))]
-pub use publication::row_is_current_for_test as publication_row_is_current_for_test;
+pub use publication::{
+    builds_for_test as publication_builds_for_test, row_is_current_for_test as publication_row_is_current_for_test,
+};
 pub use repair::{RepairReport, repair_account};
 #[cfg(test)]
 mod tests;

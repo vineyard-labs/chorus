@@ -14,8 +14,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Bump when the stored sides or the folds they come from change: an old row is folded again.
-const VERSION: i64 = 1;
+/// An old row is folded again. The sides are indexes as `fronts` caches them, so its version is part of
+/// this one; bump the first number when only this row or its masks change.
+const VERSION: i64 = 1000 + crate::fronts::CACHE_VERSION;
+
+thread_local! {
+    static BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread folded an account's whole front history for its row.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn builds_for_test() -> u64 {
+    BUILDS.with(std::cell::Cell::get)
+}
 
 /// One side as stored: an index, the way `front_system_cache` keeps one.
 #[derive(Serialize, Deserialize)]
@@ -131,6 +142,7 @@ fn append(account: &str, sides: &mut Sides, o: &Op, ledger: &Ledger) -> bool {
 }
 
 fn build(conn: &Connection, account: &str, ledger: &Ledger, seq: i64) -> anyhow::Result<Sides> {
+    BUILDS.with(|c| c.set(c.get() + 1));
     let ops = crate::fronts::account_ops(conn, account)?;
     let side = |mask| Index::from_ops_masked(account, &ops, mask, Some(seq));
     let with = (ledger.pub_without_unproven != ledger.pub_with_unproven).then(|| side(&ledger.pub_with_unproven));

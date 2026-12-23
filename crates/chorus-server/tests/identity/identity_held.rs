@@ -2317,9 +2317,16 @@ fn only_a_remap_reads_the_whole_log_for_the_ledger() {
     seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc"), (&rin, "Rin")], 20);
     let now = 1_795_000_100_000i64;
     push(&conn, &s1, holds_on_op(&s1, 30), now, false);
+    let built = held::publication_builds_for_test();
     for i in 0..20 {
         push(&conn, &s1, switch_op(&s1, 40 + i, if i % 2 == 0 { &kit } else { &rin }, now + i as i64), now, false);
     }
+    let entries = json!([{"subject_type": "member", "subject_id": &rin, "level": "front"}]);
+    let mut legacy = mk_op(&s1, 60, "front.switch", 1, Some(&acct), 0, json!({"entries": entries}));
+    legacy.device_at = now + 20;
+    push(&conn, &s1, legacy, now + 20, false);
+    chorus_server::notifier::front_presence(&conn, &acct, None, "").unwrap();
+    assert_eq!(held::publication_builds_for_test(), built, "a switch and a read append to the publication row");
     let loads = |what: &str, want: u64, f: &mut dyn FnMut()| {
         let before = held::whole_loads_for_test();
         f();
@@ -2401,7 +2408,8 @@ fn only_a_remap_reads_the_whole_log_for_the_ledger() {
 #[ignore = "release-mode §13 held hot-path budget"]
 fn held_hot_path_long_history_budget() {
     let base = 1_795_000_000_000i64;
-    // switch p50, read p50, switch p95, read p95, ledger p50 (µs), whole-log loads in the 100 rounds
+    // switch p50, read p50, switch p95, read p95, ledger p50 (µs), and how often the 100 rounds folded the
+    // whole history, for the ledger or for the publication row
     let measure = |kind: &str, history: u64, cap: bool| -> [u128; 6] {
         let _g = cap.then(held::enable_ident3_for_test);
         let env = Env::new(&format!("bench-{history}-{kind}-{cap}"));
@@ -2506,7 +2514,8 @@ fn held_hot_path_long_history_budget() {
         }
 
         let mut us = [Vec::new(), Vec::new(), Vec::new()];
-        let whole = held::whole_loads_for_test();
+        let folds = || held::whole_loads_for_test() + held::publication_builds_for_test();
+        let whole = folds();
         for i in 0..100u64 {
             let t = base + 30_000_000 + (i as i64) * 1000;
             let op = next(&s1, 30_000 + i, if i % 2 == 0 { &kit } else { &rin }, t);
@@ -2526,7 +2535,7 @@ fn held_hot_path_long_history_budget() {
         }
         us.iter_mut().for_each(|v| v.sort_unstable());
         let [sw, rd, led] = &us;
-        let whole = u128::from(held::whole_loads_for_test() - whole);
+        let whole = u128::from(folds() - whole);
         [sw[50], rd[50], sw[95], rd[95], led[50], whole]
     };
     let only: Option<String> = std::env::var("HELD_BENCH_ONLY").ok();
@@ -2553,8 +2562,12 @@ fn held_hot_path_long_history_budget() {
                 }
                 let name = if *cap { kind.to_string() } else { format!("{kind} (off)") };
                 println!(
-                    "§13 {history:>6} switches, {name:<18} switch p50={sw:>7}us p95={sw95:>7}us | read p50={rd:>7}us p95={rd95:>7}us | ledger p50={led:>7}us | whole-log loads {whole}"
+                    "§13 {history:>6} switches, {name:<18} switch p50={sw:>7}us p95={sw95:>7}us | read p50={rd:>7}us p95={rd95:>7}us | ledger p50={led:>7}us | whole folds {whole}"
                 );
+                // time alone cannot show one on a slow row (`legacy`): it is within the noise
+                if limit && whole > 0 {
+                    over.push(format!("{name}: {whole} whole folds in 100 rounds at {history} switches"));
+                }
                 p50.insert((kind, history, *cap), [sw, rd]);
             }
         }
