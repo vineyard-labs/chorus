@@ -344,7 +344,11 @@ impl Run {
         let full: Option<Ledger> = if self.purged {
             ledger.clone()
         } else {
-            on.then(|| core_held::fold_with_unproven(&self.acct, &ops, &Evidence::default(), &unproven))
+            on.then(|| {
+                let fence = held::erase_fence_seq(&self.conn).unwrap();
+                let nothing = Evidence { erase_fence_seq: fence, ..Default::default() };
+                core_held::fold_with_unproven(&self.acct, &ops, &nothing, &unproven)
+            })
         };
         assert_eq!(ledger.is_some(), full.is_some(), "{}", tag());
         if let (Some(got), Some(want)) = (&ledger, &full) {
@@ -481,16 +485,92 @@ impl Run {
         }
     }
 
+    /// What a backup checks: a copy, rebuilt, against the live server. The history goes on in the copy.
     fn check_rebuild(&mut self, when: &str) {
-        held::verify_for_backup(&self.conn, &self.conn).unwrap_or_else(|e| panic!("seed {} {when}: {e}", self.seed));
+        let mut copy = Connection::open_in_memory().unwrap();
+        rusqlite::backup::Backup::new(&self.conn, &mut copy).unwrap().step(-1).unwrap();
+        project::rebuild(&mut copy).unwrap();
+        let refused = |e| panic!("seed {} {when}: {e}", self.seed);
+        held::verify_for_backup(&self.conn, &copy).unwrap_or_else(refused);
         let live = self.derived();
-        project::rebuild(&mut self.conn).unwrap();
+        self.conn = copy;
         for ((table, live), (_, rebuilt)) in live.iter().zip(self.derived().iter()) {
             let only =
                 |a: &str, b: &str| a.lines().filter(|x| !b.lines().any(|y| y == *x)).collect::<Vec<_>>().join("; ");
             let (left, made) = (only(live, rebuilt), only(rebuilt, live));
             assert!(live == rebuilt, "seed {} {when}: {table}: live [{left}] rebuilt [{made}]", self.seed);
         }
+    }
+
+    /// What followers and spaces do not get, and which remaps and reversals nobody reads through.
+    fn kept_back(&self) -> BTreeSet<String> {
+        let l = held::load_ledger(&self.conn, &self.acct).unwrap().unwrap();
+        let mut ops = self.log().0;
+        ops.retain(|o| !chorus_core::op::is_purged(&o.payload) && o.kind != "front.review_resolve");
+        let hidden = |o: &Op| match o.kind.as_str() {
+            "remap.create" => l.mask.out.contains(&o.id),
+            "remap.reverse" => l.excluded_reversals.contains(&o.id),
+            _ => [&l.pub_without_unproven, &l.pub_with_unproven].iter().any(|m| {
+                m.out.contains(&o.id) || (o.kind == "front.change" && o.v == 2 && !m.selected.contains(&o.id))
+            }),
+        };
+        ops.iter().filter(|o| hidden(o)).map(|o| o.id.clone()).collect()
+    }
+
+    /// Damage the ledger, signed or not, and repair it: whatever was held stays held, by the old ledger
+    /// and by the damaged one, and the server can be backed up again.
+    fn check_repair(&mut self, r: &mut Rng, seen: &mut BTreeMap<String, usize>) {
+        let mut hidden = self.kept_back();
+        let signed = r.one_in(2);
+        let sql = match r.below(4) {
+            0 => "DELETE FROM front_held WHERE item_id = (SELECT min(item_id) FROM front_held)".to_string(),
+            1 => "DELETE FROM front_held".into(),
+            2 => "DELETE FROM identity_ledger_win".into(),
+            _ if self.fronts.is_empty() => return,
+            _ => {
+                let (id, front, legacy) = r.pick(&self.fronts).clone();
+                let kind = if legacy { "front.switch" } else { "front.change" };
+                format!(
+                    "INSERT OR IGNORE INTO front_held(account_id,item_id,op_id,kind,front_id,reason,decided_by)
+                     SELECT '{}','held:{id}#lineage',id,kind,'{front}','lineage',id FROM op
+                     WHERE id='{id}' AND kind='{kind}' AND payload NOT LIKE '%purged%'
+                       AND seq > (SELECT t_held FROM identity_ledger_checkpoint)",
+                    self.acct
+                )
+            }
+        };
+        self.conn.execute(&sql, []).unwrap();
+        if signed {
+            let hash = held::compute_integrity_hash_for_test(&self.conn, &self.acct).unwrap();
+            self.conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = ?1", [hash]).unwrap();
+            hidden.extend(self.kept_back());
+        } else if r.one_in(2) {
+            self.conn.execute("DELETE FROM identity_ledger_checkpoint", []).unwrap();
+        } else {
+            self.conn.execute("UPDATE identity_ledger_checkpoint SET rules = 3, integrity_hash = 'x'", []).unwrap();
+        }
+        held::validate_account(&self.conn, &self.acct).unwrap();
+        let report = held::repair_account(&self.conn, &self.acct).unwrap();
+        if self.verbose {
+            println!("  repair (signed {signed}) {sql}: {report:?}");
+        }
+        let when = format!("repaired after {sql}, {report:?}");
+        if report.still_quarantined.is_some() {
+            *seen.entry(if signed { "repair refused, signed" } else { "repair refused" }.into()).or_default() += 1;
+            return self.check_quarantined(&when);
+        }
+        if !report.repaired {
+            // the damage changed nothing a check can see; a later rebuild settles it
+            return;
+        }
+        *seen.entry(if signed { "repaired, signed" } else { "repaired" }.into()).or_default() += 1;
+        let out: Vec<_> = hidden.difference(&self.kept_back()).cloned().collect();
+        assert!(out.is_empty(), "seed {} {when}: let out {out:?}", self.seed);
+        self.check(&when);
+        self.check_rebuild(&when);
+        self.check(&when);
+        assert!(!held::repair_account(&self.conn, &self.acct).unwrap().repaired, "seed {} {when}: again", self.seed);
+        self.check_shown(BASE + 100 * 86_400_000, &when);
     }
 
     /// The account's export, imported into an empty server: one fold at the end stands in for all the
@@ -546,6 +626,8 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     if in_window {
         chorus_server::reconcile::start(&run.conn, BASE).unwrap();
     }
+    // some servers were restored themselves: nothing from before that may be erased (D-262)
+    let fence_at = if r.one_in(4) { r.below(STEPS) } else { STEPS };
     // a quarter of the histories never see a restore, so the clean shortcuts stay in play
     let restores = !r.one_in(4);
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
@@ -553,6 +635,11 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     let mut on_its_way: Option<(Session, Op)> = None;
     for i in 0..STEPS {
         let now = BASE + (i as i64) * 60_000;
+        if i == fence_at {
+            let top = run.conn.query_row("SELECT max(seq) FROM op", [], |r| r.get(0)).unwrap();
+            held::advance_erase_fence(&run.conn, top).unwrap();
+            *seen.entry("erase fence".into()).or_default() += 1;
+        }
         let mut s = if r.one_in(2) { run.s1.clone() } else { run.s2.clone() };
         let restore = restores && r.one_in(3);
         let n = 100 + i;
@@ -677,6 +764,13 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
         }
     }
     run.check_rebuild("at the end");
+    // before anything is purged, a ledger can also be whole and still not replay
+    if r.one_in(2) && held::has_checkpoint(&run.conn, &run.acct).unwrap() {
+        run.check_repair(&mut r, &mut seen);
+        if held::load_ledger(&run.conn, &run.acct).unwrap().is_some_and(|l| l.quarantined) {
+            return seen;
+        }
+    }
     run.purge_one(&mut r);
     run.check("purged at the end");
     run.check_rebuild("purged at the end");
@@ -684,6 +778,9 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     if r.one_in(6) {
         run.check_import(end);
         *seen.entry("imported".into()).or_default() += 1;
+    }
+    if r.one_in(2) && held::has_checkpoint(&run.conn, &run.acct).unwrap() {
+        run.check_repair(&mut r, &mut seen);
     }
     // a ledger that fails its check: the own history stays, whatever still arrives, and nobody is shown
     if held::has_checkpoint(&run.conn, &run.acct).unwrap() {
@@ -747,6 +844,9 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "rebuilt",
         "purged",
         "imported",
+        "erase fence",
+        "repaired",
+        "repaired, signed",
         "brought back",
         "named before it arrived",
         "lineage item",
