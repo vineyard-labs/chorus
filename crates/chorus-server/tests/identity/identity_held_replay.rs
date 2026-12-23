@@ -63,6 +63,8 @@ struct Run {
     items: Vec<String>,
     /// names only an unconfirmed restored op gave: they must reach nobody
     secrets: Vec<(String, String)>,
+    /// items the owner applied, also before the op they name arrived
+    confirmed: BTreeSet<String>,
     purged: bool,
     verbose: bool,
 }
@@ -101,6 +103,7 @@ impl Run {
             fronts: Vec::new(),
             items: Vec::new(),
             secrets: Vec::new(),
+            confirmed: BTreeSet::new(),
             purged: false,
             verbose,
         };
@@ -206,6 +209,40 @@ impl Run {
         }
     }
 
+    /// Something that names `op`, which has not arrived: a decision, an amendment or a retraction.
+    fn early(&self, r: &mut Rng, s: &Session, n: u64, op: &Op) -> Op {
+        let legacy = op.kind == "front.switch";
+        let presence = legacy || (op.kind == "front.change" && op.payload["replaces"].is_null());
+        let front = op.entity_id.clone().unwrap_or_else(|| self.acct.clone());
+        let mut o = match r.below(6) {
+            0 if legacy => mk_op(s, n, "front.retract", 1, None, 0, json!({"target_op_id": op.id})),
+            0 if presence => self.change(s, n, 1, &front, json!({"action": "retract", "target_op_id": op.id})),
+            1 if legacy => {
+                let entry = json!({"subject_type": "member", "subject_id": r.pick(&self.members), "level": "front"});
+                let p = json!({"target_op_id": op.id, "entries": [entry], "occurred_at": op.device_at});
+                mk_op(s, n, "front.amend", 1, None, 0, p)
+            }
+            1 if presence => {
+                let entry = json!({"subject_type": "member", "subject_id": r.pick(&self.members), "layer_id": "front"});
+                self.change(s, n, 1, &front, json!({"action": "amend", "target_op_id": op.id, "entries": [entry]}))
+            }
+            2 => {
+                let mut o = resolve_op(s, n, &core_held::item_id(&op.id, &Part::Whole), "discard");
+                o.payload["companion_action"] = json!("release");
+                o
+            }
+            _ => {
+                let part = r.pick(&[Part::Restored, Part::Restored, Part::Whole, Part::Lineage]).clone();
+                let choice = *r.pick(&["apply", "discard", "hold"]);
+                // a lineage item is placed, never applied
+                let choice = if part == Part::Lineage && choice == "apply" { "hold" } else { choice };
+                resolve_op(s, n, &core_held::item_id(&op.id, &part), choice)
+            }
+        };
+        o.hlc = Hlc::new(op.hlc.pt + r.below(3) * 1000, 2, 1);
+        o
+    }
+
     /// Store `op`; `None` when the server refuses it.
     fn store(&self, s: &Session, mut op: Op, now: i64, restore: bool) -> Option<Op> {
         if restore {
@@ -240,12 +277,16 @@ impl Run {
             && matches!(o.kind.as_str(), "front.define" | "front.layer")
             && let Some(name) = o.payload["name"].as_str()
         {
-            self.secrets.push((name.into(), core_held::item_id(&o.id, &Part::Restored)));
+            let item = core_held::item_id(&o.id, &Part::Restored);
+            if !self.confirmed.contains(&item) {
+                self.secrets.push((name.into(), item));
+            }
         }
         // a confirmed name is no secret
         if o.kind == "front.review_resolve" && o.payload["resolution"] == "apply" {
             let item = o.payload["review_id"].as_str().unwrap_or_default();
             self.secrets.retain(|(_, i)| i != item);
+            self.confirmed.insert(item.into());
         }
     }
 
@@ -508,9 +549,11 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     // a quarter of the histories never see a restore, so the clean shortcuts stay in play
     let restores = !r.one_in(4);
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    // an op something already named, on its way
+    let mut on_its_way: Option<(Session, Op)> = None;
     for i in 0..STEPS {
         let now = BASE + (i as i64) * 60_000;
-        let s = if r.one_in(2) { run.s1.clone() } else { run.s2.clone() };
+        let mut s = if r.one_in(2) { run.s1.clone() } else { run.s2.clone() };
         let restore = restores && r.one_in(3);
         let n = 100 + i;
         let mut op = if i == on_at { holds_on_op(&s, n) } else { run.draw(&mut r, &s, n, now) };
@@ -518,6 +561,22 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
         op.id = new_id(1_795_000_000_000 + n, [r.below(250) as u8 + 1; 10]);
         // a device behind the others: its remap was made without knowing their switches
         op.seen_seq = if r.one_in(if op.kind == "remap.create" { 2 } else { 4 }) { 0 } else { i64::from(u16::MAX) };
+        if i != on_at && on_its_way.is_some() && r.one_in(3) {
+            (s, op) = on_its_way.take().unwrap();
+        } else if i != on_at && r.one_in(4) && (op.kind.starts_with("front.") || op.kind.starts_with("remap.")) {
+            let mut early = run.early(&mut r, &s, n, &op);
+            early.id = uid(9000 + i);
+            let restored = restores && r.one_in(4);
+            if let Some(early) = run.store(&s, early, now, restored) {
+                run.remember(&early, false);
+                *seen.entry("named before it arrived".into()).or_default() += 1;
+            }
+            run.check(&format!("step {i}, named before it arrived"));
+            if on_its_way.is_none() && r.one_in(2) {
+                on_its_way = Some((s, op));
+                continue;
+            }
+        }
         // a unit refused at its last op: everything it did is undone
         if r.one_in(8) {
             let before = run.derived();
@@ -689,6 +748,7 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "purged",
         "imported",
         "brought back",
+        "named before it arrived",
         "lineage item",
         "restored item",
         "late item",

@@ -849,6 +849,9 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **Projected rows must be a pure function of the log and the ledger.** A `remap` row left behind by a
   reversal whose create is purged, or a review card the fold no longer makes, is harmless to look at
   but makes `verify_for_backup` fail, and one such account stops every backup of the server.
+- **A decision, an amendment or a retraction can arrive before the op it names.** The fold may not ask
+  whether the target is in the log *now*: live it is not yet, in a replay it is, and the two then
+  disagree about `identity_ledger_win`. What depends on the prefix is read back from `ever_won`.
 - **The clean-ledger shortcuts need no items, no wins, no unproven ops, and (for an append) no remap op
   at all.** An account with one item, even a resolved one, folds its whole log several times per op.
   The cost at 10,000 switches is what `held_hot_path_long_history_budget` prints; read it before

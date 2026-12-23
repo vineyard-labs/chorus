@@ -391,9 +391,7 @@ impl Ledger {
         let others = |m: &'_ BTreeSet<String>, n: &'_ BTreeSet<String>| {
             m.difference(n).chain(n.difference(m)).any(|id| *id != op.id)
         };
-        let mask = |a: &Mask, b: &Mask| {
-            others(&a.out, &b.out) || others(&a.selected, &b.selected)
-        };
+        let mask = |a: &Mask, b: &Mask| others(&a.out, &b.out) || others(&a.selected, &b.selected);
         self.quarantined != before.quarantined
             || mask(&self.mask, &before.mask)
             || mask(&self.pub_without_unproven, &before.pub_without_unproven)
@@ -586,8 +584,6 @@ struct State<'a> {
     unproven_ids: BTreeSet<String>,
     /// Current `seq` of every acked op in this fold.
     op_seq: BTreeMap<String, i64>,
-    /// Non-purged op ids present in this account's log.
-    account_ops: BTreeSet<String>,
     /// Quarantined-unproven `front.*` ops (for dual publication fold mask (a)).
     unproven_front_ops: BTreeSet<String>,
     /// First quarantined-unproven restricting resolution per target op id (Rule 2 order-independent).
@@ -1148,9 +1144,6 @@ fn fold_ops_with_unproven(account: &str, ops: Vec<&Op>, evidence: &Evidence, unp
         if let Some(s) = o.seq {
             st.op_seq.insert(o.id.clone(), s);
         }
-        if !crate::op::is_purged(&o.payload) {
-            st.account_ops.insert(o.id.clone());
-        }
         if !evidence.judged.contains_key(&o.id)
             && (unproven.contains(&o.id) || o.seq.is_some_and(|s| in_ranges(&evidence.unproven_ranges, s)))
         {
@@ -1371,7 +1364,6 @@ fn resolve(st: &mut State, o: &Op) {
     let Some(item) = o.payload["review_id"].as_str() else { return };
     let Some(parsed) = parse_item(item) else { return };
     let target = parsed.op_id.to_string();
-    let part = parsed.part;
     let Some(resolution) = o.payload["resolution"].as_str().and_then(Resolution::parse) else { return };
 
     // D-544 Rule 5: unproven `front.review_resolve` v2 is excluded from the own LWW register,
@@ -1395,11 +1387,16 @@ fn resolve(st: &mut State, o: &Op) {
         return;
     }
 
-    if part == Part::Restored && !st.account_ops.contains(&target) {
-        return;
-    }
-    if o.payload.get("companion_action").is_some() && !st.pinned(&o.id, o.seq) && !st.remap_at.contains_key(&target) {
-        return;
+    // A decision may arrive before the op it names, and it counts from its own place in the log on.
+    // So nothing here may depend on whether the target is there *now*: a live ledger judges the
+    // decision before the target arrives, a replay has the whole log in hand. What the prefix alone
+    // decides (a release needs its remap) is read back from the evidence, not asked again.
+    if o.payload.get("companion_action").is_some() {
+        let counts =
+            if st.pinned(&o.id, o.seq) { st.ever_won.contains(&o.id) } else { st.remap_at.contains_key(&target) };
+        if !counts {
+            return;
+        }
     }
 
     st.consider(&o.id, o.seq);

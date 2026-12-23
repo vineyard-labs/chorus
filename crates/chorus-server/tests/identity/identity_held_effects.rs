@@ -445,3 +445,34 @@ fn a_rolled_back_restore_never_answers_for_the_live_op() {
     push(&w.conn, &w.s1, op.clone(), op.device_at, false);
     assert!(!reversed(), "live: the split is back");
 }
+
+/// A decision can reach the server before the op it names (IDENTITY §8.5). Whether it won is a fact
+/// of its own place in the log, so the live ledger and a replay must record the same: one account
+/// where they differ stops every backup of the server.
+#[test]
+fn a_decision_that_arrives_before_its_target_does_not_stop_backups() {
+    let _g = held::enable_ident3_for_test();
+    let release = |s: &Session, n: u64, item: &str| {
+        let mut o = resolve_op(s, n, item, "discard");
+        o.payload["companion_action"] = json!("release");
+        o
+    };
+    for (tag, part, choice) in [
+        ("fx-early-apply", core_held::Part::Restored, "apply"),
+        ("fx-early-discard", core_held::Part::Restored, "discard"),
+        ("fx-early-release", core_held::Part::Whole, "release"),
+    ] {
+        let w = world(tag, &[]);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 31, &w.kit, T), T, false);
+        let split = split_op(&w.s2, 32, &uid(50), &w.kit, &w.kb, &w.kc, 0);
+        let item = core_held::item_id(&split.id, &part);
+        let decision =
+            if choice == "release" { release(&w.s1, 33, &item) } else { resolve_op(&w.s1, 33, &item, choice) };
+        push(&w.conn, &w.s1, decision, T + 1, false);
+        held::verify_for_backup(&w.conn, &w.conn).unwrap_or_else(|e| panic!("{tag}, before the target: {e}"));
+        // a held restore, or an ordinary late split
+        push(&w.conn, &w.s2, split, T + 2, part == core_held::Part::Restored);
+        held::verify_for_backup(&w.conn, &w.conn).unwrap_or_else(|e| panic!("{tag}, after the target: {e}"));
+        w.backup_ok();
+    }
+}
