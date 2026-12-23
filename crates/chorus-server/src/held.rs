@@ -1268,7 +1268,11 @@ fn fold_stored(
         Ok(Err(core_held::NeedsWhole)) => {
             let (mut all, all_unproven) = load_whole_log(conn, account, None)?;
             all.retain(|o| Some(o.id.as_str()) != skip);
-            Ok(core_held::restore_evidence(account, &all, evidence, &all_unproven))
+            // what may be erased is asked of `load_whole_ledger` only, whichever way this one folded
+            Ok(core_held::restore_evidence(account, &all, evidence, &all_unproven).map(|mut l| {
+                l.never_applied.clear();
+                l
+            }))
         }
     }
 }
