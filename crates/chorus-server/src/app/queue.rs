@@ -12,6 +12,12 @@
 //! catch-up prefix — only its resident part, because anything past 64 KiB is already spilled to an
 //! unlinked file (`paged.rs`). One frame is always admitted into an empty queue, so a single op
 //! larger than the bound still makes progress (the same rule as `oplog::scope_page`).
+//!
+//! The account's held evidence (`held::evidence`) goes in as one snapshot of chunks
+//! ([`Queue::snapshot`]): it is what the device needs to show its own front, and it grows with the
+//! account's held history, so a bound smaller than it must not refuse it (or the device would be
+//! closed on every Welcome, for ever). Like a paged prefix it is counted on its own instead: at most
+//! [`MAX_SNAPSHOTS`] wait at once, so a slow device holds a bounded number of them.
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 
@@ -19,6 +25,10 @@ use super::*;
 
 /// Header, framing and enum allowance for one queued item.
 const FRAME_OVERHEAD: usize = 64;
+
+/// The most held-evidence snapshots one socket may have waiting (one being written, one behind it): a
+/// third means the device is not reading, and the socket is closed as for any other bound.
+pub(crate) const MAX_SNAPSHOTS: usize = 2;
 
 /// The most ops one fan-out frame may carry, however small they are (A4). The client's own batch
 /// limit is [`chorus_core::sync::BATCH_OPS`] (500), and this is above it.
@@ -32,6 +42,8 @@ pub(super) struct Queued {
     /// A catch-up prefix: counted separately from its resident bytes, because a spilled prefix's
     /// memory part is 0 and its disk part is not in the queue's byte bound.
     paged: bool,
+    /// The last chunk of a held-evidence snapshot: its release ends the snapshot ([`Queue::snapshot`]).
+    snapshot_end: bool,
 }
 
 /// A handle on one socket's queue: the sender, and the counters both sides share. Clones are the
@@ -51,6 +63,8 @@ pub(super) struct Counters {
     /// Catch-up prefixes waiting (or being written): a spilled one costs ~0 resident bytes, so it
     /// needs a count of its own to bound how many a slow device can hold.
     paged: AtomicUsize,
+    /// Held-evidence snapshots waiting (or being written), outside the byte bound: [`Queue::snapshot`].
+    snapshots: AtomicUsize,
     overflowed: AtomicBool,
     /// Wakes the socket so it can close itself; level-triggered, so a dropped waiter cannot lose
     /// the wake-up (a `Notify` permit can disappear that way).
@@ -71,6 +85,7 @@ impl Queue {
                 bytes: AtomicUsize::new(0),
                 ops: AtomicUsize::new(0),
                 paged: AtomicUsize::new(0),
+                snapshots: AtomicUsize::new(0),
                 overflowed: AtomicBool::new(false),
                 overflow: tokio::sync::watch::Sender::new(false),
                 progress: tokio::sync::watch::Sender::new((0, 0)),
@@ -161,6 +176,35 @@ impl Queue {
         self.admit_outside(Outgoing::Sync(Box::new(f)), bytes, 0);
     }
 
+    /// The chunks of one held-evidence snapshot, in order, as one unit: admitted whatever their size
+    /// (they are not charged to the byte bound, so the batch behind them still fits), unless
+    /// [`MAX_SNAPSHOTS`] already wait, which refuses it and closes the socket like any other bound.
+    pub(super) fn snapshot(&self, chunks: Vec<Frame>) -> bool {
+        let c = &*self.counters;
+        if chunks.is_empty() {
+            return true;
+        }
+        if c.overflowed.load(Acquire) {
+            return false;
+        }
+        if c.snapshots.fetch_add(1, Relaxed) >= MAX_SNAPSHOTS {
+            c.snapshots.fetch_sub(1, Relaxed);
+            self.mark_overflowed();
+            return false;
+        }
+        let last = chunks.len() - 1;
+        for (i, f) in chunks.into_iter().enumerate() {
+            let item =
+                Queued { item: Outgoing::Sync(Box::new(f)), bytes: 0, ops: 0, paged: false, snapshot_end: i == last };
+            if self.tx.send(item).is_err() {
+                // the writer is gone: nothing more of it will be released
+                c.snapshots.fetch_sub(1, Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
     /// A JSON value outside the op frames (typing, live read receipts).
     pub(super) fn value(&self, entity: impl FnOnce() -> Outgoing) -> bool {
         let item = entity();
@@ -189,7 +233,7 @@ impl Queue {
             self.mark_overflowed();
             return false;
         }
-        if self.tx.send(Queued { item, bytes, ops, paged: false }).is_err() {
+        if self.tx.send(Queued { item, bytes, ops, paged: false, snapshot_end: false }).is_err() {
             // the writer is gone: give back what was charged
             self.release(bytes, ops);
             return false;
@@ -211,7 +255,7 @@ impl Queue {
         if paged {
             c.paged.fetch_add(1, Relaxed);
         }
-        if self.tx.send(Queued { item, bytes, ops, paged }).is_err() {
+        if self.tx.send(Queued { item, bytes, ops, paged, snapshot_end: false }).is_err() {
             self.release_item(bytes, ops, paged);
             return false;
         }
@@ -248,24 +292,27 @@ impl Queue {
 /// the counters, never the sender, so the channel really ends when the socket's `Queue` is dropped.
 impl Queued {
     pub(super) fn take(self, counters: &Arc<Counters>) -> (Outgoing, impl FnOnce()) {
-        let (bytes, ops, paged) = (self.bytes, self.ops, self.paged);
+        let (bytes, ops, paged, end) = (self.bytes, self.ops, self.paged, self.snapshot_end);
         let held = counters.clone();
-        (self.item, move || Counters::release(&held, bytes, ops, paged))
+        (self.item, move || Counters::release(&held, bytes, ops, paged, end))
     }
 
     /// Give back what a queued item was charged without delivering it: the writer has gone and
     /// nobody else holds these counts (`run_socket`'s drain wait watches them).
     pub(super) fn discard(self, counters: &Arc<Counters>) {
-        Counters::release(counters, self.bytes, self.ops, self.paged);
+        Counters::release(counters, self.bytes, self.ops, self.paged, self.snapshot_end);
     }
 }
 
 impl Counters {
-    fn release(c: &Arc<Counters>, bytes: usize, ops: usize, paged: bool) {
+    fn release(c: &Arc<Counters>, bytes: usize, ops: usize, paged: bool, snapshot_end: bool) {
         let _ = c.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
         let _ = c.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
         if paged {
             let _ = c.paged.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+        }
+        if snapshot_end {
+            let _ = c.snapshots.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
         }
         c.progress.send_replace((c.bytes.load(Relaxed), c.ops.load(Relaxed)));
     }
@@ -300,6 +347,34 @@ mod tests {
         done();
         assert_eq!((q.queued_bytes(), q.queued_ops()), (0, 0));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Step 5: a snapshot larger than the whole bound goes in behind waiting frames, and the batch
+    /// behind it still fits; a third snapshot while two wait closes the socket.
+    #[test]
+    fn a_snapshot_over_the_bound_is_admitted_whole_and_only_two_wait() {
+        let (q, mut rx) = Queue::new(1000, 0);
+        assert!(q.ops(frame("waiting"), 1, 500));
+        let chunks: Vec<Frame> = (0..6).map(|i| frame(&format!("chunk {i} {}", "x".repeat(400)))).collect();
+        assert!(q.snapshot(chunks.clone()), "a snapshot larger than the bound is admitted");
+        assert!(q.ops(frame("batch"), 1, 300), "the batch behind it is charged as if it were not there");
+        assert!(q.snapshot(chunks.clone()), "a second may wait behind the first");
+        assert!(!q.overflowed());
+        assert!(!q.snapshot(chunks.clone()), "a third means the device is not reading");
+        assert!(q.overflowed());
+        // written, they are released: a new queue of the same shape admits again once one is out
+        let (q, mut rx2) = Queue::new(1000, 0);
+        let counters = q.counters();
+        for _ in 0..2 {
+            assert!(q.snapshot(chunks.clone()));
+        }
+        for _ in 0..6 {
+            let (_, done) = rx2.try_recv().unwrap().take(&counters);
+            done();
+        }
+        assert!(q.snapshot(chunks), "the first one written, a third fits");
+        assert!(!q.overflowed());
+        drop(rx.try_recv());
     }
 
     #[test]

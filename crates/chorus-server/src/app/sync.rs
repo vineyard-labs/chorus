@@ -1412,9 +1412,7 @@ fn send_held_evidence(
     caps: &[String],
 ) -> anyhow::Result<()> {
     let budget = crate::held::evidence::budget(queue.max_bytes());
-    for f in crate::held::evidence::frames(conn, account, epoch, caps, budget)? {
-        send(queue, f);
-    }
+    queue.snapshot(crate::held::evidence::frames(conn, account, epoch, caps, budget)?);
     Ok(())
 }
 
@@ -2037,9 +2035,7 @@ impl<'a> HeldOwed<'a> {
             let frames = crate::held::evidence::chunks(conn, &p.account, &self.epoch, budget)?;
             self.read.insert(key.clone(), frames);
         }
-        for f in &self.read[&key] {
-            p.queue.frame(f.clone());
-        }
+        p.queue.snapshot(self.read[&key].clone());
         Ok(())
     }
 }
