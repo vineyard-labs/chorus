@@ -1004,6 +1004,15 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **Evidence that changes with no held-relevant batch is not pushed** (review L1): a quarantine set
   by a reader or startup check, or a `held/repair.rs` rewrite, reaches devices at their next
   held-relevant op or reconnect. The server's readers already fail closed meanwhile.
+- **An older snapshot is dropped, not adopted** (`on_chunk`). The slot and a catch-up's tail are not
+  ordered against each other, so an older snapshot can land last. Within an epoch `covered` never goes
+  down; the same `covered` with other lists is news (a repair, a quarantine) and is taken.
+- **A device that drains slowly stays on a staged snapshot for its whole backlog.** Staged fails closed,
+  so resolved items and selected replacements can drop out of its own front until it has caught up. It
+  hides too much, never too little, and always ends.
+- **An operator purge changes no scope digest** (digests are over op ids; D-463 lets devices keep their
+  copy). So a device can fold a copy the server folds as purged, for good, not just until the next
+  repair. Own devices only. I2a2c closes it: the evidence names the account's purged ledger ops.
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.

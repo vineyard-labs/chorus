@@ -659,3 +659,44 @@ fn a_staged_snapshot_keeps_out_what_it_names_before_its_ops_arrive() {
     assert!(r.store.held_sync.as_ref().unwrap().staged.is_none(), "adopted once the hold is here");
     assert!(hidden(&mut r, &switch.id), "and the fold of it keeps it out");
 }
+
+/// The server sends evidence through a socket's slot and in a catch-up's tail, and nothing orders the
+/// two: an older snapshot can land after a newer one. The device keeps the newer one, staged or
+/// adopted, whole or advanced; otherwise the switch only the newer one covers would stay hidden
+/// until the account's next evidence.
+#[test]
+fn an_older_snapshot_never_replaces_a_newer_one() {
+    let a = account();
+    let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
+    let next =
+        acked(5, 5, "front.change", Some(&a), json!({"action": "switch", "entries": entries, "effective_at": 2500}));
+    let ops = history();
+    let mut all = ops.clone();
+    all.push(next.clone());
+    let (older, newer) = (snapshot("E", &ops), snapshot("E", &all));
+    assert!(older.covered < newer.covered);
+
+    // staged: the newer one came through the slot, ahead of the catch-up's tail
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    evidence(&mut r, &newer);
+    r.on_frame(ops_frame(&ops), 0);
+    evidence(&mut r, &older);
+    caught(&mut r, &ops);
+    r.on_frame(ops_frame(std::slice::from_ref(&next)), 0);
+    assert_eq!(r.store.held_sync.as_ref().unwrap().adopted.as_ref(), Some(&newer));
+    assert!(!hidden(&mut r, &next.id), "the other device's switch shows");
+
+    // adopted: a late older one, whole or as an advance, changes nothing
+    evidence(&mut r, &older);
+    r.on_frame(held_wire::advance_frame(&older), 0);
+    let hs = r.store.held_sync.as_ref().unwrap();
+    assert_eq!((hs.adopted.as_ref(), &hs.staged), (Some(&newer), &None));
+    assert!(!hidden(&mut r, &next.id));
+
+    // the same coverage with other lists is news (a repair, a quarantine), and is taken
+    let mut same = newer.clone();
+    same.evidence.applied.insert(ops[0].id.clone());
+    evidence(&mut r, &same);
+    assert_eq!(r.store.held_sync.as_ref().unwrap().adopted.as_ref(), Some(&same));
+}

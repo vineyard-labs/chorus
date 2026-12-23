@@ -143,6 +143,12 @@ pub fn on_chunk(store: &mut MemStore, frame: Frame) -> bool {
     if snap.epoch != hs.epoch {
         return false;
     }
+    // Within an epoch the covered seq only grows, and the server's two ways to send evidence (the
+    // socket's slot, a catch-up's tail) are not ordered against each other: an older snapshot can
+    // land last. Taking it would hide what only the newer one covers until the next evidence.
+    if hs.staged.as_ref().or(hs.adopted.as_ref()).is_some_and(|newest| snap.covered < newest.covered) {
+        return false;
+    }
     let own = store.is_own_account(&snap.account_id);
     let hs = store.held_sync.as_mut().expect("checked above");
     if own {
