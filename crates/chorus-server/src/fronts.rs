@@ -107,14 +107,14 @@ fn cached(conn: &Connection, account: &str) -> anyhow::Result<Option<Cached>> {
         .optional()?)
 }
 
+/// The index is named: `op_front_time` (0047) holds the same rows and is covering, so without
+/// statistics the planner took it and read the account's whole front history for one `max(seq)`.
+const FRONT_SEQ: &str = "SELECT coalesce(max(seq),0) FROM op INDEXED BY op_front_scope_seq
+     WHERE scope=?1 AND status='applied' AND kind GLOB 'front.*'
+       AND (?2 IS NULL OR seq < ?2)";
+
 fn front_seq(conn: &Connection, account: &str, before: Option<i64>) -> anyhow::Result<i64> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT coalesce(max(seq),0) FROM op
-             WHERE scope=?1 AND status='applied' AND kind GLOB 'front.*'
-               AND (?2 IS NULL OR seq < ?2)",
-        )?
-        .query_row(params![format!("account:{account}"), before], |r| r.get(0))?)
+    Ok(conn.prepare_cached(FRONT_SEQ)?.query_row(params![format!("account:{account}"), before], |r| r.get(0))?)
 }
 
 fn current_cache(conn: &Connection, account: &str, row: &Cached) -> anyhow::Result<bool> {
@@ -535,6 +535,33 @@ mod tests {
             current(conn, account).unwrap().unwrap(),
             Current { system: expected.system, resolved: expected.resolved }
         );
+    }
+
+    /// `op_front_time` (0047) holds the same rows as `op_front_scope_seq` (0010) under the same
+    /// partial condition, so the planner has to be told which of them answers a question about `seq`.
+    #[test]
+    fn front_seq_reads_one_end_of_its_index_with_and_without_analyze() {
+        let conn = database();
+        let kit = json!({"set":[{"subject_type":"member","subject_id":"kit"}]});
+        for i in 0..400 {
+            let account = if i % 2 == 0 { BODY } else { OTHER };
+            insert(&conn, op(i, account, &format!("f{i}"), "front.switch", kit.clone()), false);
+            insert(&conn, op(1000 + i, account, &format!("m{i}"), "member.set", json!({"name":"Kit"})), false);
+        }
+        let plan = || -> String {
+            let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {FRONT_SEQ}")).unwrap();
+            let rows = st.query_map(params!["account:a", None::<i64>], |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+        };
+        let before = plan();
+        conn.execute_batch("ANALYZE").unwrap();
+        let after = plan();
+        for plan in [before, after] {
+            assert!(
+                plan.starts_with("SEARCH op USING") && plan.contains("INDEX op_front_scope_seq (scope=?"),
+                "{plan}"
+            );
+        }
     }
 
     #[test]

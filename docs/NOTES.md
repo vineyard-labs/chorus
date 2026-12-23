@@ -733,6 +733,12 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   not safe; the two ordered branches keep `SEARCH op USING COVERING INDEX op_member_scope
   (entity_id=? AND scope<?/scope>?)` before and after `ANALYZE`. Tests:
   `ingest::member_scope_tests` (bundled SQLite 3.53.2).
+- **A new partial index can take an old one's queries.** Two partial indexes with the same `WHERE`
+  serve the same statements. Migration 0047's `op_front_time` took `max(seq)` over an account's front
+  ops from 0010's `op_front_scope_seq` on a database without statistics: covering, so it looked cheaper, but
+  it read every front op of the account, several times in each switch. A statement that needs
+  one end of a partial index names it (`INDEXED BY`) and has a plan test with and without `ANALYZE`
+  (`fronts::tests::front_seq_reads_one_end_of_its_index_with_and_without_analyze`).
 
 ## Relationship condition storage and live schedule needs (I-S2, 2026-12-17)
 
