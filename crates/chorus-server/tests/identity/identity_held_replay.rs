@@ -26,6 +26,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::identity_held::{holds_on_op, make_account, mk_op, resolve_op, seed_members, split_op, uid};
+use crate::identity_held_device::Device;
 
 /// Later than the server's own clock, which a purge and a quarantine withdraw by: what they queue is
 /// due at every check.
@@ -742,6 +743,10 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     }
     // an op something already named, on its way
     let mut on_its_way: Option<(Session, Op)> = None;
+    // one of the account's own devices (I2a2a step 4), fed from a generator of its own so the
+    // histories stay what they were
+    let mut device = Device::new(&run.acct);
+    let mut fed = Rng(seed.rotate_left(17) ^ 0xD1CE_D1CE);
     for i in 0..STEPS {
         let now = BASE + (i as i64) * 60_000;
         if i == fence_at {
@@ -856,6 +861,10 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             *seen.entry("brought back".into()).or_default() += 1;
         }
         run.check(&format!("step {i}"));
+        if fed.one_in(2) {
+            device.feed(&run.conn, &mut |n| fed.below(n));
+            device.check(&run.conn, &format!("seed {seed} step {i}"));
+        }
         if r.one_in(6) {
             run.check_shown(now + 86_400_000, &format!("step {i}"));
         }
@@ -865,6 +874,8 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             *seen.entry("rebuilt".into()).or_default() += 1;
         }
         if r.one_in(20) {
+            // a purge rewrites rows the device holds: it starts again
+            device = Device::new(&run.acct);
             run.purge_one(&mut r);
             run.check(&format!("step {i}, purged"));
             run.check_shown(now + 86_400_000, &format!("step {i}, purged"));
@@ -887,6 +898,9 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             *seen.entry("clean ledger".into()).or_default() += 1;
         }
     }
+    device.feed(&run.conn, &mut |n| fed.below(n));
+    device.check(&run.conn, &format!("seed {seed} at the end"));
+    *seen.entry("device checked".into()).or_default() += 1;
     run.check_rebuild("at the end");
     // before anything is purged, a ledger can also be whole and still not replay
     if r.one_in(2) && held::has_checkpoint(&run.conn, &run.acct).unwrap() {
@@ -979,6 +993,7 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "restored item",
         "late item",
         "clean ledger",
+        "device checked",
     ] {
         assert!(seen.get(need).copied().unwrap_or(0) as u64 >= cases / 20, "too few '{need}': {seen:?}");
     }
