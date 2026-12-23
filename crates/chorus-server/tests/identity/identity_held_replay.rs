@@ -550,13 +550,18 @@ impl Run {
             self.conn.execute("UPDATE identity_ledger_checkpoint SET rules = 3, integrity_hash = 'x'", []).unwrap();
         }
         held::validate_account(&self.conn, &self.acct).unwrap();
-        let report = held::repair_account(&self.conn, &self.acct).unwrap();
+        let mut report = held::repair_account(&self.conn, &self.acct).unwrap();
+        if report.still_quarantined.is_some() {
+            *seen.entry(if signed { "repair refused, signed" } else { "repair refused" }.into()).or_default() += 1;
+            self.check_quarantined(&format!("refused after {sql}, {report:?}"));
+            // trying again may hold more and succeed, but never let out what the first one refused to
+            report = held::repair_account(&self.conn, &self.acct).unwrap();
+        }
         if self.verbose {
             println!("  repair (signed {signed}) {sql}: {report:?}");
         }
         let when = format!("repaired after {sql}, {report:?}");
         if report.still_quarantined.is_some() {
-            *seen.entry(if signed { "repair refused, signed" } else { "repair refused" }.into()).or_default() += 1;
             return self.check_quarantined(&when);
         }
         if !report.repaired {

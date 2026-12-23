@@ -2199,6 +2199,22 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             }
         }
 
+        // A masked fold with a mask made on the spot is a bare one.
+        for word in ["fold_masked", "from_ops_masked"] {
+            for at in keyword_at(&lexed.code, word).into_iter().filter(|at| !in_test(*at)) {
+                let mut depth = 0;
+                let call = lexed.code[at + word.len()..].iter().take_while(|c| {
+                    depth += i32::from(**c == '(') - i32::from(**c == ')');
+                    depth > 0
+                });
+                let args: String = call.filter(|c| !c.is_whitespace()).collect();
+                if args.contains("default()") || args.contains("Mask{") || args.contains("Mask::") {
+                    let func = enclosing_fn(&fns, at).unwrap_or("<module>");
+                    out.push(format!("{rel}: `{word}` given an empty mask, not the ledger's (fn `{func}`)"));
+                }
+            }
+        }
+
         let mut offset = 0usize;
         for (idx, line) in src.lines().enumerate() {
             let line_start = offset;
@@ -2394,6 +2410,16 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             "planted unmasked index beside the one that may",
         ),
         (
+            "crates/chorus-server/src/feeds.rs",
+            "fn bad() { let _ = front_effective::fold_masked(a, &ops, &Mask::default()); }",
+            "planted masked fold with an empty mask",
+        ),
+        (
+            "crates/chorus-server/src/fronts.rs",
+            "fn bad() { let _ = Index::from_ops_masked(a, &sorted(&ops), &Default::default(), true); }",
+            "planted masked index with an empty mask",
+        ),
+        (
             "crates/chorus-server/src/handover.rs",
             "fn bad() { ops.retain(|o| !mask.out.contains(&o.id)); }",
             "planted inline mask filter duplicate in handover.rs",
@@ -2409,4 +2435,6 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
     }
     let sums = "fn fine() -> i64 { [1].iter().fold(0, |a, b| a + b) } // fold(a, &ops)";
     assert!(scan_held_rules("crates/chorus-server/src/a_new_module.rs", sums).is_empty(), "an iterator's fold");
+    let masked = "fn fine() { let m = own_mask(c, a)?; let _ = fold_masked(a, &ops, &m); let _ = Mask::default(); }";
+    assert!(scan_held_rules("crates/chorus-server/src/a_new_module.rs", masked).is_empty(), "the ledger's mask");
 }

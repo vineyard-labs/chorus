@@ -6,7 +6,8 @@
 //! marked `op.unproven`: D-544's treatment of history nobody can vouch for. The owner sees such a
 //! switch, a remap waits for review, and followers and spaces get neither until the owner confirms
 //! it or writes a new switch. An account for which even that is not enough stays quarantined, which
-//! hides it whole and does not stop the backups of the others.
+//! hides it whole and does not stop the backups of the others. Such a refusal leaves the old ledger's
+//! rows as they were: they are why it refused, and the next repair must still find them.
 
 use std::collections::BTreeSet;
 
@@ -15,9 +16,10 @@ use chorus_core::op::Op;
 use rusqlite::Connection;
 
 use super::{
-    AccountState, account_has_purged_held_op, advance_erase_fence, delete_rows, erase_fence_seq, inspect_account,
-    load_account_ops, load_held_rows, mark_quarantined_existing, parse_reason, refresh_account_projections,
-    replay_mismatch, turns_holds_on, write_validated,
+    AccountState, account_has_purged_held_op, advance_erase_fence, check_rows, delete_rows, erase_fence_seq,
+    insert_quarantined_shell, inspect_account, load_account_ops, load_checkpoint, load_held_rows, load_win_rows,
+    mark_quarantined_existing, parse_reason, refresh_account_projections, replay_mismatch, turns_holds_on,
+    write_validated,
 };
 
 /// Summary returned by [`repair_account`] (D-546).
@@ -32,6 +34,14 @@ pub struct RepairReport {
     pub still_quarantined: Option<String>,
 }
 
+/// What the account's stored rows still say of what was held.
+enum Old {
+    /// A whole ledger that does not replay.
+    Live(Evidence),
+    /// A quarantined one, with its evidence if the rows are still signed and fit the log.
+    Quarantined(Option<Evidence>),
+}
+
 /// Explicit offline operator repair of one account's held-evidence ledger (D-546): a quarantined one,
 /// or one the backup check refuses because its live ledger and a replay disagree. Advances
 /// `held_erase_fence_seq`, so items from before the repair cannot be erased (D-262) without the
@@ -43,10 +53,15 @@ pub fn repair_account(conn: &Connection, account: &str) -> anyhow::Result<Repair
             .query_row([account], |r| r.get(0))?;
         anyhow::ensure!(exists, "account {account} not found");
 
-        // the evidence of a ledger that is whole but does not replay; none for a quarantined one
-        let trusted = match inspect_account(conn, account, None, None, false)? {
-            AccountState::Quarantined => None,
-            AccountState::Valid { evidence, .. } if replay_mismatch(conn, account)?.is_some() => Some(*evidence),
+        let old = match inspect_account(conn, account, None, None, false)? {
+            AccountState::Quarantined => Old::Quarantined(match load_checkpoint(conn, account)? {
+                Some(cp) => {
+                    let (held, wins) = (load_held_rows(conn, account)?, load_win_rows(conn, account)?);
+                    check_rows(conn, account, &cp, &held, &wins, None)?.ok()
+                }
+                None => None,
+            }),
+            AccountState::Valid { evidence, .. } if replay_mismatch(conn, account)?.is_some() => Old::Live(*evidence),
             AccountState::Inactive | AccountState::Valid { .. } => {
                 return Ok(RepairReport {
                     repaired: false,
@@ -57,7 +72,7 @@ pub fn repair_account(conn: &Connection, account: &str) -> anyhow::Result<Repair
                 });
             }
         };
-        refold(conn, account, trusted)
+        refold(conn, account, old)
     })?;
     if report.repaired {
         tracing::info!(
@@ -145,7 +160,7 @@ fn mark_unproven(conn: &Connection, ids: &BTreeSet<String>) -> anyhow::Result<()
     Ok(())
 }
 
-fn refold(conn: &Connection, account: &str, trusted: Option<Evidence>) -> anyhow::Result<RepairReport> {
+fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairReport> {
     let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |r| r.get(0))?;
     let fence = advance_erase_fence(conn, max_seq)?;
     let (ops, mut unproven) = load_account_ops(conn, account, None)?;
@@ -158,8 +173,13 @@ fn refold(conn: &Connection, account: &str, trusted: Option<Evidence>) -> anyhow
         let judge = |unproven: &BTreeSet<String>| {
             core_held::fold_with_unproven(account, &ops, &empty_evidence(&ops, unproven, fence), unproven)
         };
-        // what the ledger answered until now, if it still answers
-        let live = trusted.and_then(|ev| core_held::restore_evidence(account, &ops, &ev, &unproven).ok());
+        let restore = |ev: Evidence| core_held::restore_evidence(account, &ops, &ev, &unproven).ok();
+        // `live`: what the ledger answered until now, if it still answers. `signed`: what a
+        // quarantined one would, which may only hold more
+        let (live, signed) = match old {
+            Old::Live(ev) => (restore(ev), None),
+            Old::Quarantined(ev) => (None, ev.and_then(restore)),
+        };
         // A purged op may have been what held another one, and with the evidence gone nobody can tell
         // which; nor from when, if the first of several possible turn-ons is a purged one. Then the
         // log does not say what was held, and everything after the turn-on needs confirming.
@@ -181,6 +201,7 @@ fn refold(conn: &Connection, account: &str, trusted: Option<Evidence>) -> anyhow
                 kept_back(&core_held::fold_with_unproven(account, &ops, &old, &unproven), &ops)
             }
         });
+        hidden.extend(signed.iter().flat_map(|l| kept_back(l, &ops)));
         if unknowable {
             let after = |o: &&Op| o.seq > first_on.seq && o.kind != "front.review_resolve" && o.kind != "pref.set";
             withheld.extend(ops.iter().filter(after).filter(|o| !unproven.contains(&o.id)).map(|o| o.id.clone()));
@@ -202,16 +223,29 @@ fn refold(conn: &Connection, account: &str, trusted: Option<Evidence>) -> anyhow
             unproven.extend(fresh.iter().cloned());
             withheld.extend(fresh);
         };
-        mark_unproven(conn, &withheld)?;
-        items = ledger.items.len();
-        delete_rows(conn, account)?;
-        write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
         if still_quarantined.is_none() {
-            still_quarantined = replay_mismatch(conn, account)?;
+            let mut mismatch = None;
+            let written = crate::db::savepoint(conn, "repair_held_rows", || {
+                mark_unproven(conn, &withheld)?;
+                delete_rows(conn, account)?;
+                write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
+                mismatch = replay_mismatch(conn, account)?;
+                anyhow::ensure!(mismatch.is_none(), "the repaired ledger does not replay");
+                Ok(())
+            });
+            match mismatch {
+                Some(why) => still_quarantined = Some(why),
+                None => written?,
+            }
         }
         if let Some(why) = &still_quarantined {
-            mark_quarantined_existing(conn, account, why)?;
+            withheld.clear();
+            match load_checkpoint(conn, account)? {
+                Some(_) => mark_quarantined_existing(conn, account, why)?,
+                None => insert_quarantined_shell(conn, account, why)?,
+            }
         } else {
+            items = ledger.items.len();
             refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
         }
     } else {

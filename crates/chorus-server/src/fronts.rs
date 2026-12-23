@@ -304,11 +304,7 @@ pub fn purpose_members(
 ) -> anyhow::Result<Option<Vec<String>>> {
     let Some(mut current) = current(conn, account)? else { return Ok(None) };
     let latest: Option<i64> = conn
-        .prepare_cached(
-            "SELECT max(coalesce(occurred_at,device_at)) FROM op WHERE scope=?1 AND status='applied'
-             AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
-                          'front.remove','front.update','front.retract','front.amend')",
-        )?
+        .prepare_cached(crate::access::identity::LATEST_FRONT_OP)?
         .query_row([format!("account:{account}")], |r| r.get(0))?;
     if latest.is_some_and(|l| l > at) {
         let ops: Vec<Op> = account_ops(conn, account)?.into_iter().filter(|o| o.time() <= at).collect();
