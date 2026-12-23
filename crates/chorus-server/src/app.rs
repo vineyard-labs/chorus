@@ -351,6 +351,10 @@ pub struct Shared {
     /// file (D-167 finding 3; per account since D1's second review, finding 3).
     pub(crate) open_uploads: Mutex<std::collections::HashSet<(String, String)>>,
     pub(crate) blob_sweep: blobs::SweepState,
+    /// Tests only: run every lane task with held review's `ident3` on (`held::enable_ident3_for_test`
+    /// is per thread, and a socket's work runs on lane threads; `app/work.rs`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub ident3_for_test: std::sync::atomic::AtomicBool,
 }
 
 pub type AppState = Arc<Shared>;
@@ -402,6 +406,8 @@ impl Shared {
             cooldowns,
             open_uploads: Mutex::new(std::collections::HashSet::new()),
             blob_sweep: blobs::SweepState::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            ident3_for_test: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 

@@ -612,6 +612,15 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
             )?;
         }
     }
+    // I2a2a step 4: the account's own held evidence, covering the tail, before its scope's `caught`
+    // (`held::evidence`), on a hello's catch-up and on a pull of that scope alike.
+    let own = format!("account:{}", c.account);
+    if ends.iter().any(|(scope, ..)| *scope == own) {
+        let budget = crate::held::evidence::budget(MEMORY_PREFIX);
+        for f in crate::held::evidence::frames(conn, &c.account, &c.epoch, &c.caps, budget)? {
+            c.segment.push(&s.cfg.server.data_dir, f, &mut c.spool, &s.spools)?;
+        }
+    }
     for (scope, to, digest) in &ends {
         crate::digests::remember(conn, c.reader(), scope, c.window, *digest)?;
         c.segment.push(

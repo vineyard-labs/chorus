@@ -17,6 +17,7 @@ use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+pub mod evidence;
 pub(crate) mod publication;
 mod repair;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -241,10 +242,7 @@ pub fn released_causes(
 
 /// Whether an op kind/payload can affect an account's held ledger.
 pub fn is_held_relevant_op(o: &Op) -> bool {
-    if !o.scope.starts_with("account:") {
-        return false;
-    }
-    o.kind.starts_with("front.") || o.kind.starts_with("remap.") || turns_holds_on(o)
+    core_held::is_relevant(o)
 }
 
 /// Whether `o` is an account-wide `identity.holds_on = true`, the op that can set `T_held` (§8.2).
