@@ -17,9 +17,9 @@ use rusqlite::Connection;
 
 use super::{
     AccountState, account_has_purged_held_op, advance_erase_fence, check_rows, delete_rows, erase_fence_seq,
-    insert_quarantined_shell, inspect_account, load_account_ops, load_checkpoint, load_held_rows, load_win_rows,
-    mark_quarantined_existing, parse_reason, refresh_account_projections, replay_mismatch, turns_holds_on,
-    write_validated,
+    insert_quarantined_shell, inspect_account, load_checkpoint, load_held_rows, load_provenance_tuples, load_whole_log,
+    load_win_rows, mark_quarantined_existing, parse_reason, refresh_account_projections, replay_mismatch,
+    turns_holds_on, write_validated,
 };
 
 /// Summary returned by [`repair_account`] (D-546).
@@ -57,7 +57,8 @@ pub fn repair_account(conn: &Connection, account: &str) -> anyhow::Result<Repair
             AccountState::Quarantined => Old::Quarantined(match load_checkpoint(conn, account)? {
                 Some(cp) => {
                     let (held, wins) = (load_held_rows(conn, account)?, load_win_rows(conn, account)?);
-                    check_rows(conn, account, &cp, &held, &wins, None)?.ok()
+                    let prov = load_provenance_tuples(conn, account)?;
+                    check_rows(conn, account, &cp, &held, &wins, &prov, None, None)?.ok()
                 }
                 None => None,
             }),
@@ -163,7 +164,7 @@ fn mark_unproven(conn: &Connection, ids: &BTreeSet<String>) -> anyhow::Result<()
 fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairReport> {
     let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |r| r.get(0))?;
     let fence = advance_erase_fence(conn, max_seq)?;
-    let (ops, mut unproven) = load_account_ops(conn, account, None)?;
+    let (ops, mut unproven) = load_whole_log(conn, account, None)?;
     let candidates = turn_ons(&ops);
     let mut withheld = BTreeSet::new();
     let mut items = 0;

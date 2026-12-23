@@ -1,9 +1,10 @@
 //! I2a2a: random histories, live against replay (IDENTITY §8.2, §8.3, §13).
 //!
-//! The server advances the held ledger one op at a time and takes shortcuts where it can: the clean
-//! ledger and the checkpoint advance (`held.rs`), the guarded append (`fronts.rs`, `project.rs`), the
+//! The server advances the held ledger one op at a time and takes shortcuts where it can: the ledger
+//! folded over its frontier (`held.rs`), the guarded append (`fronts.rs`, `project.rs`), the
 //! publication read from the front cache (`notifier.rs`). Every one of them has an answer it stands
-//! in for: core's fold of the whole log from empty evidence. This test drives the real ingest with
+//! in for: core's fold of the whole log from empty evidence. The frontier is also checked against the
+//! whole log under the same evidence (`held::load_whole_ledger`), after a purge as well. This test drives the real ingest with
 //! histories that mix named and legacy front ops, corrections, remaps, reversals before and after
 //! their remap, late and restored ops, resolutions, replacements, refused units, purges and rebuilds,
 //! and after every op compares the server's answers with that fold.
@@ -337,10 +338,23 @@ impl Run {
     fn check(&self, when: &str) {
         let tag = || format!("seed {} {when}", self.seed);
         let (ops, unproven) = self.log();
-        let ledger = held::load_ledger(&self.conn, &self.acct).unwrap();
+        // what every reader gets: the ledger folded over its frontier
+        let frontier = held::load_ledger(&self.conn, &self.acct).unwrap();
+        // the same evidence over the whole log (design §11: the two are equal)
+        let ledger = held::load_whole_ledger(&self.conn, &self.acct).unwrap();
+        assert_eq!(frontier.is_some(), ledger.is_some(), "{}", tag());
+        if let (Some(got), Some(want)) = (&frontier, &ledger) {
+            assert!(got.never_applied.is_empty(), "{}: the frontier lets {:?} be erased", tag(), got.never_applied);
+            let without = |l: &Ledger| Ledger {
+                never_applied: Default::default(),
+                evidence: Evidence { judged: Default::default(), before: Default::default(), ..l.evidence.clone() },
+                ..l.clone()
+            };
+            assert_eq!(without(got), without(want), "{}: the frontier against the whole log", tag());
+        }
         let on = ops.iter().any(held::turns_holds_on);
         // the fold every shortcut stands in for. After a purge the pinned evidence knows more than the
-        // log does, so there the ledger itself is the reference and only its readers are compared.
+        // log does, so there the whole log under that evidence is the reference.
         let full: Option<Ledger> = if self.purged {
             ledger.clone()
         } else {
@@ -633,7 +647,7 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
     }
     // some servers were restored themselves: nothing from before that may be erased (D-262)
     let fence_at = if r.one_in(4) { r.below(STEPS) } else { STEPS };
-    // a quarter of the histories never see a restore, so the clean shortcuts stay in play
+    // a quarter of the histories never see a restore, so their frontiers stay small
     let restores = !r.one_in(4);
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     // an op something already named, on its way

@@ -1005,11 +1005,11 @@ pub struct NeedsWhole;
 /// given evidence the server stored (`through_seq` set, no `judged`). The frontier is the union of
 /// 1. every op the evidence names: the turn-on, each item's op and `decided_by`, the ever-applied
 ///    ops and the ever-winning resolutions;
-/// 2. every `remap.*` op, every `front.*` op at a version other than 1, every unproven or restored
-///    `front.*` op, and every `identity.holds_on` pref with its tombstones;
+/// 2. every `remap.create` and `remap.reverse`, every `front.*` op at a version other than 1, every
+///    unproven or restored `front.*` op, and every `identity.holds_on` pref with its tombstones;
 /// 3. every op past `through_seq`, the one being written among them;
 /// 4. every op an op of the frontier names ([`frontier_names`]);
-/// 5. every correction (`target_op_id`) of an op of the frontier;
+/// 5. every correction (a `front.*` op with that `target_op_id`) of a `front.*` op of the frontier;
 ///
 /// closed under 4 and 5. What is left out is proven, v1, at or before `through_seq`, holds no item
 /// and is named by nothing in the frontier. The fold never judges such an op again, and finds it

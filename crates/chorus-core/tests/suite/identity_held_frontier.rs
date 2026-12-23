@@ -73,7 +73,7 @@ fn frontier(log: &[Op], ev: &Evidence, unproven: &Set<String>, without: Without)
         .filter(|o| {
             named.contains(&o.id)
                 || (!skip(2)
-                    && (o.kind.starts_with("remap.")
+                    && (matches!(o.kind.as_str(), "remap.create" | "remap.reverse")
                         || o.kind == "pref.set"
                         || (o.kind.starts_with("front.") && (o.v != 1 || is_unproven(o)))))
                 || (!skip(3) && o.seq.is_none_or(|s| s > through))
@@ -89,8 +89,11 @@ fn frontier(log: &[Op], ev: &Evidence, unproven: &Set<String>, without: Without)
         }
         if !skip(5) {
             for o in log {
+                let target = o.payload.get("target_op_id").and_then(Value::as_str);
                 if o.kind.starts_with("front.")
-                    && o.payload.get("target_op_id").and_then(Value::as_str).is_some_and(|t| set.contains(t))
+                    && target.is_some_and(|t| {
+                        set.contains(t) && log.iter().any(|x| x.id == t && x.kind.starts_with("front."))
+                    })
                 {
                     more.push(o.id.clone());
                 }

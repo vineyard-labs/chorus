@@ -5,8 +5,15 @@ CREATE INDEX IF NOT EXISTS op_unproven_scope ON op(scope, seq) WHERE restored = 
 CREATE INDEX IF NOT EXISTS op_holds_on_scope ON op(scope, seq)
     WHERE status = 'applied' AND kind = 'pref.set'
       AND json_valid(payload) AND json_extract(payload, '$.key') = 'identity.holds_on';
-CREATE INDEX IF NOT EXISTS op_remap_scope ON op(scope, seq)
-    WHERE status = 'applied' AND kind IN ('remap.create', 'remap.reverse');
+-- The held ledger's frontier (held::load_frontier): remaps, and front ops that are not v1 or not proven.
+-- held::HELD_FRONTIER_WHERE repeats this condition word for word, or SQLite does not use the index.
+CREATE INDEX IF NOT EXISTS op_held_frontier ON op(scope, seq)
+    WHERE status = 'applied' AND (kind IN ('remap.create', 'remap.reverse')
+        OR (kind GLOB 'front.*' AND (v <> 1 OR restored = 1 OR unproven = 1)));
+-- The corrections of a front op (amend, retract, unretract), by the op they correct. Op ids only.
+-- Not per account: the loader checks the scope of what it finds.
+CREATE INDEX IF NOT EXISTS op_front_target ON op(json_extract(payload, '$.target_op_id'))
+    WHERE status = 'applied' AND kind GLOB 'front.*' AND json_extract(payload, '$.target_op_id') IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS identity_ledger_checkpoint (
     account_id      TEXT PRIMARY KEY,

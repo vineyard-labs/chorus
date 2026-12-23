@@ -361,7 +361,7 @@ fn current_version_reopen_read_append_catches_deleted_pin_and_missing_checkpoint
             assert_eq!(stored_hash(&conn2, &acct), old_hash, "must keep old hash, never re-sign");
         }
         // Subsequent read and live append must keep quarantined = 1.
-        let ledger = held::load_ledger(&conn2, &acct).unwrap().expect("quarantined ledger present");
+        let ledger = held::load_whole_ledger(&conn2, &acct).unwrap().expect("quarantined ledger present");
         assert!(ledger.quarantined);
         assert!(ledger.never_applied.is_empty());
         push(&conn2, &s1, switch_op(&s1, 35, &kb, now + 5000), now + 5000, false);
@@ -459,7 +459,7 @@ fn flag_only_unproven_tamper_with_no_pin_caught_before_policy_refresh_and_pull()
     let quarantined = held::validate_account(&conn, &acct).unwrap();
     assert!(quarantined, "flag-only unproven tamper with no pin must quarantine account");
     assert!(is_quarantined(&conn, &acct));
-    let ledger = held::load_ledger(&conn, &acct).unwrap().unwrap();
+    let ledger = held::load_whole_ledger(&conn, &acct).unwrap().unwrap();
     assert!(ledger.quarantined);
     assert!(ledger.never_applied.is_empty());
     drop((conn, lock));
@@ -526,7 +526,7 @@ fn corrupt_or_missing_pin_quarantines_account_sticky_and_masks_uncertain_contrib
 
     let (lock2, mut conn2) = env.open_server();
     assert!(is_quarantined(&conn2, &acct));
-    let ledger = held::load_ledger(&conn2, &acct).unwrap().unwrap();
+    let ledger = held::load_whole_ledger(&conn2, &acct).unwrap().unwrap();
     assert!(ledger.quarantined);
     assert!(ledger.never_applied.is_empty());
     // D-546: owner still sees own front history privately, while followers/spaces see nothing
@@ -642,7 +642,7 @@ fn backup_verifies_right_after_restore_with_an_erasable_item() {
     let late = push(&conn, &s2, split_op(&s2, 33, &uid(32), &kit, &kb, &kc, 0), now + 3000, false);
 
     // Before backup: `late` is erasable (never_applied).
-    let before = held::load_ledger(&conn, &acct).unwrap().unwrap();
+    let before = held::load_whole_ledger(&conn, &acct).unwrap().unwrap();
     assert!(before.never_applied.contains(&late.id));
     drop((conn, lock));
 
@@ -652,7 +652,7 @@ fn backup_verifies_right_after_restore_with_an_erasable_item() {
 
     // Right after restore: erase fence blocks `late`, AND taking a fresh backup verifies cleanly!
     let (lock2, conn2) = restored_env.open_server();
-    let after = held::load_ledger(&conn2, &acct).unwrap().unwrap();
+    let after = held::load_whole_ledger(&conn2, &acct).unwrap().unwrap();
     assert!(!after.never_applied.contains(&late.id), "restore erase fence must block pre-restore erasable item");
     drop((conn2, lock2));
 
@@ -685,23 +685,23 @@ fn restore_sets_erase_fence_blocks_second_device_before_during_after_replay_and_
     assert!(fence >= pre_max_seq, "restore must set held_erase_fence_seq >= max(seq) before serving");
 
     // 1) Before any replay: pre_late is blocked.
-    assert!(!held::load_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
+    assert!(!held::load_whole_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
 
     // 2) During restore replay from second device: still blocked.
     let during = push(&conn2, &s2, switch_op(&s2, 40, &kb, now + 4000), now + 4000, true);
     let _ = during;
-    assert!(!held::load_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
+    assert!(!held::load_whole_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
 
     // 3) After reconcile-close AND past 7-day window expiry: pre_late STILL blocked (never lifted by expiry/close!).
     chorus_server::reconcile::close(&conn2).unwrap();
-    assert!(!held::load_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
+    assert!(!held::load_whole_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
 
     // 4) A genuinely NEW post-restore live late remap (seq > fence) IS erasable!
     let post_now = now + chorus_server::reconcile::WINDOW_MS + 10_000;
     push(&conn2, &s1, switch_op(&s1, 50, &kit, post_now), post_now, false);
     let post_late = push(&conn2, &s2, split_op(&s2, 52, &uid(51), &kit, &kb, &kc, 0), post_now + 1000, false);
     assert!(post_late.seq.unwrap() > fence);
-    let final_ledger = held::load_ledger(&conn2, &acct).unwrap().unwrap();
+    let final_ledger = held::load_whole_ledger(&conn2, &acct).unwrap().unwrap();
     assert!(!final_ledger.never_applied.contains(&pre_late.id), "pre-restore item stays blocked forever");
     assert!(final_ledger.never_applied.contains(&post_late.id), "post-restore live candidate is erasable");
     drop((conn2, lock2));
@@ -746,7 +746,7 @@ fn post_window_restore_push_sets_unproven_and_duplicate_retry_keeps_pins() {
     assert_eq!(restored_col, 0, "post-window restore does not preserve stamps (restored = 0)");
     assert_eq!(unproven_col, 1, "post-window unseen restore push MUST set op.unproven = 1");
 
-    let ledger = held::load_ledger(&conn, &acct).unwrap().unwrap();
+    let ledger = held::load_whole_ledger(&conn, &acct).unwrap().unwrap();
     assert!(
         ledger.items.iter().any(|i| i.op_id == accepted.id && i.reason == core_held::Reason::Restored && !i.at_ingest),
         "post-window unproven remap must wait as Reason::Restored"
@@ -2274,8 +2274,9 @@ fn opaque_future_version_reversal_cannot_win_over_proven_reversal() {
     assert_eq!(winner_after_rebuild.as_deref(), Some(rev_low.id.as_str()), "Astra M7: rebuild keeps proven v1 winner");
 }
 
-/// The clean-ledger shortcut answers from the checkpoint alone, so it must notice an op the ledger
-/// has not seen. Ingest never leaves one; a caller that stores an op by itself would.
+/// The frontier leaves out what the checkpoint has judged, so it must hold an op the ledger has not
+/// seen (everything past `through_seq`). Ingest never leaves one; a caller that stores an op by itself
+/// would.
 #[test]
 fn an_op_stored_past_the_checkpoint_is_judged_not_skipped() {
     let _g = held::enable_ident3_for_test();
@@ -2300,6 +2301,83 @@ fn an_op_stored_past_the_checkpoint_is_judged_not_skipped() {
     let ledger = held::load_ledger(&conn, &acct).unwrap().unwrap();
     assert!(!ledger.items.is_empty(), "the late split must be judged");
     assert_eq!(ledger.items, whole.items);
+}
+
+/// I2a2a S1: with items, resolved items and a remap, the ledger folds its frontier. Only a remap, or a
+/// decision that lets a held remap apply, reads the whole log; a switch, an undo, an edit, a decision
+/// about a switch, and every read, do not.
+#[test]
+fn only_a_remap_reads_the_whole_log_for_the_ledger() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("whole-loads");
+    let (_lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc, rin) = (uid(10), uid(11), uid(12), uid(13));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc"), (&rin, "Rin")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now, false);
+    for i in 0..20 {
+        push(&conn, &s1, switch_op(&s1, 40 + i, if i % 2 == 0 { &kit } else { &rin }, now + i as i64), now, false);
+    }
+    let loads = |what: &str, want: u64, f: &mut dyn FnMut()| {
+        let before = held::whole_loads_for_test();
+        f();
+        assert_eq!(held::whole_loads_for_test() - before, want, "whole-log loads for {what}");
+    };
+    // a split Kit's other device has not seen: held late, so the account has an item
+    let late = split_op(&s2, 70, &uid(80), &kit, &kb, &kc, 0);
+    loads("a remap", 1, &mut || drop(push(&conn, &s2, late.clone(), now + 1000, false)));
+    let item = held::load_ledger(&conn, &acct).unwrap().unwrap().items[0].item_id.clone();
+    // applying it lets a held remap apply: the switches naming Kit since the turn-on are read again
+    loads("a decision that applies a remap", 1, &mut || {
+        drop(push(&conn, &s1, resolve_op(&s1, 71, &item, "apply"), now + 2000, false))
+    });
+    let held_switches: Vec<String> = held::load_ledger(&conn, &acct)
+        .unwrap()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|i| i.reason == core_held::Reason::Lineage)
+        .map(|i| i.item_id.clone())
+        .collect();
+    assert!(!held_switches.is_empty(), "the split holds the switches naming Kit");
+
+    let switch = push(&conn, &s1, switch_op(&s1, 72, &rin, now + 3000), now + 3000, false);
+    loads("a switch", 0, &mut || drop(push(&conn, &s1, switch_op(&s1, 73, &rin, now + 4000), now + 4000, false)));
+    loads("a switch naming a split member", 0, &mut || {
+        drop(push(&conn, &s1, switch_op(&s1, 74, &kit, now + 5000), now + 5000, false))
+    });
+    let undo =
+        mk_op(&s1, 75, "front.change", 1, Some(&acct), 0, json!({"action": "retract", "target_op_id": switch.id}));
+    loads("an undo", 0, &mut || drop(push(&conn, &s1, undo.clone(), now + 6000, false)));
+    let entries = json!([{"subject_type": "member", "subject_id": kb, "layer_id": "front"}]);
+    let edit = mk_op(
+        &s1,
+        76,
+        "front.change",
+        1,
+        Some(&acct),
+        0,
+        json!({"action": "amend", "target_op_id": switch.id, "entries": entries}),
+    );
+    loads("an edit", 0, &mut || drop(push(&conn, &s1, edit.clone(), now + 7000, false)));
+    loads("a decision about a switch", 0, &mut || {
+        drop(push(&conn, &s1, resolve_op(&s1, 77, &held_switches[0], "discard"), now + 8000, false))
+    });
+    loads("a read", 0, &mut || {
+        let cur = chorus_server::fronts::current(&conn, &acct).unwrap();
+        chorus_server::notifier::front_presence(&conn, &acct, cur.as_ref(), "").unwrap();
+        chorus_server::remap::load(&conn, &acct).unwrap();
+        held::load_ledger(&conn, &acct).unwrap();
+    });
+    loads("a second remap", 1, &mut || {
+        drop(push(&conn, &s1, split_op(&s1, 78, &uid(81), &rin, &kb, &kc, i64::MAX), now + 9000, false))
+    });
+    // and the answer is the whole fold's
+    let ledger = held::load_ledger(&conn, &acct).unwrap().unwrap();
+    let whole = held::load_whole_ledger(&conn, &acct).unwrap().unwrap();
+    assert_eq!((&ledger.items, &ledger.mask, ledger.through), (&whole.items, &whole.mask, whole.through));
 }
 
 /// §13 hot-path release bench (Opus L2, Astra M8): one live switch through ingest, and one read of
