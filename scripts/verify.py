@@ -407,11 +407,16 @@ def has_node_modules(pkg_dir):
     return os.path.isdir(nm) and bool(os.listdir(nm))
 
 
+# Web test files with a wall-clock budget: they assert it only under PERF, which only --perf sets
+# (scripts/test_verify.py checks that the list is whole).
+WEB_PERF_TESTS = ('acting-perf.test.ts', 'data.perf.test.ts', 'lineage.test.ts', 'search.test.ts')
+
+
 def run_web_stage(web_dir, perf=False):
     if perf:
-        # only the acting reader's warm timing: the suite, the check and the bundle belong to the normal run
-        run(['npm', 'test', '--', 'acting-perf.test.ts'], cwd=web_dir, env={'PERF': '1'},
-            label='npm test acting-perf.test.ts (PERF)')
+        # only the budgets, one file at a time: the suite, the check and the bundle belong to the normal run
+        for name in WEB_PERF_TESTS:
+            run(['npm', 'test', '--', name], cwd=web_dir, env={'PERF': '1'}, label=f'npm test {name} (PERF)')
         return
     run(['npm', 'test'], cwd=web_dir, label='npm test')
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -503,15 +508,16 @@ def build_rust(profile, env, perf):
 
 
 def build_wasm(run_web):
+    """The shared core for the web. Returns whether it built."""
     if run_web:
         # the shipped core: cargo wasm build, wasm-bindgen and Binaryen into web/src/lib/core/pkg (D-541)
-        run(['node', 'web/build-core.mjs'])
-        return
-    run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
+        return run(['node', 'web/build-core.mjs'])
+    built = run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
     if shutil.which('wasm-bindgen'):
         target = os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target')
         wasm = os.path.join(target, 'wasm32-unknown-unknown', 'wasm', 'chorus_wasm.wasm')
-        run(['wasm-bindgen', wasm, '--out-dir', os.path.join(ROOT, 'web', 'src', 'lib', 'core', 'pkg'), '--target', 'web'])
+        built = run(['wasm-bindgen', wasm, '--out-dir', os.path.join(ROOT, 'web', 'src', 'lib', 'core', 'pkg'), '--target', 'web'])
+    return built
 
 
 def run_perf(timing, env):
@@ -565,11 +571,14 @@ def main():
     # Cargo builds one after another: several at once only wait on each other's lock.
     profile, env = rust_profile('--quick' in sys.argv)
     binaries, timing = build_rust(profile, env, perf) if rust else ([], [])
-    if run_web or 'wasm' in stages:
-        build_wasm(run_web)
-    if android:
-        # JVM unit tests load the host debug build of chorus-ffi (core-bridge/build.gradle.kts)
-        run(['cargo', 'build', '-p', 'chorus-ffi'])
+    # a client tested against the core of an earlier build proves nothing, so a failed build skips it
+    if (run_web or 'wasm' in stages) and build_wasm(run_web) is False and run_web:
+        print('(web: skipped — its core did not build)')
+        run_web = False
+    # JVM unit tests load the host debug build of chorus-ffi (core-bridge/build.gradle.kts)
+    if android and run(['cargo', 'build', '-p', 'chorus-ffi']) is False:
+        print('(android: skipped — its core did not build)')
+        android = False
 
     if perf:
         # a quiet machine is the point: nothing overlaps

@@ -18,7 +18,7 @@ of usage. Everything the next agent needs must therefore be **in the repo**, not
 ```
 python scripts/t.py                # the tests of the files you have changed
 python scripts/t.py search blobs:: # tests by name, in Rust, web and Android
-python scripts/t.py --check        # type-check the whole Rust workspace, tests included
+python scripts/t.py --check        # type-check the whole Rust workspace, tests and wasm included
 python scripts/verify.py --changed # before a commit: every stage your change can affect
 ```
 

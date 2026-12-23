@@ -30,7 +30,7 @@ beforeAll(async()=>{
  });
  browser=await launchChrome();
 });
-afterAll(async()=>browser?.close(),30000);
+afterAll(async()=>browser?.close());
 async function start(){const page=await browser.newPage();await page.setContent('<html><body></body></html>');await page.addScriptTag({content:script});await page.getByRole('searchbox').fill('needle');await calls(page,1);return page;}
 async function calls(page:Page,n:number){await page.waitForFunction(n=>(window as any).requests.length>=n,n,{timeout:4000});}
 async function reply(page:Page,i:number,text:string,cursor:string|null='next'){await page.evaluate(({i,text,cursor})=>(window as any).requests[i].resolve({items:[{id:text,text,occurred_at:i+1,channel_id:'channel-'+i}],next_cursor:cursor}),{i,text,cursor});}

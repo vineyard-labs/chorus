@@ -6,7 +6,7 @@
     python scripts/t.py search blobs::     # every Rust, web and Android test matching these names
     python scripts/t.py crates/chorus-server/src/search.rs web/src/lib/text.ts   # the tests of these files
     python scripts/t.py --list ...         # show what would run, and run nothing
-    python scripts/t.py --check            # only type-check the whole Rust workspace, tests included
+    python scripts/t.py --check            # only type-check the whole Rust workspace, tests and wasm included
     python scripts/t.py -v ...             # stream everything instead of failures and a summary
 
 It sets up its own build environment (scripts/buildenv.py) and builds Rust on the incremental `iter`
@@ -212,6 +212,8 @@ def main(argv=None):
     commands = []
     if args.check:
         commands.append((['cargo', 'check', '--workspace', '--all-targets', '--profile', PROFILE], ROOT))
+        # the web's core uses compact maps of its own (chorus-core's map.rs), so it can fail alone
+        commands.append((['cargo', 'check', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', PROFILE], ROOT))
     else:
         if not named:
             import verify

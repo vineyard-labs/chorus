@@ -86,6 +86,35 @@ class ChangedBaseTests(unittest.TestCase):
                     else:
                         self.assertIn("skipped", output.getvalue())
 
+    def test_every_web_file_with_a_budget_runs_under_perf(self):
+        src = os.path.join(verify.ROOT, "web", "src")
+        found = set()
+        for folder, _, names in os.walk(src):
+            for name in names:
+                if name.endswith(".test.ts"):
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        if "process.env.PERF" in f.read():
+                            found.add(name)
+        self.assertEqual(found, set(verify.WEB_PERF_TESTS))
+
+    def test_a_client_is_not_tested_against_a_core_that_did_not_build(self):
+        with (
+            patch.object(sys, "argv", ["verify.py", "--changed=HEAD"]),
+            patch.object(verify, "changed_paths", return_value=["crates/chorus-core/src/lib.rs"]),
+            patch.object(verify, "run", side_effect=lambda cmd, *a, **k: "build-core" not in " ".join(cmd) and "chorus-ffi" not in cmd) as run,
+            rust_stage_patches(),
+            patch.object(verify, "has_node_modules", return_value=True),
+            patch.object(os.path, "exists", return_value=True),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            verify.main()
+        commands = [" ".join(c.args[0]) for c in run.call_args_list]
+        web = os.path.join(verify.ROOT, "web")
+        self.assertFalse([c for c in run.call_args_list if c.kwargs.get("cwd") == web])
+        self.assertFalse([c for c in commands if "testDebugUnitTest" in c])
+        self.assertIn("web: skipped", output.getvalue())
+        self.assertIn("android: skipped", output.getvalue())
+
     def test_web_rebuilds_bindings_before_checking_and_bundling(self):
         for path in ("web/src/app.ts", "crates/chorus-core/src/lib.rs"):
             with (
