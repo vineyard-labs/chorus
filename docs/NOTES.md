@@ -923,3 +923,22 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   watch if devices get slow (I2a2c or S3).
 - **The held fold is now in the web core.** It was dead code to the wasm exports before; reaching it
   from the replica costs about 37 KB gzip-9 (637,479 bytes at step 4, against 655,360).
+
+### Held review end to end (I2a2a step 5, 2026-12-24, Claude Opus)
+
+- **A device folds held evidence only under a Welcome that names `ident3`.** The Welcome's caps come
+  from `held::welcome_caps`, which adds `ident3` wherever `held::is_enabled` is true. A test server
+  with the per-server switch on otherwise sent evidence that real devices dropped (step 5's first
+  find). In a release build it is exactly `release_enabled_caps`.
+- **A snapshot goes into a socket's queue whole, outside the byte bound** (`Queue::snapshot`, at most
+  two waiting). Evidence grows with the account's held history, so a snapshot larger than
+  `sync_queue_bytes` would otherwise close the socket on every Welcome.
+- **Tests that back up or restore with held review on hold `held::enable_ident3_for_test`** around
+  `backup::create`, `check_restorable` and `restore`: they rebuild and verify on the calling thread,
+  and with the switch off there the rebuilt front projections differ from the live ones
+  ("projection mismatch after rebuild: named_front_presence").
+- **A purged front op takes its author's follower rows** (D-461): a follower sees nothing of the
+  account until its next live switch. Expected, not a held-review effect.
+- **The follower's view moves only on a delivered reveal.** A test of what a follower sees must run
+  `notifier::process_due` first, or it checks nothing. The e2e tests deliver everything planned, a
+  day ahead, at every step.
