@@ -391,6 +391,45 @@ fn never_erases_more(s: &Srv, d: &mut Dev, tag: &str) {
     }
 }
 
+/// At any step, catching up or not: the device shows as applied nothing the server holds out now (a
+/// replacement it did not select included), apart from its own writes not yet acked, and offers no
+/// erase the server would refuse (step 4 fixes: rule 1 and `canEraseHeld`, frame by frame).
+fn own_view_holds(s: &Srv, d: &mut Dev, tag: &str) {
+    let acct = d.account();
+    let scope = d.own_scope();
+    {
+        let _g = s.ident3().then(held::enable_ident3_for_test);
+        let ledger = held::load_ledger(&s.conn(), &acct).unwrap();
+        let (out, chosen) = match &ledger {
+            Some(l) => (
+                l.mask.out.iter().chain(&l.excluded_reversals).cloned().collect::<std::collections::BTreeSet<_>>(),
+                l.mask.selected.clone(),
+            ),
+            None => Default::default(),
+        };
+        let refused = d.replica.refusals();
+        let view = d.replica.held_view().cloned();
+        let (hidden, selected) = view.map(|v| (v.overlay.hidden, v.overlay.selected)).unwrap_or_default();
+        for (id, r) in &d.rows {
+            let o = r.op();
+            if o.scope != scope || refused.contains_key(id) || chorus_core::op::is_purged(&o.payload) {
+                continue;
+            }
+            let own_unacked = o.seq.is_none() && d.wrote.contains(id) && !d.replica.store.restoring.contains(id);
+            if own_unacked {
+                continue;
+            }
+            assert!(!out.contains(id) || hidden.contains(id), "{tag}: {} shows {} {id}, held out", d.name, o.kind);
+            assert!(
+                !selected.contains(id) || chosen.contains(id),
+                "{tag}: {} takes the replacement {id}, not selected",
+                d.name
+            );
+        }
+    }
+    never_erases_more(s, d, tag);
+}
+
 /// No op a device wrote is lost: the server has every one (a purged one as its tombstone), except
 /// one the server refused (the device shows that refusal).
 fn none_lost(s: &Srv, devices: &[&Dev], tag: &str) {
@@ -579,13 +618,14 @@ async fn e2e_crash_after_commit_and_stale_device_purge() {
     follower_never_sees(&s, &watch, &held, None, "purged");
 
     // the laptop, holding evidence that names a purged op, comes back
-    // REVIEW M3 (step 4 review): offline and while catching up, the laptop still offers to erase
-    // the purged op, answering from its adopted snapshot while a newer one is staged. Checked here
-    // only once it has caught up; the fixer of M3 should check `never_erases_more` at every step.
+    // offline and while catching up, it never offers to erase the purged op (step 4 review M3) nor
+    // shows what the server holds out: checked after every frame
     laptop.reload();
+    own_view_holds(&s, &mut laptop, "the laptop, offline");
     laptop.connect(&s).await;
     while laptop.step(Q).await.is_some() {
         follower_never_sees(&s, &watch, &held, None, "the laptop is back");
+        own_view_holds(&s, &mut laptop, "the laptop is back");
     }
     never_erases_more(&s, &mut laptop, "caught up");
     phone.reload();
@@ -656,6 +696,7 @@ async fn catch_up(s: &Srv, d: &mut Dev, w: &Watch, held: &[&str], tag: &str) -> 
     while let Some(f) = d.step(Q).await {
         reconciled |= matches!(f, Frame::Welcome { reconcile: true, .. });
         follower_never_sees(s, w, held, None, tag);
+        own_view_holds(s, d, tag);
     }
     reconciled
 }
@@ -744,7 +785,8 @@ async fn e2e_double_restore_equal_maxima_and_quarantined_backup_verify() {
         .query_row("SELECT restored, unproven FROM op WHERE id = ?1", [&x], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     assert!(restored_flag == 1 || unproven == 1, "X came back as a restore copy");
-    // REVIEW M1/M2 (step 4 review): a device's own view is compared once it has caught up only.
+    // each device's own view was checked after every frame of its catch-up (`catch_up`, step 4
+    // review M1/M2); settled, it shows what the server shows
     agree(&s, &mut phone, "r2: both back");
     agree(&s, &mut laptop, "r2: both back");
     follower_never_sees(&s, &watch, &r2_watch_held, Some(&bo), "r2: both back");
@@ -845,6 +887,7 @@ async fn e2e_interleaved_restore_chunked_catchup_over_queue_limit() {
     let mut after_backup = Vec::new();
     while let Some(f) = tablet.step(Q).await {
         follower_never_sees(&s, &watch, &held, None, "first catch-up");
+        own_view_holds(&s, &mut tablet, "first catch-up");
         if matches!(&f, Frame::Ops { scope: sc, .. } if *sc == scope) {
             pages += 1;
             if pages <= 3 {
@@ -877,7 +920,8 @@ async fn e2e_interleaved_restore_chunked_catchup_over_queue_limit() {
     tablet.drain().await;
     phone.drain().await;
     assert!(tablet.evidence_frames - before > 1, "the evidence came in chunks");
-    // REVIEW M1/M2 (step 4 review): a device's own view is compared once it has caught up only.
+    // each device's own view was checked after every frame of its catch-up (`catch_up`, step 4
+    // review M1/M2); settled, it shows what the server shows
     agree(&s, &mut phone, "restored");
     agree(&s, &mut tablet, "restored");
     follower_never_sees(&s, &watch, &held, None, "restored");
