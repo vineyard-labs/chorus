@@ -101,6 +101,7 @@ fn empty_chunk(snapshot: &str, chunk: u32, head: Option<Head>) -> Frame {
         applied: Vec::new(),
         ever_won: Vec::new(),
         unproven: Vec::new(),
+        base: None,
     }
 }
 
@@ -157,6 +158,54 @@ pub fn to_frames(s: &Snapshot, budget: usize) -> Vec<Frame> {
     frames
 }
 
+/// A short name for a snapshot's lists (items, applied, ever-won, unproven ranges) with its account
+/// and epoch: equal names, equal lists. An advance names the lists it moves the head of.
+pub fn lists_id(s: &Snapshot) -> String {
+    use sha2::{Digest as _, Sha256};
+    let e = &s.evidence;
+    let text = serde_json::to_string(&(&s.account_id, &s.epoch, &e.items, &e.applied, &e.ever_won, &e.unproven_ranges))
+        .unwrap_or_default();
+    Sha256::digest(text.as_bytes())[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `s` as a head-only advance: one frame with its [`Head`] and no lists, naming the lists it keeps
+/// ([`lists_id`]). A server sends it instead of [`to_frames`] when the device was last sent a
+/// snapshot with the same lists on this connection (I2a2a step 4 review M4).
+pub fn advance_frame(s: &Snapshot) -> Frame {
+    let mut f = empty_chunk(&s.id(), 0, Some(s.head()));
+    if let Frame::HeldEvidence { more, base, .. } = &mut f {
+        *more = false;
+        *base = Some(lists_id(s));
+    }
+    f
+}
+
+/// The snapshot an advance makes of `base`: its lists, the advance's head. `None` when `frame` is no
+/// advance, or names other lists than `base`'s (the device then keeps what it has).
+pub fn advance(base: &Snapshot, frame: &Frame) -> Option<Snapshot> {
+    let Frame::HeldEvidence { chunk: 0, more: false, head: Some(h), base: Some(lists), .. } = frame else {
+        return None;
+    };
+    if h.account_id != base.account_id || h.epoch != base.epoch || *lists != lists_id(base) {
+        return None;
+    }
+    let e = &base.evidence;
+    let evidence = Evidence {
+        t_held_op: h.t_held_op.clone(),
+        t_held: h.t_held,
+        t_held_unproven: h.t_held_unproven,
+        through_seq: h.through_seq,
+        erase_fence_seq: h.erase_fence_seq,
+        quarantined: h.quarantined,
+        items: e.items.clone(),
+        applied: e.applied.clone(),
+        ever_won: e.ever_won.clone(),
+        unproven_ranges: e.unproven_ranges.clone(),
+        ..Default::default()
+    };
+    Some(Snapshot { account_id: h.account_id.clone(), epoch: h.epoch.clone(), covered: h.covered, evidence })
+}
+
 /// A snapshot being put back together from its chunks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assembly {
@@ -168,9 +217,14 @@ pub struct Assembly {
 /// Take one chunk into `slot`: the whole snapshot once its last chunk is in, else `None`. A chunk 0
 /// starts again; a chunk of another snapshot or out of order drops what was gathered.
 pub fn assemble(slot: &mut Option<Assembly>, frame: Frame) -> Option<Snapshot> {
-    let Frame::HeldEvidence { snapshot, chunk, more, head, items, applied, ever_won, unproven } = frame else {
+    let Frame::HeldEvidence { snapshot, chunk, more, head, items, applied, ever_won, unproven, base } = frame else {
         return None;
     };
+    if base.is_some() {
+        // an advance is no chunk of a run ([`advance`]); one arriving inside a run breaks it
+        *slot = None;
+        return None;
+    }
     if chunk == 0 {
         let Some(head) = head else {
             *slot = None;

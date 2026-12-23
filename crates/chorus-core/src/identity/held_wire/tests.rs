@@ -98,3 +98,32 @@ fn a_snapshot_names_ids_and_numbers_only() {
     fields.sort();
     assert_eq!(fields, ["decided_by", "detail", "front_id", "kind", "op_id", "reason"]);
 }
+
+/// Step 4 review M4: a head-only advance is one small frame; applied to the snapshot whose lists it
+/// names it gives the newer snapshot exactly, and on other lists, another account or another epoch
+/// it gives nothing. Inside a chunk run it breaks the run.
+#[test]
+fn an_advance_moves_only_the_head_of_the_lists_it_names() {
+    let base = snapshot(300);
+    let mut newer = base.clone();
+    newer.covered = 140;
+    newer.evidence.through_seq = Some(140);
+    let f = advance_frame(&newer);
+    assert!(wire(&f).len() < 512, "{}", wire(&f).len());
+    assert_eq!(advance(&base, &f), Some(newer.clone()));
+    assert_eq!(lists_id(&base), lists_id(&newer));
+    let mut other = base.clone();
+    other.evidence.applied.insert("one more".into());
+    assert_eq!(advance(&other, &f), None, "other lists");
+    for change in [|s: &mut Snapshot| s.epoch = "E9".into(), |s: &mut Snapshot| s.account_id = "x".into()] {
+        let mut b = base.clone();
+        change(&mut b);
+        assert_eq!(advance(&b, &f), None);
+    }
+    assert_eq!(advance(&base, &to_frames(&newer, 4096)[0]), None, "a chunk is no advance");
+    let frames = to_frames(&base, 4096);
+    let mut slot = None;
+    assert!(assemble(&mut slot, frames[0].clone()).is_none());
+    assert!(assemble(&mut slot, f).is_none());
+    assert!(slot.is_none(), "an advance breaks a run");
+}

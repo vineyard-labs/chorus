@@ -586,3 +586,32 @@ fn an_account_switch_drops_the_old_accounts_held_selection() {
     let _ = r.projection();
     assert!(r.projector.held_accounts().is_empty(), "{:?}", r.projector.held_accounts());
 }
+
+/// M4: a device takes a head-only advance over the newest snapshot it has, and adopts it once its
+/// ops are here; an advance naming other lists changes nothing.
+#[test]
+fn a_device_takes_an_advance_over_the_lists_it_holds() {
+    let ops = history();
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&ops), 0);
+    let first = snapshot("E", &ops);
+    evidence(&mut r, &first);
+    caught(&mut r, &ops);
+    let a = account();
+    let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
+    let next =
+        acked(5, 5, "front.change", Some(&a), json!({"action": "switch", "entries": entries, "effective_at": 2500}));
+    let mut newer = first.clone();
+    newer.covered = 5;
+    newer.evidence.through_seq = Some(5);
+    let mut wrong = newer.clone();
+    wrong.evidence.applied.insert(ops[0].id.clone());
+    r.on_frame(held_wire::advance_frame(&wrong), 0);
+    assert!(r.store.held_sync.as_ref().unwrap().staged.is_none(), "other lists: dropped");
+    r.on_frame(held_wire::advance_frame(&newer), 0);
+    r.on_frame(ops_frame(std::slice::from_ref(&next)), 0);
+    let hs = r.store.held_sync.as_ref().unwrap();
+    assert_eq!(hs.adopted.as_ref(), Some(&newer), "advanced and adopted");
+    assert!(!hidden(&mut r, &next.id), "covered: the fold applies the switch");
+}

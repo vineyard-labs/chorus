@@ -120,7 +120,23 @@ pub fn on_welcome(store: &mut MemStore, wanted: bool, epoch: &str, reconcile: bo
 /// a snapshot was staged.
 pub fn on_chunk(store: &mut MemStore, frame: Frame) -> bool {
     let Some(hs) = store.held_sync.as_mut() else { return false };
-    let Some(snap) = held_wire::assemble(&mut hs.assembling, frame) else { return false };
+    let advanced = match &frame {
+        // a head-only advance moves the newest snapshot's head; on other lists it is dropped
+        Frame::HeldEvidence { base: Some(_), .. } => {
+            hs.assembling = None;
+            let Some(snap) = hs.staged.as_ref().or(hs.adopted.as_ref()).and_then(|b| held_wire::advance(b, &frame))
+            else {
+                return false;
+            };
+            Some(snap)
+        }
+        _ => None,
+    };
+    let assembled = match advanced {
+        Some(snap) => Some(snap),
+        None => held_wire::assemble(&mut hs.assembling, frame),
+    };
+    let Some(snap) = assembled else { return false };
     if snap.epoch != hs.epoch {
         return false;
     }

@@ -331,6 +331,11 @@ pub enum Frame {
         /// The account's unproven (restored or imported) ops, as inclusive seq ranges.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unproven: Vec<(i64, i64)>,
+        /// A head-only advance ([`crate::identity::held_wire::advance_frame`]): the lists are those
+        /// of the snapshot whose [`crate::identity::held_wire::lists_id`] this names; only the head
+        /// moved. Set only on a single chunk 0 with no lists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     Ping {
         clock: ClockReading,
