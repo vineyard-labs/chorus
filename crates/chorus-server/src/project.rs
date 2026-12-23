@@ -1609,6 +1609,8 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         "key.root" | "key.wrap" | "key.device" | "key.recovery" => crate::keys::project(conn, o),
         // IDENTITY §4.7 (I3a): LWW by canonical (HLC, id) on the remap row
         "remap.reverse" => crate::remap::project(conn, o),
+        // D-548: the record of an unpacked plan part lives in the log only; nothing to project
+        "remap.unpacked" => Ok(()),
         "message.pin" | "message.unpin" => entity(conn, "message", o.entity().unwrap_or("")),
         "follow.request" | "follow.accept" | "follow.end" | "follow.set_ceiling" | "follow.set_prefs" => {
             entity(conn, "follow", o.entity().unwrap_or(""))?;

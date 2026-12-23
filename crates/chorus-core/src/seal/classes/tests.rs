@@ -389,9 +389,17 @@ fn samples() -> Vec<(&'static str, Value)> {
             json!({"effective_at":100,"until_at":200,"scope":"local","root":"mem_kai",
             "entries":[{"id":"ent_1","from":["mem_june"],"to":["mem_wren"],"mode":"replaced",
             "past":"heirs","counts":"merged","handles":"keep"}],"maintainer":"mem_kai",
-            "visibility":{"mode":"private"},"note":"env9","companion_ids":["op_1"]}),
+            "visibility":{"mode":"private"},"note":"env9","companion_ids":["op_1"],
+            "plan":{"edits":[{"kind":"member.archive","entity_id":"mem_june","payload":{}},
+            {"kind":"handle.move","payload":{"handle":"june","from":"mem_june","to":"mem_wren"}}],
+            "trash":["op_2"]}}),
         ),
         ("remap.reverse", json!({"reversed":true})),
+        (
+            "remap.unpacked",
+            json!({"remap_op_id":"op_3","part":"edits",
+            "outcomes":[{"index":1,"result":"refused","why":"taken"},{"index":0,"result":"superseded"}]}),
+        ),
         ("list.set", json!({"name":"Close friends","description":"People we trust.","visibility":{"mode":"private"}})),
         ("list.delete", json!({})),
         ("list.add", json!({"member_id":"mem_june"})),
@@ -1207,6 +1215,9 @@ fn post_files_seal_under_the_posts_item_key() {
 /// caught, so a change to `op.rs`'s kind-specific arms must update it in the same commit.
 const SHAPE_FIELDS: &[(&str, &[&str])] = &[
     ("remap.reverse", &["reversed"]),
+    // D-548 (`identity::plan`)
+    ("remap.create", &["plan"]),
+    ("remap.unpacked", &["remap_op_id", "part", "outcomes"]),
     (
         "attachment.create",
         &[

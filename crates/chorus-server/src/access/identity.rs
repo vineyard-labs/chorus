@@ -1512,6 +1512,9 @@ fn classified(kind: &str) -> Option<Touch> {
         | "emoji.delete"
         | "emoji.restore" => Nothing,
 
+        // D-548: the record of an unpacked plan part; the ops it reports on carry their own touch
+        "remap.unpacked" => Nothing,
+
         _ => return None,
     })
 }

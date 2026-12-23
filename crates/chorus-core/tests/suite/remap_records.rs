@@ -3,8 +3,9 @@
 //! Each case's ops are projected (`model::project`) in the order given and reversed, read back
 //! through `lineage::from_projection` (which hands the rows to `lineage::from_rows`, the one reader of
 //! the remap tables) and compared whole with `expect.lineage`; `expect.queries` then resolve ids
-//! through it. `refused` lists `remap.create` payloads `op::validate_new` refuses. The files name no
-//! Rust type, so the web and Android conformance runs can carry them once the bridges export lineage.
+//! through it. `refused` lists `remap.create` payloads `op::validate_new` refuses, each at its `v`.
+//! The files name no Rust type, so the web and Android conformance runs can carry them once the
+//! bridges export lineage.
 
 use std::path::{Path, PathBuf};
 
@@ -55,8 +56,15 @@ struct Query {
 #[derive(Deserialize)]
 struct Refused {
     name: String,
+    /// The op's version: 1 when absent, 2 for a payload carrying a plan (D-548).
+    #[serde(default = "one")]
+    v: u32,
     payload: Value,
     contains: String,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[test]
@@ -116,6 +124,7 @@ fn remap_record_fixtures_pass() {
             let o: Op = serde_json::from_value(json!({
                 "id": "0190a000-0000-7000-8000-0000000fffff",
                 "kind": "remap.create",
+                "v": r.v,
                 "scope": "account:0190a000-0000-7000-8000-00000000acc1",
                 "entity_id": "0190a000-0000-7000-8000-0000000ffffe",
                 "hlc": "000000000001-0000-00000001",

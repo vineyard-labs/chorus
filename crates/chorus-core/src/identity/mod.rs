@@ -30,6 +30,7 @@ mod relations;
 pub use expand::{GraphCache, Released, Surface};
 pub use relations::*;
 pub mod lineage;
+pub mod plan;
 pub mod presence;
 pub mod release;
 pub mod remap;

@@ -577,8 +577,14 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
                 if payload.and_then(|p| p.get("maintainer")).is_some_and(|v| !v.is_null()) {
                     add(CAP_IDENT4M);
                 }
+                // D-548: a plan is unpacked by an `ident3` server; its header says so
+                if o.v >= 2 || payload.is_some_and(|p| p.contains_key("plan")) {
+                    add(CAP_IDENT3);
+                }
             }
             "remap.reverse" => add(CAP_IDENT2),
+            // D-548 (plan review L7): the server's unpacking record counts as the header does
+            "remap.unpacked" => add(CAP_IDENT3),
             "card.set" => {
                 if payload.and_then(|p| p.get("selector")).is_some_and(|v| !v.is_null()) {
                     add(CAP_IDENT2);

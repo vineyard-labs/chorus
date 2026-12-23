@@ -342,9 +342,20 @@ fn fold(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> (P
 // ─── The records: `remap.create`, `remap.reverse` (§3.2, slice I3a) ───────────────────────────
 
 /// The keys a `remap.create` payload may carry (§3.2). `note` is listed so a device that writes one
-/// gets a plain refusal rather than "not a field": step 1 refuses it (§4.11, E3 seals it).
-pub const CREATE_FIELDS: &[&str] =
-    &["effective_at", "until_at", "scope", "root", "entries", "maintainer", "visibility", "note", "companion_ids"];
+/// gets a plain refusal rather than "not a field": step 1 refuses it (§4.11, E3 seals it). `plan`
+/// makes the op v2 (`op::event_version`, D-548) and is checked by [`super::plan::plan_problem`].
+pub const CREATE_FIELDS: &[&str] = &[
+    "effective_at",
+    "until_at",
+    "scope",
+    "root",
+    "entries",
+    "maintainer",
+    "visibility",
+    "note",
+    "companion_ids",
+    "plan",
+];
 const ENTRY_FIELDS: &[&str] = &["id", "from", "to", "mode", "past", "counts", "handles"];
 /// §3.2: at most this many entries in one remap.
 pub const MAX_ENTRIES: usize = 500;
@@ -443,6 +454,11 @@ fn create_rules(payload: &Value) -> Result<(), String> {
     };
     if companions.len() > MAX_COMPANIONS {
         return Err(format!("a remap names at most {MAX_COMPANIONS} companion ops"));
+    }
+    if let Some(plan) = obj.get("plan").filter(|v| !v.is_null())
+        && let Some(why) = super::plan::plan_problem(plan, &companions)
+    {
+        return Err(why);
     }
     let Some(entries) = obj.get("entries").and_then(Value::as_array) else {
         return Err("entries must be a list".into());

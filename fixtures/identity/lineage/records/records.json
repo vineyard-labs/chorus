@@ -1,5 +1,5 @@
 {
-  "description": "IDENTITY §3.2/§3.3 (I3a): remap.create and remap.reverse as records. Each case's ops, projected in the order given and reversed, read back through lineage::from_rows as `expect.lineage` (the Remap payload shape: remaps in §4.2's total order), and `expect.queries` resolve ids through it (lineage::resolve). `refused` lists remap.create payloads validate_new refuses, with a piece of the message.",
+  "description": "IDENTITY §3.2/§3.3 (I3a): remap.create and remap.reverse as records. Each case's ops, projected in the order given and reversed, read back through lineage::from_rows as `expect.lineage` (the Remap payload shape: remaps in §4.2's total order), and `expect.queries` resolve ids through it (lineage::resolve). `refused` lists remap.create payloads validate_new refuses, with a piece of the message, at version `v` (1 when absent; 2 carries a plan, D-548).",
   "cases": [
     {
       "name": "a remap reads back as written",
@@ -33,6 +33,131 @@
               "0190a000-0000-7000-8000-000000000900"
             ]
           }
+        }
+      ],
+      "expect": {
+        "lineage": {
+          "remaps": [
+            {
+              "id": "0190a000-0000-7000-8000-000000000001",
+              "effective_at": 100,
+              "until_at": null,
+              "scope": "partial",
+              "root": null,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "maintainer": null,
+              "reversed": false,
+              "hlc": "00000000000a-0000-00000001",
+              "companion_ids": [
+                "0190a000-0000-7000-8000-000000000900"
+              ]
+            }
+          ]
+        },
+        "queries": [
+          {
+            "id": "wren",
+            "written_at": 50,
+            "at": 150,
+            "reading": "record",
+            "expect": {
+              "ids": [
+                "ember"
+              ],
+              "recorded_as": "wren",
+              "ended": false
+            }
+          },
+          {
+            "id": "wren",
+            "written_at": 50,
+            "at": 50,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "wren"
+              ],
+              "recorded_as": null,
+              "ended": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a remap with a plan reads back as its rows (v2, D-548)",
+      "why": "D-548: remap.create v2 carries a plan the server unpacks; the plan is not a row, so the remap reads back exactly as without it",
+      "account": "0190a000-0000-7000-8000-00000000acc1",
+      "ops": [
+        {
+          "id": "0190a000-0000-7000-8000-000000000101",
+          "kind": "remap.create",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "00000000000a-0000-00000001",
+          "device_at": 10,
+          "payload": {
+            "effective_at": 100,
+            "scope": "partial",
+            "entries": [
+              {
+                "id": "e1",
+                "from": [
+                  "wren"
+                ],
+                "to": [
+                  "ember"
+                ],
+                "mode": "replaced",
+                "past": "heirs"
+              }
+            ],
+            "companion_ids": [
+              "0190a000-0000-7000-8000-000000000900"
+            ],
+            "plan": {
+              "edits": [
+                {
+                  "kind": "member.archive",
+                  "entity_id": "0190a000-0000-7000-8000-000000000201",
+                  "payload": {}
+                },
+                {
+                  "kind": "handle.move",
+                  "payload": {
+                    "handle": "wren",
+                    "from": "0190a000-0000-7000-8000-000000000201",
+                    "to": "0190a000-0000-7000-8000-000000000202"
+                  }
+                },
+                {
+                  "kind": "group.add_member",
+                  "entity_id": "0190a000-0000-7000-8000-000000000203",
+                  "payload": {
+                    "member_id": "0190a000-0000-7000-8000-000000000202"
+                  }
+                }
+              ],
+              "trash": [
+                "0190a000-0000-7000-8000-000000000301"
+              ]
+            }
+          },
+          "v": 2
         }
       ],
       "expect": {
@@ -828,6 +953,213 @@
         ]
       },
       "contains": "each entry needs its own id"
+    },
+    {
+      "name": "a plan entry carrying its own id",
+      "v": 2,
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "companion_ids": [
+          "0190a000-0000-7000-8000-000000000900"
+        ],
+        "plan": {
+          "edits": [
+            {
+              "kind": "member.archive",
+              "entity_id": "0190a000-0000-7000-8000-000000000201",
+              "payload": {},
+              "id": "0190a000-0000-7000-8000-000000000401"
+            }
+          ],
+          "trash": []
+        }
+      },
+      "contains": "id is not a plan edit field"
+    },
+    {
+      "name": "a plan edit of another kind",
+      "v": 2,
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "companion_ids": [
+          "0190a000-0000-7000-8000-000000000900"
+        ],
+        "plan": {
+          "edits": [
+            {
+              "kind": "member.delete",
+              "entity_id": "0190a000-0000-7000-8000-000000000201",
+              "payload": {}
+            }
+          ],
+          "trash": []
+        }
+      },
+      "contains": "a plan edit's kind is one of"
+    },
+    {
+      "name": "the same switch moved to Trash twice",
+      "v": 2,
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "companion_ids": [
+          "0190a000-0000-7000-8000-000000000900"
+        ],
+        "plan": {
+          "edits": [],
+          "trash": [
+            "0190a000-0000-7000-8000-000000000301",
+            "0190a000-0000-7000-8000-000000000301"
+          ]
+        }
+      },
+      "contains": "same switch to Trash twice"
+    },
+    {
+      "name": "a companion moved to Trash",
+      "v": 2,
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "companion_ids": [
+          "0190a000-0000-7000-8000-000000000900"
+        ],
+        "plan": {
+          "edits": [],
+          "trash": [
+            "0190a000-0000-7000-8000-000000000900"
+          ]
+        }
+      },
+      "contains": "listed in companion_ids"
+    },
+    {
+      "name": "a handle move naming an entity",
+      "v": 2,
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "companion_ids": [
+          "0190a000-0000-7000-8000-000000000900"
+        ],
+        "plan": {
+          "edits": [
+            {
+              "kind": "handle.move",
+              "entity_id": "0190a000-0000-7000-8000-000000000201",
+              "payload": {
+                "handle": "wren",
+                "from": "0190a000-0000-7000-8000-000000000201",
+                "to": "0190a000-0000-7000-8000-000000000202"
+              }
+            }
+          ],
+          "trash": []
+        }
+      },
+      "contains": "a handle move has no entity_id"
+    },
+    {
+      "name": "a plan on a v1 remap",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "companion_ids": [
+          "0190a000-0000-7000-8000-000000000900"
+        ],
+        "plan": {
+          "edits": [
+            {
+              "kind": "member.archive",
+              "entity_id": "0190a000-0000-7000-8000-000000000201",
+              "payload": {}
+            }
+          ],
+          "trash": []
+        }
+      },
+      "contains": "this remap.create is version 2, not 1"
     }
   ]
 }

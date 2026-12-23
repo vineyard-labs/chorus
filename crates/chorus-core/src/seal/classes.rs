@@ -787,7 +787,18 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("remap.create", "maintainer"),
     ("remap.create", "visibility"),
     ("remap.create", "companion_ids"),
+    // D-548: the plan the server unpacks (ids, kinds and claims the server reads and writes) and
+    // its record of what it did not make (codes only)
+    ("remap.create", "plan.edits.*.kind"),
+    ("remap.create", "plan.edits.*.entity_id"),
+    ("remap.create", "plan.edits.*.payload"),
+    ("remap.create", "plan.trash"),
     ("remap.reverse", "reversed"),
+    ("remap.unpacked", "remap_op_id"),
+    ("remap.unpacked", "part"),
+    ("remap.unpacked", "outcomes.*.index"),
+    ("remap.unpacked", "outcomes.*.result"),
+    ("remap.unpacked", "outcomes.*.why"),
     ("list.set", "visibility"),
     ("list.add", "member_id"),
     ("list.remove", "member_id"),

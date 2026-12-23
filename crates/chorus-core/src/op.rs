@@ -592,8 +592,13 @@ pub static CATALOGUE: &[KindSpec] = &[
     // LWW by canonical (HLC, id) on the remap row, keyed by the op's entity.
     // Append kinds carry no allowlist here (the seal tables read one as leaf paths, and `entries`
     // is a list); `lineage::create_problem` refuses a key outside `CREATE_FIELDS` instead.
-    k!("remap.create", "remap", Account, Append),
+    // v2 (D-548) carries a `plan` the server unpacks; the version is what the payload is
+    // ([`event_version`]), so a v1 remap stays v1.
+    KindSpec { v: 2, ..k!("remap.create", "remap", Account, Append) },
     k!("remap.reverse", "remap", Account, Special),
+    // D-548: the server's record of one unpacked part of a plan; server-only (ingest refuses it from
+    // a device) and never projected: the log is where it lives.
+    k!("remap.unpacked", "remap_unpacked", Account, Special),
     k!("list.set", "member_list", Account, Set, LIST_FIELDS),
     k!("list.delete", "member_list", Account, Delete),
     k!("list.add", "member_list_item", Account, SetAdd),
@@ -648,11 +653,13 @@ const FRONT_V3_FIELDS: &[&str] = &["layer_ids", "blend_id", "annotation", "break
 /// The payload version of an **event** op (D-536, IDENTITY §3.1), dispatched explicitly from what
 /// the payload is, never from a field diff: `front.change` is v3 with any I6 field, v2 when it
 /// carries `replaces` (I2's replacement), else v1; `front.review_resolve` is v2 for a `held:` review
-/// id, else v1 (a D-037 card). `None` for every other kind. Validation then refuses an op whose `v`
-/// disagrees (`validate_new`), and the front fold never folds one ([`crate::front_history`]), so
-/// a v1 op cannot smuggle v2 content past an old core and an ordinary switch is never stamped v2.
+/// id, else v1 (a D-037 card); `remap.create` is v2 when it carries a `plan` (D-548), else v1.
+/// `None` for every other kind. Validation then refuses an op whose `v` disagrees
+/// (`validate_new`), and the front fold never folds one ([`crate::front_history`]), so a v1 op
+/// cannot smuggle v2 content past an old core and an ordinary switch is never stamped v2.
 pub fn event_version(kind: &str, payload: &Value) -> Option<u32> {
     match kind {
+        "remap.create" => Some(if payload.get("plan").is_some() { 2 } else { 1 }),
         "front.change" => {
             let v3 = |o: &Value| o.as_object().is_some_and(|m| FRONT_V3_FIELDS.iter().any(|k| m.contains_key(*k)));
             let resume_layer = payload["action"] == "resume" && payload.get("layer_id").is_some();
@@ -1118,6 +1125,12 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
                 return Err(OpError::MissingEntity);
             }
             if let Some(why) = crate::identity::lineage::reverse_problem(p) {
+                return bad(&why);
+            }
+        }
+        // D-548: codes only; that no device writes one is ingest's (`ServerOnlyMarker`)
+        "remap.unpacked" => {
+            if let Some(why) = crate::identity::plan::unpacked_problem(p) {
                 return bad(&why);
             }
         }
