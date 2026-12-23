@@ -2389,10 +2389,11 @@ fn only_a_remap_reads_the_whole_log_for_the_ledger() {
 /// held late split), `resolved` (the same, applied) and `follower` (an item, a follower and a space).
 /// Their split is of a member who fronted once. `bigitem` splits one who fronted half the history: its
 /// item names every switch the split rewrites, so it costs what that list costs, and has no limit.
-/// The rows S2 and S3 are for are measured without a limit: `legacy` (only `front.switch`, so the
-/// publication folds the log), `restored` (1, 100, 1,000 restored switches), `imported`, and
-/// `quarantined`, which stays slow by design; so is `items` (1,000 held switches), which grows with the
-/// items. `push500` is one push of 500 restored switches, in total.
+/// The publication cache (S2) holds two more rows to the same limits: `legacy` (only `front.switch`,
+/// no named front) and `restored` (one restored switch, so the two publication folds differ). Measured
+/// without a limit: `restored100` and `restored1000` (each restored switch is in the frontier until S3),
+/// `imported`, and `quarantined`, which stays slow by design; so is `items` (1,000 held switches), which
+/// grows with the items. `push500` is one push of 500 restored switches, in total.
 ///
 /// Run with: `cargo test -p chorus-server --profile gate --test identity
 /// identity_held::held_hot_path_long_history_budget -- --exact --ignored --nocapture`
@@ -2400,8 +2401,8 @@ fn only_a_remap_reads_the_whole_log_for_the_ledger() {
 #[ignore = "release-mode §13 held hot-path budget"]
 fn held_hot_path_long_history_budget() {
     let base = 1_795_000_000_000i64;
-    // switch p50, read p50, switch p95, read p95, ledger p50 (µs)
-    let measure = |kind: &str, history: u64, cap: bool| -> [u128; 5] {
+    // switch p50, read p50, switch p95, read p95, ledger p50 (µs), whole-log loads in the 100 rounds
+    let measure = |kind: &str, history: u64, cap: bool| -> [u128; 6] {
         let _g = cap.then(held::enable_ident3_for_test);
         let env = Env::new(&format!("bench-{history}-{kind}-{cap}"));
         let (_l, conn) = env.open_server();
@@ -2438,7 +2439,9 @@ fn held_hot_path_long_history_budget() {
             }
             tx.commit().unwrap();
         }
+        // what a server that took these ops one by one has: the own front and the legacy timeline
         chorus_server::fronts::rebuild_account(&conn, &acct).unwrap();
+        project::account_front(&conn, &format!("account:{acct}")).unwrap();
         let t = base + 20_000_000;
         if imported {
             held::fold_after_import(&conn, &acct).unwrap();
@@ -2497,12 +2500,13 @@ fn held_hot_path_long_history_budget() {
             "push500" => {
                 let st = std::time::Instant::now();
                 restore(500, 20_001);
-                return [st.elapsed().as_micros(), 0, 0, 0, 0];
+                return [st.elapsed().as_micros(), 0, 0, 0, 0, 0];
             }
             _ => {}
         }
 
         let mut us = [Vec::new(), Vec::new(), Vec::new()];
+        let whole = held::whole_loads_for_test();
         for i in 0..100u64 {
             let t = base + 30_000_000 + (i as i64) * 1000;
             let op = next(&s1, 30_000 + i, if i % 2 == 0 { &kit } else { &rin }, t);
@@ -2522,13 +2526,13 @@ fn held_hot_path_long_history_budget() {
         }
         us.iter_mut().for_each(|v| v.sort_unstable());
         let [sw, rd, led] = &us;
-        [sw[50], rd[50], sw[95], rd[95], led[50]]
+        let whole = u128::from(held::whole_loads_for_test() - whole);
+        [sw[50], rd[50], sw[95], rd[95], led[50], whole]
     };
     let only: Option<String> = std::env::var("HELD_BENCH_ONLY").ok();
     let mut p50 = std::collections::BTreeMap::new();
-    let limited = ["inactive", "clean", "remap", "item", "resolved", "follower"];
-    let unlimited =
-        ["bigitem", "legacy", "restored", "restored100", "restored1000", "imported", "items", "quarantined"];
+    let limited = ["inactive", "clean", "remap", "item", "resolved", "follower", "legacy", "restored"];
+    let unlimited = ["bigitem", "restored100", "restored1000", "imported", "items", "quarantined"];
     let mut over = Vec::new();
     for kind in limited.into_iter().chain(unlimited).chain(["push500"]) {
         if only.as_deref().is_some_and(|o| !o.split(',').any(|k| k == kind)) {
@@ -2539,7 +2543,7 @@ fn held_hot_path_long_history_budget() {
         for &history in sizes {
             // the same account with held review off: what it pays today
             for cap in if limit { [false, true].as_slice() } else { &[true] } {
-                let [sw, rd, sw95, rd95, led] = measure(kind, history, *cap);
+                let [sw, rd, sw95, rd95, led, whole] = measure(kind, history, *cap);
                 if kind == "push500" {
                     println!(
                         "§13 {history:>6} switches, {kind:<12} one push of 500 restored switches: {}ms",
@@ -2549,7 +2553,7 @@ fn held_hot_path_long_history_budget() {
                 }
                 let name = if *cap { kind.to_string() } else { format!("{kind} (off)") };
                 println!(
-                    "§13 {history:>6} switches, {name:<18} switch p50={sw:>7}us p95={sw95:>7}us | read p50={rd:>7}us p95={rd95:>7}us | ledger p50={led:>7}us"
+                    "§13 {history:>6} switches, {name:<18} switch p50={sw:>7}us p95={sw95:>7}us | read p50={rd:>7}us p95={rd95:>7}us | ledger p50={led:>7}us | whole-log loads {whole}"
                 );
                 p50.insert((kind, history, *cap), [sw, rd]);
             }
@@ -2559,13 +2563,20 @@ fn held_hot_path_long_history_budget() {
         }
         for (what, i) in [("switch", 0), ("read", 1)] {
             let (cost, off) = (p50[&(kind, 10_000, true)][i], p50[&(kind, 10_000, false)][i]);
-            if cost > off + 1000 {
+            let (small, small_off) = (p50[&(kind, 1_000, true)][i], p50[&(kind, 1_000, false)][i]);
+            // two databases differ by a few per cent run to run: below a 1 ms limit for a 1 ms switch,
+            // above it for a `legacy` switch, which writes its timeline's daily rows (24 ms at 10,000
+            // switches with held review off too)
+            let noise = off / 10;
+            if cost > off + 1000 + noise {
                 over.push(format!("{kind}: a {what} took {cost}us, against {off}us with held review off"));
             }
-            // flat: ten times the history costs at most 10 % more, plus noise
-            let small = p50[&(kind, 1_000, true)][i];
-            if cost > small + small / 10 + 300 {
-                over.push(format!("{kind}: a {what} took {cost}us at 10,000 switches and {small}us at 1,000"));
+            // flat: what held review adds does not grow with the history (10 % more, plus noise)
+            let (added, added_small) = (cost.saturating_sub(off), small.saturating_sub(small_off));
+            if added > added_small + small / 10 + 300 + noise {
+                over.push(format!(
+                    "{kind}: a {what} took {cost}us ({off}us off) at 10,000 switches and {small}us ({small_off}us off) at 1,000"
+                ));
             }
         }
     }
