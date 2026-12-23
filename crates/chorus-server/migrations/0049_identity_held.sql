@@ -51,3 +51,15 @@ CREATE TABLE IF NOT EXISTS identity_ledger_win (
     op_id      TEXT NOT NULL,
     PRIMARY KEY(account_id, op_id)
 );
+-- What followers and spaces may see of an account's fronts while held review is on (I2a2a S2):
+-- the two publication folds, each stored as front_system_cache stores its index. Derived, rebuilt by
+-- held/publication.rs; `with_unproven` is NULL while both publication masks are equal. Holds front
+-- and layer names (project::DERIVED, data_locations).
+CREATE TABLE IF NOT EXISTS front_publication_cache (
+    account_id       TEXT PRIMARY KEY,
+    version          INTEGER NOT NULL,
+    last_front_seq   INTEGER NOT NULL,
+    masks            TEXT NOT NULL,
+    without_unproven TEXT NOT NULL,
+    with_unproven    TEXT
+);

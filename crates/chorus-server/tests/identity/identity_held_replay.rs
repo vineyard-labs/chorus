@@ -409,11 +409,10 @@ impl Run {
             assert_eq!(current.system, folded.system, "{}: own front's setup", tag());
             assert_eq!(current.resolved, folded.resolved, "{}: own front", tag());
         }
-        // the publication, from the cache or the dual fold
+        // the publication: the row every write keeps current, a reader that may not write, and a fold
         if let Some(l) = &full {
             let want = core_held::publication_fold(&self.acct, &ops, l);
-            let got = notifier::published_for_test(&self.conn, &self.acct).unwrap().unwrap();
-            assert_eq!(got, want, "{}: publication", tag());
+            self.check_publication(&want, &tag());
         }
         // the legacy timeline and the review cards, which a guarded append keeps too
         let tables = || ["switch", "front_interval"].map(|t| held::table_text_for_test(&self.conn, t).unwrap());
@@ -441,10 +440,37 @@ impl Run {
         db::set_meta(&self.conn, "generation", &generation).unwrap();
     }
 
+    /// What followers and spaces get (`held::publication`) is `want`, the dual fold of the whole log:
+    /// from the row the writes keep current, on a reader's connection, and folded with no row.
+    fn check_publication(&self, want: &core_held::Publication, tag: &str) {
+        let row = || held::table_text_for_test(&self.conn, "front_publication_cache").unwrap();
+        let current = held::publication_row_is_current_for_test(&self.conn, &self.acct).unwrap();
+        assert!(current, "{tag}: no current publication row after the write");
+        let read = |query_only: bool| {
+            self.conn.pragma_update(None, "query_only", query_only).unwrap();
+            let got = notifier::published_for_test(&self.conn, &self.acct);
+            self.conn.pragma_update(None, "query_only", false).unwrap();
+            got.unwrap().unwrap()
+        };
+        let kept = row();
+        assert_eq!(read(false), *want, "{tag}: publication");
+        assert_eq!(read(true), *want, "{tag}: publication, reader");
+        assert_eq!(kept, row(), "{tag}: a current row was written again");
+        // without a row a reader folds and saves nothing; a writer folds and saves what a rebuild makes
+        self.conn.execute("DELETE FROM front_publication_cache", []).unwrap();
+        assert_eq!(read(true), *want, "{tag}: publication, reader, no row");
+        assert_eq!(row(), "", "{tag}: a reader wrote");
+        assert_eq!(read(false), *want, "{tag}: publication, no row");
+        assert_eq!(kept, row(), "{tag}: the row a read makes is not the row the writes kept");
+    }
+
     fn check_quarantined(&self, when: &str) {
         let tag = || format!("seed {} {when}", self.seed);
+        // the first read finds the damage (an op the server refused may not have)
         let l = held::load_ledger(&self.conn, &self.acct).unwrap().unwrap();
         assert!(l.quarantined, "{}", tag());
+        let rows = held::table_text_for_test(&self.conn, "front_publication_cache").unwrap();
+        assert_eq!(rows, "", "{}: a quarantined account keeps a publication row", tag());
         let folded = front_history::fold_masked(&self.acct, &self.log().0, &l.mask);
         if let Some(current) = chorus_server::fronts::current(&self.conn, &self.acct).unwrap() {
             assert_eq!(current.resolved, folded.resolved, "{}: own front", tag());
@@ -908,4 +934,43 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
     ] {
         assert!(seen.get(need).copied().unwrap_or(0) as u64 >= cases / 20, "too few '{need}': {seen:?}");
     }
+}
+
+/// The check above catches a row that answers stale: one left from before a switch, made to look
+/// current (its seq, masks and watermark all match), shows the earlier front.
+#[test]
+fn a_stale_publication_row_is_caught() {
+    let _g = held::enable_ident3_for_test();
+    let run = Run::new(1, false);
+    let s = run.s1.clone();
+    run.store(&s, holds_on_op(&s, 100), BASE, false);
+    let switch = |n: u64, member: &str| {
+        let entries = json!([{"subject_type": "member", "subject_id": member, "layer_id": "front"}]);
+        let at = BASE + n as i64 * 1000;
+        let mut o =
+            run.change(&s, n, 1, &run.acct, json!({"action": "switch", "effective_at": at, "entries": entries}));
+        o.hlc = Hlc::new(at as u64, 0, 1);
+        run.store(&s, o, at, false).unwrap();
+        run.check(&format!("switch {n}"));
+    };
+    switch(101, &run.members[0]);
+    let old: (String, Option<String>) = run
+        .conn
+        .query_row("SELECT without_unproven, with_unproven FROM front_publication_cache", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    switch(102, &run.members[1]);
+    run.conn
+        .execute(
+            "UPDATE front_publication_cache SET without_unproven = json_set(?1, '$.guard.ledger', last_front_seq),
+                with_unproven = json_set(?2, '$.guard.ledger', last_front_seq)",
+            rusqlite::params![old.0, old.1],
+        )
+        .unwrap();
+    assert!(held::publication_row_is_current_for_test(&run.conn, &run.acct).unwrap(), "the planted row looks current");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.check("planted")));
+    let text = caught.expect_err("a stale row passed the check");
+    let text = text.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(text.contains(": publication"), "caught for another reason: {text}");
 }

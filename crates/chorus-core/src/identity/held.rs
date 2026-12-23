@@ -451,6 +451,19 @@ impl Publication {
         Publication { fronts, layers: system.layers.into_iter().map(|(id, l)| (id, l.name)).collect() }
     }
 
+    /// The publication of the two folds [`publication_fold`] makes: `with` is the fold under
+    /// `pub_with_unproven`, `None` when that mask equals `pub_without_unproven`.
+    pub fn of_folds(
+        without: crate::front_projection::Current,
+        with: Option<crate::front_projection::Current>,
+    ) -> Publication {
+        let without = Publication::of(without);
+        match with {
+            Some(with) => without.both(Publication::of(with)),
+            None => without,
+        }
+    }
+
     /// What both publications say.
     fn both(self, mut other: Publication) -> Publication {
         let mut fronts = BTreeMap::new();
@@ -489,13 +502,10 @@ pub fn publication_fold<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>
     let ops: Vec<&Op> = ops.into_iter().collect();
     let fold = |mask: &Mask| {
         let f = front_history::fold_masked(account, ops.iter().copied(), mask);
-        Publication::of(crate::front_projection::Current { system: f.system, resolved: f.resolved })
+        crate::front_projection::Current { system: f.system, resolved: f.resolved }
     };
-    let without = fold(&ledger.pub_without_unproven);
-    if ledger.pub_without_unproven == ledger.pub_with_unproven {
-        return without;
-    }
-    without.both(fold(&ledger.pub_with_unproven))
+    let with = (ledger.pub_without_unproven != ledger.pub_with_unproven).then(|| fold(&ledger.pub_with_unproven));
+    Publication::of_folds(fold(&ledger.pub_without_unproven), with)
 }
 
 /// A front presence write the ledger knows (§8.2's M, §4.10's old-id op).

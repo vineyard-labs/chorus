@@ -113,7 +113,7 @@ const FRONT_SEQ: &str = "SELECT coalesce(max(seq),0) FROM op INDEXED BY op_front
      WHERE scope=?1 AND status='applied' AND kind GLOB 'front.*'
        AND (?2 IS NULL OR seq < ?2)";
 
-fn front_seq(conn: &Connection, account: &str, before: Option<i64>) -> anyhow::Result<i64> {
+pub(crate) fn front_seq(conn: &Connection, account: &str, before: Option<i64>) -> anyhow::Result<i64> {
     Ok(conn.prepare_cached(FRONT_SEQ)?.query_row(params![format!("account:{account}"), before], |r| r.get(0))?)
 }
 

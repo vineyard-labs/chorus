@@ -183,20 +183,7 @@ struct Published {
 }
 
 fn published_snapshot(conn: &Connection, account: &str) -> anyhow::Result<Option<Published>> {
-    let Some(ledger) = crate::held::load_ledger(conn, account)? else { return Ok(None) };
-    // When both publication folds are the own fold (nothing restored waits for a decision), the
-    // front cache already holds the answer (Opus L2 / Astra M8). `current_readonly`, because a
-    // reader asks this too and may not repair a stale cache.
-    if !ledger.quarantined
-        && ledger.pub_without_unproven == ledger.mask
-        && ledger.pub_with_unproven == ledger.mask
-        && let Some(current) = crate::fronts::current_readonly(conn, account)?
-    {
-        return Ok(Some(Published { ledger, view: Publication::of(current) }));
-    }
-    let ops = crate::fronts::account_ops(conn, account)?;
-    let view = chorus_core::identity::held::publication_fold(account, &ops, &ledger);
-    Ok(Some(Published { ledger, view }))
+    Ok(crate::held::publication::published(conn, account)?.map(|(ledger, view)| Published { ledger, view }))
 }
 
 /// [`published_snapshot`], for the test that compares it with the fold it may skip.

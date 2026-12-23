@@ -17,7 +17,10 @@ use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod publication;
 mod repair;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use publication::row_is_current_for_test as publication_row_is_current_for_test;
 pub use repair::{RepairReport, repair_account};
 #[cfg(test)]
 mod tests;
@@ -100,6 +103,24 @@ pub fn advance_erase_fence(conn: &Connection, max_seq: i64) -> anyhow::Result<i6
     let next = cur.max(max_seq);
     crate::db::set_meta(conn, ERASE_FENCE_KEY, &next.to_string())?;
     Ok(next)
+}
+
+/// Whether the account's checkpoint carries the quarantine mark: then nothing about its fronts may
+/// leave it, whatever its log says (D-544), and [`publication::published`] reads no op.
+fn marked_quarantined(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    if !is_enabled() || is_suppressed_for_import() {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached("SELECT quarantined FROM identity_ledger_checkpoint WHERE account_id = ?1")?
+        .query_row([account], |r| r.get::<_, i64>(0))
+        .optional()?
+        .is_some_and(|q| q != 0))
+}
+
+/// A reader's connection (`Db::read()` sets `query_only`): it may fold, never write.
+fn read_only(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))?)
 }
 
 /// Whether `account` currently has a row in `identity_ledger_checkpoint`.
@@ -892,7 +913,7 @@ fn refresh_account_projections(
     crate::remap::recompute_reversals(conn, account, excluded_reversals)?;
     crate::project::account_front(conn, &format!("account:{account}"))?;
     crate::fronts::rebuild_account(conn, account)?;
-    Ok(())
+    publication::rebuild(conn, account)
 }
 
 /// Quarantine changes every answer about the account at once. The flag itself is what makes the
@@ -1367,6 +1388,7 @@ pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Resu
                 && !is_simple_live_front_op(o)
                 && fold_stored(conn, account, &evidence, (&frontier, &unproven), Some(&o.id))?
                     .map_or(true, |before| ledger.shifts(&before, o));
+            publication::after_op(conn, account, o, &ledger, shifted)?;
             Ok(AfterOp { ledger: Some(ledger), shifted })
         }
     }
@@ -1456,7 +1478,7 @@ fn load(conn: &Connection, account: &str, whole: bool) -> anyhow::Result<Option<
         return Ok(None);
     }
     // Note: connection may be read-only on reader pool; only persist quarantine when writable.
-    let readonly = conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))?;
+    let readonly = read_only(conn)?;
     let state = inspect_account(conn, account, None, None, !readonly)?;
     let evidence = match state {
         AccountState::Inactive => return Ok(None),

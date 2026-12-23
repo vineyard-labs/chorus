@@ -82,9 +82,11 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// Version 5 JSON-encodes every present relationship condition value (v4 stored booleans as
 /// numeric text `'1'`/`'0'` and malformed strings as raw text); it also pins a boolean-conditioned row.
 /// Version 6 adds `identity_ledger_checkpoint`, `front_held`, and `identity_ledger_win` to
-/// `DERIVED`/`RETAINED` (0049, I2a2a, D-544; empty while `CAP_IDENT3` stays off).
+/// `DERIVED`/`RETAINED` (0049, I2a2a, D-544; empty while `CAP_IDENT3` stays off). Re-pinned at 6 when
+/// `front_publication_cache` joined `DERIVED` (I2a2a S2): 0049 is not deployed, and the table is empty
+/// while `CAP_IDENT3` stays off; hashed without it the digest is the old pin (`7d2e43b8`).
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (6, "7d2e43b8d5916419a3783490614efcf6e7acdd447a0c0ef72b0a5b1df646be0d");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (6, "58a3882709cb71c83479dc81691caf491b26ba196e72de5a6e8edc5c6c10e473");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -2127,6 +2129,8 @@ pub(crate) const DERIVED: &[&str] = &[
     "identity_ledger_checkpoint",
     "front_held",
     "identity_ledger_win",
+    // I2a2a S2: what followers and spaces may see of an account's fronts (`held::publication`); names
+    "front_publication_cache",
 ];
 
 /// Secondary indexes on derived tables that projecting never reads through (only the read APIs
@@ -2901,6 +2905,10 @@ fn rebuild_on(
         account_front(tx, &format!("account:{account}"))?;
     }
     crate::fronts::backfill(tx)?;
+    // after the own front caches, like them (I2a2a S2): what followers and spaces may see
+    for account in crate::held::checkpoint_accounts(tx)? {
+        crate::held::publication::rebuild(tx, &account)?;
+    }
     time("(named front current state)", t.elapsed());
     let t = std::time::Instant::now();
     tx.execute(
