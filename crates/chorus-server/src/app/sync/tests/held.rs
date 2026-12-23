@@ -74,6 +74,13 @@ fn live_evidence_reaches_the_own_devices_before_their_ops_and_no_one_else() {
     assert_eq!(head["epoch"], f_epoch());
     let ops_to = got[1][&d(3)][1]["to"].as_i64().unwrap();
     assert_eq!(head["covered"].as_i64(), Some(ops_to), "the evidence covers the batch it precedes");
+    // M4: the switch moved no list, so the device gets the head only, naming the lists it was sent
+    assert!(got[0][&d(3)][0]["base"].is_null(), "the first snapshot on a socket goes whole");
+    let base = got[1][&d(3)][0]["base"].as_str().expect("a head-only advance");
+    let first: Frame = serde_json::from_value(got[0][&d(3)][0].clone()).unwrap();
+    let mut slot = None;
+    let first = chorus_core::identity::held_wire::assemble(&mut slot, first).expect("one chunk");
+    assert_eq!(base, chorus_core::identity::held_wire::lists_id(&first));
     assert_eq!(kinds(&got[2][&d(3)]), ["ops:account"], "a batch that moves no ledger");
     assert_eq!(kinds(&got[3][&d(4)]), ["held_evidence", "ops:account"], "account 9 gets its own");
     assert_eq!(kinds(&got[3][&d(3)]), Vec::<String>::new());

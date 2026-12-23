@@ -49,12 +49,16 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
         }
         let calls = code.contains("evidence::frames(")
             || code.contains("evidence::chunks(")
-            || code.contains("evidence::snapshot(");
+            || code.contains("evidence::snapshot(")
+            || code.contains("evidence::package(")
+            || code.contains("evidence::welcome(");
         if calls && !CALLERS.contains(&rel) {
             out.push(format!("{rel} sends held evidence outside the three delivery points"));
         }
         // a cached snapshot is sent only to a device the module says reads it
-        if code.contains("evidence::chunks(") && !code.contains("evidence::wanted(") {
+        if (code.contains("evidence::chunks(") || code.contains("evidence::package("))
+            && !code.contains("evidence::wanted(")
+        {
             out.push(format!("{rel} sends held chunks without asking `evidence::wanted`"));
         }
     }
@@ -105,6 +109,10 @@ fn planted_bypass() {
     assert!(!violations("src/notifier.rs", "fn f() { crate::held::evidence::frames(c, a, e, k, 1)?; }").is_empty());
     let unasked = "fn f() { crate::held::evidence::chunks(c, a, e, 1)?; }";
     assert!(!violations("src/app/sync.rs", unasked).is_empty());
+    let unasked = "fn f() { q.held(crate::held::evidence::package(&s, 1)); }";
+    assert!(!violations("src/app/sync.rs", unasked).is_empty());
+    let elsewhere = "fn f() { crate::held::evidence::welcome(c, a, e, k, 1)?; }";
+    assert!(!violations("src/app/routes.rs", elsewhere).is_empty());
     // the same words in a comment, a string or a test module are not code
     let quiet = "// Frame::HeldEvidence\nfn f() { let s = \"held_wire CAP_IDENT3\"; }\n#[cfg(test)]\nmod tests { fn g() { to_frames(); } }\n";
     assert_eq!(violations("src/app/routes.rs", quiet), Vec::<String>::new());

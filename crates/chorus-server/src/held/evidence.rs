@@ -11,7 +11,8 @@
 //! No whole log is read.
 
 use super::*;
-use chorus_core::identity::held_wire::{self, Snapshot};
+use chorus_core::identity::held_wire;
+pub use chorus_core::identity::held_wire::Snapshot;
 use chorus_core::sync::{CAP_IDENT3, Frame};
 
 /// Whether a device that stated `caps` is sent held evidence: the release enables `ident3` and the
@@ -60,6 +61,29 @@ pub fn frames(
         return Ok(Vec::new());
     }
     chunks(conn, account, epoch, budget)
+}
+
+/// What a socket's queue keeps of `s` for one device (`Queue::held`): the name of its lists, its
+/// chunks under `budget`, and the same as a head-only advance, which the queue sends instead when
+/// that socket last wrote a snapshot with the same lists (step 4 review M4: an ordinary switch moves
+/// only the head, and the lists grow with the account's held history).
+pub fn package(s: &Snapshot, budget: usize) -> (String, Vec<Frame>, Frame) {
+    (held_wire::lists_id(s), held_wire::to_frames(s, budget), held_wire::advance_frame(s))
+}
+
+/// [`package`] of the account's evidence now, for a device that stated `caps` right after its
+/// Welcome; `None` when it is not sent any ([`wanted`]).
+pub fn welcome(
+    conn: &Connection,
+    account: &str,
+    epoch: &str,
+    caps: &[String],
+    budget: usize,
+) -> anyhow::Result<Option<(String, Vec<Frame>, Frame)>> {
+    if !wanted(caps) {
+        return Ok(None);
+    }
+    Ok(Some(package(&snapshot(conn, account, epoch)?, budget)))
 }
 
 /// The chunk size for a socket queue bounded at `max_bytes` (0: unbounded): a quarter of it, so a

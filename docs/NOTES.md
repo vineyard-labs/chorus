@@ -930,9 +930,21 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   from `held::welcome_caps`, which adds `ident3` wherever `held::is_enabled` is true. A test server
   with the per-server switch on otherwise sent evidence that real devices dropped (step 5's first
   find). In a release build it is exactly `release_enabled_caps`.
-- **A snapshot goes into a socket's queue whole, outside the byte bound** (`Queue::snapshot`, at most
-  two waiting). Evidence grows with the account's held history, so a snapshot larger than
-  `sync_queue_bytes` would otherwise close the socket on every Welcome.
+- **Held evidence waits in one slot per socket, outside the byte bound** (`Queue::held`; step 4
+  fixes, replacing step 5's `Queue::snapshot` with its two waiting snapshots). Evidence grows with
+  the account's held history, so a snapshot larger than `sync_queue_bytes` would otherwise close the
+  socket on every Welcome. A newer snapshot replaces one still waiting, at the older one's place: a
+  slow device holds one waiting and one being written, and is never closed for it. Arriving ahead of
+  the ops it covers is safe, because the device stages it and keeps out what no adopted snapshot
+  covers (rule 1). The writer decides at write time: lists unchanged since the last snapshot written
+  on this socket go as a head-only advance (`held_wire::advance_frame`, a few hundred bytes); other
+  lists, the first snapshot of a socket, and anything after a catch-up prefix (which may carry
+  evidence the slot did not see) go whole. A device applies an advance only over a snapshot whose
+  `lists_id` it names, and drops it otherwise (it then keeps its evidence until the next whole one).
+- **The fan-out reads each moved account's evidence before it takes the peers lock**
+  (`HeldOwed::new`). It still runs under the writer, so nothing commits in between, and frames are
+  queued under the lock in the same order. A device of an account that connected in between is read
+  for under the lock.
 - **Tests that back up or restore with held review on hold `held::enable_ident3_for_test`** around
   `backup::create`, `check_restorable` and `restore`: they rebuild and verify on the calling thread,
   and with the switch off there the rebuilt front projections differ from the live ones

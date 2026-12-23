@@ -710,7 +710,22 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                 crate::metrics::get().queue_seen(waiting);
                 let (item, written) = queued.take(&counters);
                 let sent = match item {
-                    Outgoing::Paged(prefix) => prefix.deliver(&mut sink).await.is_ok(),
+                    Outgoing::Paged(prefix) => {
+                        counters.forget_held_written();
+                        prefix.deliver(&mut sink).await.is_ok()
+                    }
+                    Outgoing::Held => {
+                        let mut ok = true;
+                        for f in counters.take_held() {
+                            let item = Outgoing::Sync(Box::new(f));
+                            let Ok(text) = serde_json::to_string(&item) else { continue };
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    }
                     item => match serde_json::to_string(&item) {
                         Ok(text) => sink.send(Message::Text(text.into())).await.is_ok(),
                         Err(_) => true,
@@ -1412,7 +1427,9 @@ fn send_held_evidence(
     caps: &[String],
 ) -> anyhow::Result<()> {
     let budget = crate::held::evidence::budget(queue.max_bytes());
-    queue.snapshot(crate::held::evidence::frames(conn, account, epoch, caps, budget)?);
+    if let Some(waiting) = crate::held::evidence::welcome(conn, account, epoch, caps, budget)? {
+        queue.held(waiting);
+    }
     Ok(())
 }
 
@@ -1875,6 +1892,7 @@ pub(crate) fn fan_out(
     // Only a permission that names `view`/`history` can have moved a predicate (D8's audit).
     let rechecked: BTreeSet<&str> =
         fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
+    let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     // The caller holds the db lock, so scopes cannot change during this fan-out.
     //
@@ -1929,7 +1947,6 @@ pub(crate) fn fan_out(
     };
     let mut gates: HashMap<String, bool> = HashMap::new();
     let mut seen: HashMap<(String, bool, i64), bool> = HashMap::new();
-    let mut owed = HeldOwed::new(s, conn, fresh);
     for device in &devices {
         let Some(p) = peers.get(device) else { continue };
         let gated = gated_of(conn, p)?;
@@ -2004,11 +2021,15 @@ pub(crate) fn fan_out(
 struct HeldOwed<'a> {
     moved: BTreeSet<&'a str>,
     epoch: String,
-    read: HashMap<(String, usize), Vec<Frame>>,
+    /// Each moved account's evidence, read once: before the peers lock for the accounts a device
+    /// then read it for (the fan-out runs under the writer, so nothing commits in between, and the
+    /// queue order is the order the lock gives), under it for one that connected meanwhile.
+    read: HashMap<String, crate::held::evidence::Snapshot>,
+    packed: HashMap<(String, usize), queue::HeldWaiting>,
 }
 
 impl<'a> HeldOwed<'a> {
-    fn new(s: &AppState, conn: &Connection, fresh: &'a [Op]) -> Self {
+    fn new(s: &AppState, conn: &Connection, fresh: &'a [Op]) -> anyhow::Result<Self> {
         let moved: BTreeSet<&str> = if crate::held::is_enabled() {
             fresh
                 .iter()
@@ -2019,7 +2040,28 @@ impl<'a> HeldOwed<'a> {
             BTreeSet::new()
         };
         let epoch = if moved.is_empty() { String::new() } else { s.epoch(conn) };
-        Self { moved, epoch, read: HashMap::new() }
+        let mut owed = Self { moved, epoch, read: HashMap::new(), packed: HashMap::new() };
+        if owed.moved.is_empty() {
+            return Ok(owed);
+        }
+        let readers: Vec<String> = {
+            let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+            owed.moved
+                .iter()
+                .filter(|a| {
+                    peers
+                        .holders(&format!("account:{a}"))
+                        .filter_map(|d| peers.get(d))
+                        .any(|p| p.account == **a && crate::held::evidence::wanted(&p.caps))
+                })
+                .map(|a| a.to_string())
+                .collect()
+        };
+        for account in readers {
+            let snap = crate::held::evidence::snapshot(conn, &account, &owed.epoch)?;
+            owed.read.insert(account, snap);
+        }
+        Ok(owed)
     }
 
     fn queue(&mut self, conn: &Connection, p: &Peer) -> anyhow::Result<()> {
@@ -2029,13 +2071,17 @@ impl<'a> HeldOwed<'a> {
         {
             return Ok(());
         }
+        if !self.read.contains_key(&p.account) {
+            let snap = crate::held::evidence::snapshot(conn, &p.account, &self.epoch)?;
+            self.read.insert(p.account.clone(), snap);
+        }
         let budget = crate::held::evidence::budget(p.queue.max_bytes());
         let key = (p.account.clone(), budget);
-        if !self.read.contains_key(&key) {
-            let frames = crate::held::evidence::chunks(conn, &p.account, &self.epoch, budget)?;
-            self.read.insert(key.clone(), frames);
+        if !self.packed.contains_key(&key) {
+            let waiting = crate::held::evidence::package(&self.read[&p.account], budget);
+            self.packed.insert(key.clone(), waiting);
         }
-        p.queue.snapshot(self.read[&key].clone());
+        p.queue.held(self.packed[&key].clone());
         Ok(())
     }
 }
@@ -2099,9 +2145,9 @@ fn fan_out_reference(
         .collect();
     let rechecked: BTreeSet<&str> =
         fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
+    let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     let mut scopes_by_account: HashMap<&str, BTreeSet<String>> = HashMap::new();
-    let mut owed = HeldOwed::new(s, conn, fresh);
     for (device, p) in peers.iter_mut() {
         let now_scopes = match scopes_by_account.entry(p.account.as_str()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),

@@ -158,6 +158,10 @@ enum Outgoing {
     Read(serde_json::Value),
     #[serde(skip)]
     Paged(paged::Prefix),
+    /// The place of the socket's waiting held evidence (`queue::Queue::held`): the writer sends
+    /// what waits there when it reaches it.
+    #[serde(skip)]
+    Held,
 }
 
 /// A connected device.
