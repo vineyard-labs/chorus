@@ -15,19 +15,19 @@ use chorus_server::{backup, held, ingest, project, purge};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-struct Env {
-    root: PathBuf,
-    cfg: Config,
+pub(crate) struct Env {
+    pub(crate) root: PathBuf,
+    pub(crate) cfg: Config,
 }
 
 impl Env {
-    fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         let env = Self::new_restore_target(tag);
         fs::create_dir_all(&env.cfg.server.data_dir).unwrap();
         env
     }
 
-    fn new_restore_target(tag: &str) -> Self {
+    pub(crate) fn new_restore_target(tag: &str) -> Self {
         let root =
             PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("i2a2a-{tag}-{:016x}", rand::random::<u64>()));
         let data = root.join("data");
@@ -39,7 +39,7 @@ impl Env {
         Self { root, cfg }
     }
 
-    fn open_server(&self) -> (ServerLock, Connection) {
+    pub(crate) fn open_server(&self) -> (ServerLock, Connection) {
         let lock = ServerLock::hold(&self.cfg).unwrap();
         let conn = chorus_server::open_for_server(&self.cfg, &lock).unwrap();
         (lock, conn)
@@ -52,11 +52,11 @@ impl Drop for Env {
     }
 }
 
-fn uid(n: u64) -> String {
+pub(crate) fn uid(n: u64) -> String {
     new_id(1_795_000_000_000 + n, [n as u8; 10])
 }
 
-fn make_account(conn: &Connection, id: &str, handle: &str) -> (Session, Session) {
+pub(crate) fn make_account(conn: &Connection, id: &str, handle: &str) -> (Session, Session) {
     conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?2,1000)", params![id, handle])
         .unwrap();
     conn.execute("INSERT INTO scope_access(account_id,scope) VALUES (?1,?2)", params![id, format!("account:{id}")])
@@ -82,7 +82,15 @@ fn make_account(conn: &Connection, id: &str, handle: &str) -> (Session, Session)
     (s1, s2)
 }
 
-fn mk_op(s: &Session, n: u64, kind: &str, v: u32, entity: Option<&str>, seen_seq: i64, payload: Value) -> Op {
+pub(crate) fn mk_op(
+    s: &Session,
+    n: u64,
+    kind: &str,
+    v: u32,
+    entity: Option<&str>,
+    seen_seq: i64,
+    payload: Value,
+) -> Op {
     serde_json::from_value(json!({
         "id": uid(n),
         "kind": kind,
@@ -98,7 +106,7 @@ fn mk_op(s: &Session, n: u64, kind: &str, v: u32, entity: Option<&str>, seen_seq
     .unwrap()
 }
 
-fn push(conn: &Connection, s: &Session, mut op: Op, now: i64, restore: bool) -> Op {
+pub(crate) fn push(conn: &Connection, s: &Session, mut op: Op, now: i64, restore: bool) -> Op {
     if restore {
         op.account_id = Some(s.account_id.clone());
         op.occurred_at = Some(op.device_at);
@@ -109,18 +117,18 @@ fn push(conn: &Connection, s: &Session, mut op: Op, now: i64, restore: bool) -> 
     accepted.expect("op should be newly accepted").op
 }
 
-fn seed_members(conn: &Connection, s: &Session, members: &[(&str, &str)], base_n: u64) {
+pub(crate) fn seed_members(conn: &Connection, s: &Session, members: &[(&str, &str)], base_n: u64) {
     for (n, (id, name)) in (base_n..).zip(members.iter()) {
         let op = mk_op(s, n, "member.create", 1, Some(id), 0, json!({"name": name}));
         push(conn, s, op, 1_795_000_000_000 + (n as i64) * 1000, false);
     }
 }
 
-fn holds_on_op(s: &Session, n: u64) -> Op {
+pub(crate) fn holds_on_op(s: &Session, n: u64) -> Op {
     mk_op(s, n, "pref.set", 1, None, 0, json!({"device": "", "key": core_held::HOLDS_ON, "value": true}))
 }
 
-fn switch_op(s: &Session, n: u64, member: &str, at: i64) -> Op {
+pub(crate) fn switch_op(s: &Session, n: u64, member: &str, at: i64) -> Op {
     mk_op(
         s,
         n,
@@ -136,7 +144,7 @@ fn switch_op(s: &Session, n: u64, member: &str, at: i64) -> Op {
     )
 }
 
-fn split_op(s: &Session, n: u64, remap_id: &str, from: &str, to1: &str, to2: &str, seen_seq: i64) -> Op {
+pub(crate) fn split_op(s: &Session, n: u64, remap_id: &str, from: &str, to1: &str, to2: &str, seen_seq: i64) -> Op {
     mk_op(
         s,
         n,
@@ -158,11 +166,11 @@ fn split_op(s: &Session, n: u64, remap_id: &str, from: &str, to1: &str, to2: &st
     )
 }
 
-fn resolve_op(s: &Session, n: u64, review_id: &str, resolution: &str) -> Op {
+pub(crate) fn resolve_op(s: &Session, n: u64, review_id: &str, resolution: &str) -> Op {
     mk_op(s, n, "front.review_resolve", 2, None, 0, json!({"review_id": review_id, "resolution": resolution}))
 }
 
-fn is_quarantined(conn: &Connection, acct: &str) -> bool {
+pub(crate) fn is_quarantined(conn: &Connection, acct: &str) -> bool {
     conn.query_row("SELECT quarantined FROM identity_ledger_checkpoint WHERE account_id = ?1", [acct], |r| {
         r.get::<_, i64>(0)
     })
@@ -834,7 +842,10 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     // preserving owner's front history (D-546), and repair restores full active checkpoint + publication.
     assert!(is_quarantined(&conn_u, &acct_holds), "uncheckpointed holds_on fails closed until backfill/repair");
     assert_eq!(own_body_ids(&conn_u, &acct_holds), vec![moss.clone()], "Opus L3 / D-546: owner history preserved");
-    assert!(published_body_ids(&conn_u, &acct_holds).is_empty(), "uncheckpointed holds_on hides publication until repair");
+    assert!(
+        published_body_ids(&conn_u, &acct_holds).is_empty(),
+        "uncheckpointed holds_on hides publication until repair"
+    );
     let rep = held::repair_account(&conn_u, &acct_holds).unwrap();
     assert!(rep.repaired);
     assert!(!is_quarantined(&conn_u, &acct_holds));
@@ -919,7 +930,7 @@ fn fresh_client_without_epoch_and_zero_cursor_does_not_reconcile_while_positive_
 
 // ─── Step 3 named tests ──────────────────────────────────────────────────────
 
-fn add_follow(conn: &Connection, follow_id: &str, follower: &str, target: &str) {
+pub(crate) fn add_follow(conn: &Connection, follow_id: &str, follower: &str, target: &str) {
     conn.execute(
         "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
          VALUES (?1,?2,?3,'active','{\"share_current_front\":true,\"switch_notifications\":true,\"delay\":{\"min_s\":0,\"max_s\":0},\"allow_now\":true,\"levels\":[\"front\",\"cocon\",\"present\"]}','{}',1000)",
@@ -928,7 +939,7 @@ fn add_follow(conn: &Connection, follow_id: &str, follower: &str, target: &str) 
     .unwrap();
 }
 
-fn setup_shared_space(conn: &Connection, space_id: &str, owner: &str, other: &str) {
+pub(crate) fn setup_shared_space(conn: &Connection, space_id: &str, owner: &str, other: &str) {
     conn.execute(
         "INSERT INTO space(id,kind,owner_account_id,name,created_at) VALUES (?1,'shared',?2,'S',1000)",
         params![space_id, owner],
@@ -948,7 +959,7 @@ fn setup_shared_space(conn: &Connection, space_id: &str, owner: &str, other: &st
     .unwrap();
 }
 
-fn published_body_ids(conn: &Connection, acct: &str) -> Vec<String> {
+pub(crate) fn published_body_ids(conn: &Connection, acct: &str) -> Vec<String> {
     let cur = chorus_server::fronts::current(conn, acct).unwrap();
     chorus_server::notifier::front_presence(conn, acct, cur.as_ref(), "")
         .unwrap()
@@ -1393,7 +1404,7 @@ fn released_cause_timing_noop_space_status_idempotence() {
 
 // ─── Round 2 review tests (D-546, Opus H1/H2/M3, Astra H4/H5/M9) ─────────────
 
-fn own_body_ids(conn: &Connection, acct: &str) -> Vec<String> {
+pub(crate) fn own_body_ids(conn: &Connection, acct: &str) -> Vec<String> {
     chorus_server::fronts::current(conn, acct)
         .unwrap()
         .and_then(|c| c.resolved.get(acct).map(|f| f.notifications.iter().map(|e| e.subject_id.clone()).collect()))

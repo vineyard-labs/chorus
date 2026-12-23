@@ -2389,3 +2389,143 @@ async fn a_slow_device_waits_before_its_next_catch_up() {
     assert!(s.spools.slots().try_acquire_owned().is_ok(), "and no spool permit");
     s.shutdown();
 }
+
+/// I2a2a with D-547: the ops of a unit reach the held ledger one after another inside one
+/// savepoint. A replacement and the resolution that selects it are stored whole, and their release
+/// reaches the follower once. A refused unit leaves no trace: not in the ledger, not in the
+/// projections, not in what waits for a follower.
+#[test]
+fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
+    use chorus_core::identity::held::{HOLDS_ON, Part, item_id};
+    let _g = crate::held::enable_ident3_for_test();
+    let fixture = Fixture::new(&[1, 9], &[(1, 2), (9, 4)]);
+    let caps = [chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT3, chorus_core::sync::CAP_IDENT4];
+    let sess = ingest::Session {
+        caps: caps.map(Into::into).to_vec(),
+        account_id: id(1),
+        device_id: id(2),
+        sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let base = 1_795_000_000_000i64;
+    let make = |n: u64, kind: &str, v: u32, entity: Option<String>, payload: serde_json::Value| Op {
+        id: new_id(n, [7; 10]),
+        kind: kind.into(),
+        v,
+        scope: format!("account:{}", id(1)),
+        entity_id: entity,
+        hlc: Hlc::new(base as u64 + n, 0, 1),
+        device_at: base + n as i64,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+        unit: Vec::new(),
+    };
+    let unit = |mut ops: Vec<Op>| {
+        let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+        for o in &mut ops {
+            o.unit = ids.clone();
+        }
+        ops
+    };
+    let m = |n: u8| new_id(3, [n; 10]);
+    let front = |n: u8| json!([{"subject_type": "member", "subject_id": m(n), "layer_id": "front"}]);
+    let conn = fixture.s.db.write(Class::Ingest);
+    conn.execute(
+        "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
+         VALUES (?1,?2,?3,'active',?4,'{}',0)",
+        rusqlite::params![
+            id(50),
+            id(9),
+            id(1),
+            json!({"share_current_front": true, "switch_notifications": true, "levels": ["front"]}).to_string()
+        ],
+    )
+    .unwrap();
+    let take = |o: Op| {
+        let now = o.device_at;
+        let (ack, new) = ingest::accept(&conn, &sess, o, now, false).unwrap();
+        assert_eq!(ack.error, None);
+        new.unwrap().op
+    };
+    for n in 1..=3 {
+        take(make(u64::from(n), "member.create", 1, Some(m(n)), json!({"name": format!("m{n}")})));
+    }
+    take(make(10, "pref.set", 1, None, json!({"device": "", "key": HOLDS_ON, "value": true})));
+    let entries = json!([{"id": "e1", "from": [m(1)], "to": [m(2), m(3)], "mode": "recreated", "past": "heirs"}]);
+    let split = json!({"effective_at": base, "scope": "partial", "entries": entries});
+    take(make(11, "remap.create", 1, Some(id(60)), split));
+    let switch = json!({"action": "switch", "effective_at": base + 12, "entries": front(1)});
+    let held_switch = take(make(12, "front.change", 1, Some(id(1)), switch));
+    let item = item_id(&held_switch.id, &Part::Lineage);
+
+    let state = || -> Vec<String> {
+        [
+            "SELECT group_concat(through_seq || integrity_hash || quarantined) FROM identity_ledger_checkpoint",
+            "SELECT group_concat(item_id || applied || coalesce(resolution, '-') || by) FROM front_held",
+            "SELECT group_concat(op_id) FROM identity_ledger_win",
+            "SELECT group_concat(projection || append_guard || last_front_seq) FROM front_system_cache",
+            "SELECT group_concat(config_seq || config_op_id || presence_seq || presence_op_id) FROM identity_cache",
+            "SELECT group_concat(id || payload || due_at) FROM notification",
+            "SELECT group_concat(id) FROM op",
+        ]
+        .iter()
+        .map(|sql| conn.query_row(sql, [], |r| r.get::<_, Option<String>>(0)).unwrap().unwrap_or_default())
+        .collect()
+    };
+    let replacement = |n: u64, member: u8| {
+        let payload = json!({"action": "switch", "history_only": true, "effective_at": base + 12,
+            "entries": front(member), "replaces": [item]});
+        make(n, "front.change", 2, Some(id(1)), payload)
+    };
+    let placing = |n: u64, by: &[&Op]| {
+        let by: Vec<&str> = by.iter().map(|o| o.id.as_str()).collect();
+        make(n, "front.review_resolve", 2, None, json!({"review_id": item, "resolution": "replaced", "by": by}))
+    };
+    let current = || -> Vec<String> {
+        crate::notifier::front_presence(&conn, &id(1), None, "").unwrap().into_iter().map(|p| p.subject_id).collect()
+    };
+    let mut held = Vec::new();
+    let before = state();
+    assert!(current().is_empty(), "precondition: the switch waits");
+
+    // refused at its last op, after the replacement and the resolution were folded
+    let rep = replacement(20, 2);
+    let mut foreign = make(22, "member.create", 1, Some(m(9)), json!({"name": "x"}));
+    foreign.scope = format!("account:{}", id(9));
+    let run = unit(vec![rep.clone(), placing(21, &[&rep]), foreign]);
+    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 100_000, &mut held).unwrap();
+    assert!(answers.iter().all(|r| r.error.is_some()) && fresh.is_empty(), "{answers:?}");
+    assert_eq!(state(), before, "a refused unit must leave the ledger and everything read from it alone");
+    assert!(current().is_empty());
+    crate::held::verify_for_backup(&conn, &conn).unwrap();
+
+    // the resolution first: it waits for its replacement inside the unit
+    let rep = replacement(30, 2);
+    let run = unit(vec![placing(29, &[&rep]), rep]);
+    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 200_000, &mut held).unwrap();
+    assert!(answers.iter().all(|r| r.error.is_none()), "{answers:?}");
+    assert_eq!(fresh.len(), 2);
+    assert_eq!(current(), vec![m(2)], "the placement is published once the unit is in");
+    let told: i64 =
+        conn.query_row("SELECT count(*) FROM notification WHERE cancelled_at IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(told, 1, "one release, told once");
+    crate::held::verify_for_backup(&conn, &conn).unwrap();
+    drop(conn);
+    let mut conn = fixture.s.db.write(Class::Ingest);
+    let tables = ["front_held", "identity_ledger_win", "front_system_cache", "named_front_presence", "remap"];
+    let dump = |conn: &Connection| -> Vec<String> {
+        tables.iter().map(|t| crate::held::table_text_for_test(conn, t).unwrap()).collect()
+    };
+    let live = dump(&conn);
+    crate::project::rebuild(&mut conn).unwrap();
+    assert_eq!(dump(&conn), live, "a rebuild of what the unit stored agrees");
+}

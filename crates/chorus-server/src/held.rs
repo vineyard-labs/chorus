@@ -84,16 +84,6 @@ pub fn enable_ident3_for_test() -> Ident3Guard {
     Ident3Guard { prev, _not_send: std::marker::PhantomData }
 }
 
-/// Filter front ops through a held ledger's mask for `front_effective::fold` callers (`handover.rs`,
-/// `api_fronts.rs`): excludes ops in `mask.out` and unselected v2 replacements (D-443, Opus M6).
-pub fn filter_front_ops<'a>(ops: &'a [Op], mask: &chorus_core::front_history::Mask) -> Vec<&'a Op> {
-    ops.iter()
-        .filter(|o| {
-            !mask.out.contains(&o.id) && (o.kind != "front.change" || o.v != 2 || mask.selected.contains(&o.id))
-        })
-        .collect()
-}
-
 /// Current restore erase fence sequence (0 when unset).
 pub fn erase_fence_seq(conn: &Connection) -> anyhow::Result<i64> {
     Ok(crate::db::meta(conn, ERASE_FENCE_KEY)?.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0))
@@ -140,12 +130,12 @@ pub struct ReleasedCause {
     pub notify: chorus_core::front::Notify,
 }
 
-fn outcome_folds(ledger: &Ledger, op_id: &str) -> bool {
+/// How `op_id` stands in the fold: as it is, or through these replacements; `None`: it is held out.
+fn folds_as<'a>(ledger: &'a Ledger, op_id: &str) -> Option<&'a [String]> {
     match ledger.outcomes.get(op_id) {
-        None => true,
-        Some(core_held::Outcome::Applied) => true,
-        Some(core_held::Outcome::Replaced { by }) => by.iter().all(|id| ledger.mask.selected.contains(id)),
-        _ => false,
+        None | Some(core_held::Outcome::Applied) => Some(&[]),
+        Some(core_held::Outcome::Replaced { by }) if by.iter().all(|id| ledger.mask.selected.contains(id)) => Some(by),
+        _ => None,
     }
 }
 
@@ -173,12 +163,9 @@ pub fn released_causes(
     }
     let mut out = Vec::new();
     for (op_id, outcome) in &after.outcomes {
-        if !outcome_folds(after, op_id) {
-            continue;
-        }
-        if let Some(prev) = before
-            && outcome_folds(prev, op_id)
-        {
+        let Some(now) = folds_as(after, op_id) else { continue };
+        // placed again by other replacements is a release too: followers have the old placement
+        if before.is_some_and(|prev| folds_as(prev, op_id) == Some(now)) {
             continue;
         }
         let Some(target_op) = crate::oplog::by_id(conn, op_id)? else { continue };
@@ -229,13 +216,16 @@ pub fn is_held_relevant_op(o: &Op) -> bool {
     if !o.scope.starts_with("account:") {
         return false;
     }
-    o.kind.starts_with("front.")
-        || o.kind.starts_with("remap.")
-        || (o.kind == "pref.set"
-            && o.v == 1
-            && o.payload.get("key").and_then(|v| v.as_str()) == Some(core_held::HOLDS_ON)
-            && o.payload.get("value") == Some(&serde_json::Value::Bool(true))
-            && o.payload.get("device").and_then(|v| v.as_str()) == Some(""))
+    o.kind.starts_with("front.") || o.kind.starts_with("remap.") || turns_holds_on(o)
+}
+
+/// Whether `o` is an account-wide `identity.holds_on = true`, the op that can set `T_held` (§8.2).
+pub fn turns_holds_on(o: &Op) -> bool {
+    o.kind == "pref.set"
+        && o.v == 1
+        && o.payload.get("key").and_then(|v| v.as_str()) == Some(core_held::HOLDS_ON)
+        && o.payload.get("value") == Some(&serde_json::Value::Bool(true))
+        && o.payload.get("device").and_then(|v| v.as_str()) == Some("")
 }
 
 fn is_deciding_kind(kind: &str) -> bool {
@@ -445,6 +435,28 @@ pub fn compute_integrity_hash_for_test(conn: &Connection, account: &str) -> anyh
     let win_rows = load_win_rows(conn, account)?;
     let prov = load_provenance_tuples(conn, account)?;
     Ok(compute_digest(&cp, &held_rows, &win_rows, &prov))
+}
+
+/// Test helper: every row of `table`, in a stable order, as text.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn table_text_for_test(conn: &Connection, table: &str) -> anyhow::Result<String> {
+    let mut st = conn.prepare(&format!("SELECT * FROM {table}"))?;
+    let n = st.column_count();
+    let mut rows = st
+        .query_map([], |r| {
+            (0..n)
+                .map(|i| {
+                    Ok(match r.get_ref(i)? {
+                        rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                        other => format!("{other:?}"),
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?
+        .map(|r| r.map(|v| v.join("|")))
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.sort();
+    Ok(rows.join("\n"))
 }
 
 /// Purge override map matching `project::rebuild_within`.
@@ -753,14 +765,45 @@ fn refresh_account_projections(
     Ok(())
 }
 
+/// Quarantine changes every answer about the account at once. The flag itself is what makes the
+/// readers fail closed, so a step that fails here is reported and does not undo it.
 fn refresh_quarantined_projections(conn: &Connection, account: &str) {
-    if let Ok(Some(ledger)) = load_ledger(conn, account) {
-        let _ = refresh_account_projections(conn, account, &ledger.excluded_reversals);
-    }
+    let report = |step: &str, done: anyhow::Result<()>| {
+        if let Err(e) = done {
+            tracing::error!(account, step, error = %format!("{e:#}"), "quarantined account not fully refreshed");
+        }
+    };
+    // No op bumps a revision here, so what the threads cached of the old lineage and front is made
+    // unreachable the way a rebuild does it.
+    report("caches", crate::db::rotate_generation(conn).map(drop));
+    let projections = load_ledger(conn, account).and_then(|l| match l {
+        Some(l) => refresh_account_projections(conn, account, &l.excluded_reversals),
+        None => Ok(()),
+    });
+    report("projections", projections);
     // Astra H1: immediately narrow any pending/shown follower and space reveals on quarantine.
     let now = crate::now_ms();
-    let _ = crate::notifier::narrow_pending_and_shown(conn, account, now);
-    let _ = crate::space_fronts::narrow_pending_and_shown(conn, account, now);
+    report("followers", crate::notifier::narrow_pending_and_shown(conn, account, now));
+    report("spaces", crate::space_fronts::narrow_pending_and_shown(conn, account, now));
+}
+
+/// A purge can hold back a switch that was let in (the reversal or the decision that freed it is gone):
+/// what followers and spaces still show of it is withdrawn.
+pub(crate) fn narrow_after_purge(conn: &Connection, now: i64) -> anyhow::Result<()> {
+    for account in checkpoint_accounts(conn)? {
+        crate::notifier::narrow_pending_and_shown(conn, &account, now)?;
+        crate::space_fronts::narrow_pending_and_shown(conn, &account, now)?;
+    }
+    Ok(())
+}
+
+/// [`AfterOp::shifted`], carried out: once the op is projected, everything derived from the
+/// account's earlier front and remap ops is derived again under the new ledger.
+pub(crate) fn refresh_shifted(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let Some(account) = o.scope.strip_prefix("account:") else { return Ok(()) };
+    let excluded = load_ledger(conn, account)?.map(|l| l.excluded_reversals).unwrap_or_default();
+    refresh_account_projections(conn, account, &excluded)?;
+    crate::access::identity::after_held_shift(conn, account, o)
 }
 
 fn mark_quarantined_existing(conn: &Connection, account: &str, reason: &str) -> anyhow::Result<()> {
@@ -1035,7 +1078,12 @@ fn empty_clean_ledger(evidence: Evidence) -> Ledger {
     }
 }
 
-fn has_newer_held_op(conn: &Connection, account: &str, after_seq: i64, before_seq: Option<i64>) -> anyhow::Result<bool> {
+fn has_newer_held_op(
+    conn: &Connection,
+    account: &str,
+    after_seq: i64,
+    before_seq: Option<i64>,
+) -> anyhow::Result<bool> {
     let scope = format!("account:{account}");
     Ok(conn
         .prepare_cached(
@@ -1057,6 +1105,9 @@ fn has_any_remap_op(conn: &Connection, account: &str) -> anyhow::Result<bool> {
         .query_row([scope], |r| r.get(0))?)
 }
 
+/// A front op that only adds itself: whatever it is judged, no earlier op is judged otherwise for it.
+/// Everything that names another op (amend, retract, unretract, a resolution, a replacement) or a
+/// remap is not one.
 fn is_simple_live_front_op(o: &Op) -> bool {
     o.v == 1
         && matches!(
@@ -1065,55 +1116,60 @@ fn is_simple_live_front_op(o: &Op) -> bool {
         )
         || (o.kind == "front.change"
             && o.v == 1
-            && !matches!(
-                o.payload.get("action").and_then(|v| v.as_str()),
-                Some("amend" | "retract" | "unretract")
-            ))
+            && !matches!(o.payload.get("action").and_then(|v| v.as_str()), Some("amend" | "retract" | "unretract")))
+}
+
+/// What an op did to its account's held ledger ([`after_op`]).
+#[derive(Default)]
+pub struct AfterOp {
+    /// The ledger with the op in it; `None`: held review is off for the account.
+    pub ledger: Option<Ledger>,
+    /// The op changed how **earlier** ops are treated ([`Ledger::shifts`]): a late remap brought back,
+    /// a resolution, a restored turn-on. Appending the op to what was derived from them is not
+    /// enough ([`refresh_shifted`]).
+    pub shifted: bool,
 }
 
 /// Update one account's held ledger inside the live-write transaction (before hooks/projections).
 /// Validates existing stored evidence first (never re-signs corrupt evidence; never raises `rules`).
-pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Result<Option<Ledger>> {
+pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Result<AfterOp> {
     if !is_enabled() {
-        return Ok(None);
+        return Ok(AfterOp::default());
     }
-    let Some(account) = o.scope.strip_prefix("account:") else { return Ok(None) };
+    let Some(account) = o.scope.strip_prefix("account:") else { return Ok(AfterOp::default()) };
     let relevant = is_held_relevant_op(o);
     if !relevant {
         // Non-held-relevant unproven ops in an account with an active checkpoint must still advance
         // the provenance-bound integrity_hash (after validating existing state).
         if !unproven_write {
-            return Ok(None);
+            return Ok(AfterOp::default());
         }
         let has_cp: bool = conn
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM identity_ledger_checkpoint WHERE account_id = ?1)")?
             .query_row([account], |r| r.get(0))?;
         if !has_cp {
-            return Ok(None);
+            return Ok(AfterOp::default());
         }
     }
     let state = inspect_account_for_append(conn, account, &o.id)?;
     match state {
-        AccountState::Quarantined => Ok(None),
+        // The own history still follows a (fail-closed) ledger, folded from the log alone; the same
+        // ops can move what it takes from the earlier ones.
+        AccountState::Quarantined => Ok(AfterOp { ledger: None, shifted: relevant && !is_simple_live_front_op(o) }),
         AccountState::Inactive => {
-            if !(o.kind == "pref.set"
-                && o.v == 1
-                && o.payload.get("key").and_then(|v| v.as_str()) == Some(core_held::HOLDS_ON)
-                && o.payload.get("value") == Some(&serde_json::Value::Bool(true))
-                && o.payload.get("device").and_then(|v| v.as_str()) == Some(""))
-            {
-                return Ok(None);
+            if !turns_holds_on(o) {
+                return Ok(AfterOp::default());
             }
             let (ops, unproven) = load_account_ops(conn, account, None)?;
             let ev = Evidence { erase_fence_seq: erase_fence_seq(conn)?, ..Default::default() };
             let ledger = core_held::fold_with_unproven(account, &ops, &ev, &unproven);
             if ledger.t_held.is_some() {
                 write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
-                // Opus H2: refresh derived projections on turn-on so `front_system_cache` matches rebuild.
-                refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
-                return Ok(Some(ledger));
+                // Opus H2: the turn-on refreshes the derived projections, so `front_system_cache`
+                // matches a rebuild.
+                return Ok(AfterOp { ledger: Some(ledger), shifted: true });
             }
-            Ok(None)
+            Ok(AfterOp::default())
         }
         AccountState::Valid { mut evidence, rules } => {
             // Opus L2 / Astra M8: O(1) incremental checkpoint advance on ordinary live front ops
@@ -1146,21 +1202,27 @@ pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Resu
                     "UPDATE identity_ledger_checkpoint SET through_seq = ?2, integrity_hash = ?3 WHERE account_id = ?1",
                 )?
                 .execute(params![account, new_seq, digest])?;
-                return Ok(Some(empty_clean_ledger(*evidence)));
+                return Ok(AfterOp { ledger: Some(empty_clean_ledger(*evidence)), shifted: false });
             }
             let (ops, unproven) = load_account_ops(conn, account, None)?;
             match core_held::restore_evidence(account, &ops, &evidence, &unproven) {
                 Ok(ledger) => {
                     // Preserve `rules` (never raise on later appends, L2).
                     write_validated(conn, account, &ledger, &ops, rules)?;
-                    Ok(Some(ledger))
+                    let shifted = relevant && !is_simple_live_front_op(o) && {
+                        let before: Vec<Op> = ops.iter().filter(|x| x.id != o.id).cloned().collect();
+                        core_held::restore_evidence(account, &before, &evidence, &unproven)
+                            .map_or(true, |before| ledger.shifts(&before, o))
+                    };
+                    Ok(AfterOp { ledger: Some(ledger), shifted })
                 }
                 Err(why) => {
                     // Opus M5: quarantine sticky rather than rejecting the live write.
                     mark_quarantined_existing(conn, account, why)?;
                     let ev =
                         Evidence { erase_fence_seq: erase_fence_seq(conn)?, quarantined: true, ..Default::default() };
-                    Ok(Some(core_held::fold_with_unproven(account, &ops, &ev, &unproven)))
+                    let ledger = core_held::fold_with_unproven(account, &ops, &ev, &unproven);
+                    Ok(AfterOp { ledger: Some(ledger), shifted: true })
                 }
             }
         }

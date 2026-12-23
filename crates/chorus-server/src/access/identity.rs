@@ -1622,7 +1622,7 @@ pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 /// - `tz_offset_min`, `mono`, `boot_id`, `time_source`, `time_suspect`: clock evidence `time::correct`
 ///   already turned into `occurred_at`, which is in;
 /// - `seen_seq`: the sender's sync cursor, never projected;
-/// - `restored`: a restore replay stores the op as first written; the flag changes no folded field.
+/// - `restored`, `unproven`: only the held ledger reads them; [`judged_op_digest`] adds them.
 ///
 /// **A reader that starts folding another op column must add it here**, or two different histories
 /// could share a revision and a cache entry.
@@ -1680,14 +1680,37 @@ fn stored_rev(conn: &Connection, sql: &str, key: &str) -> anyhow::Result<String>
     Ok(rev.unwrap_or_default())
 }
 
+/// The account's held ledger lets in or holds back earlier ops because of `o` (`held::AfterOp`):
+/// its lineage and its front both changed, whatever `o` itself touches ([`classify`]).
+pub(crate) fn after_held_shift(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<()> {
+    let seq = o.seq.unwrap_or(0);
+    bump_config(conn, account, seq, o)?;
+    bump_presence(conn, account, seq, o)
+}
+
+/// [`stored_op_digest`] and, while held review is on, whether the op is proven: the held ledger
+/// holds an unproven op that it lets in when the same op arrives live, so after a rolled-back
+/// restore the two are two histories.
+fn judged_op_digest(conn: &Connection, o: &Op) -> anyhow::Result<String> {
+    let digest = stored_op_digest(o);
+    if !crate::held::is_enabled() {
+        return Ok(digest);
+    }
+    let unproven: Option<bool> = conn
+        .prepare_cached("SELECT restored = 1 OR unproven = 1 FROM op WHERE id = ?1")?
+        .query_row([&o.id], |r| r.get(0))
+        .optional()?;
+    Ok(if unproven == Some(true) { format!("{digest}/unproven") } else { digest })
+}
+
 fn bump_presence(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, &stored_op_digest(o));
+    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, &judged_op_digest(conn, o)?);
     conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev, chorus_core::identity::CONFIG_VERSION])?;
     Ok(())
 }
 
 fn bump_config(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, &stored_op_digest(o));
+    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, &judged_op_digest(conn, o)?);
     conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev, chorus_core::identity::CONFIG_VERSION])?;
     Ok(())
 }

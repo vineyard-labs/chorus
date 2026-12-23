@@ -638,6 +638,7 @@ fn remap_reverse_op(n: u64, seq: i64, entity: &str, reversed: bool) -> Op {
 
 fn pub_members(account: &str, ops: &[Op], ledger: &held::Ledger) -> Vec<String> {
     held::publication_fold(account, ops, ledger)
+        .fronts
         .get(account)
         .map(|f| f.notifications.iter().map(|p| p.subject_id.clone()).collect())
         .unwrap_or_default()
@@ -1172,7 +1173,7 @@ fn publication_fold_withholds_disagreeing_front_name() {
     let unproven = unproven_set([rename.id.as_str()]);
 
     let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
-    let published = held::publication_fold(ACCT, &ops, &ledger);
+    let published = held::publication_fold(ACCT, &ops, &ledger).fronts;
     let f = published.get(fid).expect("front present in publication fold");
     assert_eq!(f.notifications.len(), 1, "presence agrees on Kit");
     assert_ne!(

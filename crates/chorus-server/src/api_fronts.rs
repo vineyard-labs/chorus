@@ -131,20 +131,17 @@ pub fn switches(conn: &Connection, p: &Principal, q: &SwitchQuery) -> Result<Val
                 row
             })
             .collect(),
-        HistoryView::Effective => {
-            let masked_ops = crate::held::filter_front_ops(&log.ops, &log.mask);
-            front_effective::fold(&p.account_id, &log.front, masked_ops)
-                .changes
-                .into_iter()
-                .map(|row| {
-                    let mut row = value(row);
-                    row["kind"] = json!("effective");
-                    row["resulting_front"] = row["entries"].clone();
-                    row["editable"] = json!(false);
-                    row
-                })
-                .collect()
-        }
+        HistoryView::Effective => front_effective::fold_masked(&p.account_id, &log.front, &log.ops, &log.mask)
+            .changes
+            .into_iter()
+            .map(|row| {
+                let mut row = value(row);
+                row["kind"] = json!("effective");
+                row["resulting_front"] = row["entries"].clone();
+                row["editable"] = json!(false);
+                row
+            })
+            .collect(),
     };
     items.retain(|row| {
         row["occurred_at"].as_i64().is_some_and(|at| at >= q.from.unwrap_or(i64::MIN) && at < q.to.unwrap_or(i64::MAX))
@@ -169,8 +166,7 @@ fn history_intervals(account: &str, log: &Log, view: HistoryView) -> (Vec<front_
             (own.intervals, tz)
         }
         HistoryView::Effective => {
-            let masked_ops = crate::held::filter_front_ops(&log.ops, &log.mask);
-            let effective = front_effective::fold(account, &log.front, masked_ops);
+            let effective = front_effective::fold_masked(account, &log.front, &log.ops, &log.mask);
             let tz = effective.changes.last().map_or(0, |s| s.tz_offset_min);
             (effective.intervals, tz)
         }

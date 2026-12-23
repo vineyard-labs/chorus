@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chorus_core::front::{Notify, SubjectType};
 use chorus_core::front_projection::Current;
 use chorus_core::front_system::Presence;
+use chorus_core::identity::held::Publication;
 use chorus_core::member_state::{self, Shared};
 use chorus_core::notify::{
     self, Audience, Ceiling, Draws, MemberPolicy, Pending, Precision, Prefs, Route, RouteIn, ScheduleIn, Seen,
@@ -175,41 +176,33 @@ fn front_presence_from_current(
     Ok(out)
 }
 
-fn published_snapshot(
-    conn: &Connection,
-    account: &str,
-) -> anyhow::Result<Option<BTreeMap<String, chorus_core::identity::held::PublicationFront>>> {
+/// What of `account`'s fronts may leave it while held review is on, and the ledger that says so.
+struct Published {
+    ledger: chorus_core::identity::held::Ledger,
+    view: Publication,
+}
+
+fn published_snapshot(conn: &Connection, account: &str) -> anyhow::Result<Option<Published>> {
     let Some(ledger) = crate::held::load_ledger(conn, account)? else { return Ok(None) };
-    // Opus L2 / Astra M8: when the validated ledger is clean (not quarantined, zero masked ops,
-    // zero unproven ops, zero selected replacements), `publication_fold` equals the cached
-    // `fronts::current` projection, avoiding a full history refold on every switch.
+    // When both publication folds are the own fold (nothing restored waits for a decision), the
+    // front cache already holds the answer (Opus L2 / Astra M8). `current_readonly`, because a
+    // reader asks this too and may not repair a stale cache.
     if !ledger.quarantined
-        && ledger.pub_without_unproven.out.is_empty()
-        && ledger.pub_without_unproven.selected.is_empty()
-        && ledger.pub_with_unproven.out.is_empty()
-        && ledger.pub_with_unproven.selected.is_empty()
-        && let Some(current) = crate::fronts::current(conn, account)?
+        && ledger.pub_without_unproven == ledger.mask
+        && ledger.pub_with_unproven == ledger.mask
+        && let Some(current) = crate::fronts::current_readonly(conn, account)?
     {
-        return Ok(Some(
-            current
-                .resolved
-                .into_iter()
-                .filter(|(_, f)| !f.deleted)
-                .map(|(id, f)| {
-                    (
-                        id,
-                        chorus_core::identity::held::PublicationFront {
-                            name: Some(f.name),
-                            effective: f.effective,
-                            notifications: f.notifications,
-                        },
-                    )
-                })
-                .collect(),
-        ));
+        return Ok(Some(Published { ledger, view: Publication::of(current) }));
     }
     let ops = crate::fronts::account_ops(conn, account)?;
-    Ok(Some(chorus_core::identity::held::publication_fold(account, &ops, &ledger)))
+    let view = chorus_core::identity::held::publication_fold(account, &ops, &ledger);
+    Ok(Some(Published { ledger, view }))
+}
+
+/// [`published_snapshot`], for the test that compares it with the fold it may skip.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn published_for_test(conn: &Connection, account: &str) -> anyhow::Result<Option<Publication>> {
+    Ok(published_snapshot(conn, account)?.map(|p| p.view))
 }
 
 /// What one follower view starts from: the front's resolved notification pool (own subjects
@@ -226,7 +219,7 @@ pub fn front_presence(
     // space publication surface through the one dual publication-safe fold choke point.
     if let Some(published) = published_snapshot(conn, account)? {
         let id = if front.is_empty() { account } else { front };
-        let Some(f) = published.get(id) else { return Ok(Vec::new()) };
+        let Some(f) = published.view.fronts.get(id) else { return Ok(Vec::new()) };
         return crate::fronts::owned_presence(conn, account, &f.notifications);
     }
     front_presence_from_current(conn, account, current, front)
@@ -239,14 +232,14 @@ pub fn front_presence(
 fn granted_fronts(
     account: &str,
     current: Option<&Current>,
-    published: Option<&BTreeMap<String, chorus_core::identity::held::PublicationFront>>,
+    published: Option<&Published>,
     ceiling: &Ceiling,
 ) -> Vec<(String, Option<String>)> {
     let mut out = vec![(String::new(), None)];
     if let Some(published) = published {
         for id in &ceiling.fronts {
             if id != account
-                && let Some(f) = published.get(id)
+                && let Some(f) = published.view.fronts.get(id)
                 && !out.iter().any(|(x, _)| x == id)
             {
                 out.push((id.clone(), f.name.clone()));
@@ -449,49 +442,73 @@ fn member_states(conn: &Connection, account: &str) -> anyhow::Result<BTreeMap<St
 
 /// One member's time in a front: `(layer, start_at, end_at)`.
 type Stay = (String, i64, Option<i64>);
+type Stays = BTreeMap<String, Vec<Stay>>;
 
 /// Where each member of `wanted` (member → when their state was set) has been in `front` alone
 /// (the account's own id = Body): its effective history, or the legacy table. Never another
 /// front's: a state disappearing must not tell a follower about a front they aren't shown
 /// (D-527). Only stays that could hold a leave after the state was set, or that are still open.
+///
+/// With held review on there are two readings of the past, the two publication folds: a state shows
+/// only if it does in both. Quarantined: one reading with nobody in it.
 fn front_stays(
     conn: &Connection,
-    account: &str,
+    s: &Sharing,
     front: &str,
-    configured: bool,
     wanted: &BTreeMap<&str, i64>,
-) -> anyhow::Result<BTreeMap<String, Vec<Stay>>> {
-    let mut out: BTreeMap<String, Vec<Stay>> = BTreeMap::new();
-    let mut add = |member: String, stay: Stay| {
+) -> anyhow::Result<Vec<Stays>> {
+    use chorus_core::front_history::Mask;
+    let account = &s.account;
+    let add = |out: &mut Stays, member: String, stay: Stay| {
         if wanted.get(member.as_str()).is_some_and(|at| stay.2.is_none_or(|end| end > *at)) {
             out.entry(member).or_default().push(stay);
         }
     };
-    if configured {
+    let ledger = s.published.as_ref().map(|p| &p.ledger);
+    if ledger.is_some_and(|l| l.quarantined) {
+        return Ok(vec![Stays::new()]);
+    }
+    let own = Mask::default();
+    let masks = match ledger {
+        Some(l) if l.pub_without_unproven == l.pub_with_unproven => vec![&l.pub_with_unproven],
+        Some(l) => vec![&l.pub_without_unproven, &l.pub_with_unproven],
+        None => vec![&own],
+    };
+    // the legacy table is the own fold of the account's switches
+    let from_table = s.current.is_none() && ledger.is_none_or(|l| masks == [&l.mask]);
+    if !from_table {
         let ops = crate::fronts::account_ops(conn, account)?;
-        for i in chorus_core::front_effective::fold(account, front, &ops).intervals {
-            if i.subject_type == SubjectType::Member {
-                add(i.subject_id, (i.layer_id, i.start_at, i.end_at));
+        let read = |mask: &&Mask| {
+            let mut out = Stays::new();
+            for i in chorus_core::front_effective::fold_masked(account, front, &ops, mask).intervals {
+                if i.subject_type == SubjectType::Member {
+                    add(&mut out, i.subject_id, (i.layer_id, i.start_at, i.end_at));
+                }
             }
-        }
-    } else if let Some(earliest) = wanted.values().min() {
+            out
+        };
+        return Ok(masks.iter().map(read).collect());
+    }
+    let mut out = Stays::new();
+    if let Some(earliest) = wanted.values().min() {
         let mut st = conn.prepare_cached(
             "SELECT subject_id, level, start_at, end_at FROM front_interval
              WHERE account_id = ?1 AND subject_type = 'member' AND (end_at IS NULL OR end_at > ?2)",
         )?;
         for r in st.query_map(params![account, earliest], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
             let (member, stay) = r?;
-            add(member, stay);
+            add(&mut out, member, stay);
         }
     }
-    Ok(out)
+    Ok(vec![out])
 }
 
 /// What the account's member states show, for the follower front views of one change.
 struct StateCtx {
     states: BTreeMap<String, member_state::State>,
-    /// front id → member → stays; filled per front only when a state clears on leave
-    stays: BTreeMap<String, BTreeMap<String, Vec<Stay>>>,
+    /// front id → each reading of its past ([`front_stays`]); filled per front only when a state
+    /// clears on leave
+    stays: BTreeMap<String, Vec<Stays>>,
 }
 
 impl StateCtx {
@@ -526,18 +543,21 @@ impl StateCtx {
                 if !self.stays.contains_key(front) {
                     let clears = self.states.iter().filter(|(_, s)| s.clear_on_leave);
                     let wanted = clears.map(|(m, s)| (m.as_str(), s.at)).collect();
-                    let stays = front_stays(conn, account, id, s.current.is_some(), &wanted)?;
+                    let stays = front_stays(conn, s, id, &wanted)?;
                     self.stays.insert(front.to_string(), stays);
                 }
-                let shown: Vec<(i64, Option<i64>)> = self.stays[front]
-                    .get(member)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(layer, ..)| shares(layer))
-                    .map(|(_, start, end)| (*start, *end))
-                    .collect();
-                let here = shown.iter().any(|(_, end)| end.is_none());
-                if !here || !member_state::shown_own(state, member_state::last_leave(shown)) {
+                let shows = |reading: &Stays| {
+                    let shown: Vec<(i64, Option<i64>)> = reading
+                        .get(member)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(layer, ..)| shares(layer))
+                        .map(|(_, start, end)| (*start, *end))
+                        .collect();
+                    let here = shown.iter().any(|(_, end)| end.is_none());
+                    here && member_state::shown_own(state, member_state::last_leave(shown))
+                };
+                if !self.stays[front].iter().all(shows) {
                     continue;
                 }
             }
@@ -619,7 +639,7 @@ impl Before {
         let current = crate::fronts::current(conn, account)?;
         if let Some(pub_map) = published_snapshot(conn, account)? {
             let mut published = BTreeMap::new();
-            for (id, f) in pub_map {
+            for (id, f) in pub_map.view.fronts {
                 let key = if id == account { String::new() } else { id };
                 let owned = crate::fronts::owned_presence(conn, account, &f.notifications)?;
                 published.insert(key, owned);
@@ -675,7 +695,7 @@ struct Sharing {
     account: String,
     current: Option<Current>,
     /// Dual publication-safe snapshot when held review is active (D-443, D-544, Astra H1/H2).
-    published: Option<BTreeMap<String, chorus_core::identity::held::PublicationFront>>,
+    published: Option<Published>,
     /// Pre-filtered owned & non-absent published presence per front (`""` for Body) for O(1)
     /// delivery-time safety re-checks in `seen_now` (Astra H1).
     pub_presence: BTreeMap<String, Vec<Presence>>,
@@ -695,8 +715,8 @@ impl Sharing {
         let current = crate::fronts::current(conn, account)?;
         let published = published_snapshot(conn, account)?;
         let mut pub_presence = BTreeMap::new();
-        if let Some(ref pub_map) = published {
-            for (id, f) in pub_map {
+        if let Some(p) = &published {
+            for (id, f) in &p.view.fronts {
                 let key = if id == account { String::new() } else { id.clone() };
                 let mut owned = crate::fronts::owned_presence(conn, account, &f.notifications)?;
                 owned.retain(|e| !absent.contains(&e.subject_id));
@@ -726,8 +746,8 @@ impl Sharing {
         if front_id.is_empty() {
             return None;
         }
-        if let Some(ref pub_map) = self.published {
-            return pub_map.get(front_id).and_then(|f| f.name.clone());
+        if let Some(p) = &self.published {
+            return p.view.fronts.get(front_id).and_then(|f| f.name.clone());
         }
         self.current.as_ref().and_then(|c| c.resolved.get(front_id)).filter(|f| !f.deleted).map(|f| f.name.clone())
     }
@@ -739,7 +759,19 @@ impl Sharing {
     /// The layers `front` notifies about; `None`: all of them.
     fn layers(&self, front: &str) -> Option<&BTreeSet<String>> {
         let id = if front.is_empty() { &self.account } else { front };
+        if let Some(p) = &self.published {
+            return p.view.fronts.get(id)?.notification_layers.as_ref();
+        }
         self.current.as_ref()?.system.fronts.get(id)?.notification_layers.as_ref()
+    }
+
+    /// The name of a custom layer as followers may read it: like a front's, only one that no
+    /// unconfirmed op gave.
+    fn layer_name(&self, layer: &str) -> Option<&String> {
+        match &self.published {
+            Some(p) => p.view.layers.get(layer),
+            None => self.current.as_ref()?.system.layers.get(layer).map(|l| &l.name),
+        }
     }
 
     /// What the sharing rules allow of `view`, on a front that notifies about all its layers.
@@ -1140,9 +1172,11 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
         Trigger::Released(c, _) => Some(format!("released:{}:{}", c.item_id, c.resolution_op_id)),
         _ => None,
     };
-    // only these can take a front away from a follower
-    let grants =
-        matches!(trigger, Trigger::Policy) || matches!(trigger, Trigger::Front(o, _) if o.kind == "front.define");
+    // only these can take a front away from a follower: a front that left the publication (its
+    // ledger is quarantined, a restored delete waits) goes like one whose grant ended
+    let grants = matches!(trigger, Trigger::Policy)
+        || matches!(trigger, Trigger::Front(o, _) if o.kind == "front.define")
+        || (sharing.published.is_some() && matches!(trigger, Trigger::Narrowed(_) | Trigger::Released(..)));
     let mut states = StateCtx::load(conn, account)?;
     let mut presence: BTreeMap<String, Vec<Presence>> = BTreeMap::new();
     let mut edited = None;
@@ -1399,8 +1433,8 @@ fn queue_for_front(
         let names = names_for(conn, &s.account, &r.q.view.iter().filter(unnamed).collect::<Vec<_>>())?;
         r.q.names.extend(names);
         for e in r.q.view.iter().filter(|e| !notify::ORIGINAL_LAYERS.contains(&e.level())) {
-            if let Some(l) = s.current.as_ref().and_then(|c| c.system.layers.get(e.level())) {
-                r.q.layer_names.entry(l.id.clone()).or_insert_with(|| l.name.clone());
+            if let Some(name) = s.layer_name(e.level()) {
+                r.q.layer_names.entry(e.level().to_string()).or_insert_with(|| name.clone());
             }
         }
         let payload = serde_json::to_string(&r.q)?;

@@ -186,6 +186,17 @@ pub fn fold<'a>(account: &str, selected: &str, ops: impl IntoIterator<Item = &'a
     fold_events(account, selected, &front_history::parse_events(account, ops))
 }
 
+/// [`fold`] as a held ledger leaves the log (IDENTITY §8.3, `front_history::fold_masked`): without
+/// what it keeps out, and with the replacements it selected, which `fold` never takes.
+pub fn fold_masked<'a>(
+    account: &str,
+    selected: &str,
+    ops: impl IntoIterator<Item = &'a Op>,
+    mask: &front_history::Mask,
+) -> History {
+    fold_events(account, selected, &front_history::parse_events_masked(account, ops, mask))
+}
+
 // not generic, like `leaves_of`, so the web core carries one copy (NOTES.md, R25)
 fn fold_events(account: &str, selected: &str, events: &[Event]) -> History {
     let mut points = points(events);

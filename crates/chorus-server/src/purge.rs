@@ -370,6 +370,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         drop(purge_guard);
         let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
         project::rebuild_within_with_held(&tx, &set, PURGED, Some(&held_pre))?;
+        crate::held::narrow_after_purge(&tx, crate::now_ms())?;
         tx.commit()?;
         (ids, pending)
     };

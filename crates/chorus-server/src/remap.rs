@@ -141,7 +141,7 @@ fn recompute_reversals_for_entity(
         "SELECT id, payload, v, hlc, occurred_at, device_at FROM op
          WHERE scope = ?1 AND status = 'applied' AND kind = 'remap.reverse' AND entity_id = ?2",
     )?;
-    let mut list: Vec<(chorus_core::hlc::Hlc, String, bool, i64)> = Vec::new();
+    let mut list: Vec<Reversal> = Vec::new();
     let mut rows = st.query(params![scope, entity])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
@@ -160,6 +160,23 @@ fn recompute_reversals_for_entity(
         let reversed = payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
         list.push((hlc, id, reversed, occurred.unwrap_or(device_at)));
     }
+    write_reversal(conn, account, entity, &list, excluded)
+}
+
+/// One `remap.reverse` as the winner rule reads it: clock, op id, reversed, when.
+type Reversal = (chorus_core::hlc::Hlc, String, bool, i64);
+
+/// The winner of `list` onto `entity`'s row. The row is a pure function of the log and `excluded`: a
+/// winning reversal waits on a row of its own while its create has not arrived, and with no winner such
+/// a row goes. A row left behind (or missing) is a projection a rebuild does not make, and one such
+/// row stops every backup.
+fn write_reversal(
+    conn: &Connection,
+    account: &str,
+    entity: &str,
+    list: &[Reversal],
+    excluded: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
     let winner = lineage::winning_reversal(list.iter().map(|(hlc, id, rev, _)| (*hlc, id.as_str(), *rev)), excluded);
     match winner {
         Some((hlc, op_id, reversed)) => {
@@ -172,6 +189,8 @@ fn recompute_reversals_for_entity(
             .execute(params![entity, account, reversed.then_some(time), hlc.to_string(), op_id])?;
         }
         None => {
+            conn.prepare_cached("DELETE FROM remap WHERE id = ?1 AND account_id = ?2 AND op_id IS NULL")?
+                .execute(params![entity, account])?;
             conn.prepare_cached(
                 "UPDATE remap SET reversed_at = NULL, reversed_hlc = NULL, reversed_op = NULL
                  WHERE id = ?1 AND account_id = ?2",
@@ -196,8 +215,7 @@ pub fn recompute_reversals(
         "SELECT id, entity_id, payload, v, hlc, occurred_at, device_at FROM op
          WHERE scope = ?1 AND status = 'applied' AND kind = 'remap.reverse' AND entity_id IS NOT NULL",
     )?;
-    let mut by_entity: std::collections::BTreeMap<String, Vec<(chorus_core::hlc::Hlc, String, bool, i64)>> =
-        std::collections::BTreeMap::new();
+    let mut by_entity: std::collections::BTreeMap<String, Vec<Reversal>> = std::collections::BTreeMap::new();
     let mut rows = st.query([scope])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
@@ -223,28 +241,8 @@ pub fn recompute_reversals(
         .collect::<Result<_, _>>()?;
     let mut entities: std::collections::BTreeSet<String> = existing.into_iter().collect();
     entities.extend(by_entity.keys().cloned());
-    let mut upd = conn.prepare_cached(
-        "UPDATE remap SET reversed_at = ?2, reversed_hlc = ?3, reversed_op = ?4 WHERE id = ?1 AND account_id = ?5",
-    )?;
     for entity in entities {
-        let list = by_entity.get(&entity).map(Vec::as_slice).unwrap_or(&[]);
-        let winner =
-            lineage::winning_reversal(list.iter().map(|(hlc, id, rev, _)| (*hlc, id.as_str(), *rev)), excluded);
-        match winner {
-            Some((hlc, op_id, reversed)) => {
-                let time = list.iter().find(|(_, id, _, _)| id == &op_id).map(|(_, _, _, t)| *t).unwrap_or(0);
-                upd.execute(params![entity, reversed.then_some(time), hlc.to_string(), op_id, account])?;
-            }
-            None => {
-                upd.execute(params![
-                    entity,
-                    Option::<i64>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    account
-                ])?;
-            }
-        }
+        write_reversal(conn, account, &entity, by_entity.get(&entity).map_or(&[], Vec::as_slice), excluded)?;
     }
     Ok(())
 }

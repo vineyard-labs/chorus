@@ -383,6 +383,24 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Whether any op or remap **other than `op`** is treated differently by the readers of `self`
+    /// than of `before`, the ledger without `op`: held, let in, placed, or reversed otherwise. Then
+    /// nothing derived from the earlier ops may be appended to; it is derived again.
+    pub fn shifts(&self, before: &Ledger, op: &Op) -> bool {
+        let mask = |a: &Mask, b: &Mask| {
+            let others =
+                |m: &'_ BTreeSet<String>, n: &'_ BTreeSet<String>| m.symmetric_difference(n).any(|id| *id != op.id);
+            others(&a.out, &b.out) || others(&a.selected, &b.selected)
+        };
+        self.quarantined != before.quarantined
+            || mask(&self.mask, &before.mask)
+            || mask(&self.pub_without_unproven, &before.pub_without_unproven)
+            || mask(&self.pub_with_unproven, &before.pub_with_unproven)
+            || self.remap_out != before.remap_out
+            || self.excluded_reversals.symmetric_difference(&before.excluded_reversals).any(|id| *id != op.id)
+            || self.reversed_overrides != before.reversed_overrides
+    }
+
     /// [`Lineage`] with every remap this ledger keeps out (held, discarded, erased) removed and
     /// every excluded `remap.reverse` overridden to the proven winner: the remaps the account's
     /// readers may apply.
@@ -404,6 +422,55 @@ pub struct PublicationFront {
     pub name: Option<String>,
     pub effective: Vec<Presence>,
     pub notifications: Vec<Presence>,
+    /// The layers this front notifies about in both folds; `None`: all of them.
+    #[serde(default)]
+    pub notification_layers: Option<BTreeSet<String>>,
+}
+
+/// Everything about an account's fronts that may leave the account ([`publication_fold`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publication {
+    pub fronts: BTreeMap<String, PublicationFront>,
+    /// Layer id to name, only where both folds give the same name.
+    pub layers: BTreeMap<String, String>,
+}
+
+impl Publication {
+    /// The publication of one fold: what [`publication_fold`] gives when both its folds are this one.
+    pub fn of(current: crate::front_projection::Current) -> Publication {
+        let crate::front_projection::Current { mut system, resolved } = current;
+        let fronts = resolved
+            .into_iter()
+            .filter(|(_, f)| !f.deleted)
+            .map(|(id, f)| {
+                let notification_layers = system.fronts.get_mut(&id).and_then(|f| f.notification_layers.take());
+                let (effective, notifications) = (f.effective, f.notifications);
+                (id, PublicationFront { name: Some(f.name), effective, notifications, notification_layers })
+            })
+            .collect();
+        Publication { fronts, layers: system.layers.into_iter().map(|(id, l)| (id, l.name)).collect() }
+    }
+
+    /// What both publications say.
+    fn both(self, mut other: Publication) -> Publication {
+        let mut fronts = BTreeMap::new();
+        for (id, a) in self.fronts {
+            let Some(b) = other.fronts.remove(&id) else { continue };
+            let front = PublicationFront {
+                name: if a.name == b.name { a.name } else { None },
+                effective: intersect_presence(&a.effective, &b.effective),
+                notifications: intersect_presence(&a.notifications, &b.notifications),
+                notification_layers: match (a.notification_layers, b.notification_layers) {
+                    (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+                    (a, b) => a.or(b),
+                },
+            };
+            fronts.insert(id, front);
+        }
+        let mut layers = self.layers;
+        layers.retain(|id, name| other.layers.get(id) == Some(name));
+        Publication { fronts, layers }
+    }
 }
 
 fn intersect_presence(a: &[Presence], b: &[Presence]) -> Vec<Presence> {
@@ -415,42 +482,20 @@ fn intersect_presence(a: &[Presence], b: &[Presence]) -> Vec<Presence> {
 /// (a) without unconfirmed unproven contributions, and (b) with every unproven `front.*` change,
 /// correction (`retract`/`amend`/`unretract`), and restricting resolution (`discard`, `hold`,
 /// `replaced`, `erase`) applied, whatever item they name. Fails closed (empty) when `quarantined`.
-pub fn publication_fold<'a>(
-    account: &str,
-    ops: impl IntoIterator<Item = &'a Op>,
-    ledger: &Ledger,
-) -> BTreeMap<String, PublicationFront> {
+pub fn publication_fold<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>, ledger: &Ledger) -> Publication {
     if ledger.quarantined {
-        return BTreeMap::new();
+        return Publication::default();
     }
     let ops: Vec<&Op> = ops.into_iter().collect();
+    let fold = |mask: &Mask| {
+        let f = front_history::fold_masked(account, ops.iter().copied(), mask);
+        Publication::of(crate::front_projection::Current { system: f.system, resolved: f.resolved })
+    };
+    let without = fold(&ledger.pub_without_unproven);
     if ledger.pub_without_unproven == ledger.pub_with_unproven {
-        let folded = front_history::fold_masked(account, ops.iter().copied(), &ledger.pub_without_unproven);
-        return folded
-            .resolved
-            .into_iter()
-            .filter(|(_, f)| !f.deleted)
-            .map(|(id, f)| {
-                (id, PublicationFront { name: Some(f.name), effective: f.effective, notifications: f.notifications })
-            })
-            .collect();
+        return without;
     }
-    let fold_a = front_history::fold_masked(account, ops.iter().copied(), &ledger.pub_without_unproven);
-    let fold_b = front_history::fold_masked(account, ops.iter().copied(), &ledger.pub_with_unproven);
-    let mut out = BTreeMap::new();
-    for (id, fa) in fold_a.resolved {
-        if fa.deleted {
-            continue;
-        }
-        let Some(fb) = fold_b.resolved.get(&id).filter(|f| !f.deleted) else {
-            continue;
-        };
-        let effective = intersect_presence(&fa.effective, &fb.effective);
-        let notifications = intersect_presence(&fa.notifications, &fb.notifications);
-        let name = (fa.name == fb.name).then_some(fa.name);
-        out.insert(id, PublicationFront { name, effective, notifications });
-    }
-    out
+    without.both(fold(&ledger.pub_with_unproven))
 }
 
 /// A front presence write the ledger knows (§8.2's M, §4.10's old-id op).

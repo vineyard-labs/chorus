@@ -1169,6 +1169,11 @@ const RULES: &[Rule] = &[
                 func: "recompute_reversals",
                 reason: "recompute projected remap.reversed_* winners via lineage::winning_reversal under held exclusions (I2a2a, D-544)",
             },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "write_reversal",
+                reason: "deletes the row of a reversal without its create once no reversal wins",
+            },
         ],
         patterns: &[
             MatchKind::CodeWord("legacy_fast_path"),
@@ -2094,13 +2099,14 @@ fn clients_never_read_the_remap_rows_themselves() {
 
 /// I2a2a (D-443, D-544, Opus M6, Astra M7): function-scoped D-443 scans with planted bypasses for:
 /// 1. `lineage::winning_reversal`: the sole reversal winner rule (no SQL `reversed_hlc` comparison,
-///    no second Rust winner outside `remap::recompute_reversals*`).
+///    no second Rust winner outside `remap::write_reversal`, which every recompute goes through).
 /// 2. `held::Ledger::filter_lineage`: every server `lineage::from_rows`/`from_projection` call
 ///    lives in `remap::load`, whose own function body calls `filter_lineage`.
 /// 3. `held::publication_fold`: only `notifier::published_snapshot` calls it, `notifier::front_presence`'s
 ///    own body routes through `published_snapshot`, and §8.4 surfaces (`space_fronts.rs`, `feeds.rs`,
 ///    `access/blob.rs`, `activity.rs`, `handover.rs`, `api_data.rs`) never bypass it or call unmasked
-///    front folds; `handover.rs`/`api_fronts.rs` share `held::filter_front_ops`.
+///    front folds; every effective history goes through `front_effective::fold_masked` (`fold` drops
+///    the replacements a ledger selected).
 /// 4. Held tables (`front_held`, `identity_ledger_checkpoint`, `identity_ledger_win`) and banning
 ///    `Event::from_op` on `"front.review_resolve"` in `ingest.rs`.
 #[test]
@@ -2151,11 +2157,15 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 Some(_) => out.push(format!("{rel}: fn `load` does not call `filter_lineage`")),
                 None => {}
             }
-            for rev_fn in ["recompute_reversals", "recompute_reversals_for_entity"] {
+            for (rev_fn, callee) in [
+                ("recompute_reversals", "write_reversal("),
+                ("recompute_reversals_for_entity", "write_reversal("),
+                ("write_reversal", "lineage::winning_reversal("),
+            ] {
                 if let Some(body) = fn_body(src, rev_fn)
-                    && !body.contains("winning_reversal")
+                    && !body.contains(callee)
                 {
-                    out.push(format!("{rel}: fn `{rev_fn}` does not call `lineage::winning_reversal`"));
+                    out.push(format!("{rel}: fn `{rev_fn}` does not call `{callee}`"));
                 }
             }
         }
@@ -2191,7 +2201,7 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             }
 
             // 2. Reversal winner choke point: no SQL reversed_hlc comparison anywhere in server,
-            //    and `winning_reversal` only called inside `remap::recompute_reversals*`.
+            //    and `winning_reversal` only called inside `remap::write_reversal`.
             if code.contains("reversed_hlc >")
                 || code.contains("> remap.reversed_hlc")
                 || code.contains("< remap.reversed_op")
@@ -2203,8 +2213,7 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 ));
             }
             if code.contains("winning_reversal")
-                && !(rel == "crates/chorus-server/src/remap.rs"
-                    && matches!(func, "recompute_reversals" | "recompute_reversals_for_entity"))
+                && !(rel == "crates/chorus-server/src/remap.rs" && func == "write_reversal")
             {
                 out.push(format!("{rel}:{}: winning_reversal called outside remap.rs (fn `{func}`)", idx + 1));
             }
@@ -2235,6 +2244,15 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             let legacy_own_front_interval_allowed = (rel == "crates/chorus-server/src/activity.rs"
                 && matches!(func, "legacy_mentions_raw" | "legacy_chat_alerts_raw" | "legacy_front_text"))
                 || (rel == "crates/chorus-server/src/feeds.rs" && func == "any");
+            // `notifier.rs` answers for followers: raw rows only behind the publication check
+            // (`front_presence`, `front_stays`), and names from the publication (`layer_name`).
+            if rel == "crates/chorus-server/src/notifier.rs"
+                && ((code.contains("FROM front_interval")
+                    && !matches!(func, "front_presence_from_current" | "front_stays"))
+                    || (code.contains("system.layers") && func != "layer_name"))
+            {
+                out.push(format!("{rel}:{}: private front data read past the publication (fn `{func}`)", idx + 1));
+            }
             if pub_surface
                 && ((code.contains("FROM front_interval") && !legacy_own_front_interval_allowed)
                     || code.contains("FROM named_front_presence")
@@ -2245,16 +2263,9 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                     idx + 1
                 ));
             }
-            if matches!(
-                rel,
-                "crates/chorus-server/src/handover.rs"
-                    | "crates/chorus-server/src/api_fronts.rs"
-                    | "crates/chorus-server/src/feeds.rs"
-            ) && code.contains("front_effective::fold(")
-                && !fn_body(src, func).is_some_and(|b| b.contains("filter_front_ops"))
-            {
+            if code.contains("front_effective::fold(") {
                 out.push(format!(
-                    "{rel}:{}: front_effective::fold called without held::filter_front_ops (fn `{func}`)",
+                    "{rel}:{}: front_effective::fold instead of fold_masked with the ledger's mask (fn `{func}`)",
                     idx + 1
                 ));
             }
@@ -2262,7 +2273,7 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 && code.contains("mask.out.contains")
             {
                 out.push(format!(
-                    "{rel}:{}: duplicated inline mask filter instead of held::filter_front_ops (fn `{func}`)",
+                    "{rel}:{}: duplicated inline mask filter instead of front_effective::fold_masked (fn `{func}`)",
                     idx + 1
                 ));
             }
@@ -2344,6 +2355,21 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             "crates/chorus-server/src/api_data.rs",
             "fn bad() { let _ = chorus_core::front_history::fold(a, &ops); }",
             "planted unmasked fold in api_data.rs",
+        ),
+        (
+            "crates/chorus-server/src/notifier.rs",
+            "fn bad(c: &Connection) { c.prepare(\"SELECT * FROM front_interval\"); }",
+            "planted raw front_interval read in notifier.rs",
+        ),
+        (
+            "crates/chorus-server/src/notifier.rs",
+            "fn bad(s: &Sharing) { let _ = s.current.as_ref().and_then(|c| c.system.layers.get(id)); }",
+            "planted private layer name in notifier.rs",
+        ),
+        (
+            "crates/chorus-server/src/notifier.rs",
+            "fn bad() { let _ = chorus_core::front_effective::fold(a, f, &ops); }",
+            "planted unmasked effective fold in notifier.rs",
         ),
         (
             "crates/chorus-server/src/handover.rs",

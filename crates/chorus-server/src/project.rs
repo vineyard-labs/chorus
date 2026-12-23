@@ -98,6 +98,12 @@ pub fn record_projection_version(conn: &Connection) -> anyhow::Result<()> {
 
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
 pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    after_insert_shifted(conn, o, false)
+}
+
+/// [`after_insert`], where `shifted` says that the held ledger treats earlier ops otherwise now
+/// (`held::AfterOp`): what was derived from them is derived again after the op's own rows land.
+pub fn after_insert_shifted(conn: &Connection, o: &Op, shifted: bool) -> anyhow::Result<()> {
     let rebuilding = REBUILDING.with(|r| r.get());
     let structure = if rebuilding { None } else { crate::access::chain::structure_of(conn, o)? };
     if !rebuilding {
@@ -105,16 +111,8 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     }
     project_insert(conn, o)?;
     if !rebuilding {
-        if o.kind == "front.review_resolve"
-            && o.v == 2
-            && let Some(account) = account_of(&o.scope)
-            && let Some(ledger) = crate::held::load_ledger(conn, account)?
-        {
-            crate::remap::recompute_reversals(conn, account, &ledger.excluded_reversals)?;
-            account_front(conn, &o.scope)?;
-            if crate::fronts::configured(conn, account)? {
-                crate::fronts::rebuild_account(conn, account)?;
-            }
+        if shifted {
+            crate::held::refresh_shifted(conn, o)?;
         }
         record_roots(conn, o, structure)?;
         // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
@@ -1221,6 +1219,14 @@ pub fn set_front_fast_path(on: bool) {
 /// Re-project the account front after `o`: one fold step when it simply extends the timeline (a
 /// live switch, the common case), else a full refold.
 fn front_op(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    // A rebuild already has the final held ledger, and judging each op against it would fold the
+    // whole history once per op: such an account is folded once, at the end (`rebuild_on`).
+    if REBUILDING.with(std::cell::Cell::get)
+        && let Some(account) = account_of(&o.scope)
+        && crate::held::has_checkpoint(conn, account)?
+    {
+        return Ok(());
+    }
     if !FRONT_FAST_PATH.with(std::cell::Cell::get) || !append_front(conn, o)? {
         account_front(conn, &o.scope)?;
     }
@@ -1486,7 +1492,9 @@ fn rebuild_daily(conn: &Connection) -> anyhow::Result<()> {
 pub fn account_front(conn: &Connection, scope: &str) -> anyhow::Result<()> {
     let Some(account) = account_of(scope) else { return Ok(()) };
     let upto = REPLAYED_UPTO.with(std::cell::Cell::get);
-    let mask = crate::held::load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default();
+    let ledger = crate::held::load_ledger(conn, account)?;
+    let held = ledger.is_some();
+    let mask = ledger.map(|l| l.mask).unwrap_or_default();
     let ops: Vec<FrontOp> = oplog::for_scope_kinds(conn, scope, "front.")?
         .iter()
         .filter(|o| o.seq.is_none_or(|seq| seq <= upto) && !mask.out.contains(&o.id))
@@ -1507,7 +1515,18 @@ pub fn account_front(conn: &Connection, scope: &str) -> anyhow::Result<()> {
         write_daily(conn, account, tz, None)?;
     }
     let now = crate::now_ms();
-    for r in front::reviews(&ops, &folded, front::DEFAULT_REVIEW_WINDOW_MS) {
+    let reviews = front::reviews(&ops, &folded, front::DEFAULT_REVIEW_WINDOW_MS);
+    if held {
+        // Which switches the fold takes changes with the ledger, so the cards are the fold's and no
+        // others: one kept from an earlier ledger is a row no rebuild makes.
+        let keep = serde_json::to_string(&reviews.iter().map(|r| &r.id).collect::<Vec<_>>())?;
+        exec(
+            conn,
+            "DELETE FROM front_review WHERE account_id = ?1 AND id NOT IN (SELECT value FROM json_each(?2))",
+            params![account, keep],
+        )?;
+    }
+    for r in reviews {
         insert_review(conn, account, &r, now)?;
     }
     Ok(())
@@ -2879,6 +2898,7 @@ fn rebuild_on(
         if let Some(ledger) = crate::held::load_ledger(tx, &account)? {
             crate::remap::recompute_reversals(tx, &account, &ledger.excluded_reversals)?;
         }
+        account_front(tx, &format!("account:{account}"))?;
     }
     crate::fronts::backfill(tx)?;
     time("(named front current state)", t.elapsed());

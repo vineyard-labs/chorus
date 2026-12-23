@@ -280,6 +280,13 @@ fn accept_op(
             let site = crate::perms::LiveSite::LevelGate;
             Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
         }
+        // Opus M4: no live turn-on of held review while `CAP_IDENT3` is off, so an account can never
+        // record an activation without its checkpoint before I2a2c backfills them.
+        Gate::Level | Gate::Met if !preserved && !crate::held::is_enabled() && crate::held::turns_holds_on(&o) => {
+            let site = crate::perms::LiveSite::LevelGate;
+            let text = "held review is not enabled on this server yet";
+            Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
+        }
         Gate::Level | Gate::Met => judge(conn, s, o, now, mode, id_taken),
     }
 }
@@ -371,25 +378,6 @@ fn judge(
                 crate::perms::LiveSite::SelfMember,
                 "forbidden",
                 "a person's self profile must stay active",
-            ),
-        ));
-    }
-    // Opus M4: refuse live `identity.holds_on = true` while `CAP_IDENT3` is off so an account can
-    // never record an uncheckpointed activation before I2a2c deploys and backfills checkpoints.
-    if !preserved
-        && !crate::held::is_enabled()
-        && o.kind == "pref.set"
-        && o.v == 1
-        && o.payload.get("key").and_then(serde_json::Value::as_str) == Some(chorus_core::identity::held::HOLDS_ON)
-        && o.payload.get("value") == Some(&serde_json::Value::Bool(true))
-        && o.payload.get("device").and_then(serde_json::Value::as_str) == Some("")
-    {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::live(
-                crate::perms::LiveSite::LevelGate,
-                "upgrade_required",
-                "held review is not enabled on this server yet",
             ),
         ));
     }
@@ -638,8 +626,10 @@ fn store_and_project(
     // own-switch/handover hooks (never skipping policy, state, or audience hooks) and run the
     // withdraw-only narrowing pass so recovered retracts/discards withdraw from followers & spaces.
     let acct_opt = o.scope.strip_prefix("account:");
-    let held_active =
-        crate::held::is_enabled() && acct_opt.is_some_and(|a| crate::held::has_checkpoint(conn, a).unwrap_or(false));
+    let held_active = match acct_opt {
+        Some(account) => crate::held::has_checkpoint(conn, account)?,
+        None => false,
+    };
     let skip_presence_hooks = preserved || (unproven && held_active);
     // D-531: who this op itself puts in front, against who was there already
     let before = if !skip_presence_hooks
@@ -660,12 +650,12 @@ fn store_and_project(
     };
     let seq = oplog::insert_with_unproven(conn, o, suspect, preserved, unproven)?;
     o.seq = Some(seq);
-    let after_ledger = crate::held::after_op(conn, o, unproven)?;
+    let crate::held::AfterOp { ledger: after_ledger, shifted } = crate::held::after_op(conn, o, unproven)?;
     project::take_emoji_renames();
     if !preserved {
         crate::identity_release::before_membership_change(conn, o)?;
     }
-    project::after_insert(conn, o)?;
+    project::after_insert_shifted(conn, o, shifted)?;
     // what an accepted root does beyond its projection: the account's pending Links (E2a)
     crate::keys::applied(conn, o)?;
     // D-485: a restored emoji whose name a live one holds was stored under the first free `name_2`;
@@ -724,6 +714,15 @@ fn store_and_project(
         // Astra H1 / Opus M1/M2: an unproven front/resolution op while held review is active never
         // reveals or pings, but MUST withdraw/narrow pending and shown follower/space views when it
         // restricts or retracts an existing switch.
+        crate::notifier::narrow_pending_and_shown(conn, account, now)?;
+        crate::space_fronts::narrow_pending_and_shown(conn, account, now)?;
+    }
+    // The op holds back or lets in earlier front ops and no hook above speaks for them (a remap
+    // brought back, a restored turn-on): what no longer stands is withdrawn, and nothing new is told.
+    if shifted
+        && (!o.kind.starts_with("front.") || held_or_unselected)
+        && let Some(account) = acct_opt
+    {
         crate::notifier::narrow_pending_and_shown(conn, account, now)?;
         crate::space_fronts::narrow_pending_and_shown(conn, account, now)?;
     }
