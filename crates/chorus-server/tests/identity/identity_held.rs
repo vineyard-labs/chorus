@@ -800,7 +800,8 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     let upg_env = Env::new("pre0049-upgrade");
     let db_path = upg_env.cfg.db_path();
     let acct_holds = uid(2);
-    let moss = uid(15);
+    let (moss, fern) = (uid(15), uid(16));
+    let earlier = now - 3_600_000;
     {
         let conn = chorus_server::db::open(&db_path).unwrap();
         let pre_count = chorus_server::db::MIGRATIONS.len() - 1;
@@ -813,15 +814,19 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
         let (sb, _) = make_account(&conn, &acct_holds, "bob");
         // Inactive account: member.create + switch.
         let mem = mk_op(&sa, 20, "member.create", 1, Some(&kit), 0, json!({"name": "Kit"}));
+        let past = switch_op(&sa, 24, &kb, earlier);
         let sw = switch_op(&sa, 25, &kit, now);
         // Active-holds account: member.create + holds_on + switch (written pre-0049 without checkpoint).
         let mem_b = mk_op(&sb, 30, "member.create", 1, Some(&moss), 0, json!({"name": "Moss"}));
+        let past_b = switch_op(&sb, 29, &fern, earlier);
         let on_b = holds_on_op(&sb, 31);
         let sw_b = switch_op(&sb, 32, &moss, now + 1000);
         for (a, dev, o) in [
             (&acct, &sa.device_id, &mem),
+            (&acct, &sa.device_id, &past),
             (&acct, &sa.device_id, &sw),
             (&acct_holds, &sb.device_id, &mem_b),
+            (&acct_holds, &sb.device_id, &past_b),
             (&acct_holds, &sb.device_id, &on_b),
             (&acct_holds, &sb.device_id, &sw_b),
         ] {
@@ -833,7 +838,23 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
             .unwrap();
         }
     }
+    // who fronted, from when, until when: the switch before last is part of what must survive
+    let timeline = |c: &Connection, a: &str| -> Vec<(String, i64, Option<i64>)> {
+        let p = chorus_server::api_data::Principal::owner(a);
+        let mut rows: Vec<_> = chorus_server::api_fronts::intervals(c, &p, &Default::default()).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["subject_id"].as_str().unwrap().into(), r["start_at"].as_i64().unwrap(), r["end_at"].as_i64()))
+            .collect();
+        rows.sort_by_key(|r: &(String, i64, Option<i64>)| r.1);
+        rows
+    };
+    let kept_a = vec![(kb.clone(), earlier, Some(now)), (kit.clone(), now, None)];
+    let kept_b = vec![(fern.clone(), earlier, Some(now + 1000)), (moss.clone(), now + 1000, None)];
     let (lock_u, conn_u) = upg_env.open_server();
+    assert_eq!(timeline(&conn_u, &acct), kept_a, "Opus L3: the whole history of an account without holds");
+    assert_eq!(timeline(&conn_u, &acct_holds), kept_b, "Opus L3: the whole own history while quarantined");
     assert_eq!(project::projection_version(&conn_u).unwrap(), project::PROJECTION_VERSION);
     assert!(held::load_ledger(&conn_u, &acct).unwrap().is_none(), "pre-0049 account without t_held stays inactive");
     assert_eq!(own_body_ids(&conn_u, &acct), vec![kit.clone()], "Opus L3: pre-0049 inactive front history preserved");
@@ -851,6 +872,9 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     assert!(!is_quarantined(&conn_u, &acct_holds));
     assert_eq!(own_body_ids(&conn_u, &acct_holds), vec![moss.clone()]);
     assert_eq!(published_body_ids(&conn_u, &acct_holds), vec![moss]);
+    assert_eq!(timeline(&conn_u, &acct_holds), kept_b, "repair keeps the history");
+    let ops: i64 = conn_u.query_row("SELECT count(*) FROM op WHERE kind LIKE 'front.%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(ops, 4, "nothing is dropped from the log");
     let unproven_default: i64 = conn_u.query_row("SELECT sum(unproven) FROM op", [], |r| r.get(0)).unwrap();
     assert_eq!(unproven_default, 0, "pre-0049 ops default to unproven = 0");
     drop((conn_u, lock_u));
@@ -2246,28 +2270,62 @@ fn opaque_future_version_reversal_cannot_win_over_proven_reversal() {
     assert_eq!(winner_after_rebuild.as_deref(), Some(rev_low.id.as_str()), "Astra M7: rebuild keeps proven v1 winner");
 }
 
-/// §13 hot-path release bench (Opus L2, Astra M8): measures live switch ingest + own/publication
-/// reads on a 10,000-switch history for both an inactive account and an active `holds_on` account.
-/// Run with: `cargo test -p chorus-server --test identity_held held_hot_path_long_history_budget --release -- --ignored --nocapture`
+/// The clean-ledger shortcut answers from the checkpoint alone, so it must notice an op the ledger
+/// has not seen. Ingest never leaves one; a caller that stores an op by itself would.
+#[test]
+fn an_op_stored_past_the_checkpoint_is_judged_not_skipped() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("past-the-checkpoint");
+    let (_lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 1000), now + 1000, false);
+    assert!(held::load_ledger(&conn, &acct).unwrap().unwrap().mask.out.is_empty());
+    // a second device splits Kit without having seen the switch: it needs a look
+    let mut late = split_op(&s2, 32, &uid(40), &kit, &kb, &kc, 0);
+    late.account_id = Some(acct.clone());
+    late.occurred_at = Some(now + 2000);
+    late.received_at = Some(now + 2000);
+    chorus_server::oplog::insert(&conn, &late, false, false).unwrap();
+    let ops = chorus_server::oplog::scope_after(&conn, &format!("account:{acct}"), 0, 1000).unwrap();
+    let whole = core_held::fold(&acct, &ops, &core_held::Evidence::default());
+    let ledger = held::load_ledger(&conn, &acct).unwrap().unwrap();
+    assert!(!ledger.items.is_empty(), "the late split must be judged");
+    assert_eq!(ledger.items, whole.items);
+}
+
+/// §13 hot-path release bench (Opus L2, Astra M8): one live switch through ingest, and one read of
+/// everything a switch screen asks (own front, publication, lineage), after 10,000 switches.
+///
+/// `off` is the cost before held review: the cap is off, which is what every account pays today.
+/// `inactive` and `clean` are the ordinary accounts and must stay near it. `item`, `restored` and
+/// `quarantined` have evidence to weigh, so every op folds their whole log again.
+///
+/// Run with: `cargo test -p chorus-server --profile gate --test identity
+/// identity_held::held_hot_path_long_history_budget -- --exact --ignored --nocapture`
 #[test]
 #[ignore = "release-mode §13 held hot-path budget"]
 fn held_hot_path_long_history_budget() {
-    let _g = held::enable_ident3_for_test();
-    for active in [false, true] {
-        let env = Env::new(&format!("bench-10k-active-{active}"));
+    const HISTORY: u64 = 10_000;
+    let base = 1_795_000_000_000i64;
+    let mut p50 = std::collections::BTreeMap::new();
+    for kind in ["off", "inactive", "clean", "item", "restored", "quarantined"] {
+        let _g = (kind != "off").then(held::enable_ident3_for_test);
+        let env = Env::new(&format!("bench-10k-{kind}"));
         let (_l, conn) = env.open_server();
         let acct = uid(1);
-        let (s1, _) = make_account(&conn, &acct, "alice");
-        let (kit, rin) = (uid(10), uid(11));
-        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin")], 20);
-        let base = 1_795_000_000_000i64;
-        // Seed 10,000 front.change switches in a single tx, then rebuild once so cache is warm.
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        let (kit, rin, kb, kc) = (uid(10), uid(11), uid(12), uid(13));
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin"), (&kb, "Kb"), (&kc, "Kc")], 20);
         {
             let tx = conn.unchecked_transaction().unwrap();
-            for i in 0..10_000u64 {
-                let m = if i % 2 == 0 { &kit } else { &rin };
+            for i in 0..HISTORY {
                 let t = base + (i as i64) * 1000;
-                let mut o = switch_op(&s1, 100 + i, m, t);
+                let mut o = switch_op(&s1, 100 + i, if i % 2 == 0 { &kit } else { &rin }, t);
                 o.account_id = Some(acct.clone());
                 o.occurred_at = Some(t);
                 o.received_at = Some(t);
@@ -2276,38 +2334,52 @@ fn held_hot_path_long_history_budget() {
             tx.commit().unwrap();
         }
         chorus_server::fronts::rebuild_account(&conn, &acct).unwrap();
-        if active {
-            push(&conn, &s1, holds_on_op(&s1, 20_000), base + 20_000_000, false);
+        let t = base + 20_000_000;
+        if !matches!(kind, "off" | "inactive") {
+            push(&conn, &s1, holds_on_op(&s1, 20_000), t, false);
+        }
+        match kind {
+            "item" => {
+                push(&conn, &s1, switch_op(&s1, 20_001, &kit, t + 1000), t + 1000, false);
+                push(&conn, &s2, split_op(&s2, 20_002, &uid(40), &kit, &kb, &kc, 0), t + 2000, false);
+                assert!(!held::load_ledger(&conn, &acct).unwrap().unwrap().items.is_empty());
+            }
+            "restored" => {
+                push(&conn, &s1, switch_op(&s1, 20_001, &kit, t + 1000), t + 1000, true);
+                assert!(!held::load_ledger(&conn, &acct).unwrap().unwrap().evidence.unproven_ranges.is_empty());
+            }
+            "quarantined" => {
+                conn.execute("UPDATE identity_ledger_checkpoint SET quarantined = 1", []).unwrap();
+                assert!(held::load_ledger(&conn, &acct).unwrap().unwrap().quarantined);
+            }
+            _ => {}
         }
 
-        // Measure 100 live switches + reads on top of the 10,000-switch history!
-        let mut switch_us = Vec::with_capacity(100);
-        let mut read_us = Vec::with_capacity(100);
+        let mut us = [Vec::new(), Vec::new()];
         for i in 0..100u64 {
-            let m = if i % 2 == 0 { &kit } else { &rin };
             let t = base + 30_000_000 + (i as i64) * 1000;
-            let op = switch_op(&s1, 30_000 + i, m, t);
+            let op = switch_op(&s1, 30_000 + i, if i % 2 == 0 { &kit } else { &rin }, t);
             let st = std::time::Instant::now();
             push(&conn, &s1, op, t, false);
-            switch_us.push(st.elapsed().as_micros());
+            us[0].push(st.elapsed().as_micros());
 
-            let rt = std::time::Instant::now();
+            let st = std::time::Instant::now();
             let cur = chorus_server::fronts::current(&conn, &acct).unwrap();
             let _ = chorus_server::notifier::front_presence(&conn, &acct, cur.as_ref(), "").unwrap();
             let _ = chorus_server::remap::load(&conn, &acct).unwrap();
-            read_us.push(rt.elapsed().as_micros());
+            us[1].push(st.elapsed().as_micros());
         }
-        switch_us.sort_unstable();
-        read_us.sort_unstable();
-        let sw_p50 = switch_us[50];
-        let sw_p95 = switch_us[95];
-        let rd_p50 = read_us[50];
-        let rd_p95 = read_us[95];
+        us.iter_mut().for_each(|v| v.sort_unstable());
+        let [sw, rd] = &us;
         println!(
-            "§13 10k-switch bench (active={active}): switch p50={sw_p50}us p95={sw_p95}us | read(current+front_presence+remap::load) p50={rd_p50}us p95={rd_p95}us"
+            "§13 {HISTORY} switches, {kind:<11} switch p50={:>7}us p95={:>7}us | read p50={:>7}us p95={:>7}us",
+            sw[50], sw[95], rd[50], rd[95]
         );
-        // Budget: both inactive and active live switch + read stay well under 5 ms (5000 us) p50!
-        assert!(sw_p50 < 5_000, "active={active} live switch p50={sw_p50}us exceeded 5ms budget");
-        assert!(rd_p50 < 5_000, "active={active} read p50={rd_p50}us exceeded 5ms budget");
+        p50.insert(kind, [sw[50], rd[50]]);
+    }
+    for kind in ["inactive", "clean"] {
+        for (what, i) in [("switch", 0), ("read", 1)] {
+            assert!(p50[kind][i] < 5_000, "{kind}: a {what} took {}us (off: {}us)", p50[kind][i], p50["off"][i]);
+        }
     }
 }

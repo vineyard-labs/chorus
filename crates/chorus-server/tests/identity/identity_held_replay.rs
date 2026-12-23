@@ -1,0 +1,699 @@
+//! I2a2a: random histories, live against replay (IDENTITY §8.2, §8.3, §13).
+//!
+//! The server advances the held ledger one op at a time and takes shortcuts where it can: the clean
+//! ledger and the checkpoint advance (`held.rs`), the guarded append (`fronts.rs`, `project.rs`), the
+//! publication read from the front cache (`notifier.rs`). Every one of them has an answer it stands
+//! in for: core's fold of the whole log from empty evidence. This test drives the real ingest with
+//! histories that mix named and legacy front ops, corrections, remaps, reversals before and after
+//! their remap, late and restored ops, resolutions, replacements, refused units, purges and rebuilds,
+//! and after every op compares the server's answers with that fold.
+//!
+//! `HELD_REPLAY_CASES=2000` runs more histories; `HELD_REPLAY_SEED=17` runs one, printing its ops.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use chorus_core::front_history;
+use chorus_core::hlc::Hlc;
+use chorus_core::id::new_id;
+use chorus_core::identity::held::{self as core_held, Evidence, Ledger, Part, Reason};
+use chorus_core::op::Op;
+use chorus_server::config::Config;
+use chorus_server::ingest::Session;
+use chorus_server::{db, held, ingest, notifier, project, purge, space_fronts};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+use crate::identity_held::{holds_on_op, make_account, mk_op, resolve_op, seed_members, split_op, uid};
+
+/// Later than the server's own clock, which a purge and a quarantine withdraw by: what they queue is
+/// due at every check.
+const BASE: i64 = 4_000_000_100_000;
+const STEPS: u64 = 22;
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+    fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+        &v[self.below(v.len() as u64) as usize]
+    }
+}
+
+struct Run {
+    seed: u64,
+    conn: Connection,
+    cfg: Config,
+    acct: String,
+    bob: String,
+    space: String,
+    front: String,
+    members: Vec<String>,
+    s1: Session,
+    s2: Session,
+    /// presence ops: `(id, front, legacy)`
+    fronts: Vec<(String, String, bool)>,
+    items: Vec<String>,
+    /// names only an unconfirmed restored op gave: they must reach nobody
+    secrets: Vec<(String, String)>,
+    purged: bool,
+    verbose: bool,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.cfg.server.data_dir);
+    }
+}
+
+impl Run {
+    fn new(seed: u64, verbose: bool) -> Self {
+        let mut conn = db::open_memory().unwrap();
+        db::migrate(&mut conn).unwrap();
+        db::rotate_generation(&conn).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("held-replay-{seed}-{:016x}", rand::random::<u64>()));
+        let (acct, bob, space, front) = (uid(1), uid(2), uid(3), uid(5));
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        let _ = make_account(&conn, &bob, "bob");
+        let members: Vec<String> = (10..15).map(uid).collect();
+        let pairs: Vec<(&str, &str)> = members.iter().map(|m| (m.as_str(), "M")).collect();
+        seed_members(&conn, &s1, &pairs, 20);
+        let run = Run {
+            seed,
+            conn,
+            cfg,
+            acct,
+            bob,
+            space,
+            front,
+            members,
+            s1,
+            s2,
+            fronts: Vec::new(),
+            items: Vec::new(),
+            secrets: Vec::new(),
+            purged: false,
+            verbose,
+        };
+        run.audience();
+        run
+    }
+
+    /// Bob follows alice, sees everything she shares at once, and is in a space with her.
+    fn audience(&self) {
+        let ceiling = json!({
+            "share_current_front": true, "switch_notifications": true, "delay": {"min_s": 0, "max_s": 0},
+            "allow_now": true, "levels": ["front", "cocon", "present"], "layers": ["quiet"], "fronts": [self.front],
+        });
+        let follow = chorus_server::follows::ask(&self.conn, &self.bob, &self.acct, 1000).unwrap().id;
+        let scope = format!("space:{}", self.space);
+        chorus_server::access::scope::grant(&self.conn, &self.acct, &scope).unwrap();
+        chorus_server::access::scope::grant(&self.conn, &self.bob, &scope).unwrap();
+        let own = format!("account:{}", self.acct);
+        let share = json!({"fronts": true, "fronts_delay_min": 0});
+        for (n, kind, scope, entity, payload) in [
+            (30, "follow.accept", &own, &follow, json!({})),
+            (31, "follow.set_ceiling", &own, &follow, json!({"ceiling": ceiling})),
+            (32, "space.create", &scope, &self.space, json!({"kind": "shared", "name": "S"})),
+            (33, "space.join", &scope, &self.space, json!({"account_id": self.acct})),
+            (34, "space.join", &scope, &self.space, json!({"account_id": self.bob})),
+            (35, "space.set_sharing", &scope, &self.space, share),
+        ] {
+            let mut op = mk_op(&self.s1, n, kind, 1, Some(entity), 0, payload);
+            op.scope.clone_from(scope);
+            crate::identity_held::push(&self.conn, &self.s1, op, 1000, false);
+        }
+    }
+
+    fn change(&self, s: &Session, n: u64, v: u32, front: &str, payload: Value) -> Op {
+        mk_op(s, n, "front.change", v, Some(front), 0, payload)
+    }
+
+    /// One random op of the account.
+    fn draw(&self, r: &mut Rng, s: &Session, n: u64, at: i64) -> Op {
+        let m = r.pick(&self.members).clone();
+        let layer = if r.one_in(4) { "quiet" } else { "front" };
+        let front = if r.one_in(3) { self.front.clone() } else { self.acct.clone() };
+        let entry = json!({"subject_type": "member", "subject_id": m, "layer_id": layer});
+        let legacy_entry = json!({"subject_type": "member", "subject_id": m, "level": "front"});
+        let remap = uid(200 + r.below(4));
+        let at = at - (r.below(4) as i64) * 7000;
+        match r.below(20) {
+            0..=3 => self.change(s, n, 1, &front, json!({"action": "switch", "effective_at": at, "entries": [entry]})),
+            4 => self.change(s, n, 1, &front, json!({"action": "add", "effective_at": at, "entry": entry})),
+            5 | 6 => {
+                let mut o = mk_op(s, n, "front.switch", 1, Some(&self.acct), 0, json!({"entries": [legacy_entry]}));
+                o.device_at = at;
+                o
+            }
+            7 if !self.fronts.is_empty() => {
+                let (id, front, legacy) = r.pick(&self.fronts).clone();
+                let action = *r.pick(&["retract", "retract", "unretract"]);
+                if legacy {
+                    mk_op(s, n, &format!("front.{action}"), 1, None, 0, json!({"target_op_id": id}))
+                } else {
+                    self.change(s, n, 1, &front, json!({"action": action, "target_op_id": id}))
+                }
+            }
+            8 if !self.fronts.is_empty() => {
+                let (id, front, legacy) = r.pick(&self.fronts).clone();
+                if legacy {
+                    let p = json!({"target_op_id": id, "entries": [legacy_entry], "occurred_at": at});
+                    mk_op(s, n, "front.amend", 1, None, 0, p)
+                } else {
+                    self.change(s, n, 1, &front, json!({"action": "amend", "target_op_id": id, "entries": [entry]}))
+                }
+            }
+            9 => {
+                let p = match r.below(5) {
+                    0 => json!({"follow_source": self.acct}),
+                    1 => json!({"follow_source": null}),
+                    2 => json!({"notification_layers": ["front"]}),
+                    3 => json!({"deleted": r.one_in(2)}),
+                    _ => json!({"name": format!("Name{n}")}),
+                };
+                mk_op(s, n, "front.define", 1, Some(&self.front), 0, p)
+            }
+            10 => {
+                let p = json!({"layer_id": "quiet", "name": format!("Name{n}"), "level": -2});
+                mk_op(s, n, "front.layer", 1, None, 0, p)
+            }
+            11 | 12 => {
+                let i = r.below(5) as usize;
+                let ms = &self.members;
+                split_op(s, n, &remap, &ms[i], &ms[(i + 1) % 5], &ms[(i + 2) % 5], r.below(60) as i64)
+            }
+            13 | 14 => mk_op(s, n, "remap.reverse", 1, Some(&remap), 0, json!({"reversed": r.one_in(2)})),
+            15 if !self.items.is_empty() => {
+                let item = r.pick(&self.items).clone();
+                let p = json!({"action": "switch", "history_only": true, "effective_at": at, "entries": [entry],
+                    "replaces": [item]});
+                self.change(s, n, 2, &self.acct, p)
+            }
+            _ if !self.items.is_empty() => {
+                resolve_op(s, n, &r.pick(&self.items).clone(), *r.pick(&["apply", "apply", "discard", "hold"]))
+            }
+            _ => self.change(s, n, 1, &front, json!({"action": "switch", "effective_at": at, "entries": [entry]})),
+        }
+    }
+
+    /// Store `op`; `None` when the server refuses it.
+    fn store(&self, s: &Session, mut op: Op, now: i64, restore: bool) -> Option<Op> {
+        if restore {
+            op.account_id = Some(self.acct.clone());
+            op.occurred_at = Some(op.device_at);
+            op.received_at = Some(op.device_at);
+        }
+        let shown = self.verbose.then(|| format!("{} v{} {} {}", op.kind, op.v, op.id, op.payload));
+        let stored = ingest::accept(&self.conn, s, op, now, restore).unwrap().1.map(|a| a.op);
+        if let Some(shown) = shown {
+            println!(
+                "  seq={:?} restore={restore} hlc={:?} {shown}",
+                stored.as_ref().map(|o| o.seq),
+                stored.as_ref().map(|o| o.hlc)
+            );
+        }
+        stored
+    }
+
+    fn remember(&mut self, o: &Op, unproven_and_held: bool) {
+        let presence = matches!(o.payload["action"].as_str(), Some("switch" | "add"));
+        if o.kind == "front.switch" || (o.kind == "front.change" && o.v == 1 && presence) {
+            let front = o.entity_id.clone().unwrap_or_else(|| self.acct.clone());
+            self.fronts.push((o.id.clone(), front, o.kind == "front.switch"));
+        }
+        if o.kind.starts_with("front.") && o.kind != "front.review_resolve" || o.kind.starts_with("remap.") {
+            for p in [Part::Whole, Part::Lineage, Part::Restored] {
+                self.items.push(core_held::item_id(&o.id, &p));
+            }
+        }
+        if unproven_and_held
+            && matches!(o.kind.as_str(), "front.define" | "front.layer")
+            && let Some(name) = o.payload["name"].as_str()
+        {
+            self.secrets.push((name.into(), core_held::item_id(&o.id, &Part::Restored)));
+        }
+        // a confirmed name is no secret
+        if o.kind == "front.review_resolve" && o.payload["resolution"] == "apply" {
+            let item = o.payload["review_id"].as_str().unwrap_or_default();
+            self.secrets.retain(|(_, i)| i != item);
+        }
+    }
+
+    fn log(&self) -> (Vec<Op>, chorus_core::map::Set<String>) {
+        let mut ops =
+            chorus_server::oplog::scope_after(&self.conn, &format!("account:{}", self.acct), 0, 100_000).unwrap();
+        ops.retain(|o| {
+            o.kind.starts_with("front.")
+                || o.kind.starts_with("remap.")
+                || (o.kind == "pref.set" && o.payload["key"] == core_held::HOLDS_ON)
+        });
+        let unproven = self
+            .conn
+            .prepare("SELECT id FROM op WHERE restored = 1 OR unproven = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (ops, unproven)
+    }
+
+    /// The review cards without the server's clock.
+    fn cards(&self) -> String {
+        let sql = "SELECT id || '|' || switch_a || '|' || switch_b || '|' || coalesce(resolution, '-')
+                          || '|' || coalesce(resolved_at, '-')
+                   FROM front_review ORDER BY id";
+        let mut st = self.conn.prepare(sql).unwrap();
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap().join("\n")
+    }
+
+    /// Every table a rebuild must reproduce, as `backup::compare_rebuild` reads them.
+    fn derived(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for table in chorus_server::data_locations::projections() {
+            let text = match *table {
+                // read at "now", or counters of the live path
+                "front_daily" | "scope_digest" | "identity_cache" | "read_state" | "space" => continue,
+                "front_review" => self.cards(),
+                _ => held::table_text_for_test(&self.conn, table).unwrap(),
+            };
+            out.push((table.to_string(), text));
+        }
+        out
+    }
+
+    fn check(&self, when: &str) {
+        let tag = || format!("seed {} {when}", self.seed);
+        let (ops, unproven) = self.log();
+        let ledger = held::load_ledger(&self.conn, &self.acct).unwrap();
+        let on = ops.iter().any(|o| held::turns_holds_on(o));
+        // the fold every shortcut stands in for. After a purge the pinned evidence knows more than the
+        // log does, so there the ledger itself is the reference and only its readers are compared.
+        let full: Option<Ledger> = if self.purged {
+            ledger.clone()
+        } else {
+            on.then(|| core_held::fold_with_unproven(&self.acct, &ops, &Evidence::default(), &unproven))
+        };
+        assert_eq!(ledger.is_some(), full.is_some(), "{}", tag());
+        if let (Some(got), Some(want)) = (&ledger, &full) {
+            assert!(!got.quarantined, "{}: quarantined", tag());
+            assert_eq!(got.t_held, want.t_held, "{}", tag());
+            assert_eq!(got.items, want.items, "{}: items", tag());
+            assert_eq!(got.outcomes, want.outcomes, "{}: outcomes", tag());
+            assert_eq!(got.mask, want.mask, "{}: mask", tag());
+            assert_eq!(got.pub_without_unproven, want.pub_without_unproven, "{}: publication (a)", tag());
+            assert_eq!(got.pub_with_unproven, want.pub_with_unproven, "{}: publication (b)", tag());
+            assert_eq!(got.remap_out, want.remap_out, "{}: remaps", tag());
+            assert_eq!(got.excluded_reversals, want.excluded_reversals, "{}: reversals", tag());
+            assert_eq!(got.reversed_overrides, want.reversed_overrides, "{}: overrides", tag());
+            assert_eq!(got.never_applied, want.never_applied, "{}: erasable", tag());
+            assert_eq!(got.evidence.applied, want.evidence.applied, "{}: ever applied", tag());
+            assert_eq!(got.evidence.ever_won, want.evidence.ever_won, "{}: ever won", tag());
+        }
+        let mask = full.as_ref().map(|l| l.mask.clone()).unwrap_or_default();
+        let folded = front_history::fold_masked(&self.acct, &ops, &mask);
+        // the own front, from the cache the guarded append keeps
+        if let Some(current) = chorus_server::fronts::current(&self.conn, &self.acct).unwrap() {
+            assert_eq!(current.system, folded.system, "{}: own front's setup", tag());
+            assert_eq!(current.resolved, folded.resolved, "{}: own front", tag());
+        }
+        // the publication, from the cache or the dual fold
+        if let Some(l) = &full {
+            let want = core_held::publication_fold(&self.acct, &ops, l);
+            let got = notifier::published_for_test(&self.conn, &self.acct).unwrap().unwrap();
+            assert_eq!(got, want, "{}: publication", tag());
+        }
+        // the legacy timeline and the review cards, which a guarded append keeps too
+        let tables = || ["switch", "front_interval"].map(|t| held::table_text_for_test(&self.conn, t).unwrap());
+        let (kept, cards) = (tables(), self.cards());
+        let undone = db::savepoint(&self.conn, "again", || -> anyhow::Result<()> {
+            project::account_front(&self.conn, &format!("account:{}", self.acct))?;
+            assert_eq!(kept, tables(), "{}: timeline", tag());
+            assert_eq!(cards, self.cards(), "{}: cards", tag());
+            anyhow::bail!("only looked")
+        });
+        assert!(undone.is_err());
+        // the lineage every reader applies, from the per-thread cache
+        let cached = chorus_server::access::identity::lineage(&self.conn, &self.acct).unwrap();
+        let fresh = chorus_server::remap::load(&self.conn, &self.acct).unwrap();
+        assert_eq!(*cached, fresh, "{}: cached lineage", tag());
+        // who the chats read as present, from the identity cache, against a fresh generation
+        let pool = || {
+            chorus_server::access::identity::present_pool_current(&self.conn, &self.acct, "", "mentions", BASE + 1)
+                .unwrap()
+        };
+        let warm = pool();
+        let generation = db::generation(&self.conn).unwrap();
+        db::rotate_generation(&self.conn).unwrap();
+        assert_eq!(warm, pool(), "{}: cached pool", tag());
+        db::set_meta(&self.conn, "generation", &generation).unwrap();
+    }
+
+    fn check_quarantined(&self, when: &str) {
+        let tag = || format!("seed {} {when}", self.seed);
+        let l = held::load_ledger(&self.conn, &self.acct).unwrap().unwrap();
+        assert!(l.quarantined, "{}", tag());
+        let folded = front_history::fold_masked(&self.acct, &self.log().0, &l.mask);
+        if let Some(current) = chorus_server::fronts::current(&self.conn, &self.acct).unwrap() {
+            assert_eq!(current.resolved, folded.resolved, "{}: own front", tag());
+        }
+        let published = notifier::published_for_test(&self.conn, &self.acct).unwrap().unwrap();
+        assert_eq!(published, Default::default(), "{}", tag());
+        let cached = chorus_server::access::identity::lineage(&self.conn, &self.acct).unwrap();
+        assert_eq!(*cached, chorus_server::remap::load(&self.conn, &self.acct).unwrap(), "{}: lineage", tag());
+        notifier::process_due(&self.conn, BASE + 200 * 86_400_000).unwrap();
+        for sql in [
+            "SELECT coalesce(max(entries), '') FROM follower_front_view",
+            "SELECT coalesce(max(entries), '') FROM space_front_view",
+        ] {
+            let shown: String = self.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert!(!shown.contains("subject_id"), "{}: still shown: {shown}", tag());
+        }
+    }
+
+    /// Everything due is delivered: what bob and the space are left with is safe to publish now.
+    fn check_shown(&self, now: i64, when: &str) {
+        let tag = || format!("seed {} {when}", self.seed);
+        notifier::process_due(&self.conn, now).unwrap();
+        space_fronts::process_due(&self.conn, now).unwrap();
+        let Some(published) = notifier::published_for_test(&self.conn, &self.acct).unwrap() else { return };
+        let safe = |front: &str| -> BTreeSet<(String, String)> {
+            let id = if front.is_empty() { &self.acct } else { front };
+            published
+                .fronts
+                .get(id)
+                .map(|f| f.notifications.iter().map(|p| (p.subject_id.clone(), p.layer_id.clone())).collect())
+                .unwrap_or_default()
+        };
+        let subjects = |entries: &str| -> BTreeSet<(String, String)> {
+            let v: Value = serde_json::from_str(entries).unwrap();
+            v.as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| Some((e["subject_id"].as_str()?.into(), e["level"].as_str()?.into())))
+                .collect()
+        };
+        let mut st = self
+            .conn
+            .prepare("SELECT front_id, entries, coalesce(front_name, '') FROM follower_front_view WHERE target_account_id=?1")
+            .unwrap();
+        let rows: Vec<(String, String, String)> = st
+            .query_map([&self.acct], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (front, entries, _) in &rows {
+            let (shown, safe) = (subjects(entries), safe(front));
+            assert!(shown.is_subset(&safe), "{}: follower sees {shown:?} on '{front}', safe {safe:?}", tag());
+        }
+        let space: Option<String> = self
+            .conn
+            .query_row("SELECT max(entries) FROM space_front_view WHERE space_id=?1", [&self.space], |r| r.get(0))
+            .unwrap();
+        if let Some(entries) = &space {
+            let (shown, safe) = (subjects(entries), safe(""));
+            assert!(shown.is_subset(&safe), "{}: the space sees {shown:?}, safe {safe:?}", tag());
+        }
+        let told: Vec<String> = self
+            .conn
+            .prepare("SELECT payload FROM notification WHERE recipient_account_id=?1")
+            .unwrap()
+            .query_map([&self.bob], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (secret, _) in &self.secrets {
+            let quoted = |t: &str| t.contains(&format!("{secret}\"")) || t.contains(&format!("{secret}:"));
+            assert!(told.iter().all(|t| !quoted(t)), "{}: {secret} was told: {told:?}", tag());
+            assert!(rows.iter().all(|(_, _, n)| n != secret), "{}: {secret} is shown", tag());
+        }
+    }
+
+    fn check_rebuild(&mut self, when: &str) {
+        held::verify_for_backup(&self.conn, &self.conn).unwrap_or_else(|e| panic!("seed {} {when}: {e}", self.seed));
+        let live = self.derived();
+        project::rebuild(&mut self.conn).unwrap();
+        for ((table, live), (_, rebuilt)) in live.iter().zip(self.derived().iter()) {
+            let only =
+                |a: &str, b: &str| a.lines().filter(|x| !b.lines().any(|y| y == *x)).collect::<Vec<_>>().join("; ");
+            let (left, made) = (only(live, rebuilt), only(rebuilt, live));
+            assert!(live == rebuilt, "seed {} {when}: {table}: live [{left}] rebuilt [{made}]", self.seed);
+        }
+    }
+
+    /// The account's export, imported into an empty server: one fold at the end stands in for all the
+    /// ops' own steps, and everything in it is unproven.
+    fn check_import(&mut self, now: i64) {
+        chorus_server::export_job::build(&self.cfg, &self.conn, "job1", &self.acct, now, &mut |_| true).unwrap();
+        let zip = chorus_server::export_job::dir(&self.cfg).join("job1.zip");
+        let mut other = db::open_memory().unwrap();
+        db::migrate(&mut other).unwrap();
+        db::rotate_generation(&other).unwrap();
+        let mut cfg = self.cfg.clone();
+        cfg.server.data_dir = self.cfg.server.data_dir.join("imported");
+        std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
+        chorus_server::import::import_account(&cfg, &mut other, &zip, &Default::default(), now).unwrap();
+        std::mem::swap(&mut self.conn, &mut other);
+        let purged = std::mem::replace(&mut self.purged, false);
+        self.check("imported");
+        self.check_rebuild("imported");
+        self.check("imported, rebuilt");
+        self.purged = purged;
+        self.conn = other;
+    }
+
+    fn purge_one(&mut self, r: &mut Rng) {
+        let ids: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT id FROM op WHERE (kind LIKE 'front.%' OR kind LIKE 'remap.%') AND payload NOT LIKE '%purged%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        if ids.is_empty() {
+            return;
+        }
+        let victim = r.pick(&ids).clone();
+        if self.verbose {
+            println!("  purge {victim}");
+        }
+        purge::run(&self.cfg, &mut self.conn, &purge::Target::Op(victim), "held-replay").unwrap();
+        self.purged = true;
+    }
+}
+
+fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut run = Run::new(seed, verbose);
+    std::fs::create_dir_all(&run.cfg.server.data_dir).unwrap();
+    let on_at = r.below(8);
+    let in_window = r.one_in(4); // a restore whose window is open: ops keep their stamp (`preserved`)
+    if in_window {
+        chorus_server::reconcile::start(&run.conn, BASE).unwrap();
+    }
+    // a quarter of the histories never see a restore, so the clean shortcuts stay in play
+    let restores = !r.one_in(4);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..STEPS {
+        let now = BASE + (i as i64) * 60_000;
+        let s = if r.one_in(2) { run.s1.clone() } else { run.s2.clone() };
+        let restore = restores && r.one_in(3);
+        let n = 100 + i;
+        let mut op = if i == on_at { holds_on_op(&s, n) } else { run.draw(&mut r, &s, n, now) };
+        op.hlc = Hlc::new((BASE + (i as i64 - r.below(4) as i64 * 3) * 1000) as u64, r.below(2) as u16, 1);
+        op.id = new_id(1_795_000_000_000 + n, [r.below(250) as u8 + 1; 10]);
+        // a device behind the others: its remap was made without knowing their switches
+        op.seen_seq = if r.one_in(if op.kind == "remap.create" { 2 } else { 4 }) { 0 } else { i64::from(u16::MAX) };
+        // a unit refused at its last op: everything it did is undone
+        if r.one_in(8) {
+            let before = run.derived();
+            let gone = db::savepoint(&run.conn, "unit", || -> anyhow::Result<()> {
+                let mut first = op.clone();
+                first.id = uid(5000 + i);
+                run.store(&s, first, now, false);
+                let mut second = run.draw(&mut Rng(seed ^ (i + 1)), &s, n, now);
+                second.id = uid(5100 + i);
+                run.store(&s, second, now, false);
+                anyhow::bail!("refused")
+            });
+            assert!(gone.is_err());
+            assert_eq!(run.derived(), before, "seed {seed} step {i}: a refused unit left something behind");
+            *seen.entry("refused unit".into()).or_default() += 1;
+        }
+        let held_active = held::has_checkpoint(&run.conn, &run.acct).unwrap();
+        if let Some(o) = run.store(&s, op, now, restore) {
+            *seen.entry(o.kind.clone()).or_default() += 1;
+            let quarantined = restore && held_active;
+            run.remember(&o, quarantined);
+            if restore {
+                *seen.entry("restored".into()).or_default() += 1;
+            }
+        }
+        // place a waiting lineage item through its latest replacement
+        if r.one_in(3)
+            && let Some(l) = held::load_ledger(&run.conn, &run.acct).unwrap()
+            && let Some(item) = l.items.iter().find(|i| i.reason == Reason::Lineage && i.resolution.is_none())
+        {
+            let m = r.pick(&run.members).clone();
+            let entries = json!([{"subject_type": "member", "subject_id": m, "layer_id": "front"}]);
+            let p = json!({"action": "switch", "history_only": true, "effective_at": now, "entries": entries,
+                "replaces": [item.item_id]});
+            let front = item.front_id.clone().unwrap_or_else(|| run.acct.clone());
+            let mut rep = run.change(&s, n, 2, &front, p);
+            rep.id = uid(6000 + i);
+            if let Some(rep) = run.store(&s, rep, now, false) {
+                let mut place = resolve_op(&s, n, &item.item_id, "replaced");
+                place.id = uid(7000 + i);
+                place.payload["by"] = json!([rep.id]);
+                run.store(&s, place, now, false);
+                *seen.entry("placed".into()).or_default() += 1;
+            }
+        }
+        // a split applied while it was reversed, then brought back: an op that is no front op makes
+        // the switches from before it wait
+        if r.one_in(3)
+            && let Some(l) = held::load_ledger(&run.conn, &run.acct).unwrap()
+            && let Some(item) = l.items.iter().find(|i| i.kind == "remap.create" && i.resolution.is_none())
+            && let Some(split) = run.log().0.into_iter().find(|o| o.id == item.op_id)
+        {
+            let remap = split.entity_id.clone().unwrap();
+            let reverse = |k: u64, reversed: bool| {
+                let mut o = mk_op(&s, n, "remap.reverse", 1, Some(&remap), 0, json!({"reversed": reversed}));
+                o.id = uid(8000 + 3 * i + k);
+                o.hlc = Hlc::new((BASE + i as i64 * 1000) as u64, 10 + k as u16, 1);
+                o
+            };
+            run.store(&s, reverse(0, true), now, false);
+            let mut apply = resolve_op(&s, n, &item.item_id, "apply");
+            apply.id = uid(8000 + 3 * i + 1);
+            run.store(&s, apply, now, false);
+            run.check(&format!("step {i}, applied while reversed"));
+            run.store(&s, reverse(2, false), now, false);
+            *seen.entry("brought back".into()).or_default() += 1;
+        }
+        run.check(&format!("step {i}"));
+        if r.one_in(6) {
+            run.check_shown(now + 86_400_000, &format!("step {i}"));
+        }
+        if r.one_in(14) {
+            run.check_rebuild(&format!("step {i}"));
+            run.check(&format!("step {i}, rebuilt"));
+            *seen.entry("rebuilt".into()).or_default() += 1;
+        }
+        if r.one_in(20) {
+            run.purge_one(&mut r);
+            run.check(&format!("step {i}, purged"));
+            run.check_shown(now + 86_400_000, &format!("step {i}, purged"));
+            *seen.entry("purged".into()).or_default() += 1;
+        }
+    }
+    let end = BASE + 90 * 86_400_000;
+    run.check_shown(end, "at the end");
+    if let Some(l) = held::load_ledger(&run.conn, &run.acct).unwrap() {
+        *seen.entry("held on".into()).or_default() += 1;
+        for item in &l.items {
+            let key = match item.reason {
+                Reason::Lineage => "lineage item",
+                Reason::Restored => "restored item",
+                _ => "late item",
+            };
+            *seen.entry(key.into()).or_default() += 1;
+        }
+        if l.items.is_empty() {
+            *seen.entry("clean ledger".into()).or_default() += 1;
+        }
+    }
+    run.check_rebuild("at the end");
+    run.purge_one(&mut r);
+    run.check("purged at the end");
+    run.check_rebuild("purged at the end");
+    run.check_shown(end + 86_400_000, "purged at the end");
+    if r.one_in(6) {
+        run.check_import(end);
+        *seen.entry("imported".into()).or_default() += 1;
+    }
+    // a ledger that fails its check: the own history stays, whatever still arrives, and nobody is shown
+    if held::has_checkpoint(&run.conn, &run.acct).unwrap() {
+        run.conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'x'", []).unwrap();
+        for i in 0..4 {
+            let s = run.s1.clone();
+            let now = end + (i as i64) * 60_000;
+            let mut op = run.draw(&mut r, &s, 200 + i, now);
+            op.hlc = Hlc::new(now as u64, 0, 1);
+            run.store(&s, op, now, r.one_in(3));
+            run.check_quarantined(&format!("quarantined, op {i}"));
+        }
+        run.check_rebuild("quarantined");
+        run.check_quarantined("quarantined, rebuilt");
+    }
+    seen
+}
+
+#[test]
+fn live_answers_match_the_whole_fold_over_random_histories() {
+    if let Ok(seed) = std::env::var("HELD_REPLAY_SEED") {
+        let _g = held::enable_ident3_for_test();
+        println!("{:?}", history(seed.parse().unwrap(), true));
+        return;
+    }
+    let cases: u64 = std::env::var("HELD_REPLAY_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
+    let shards = 6u64;
+    let runs: Vec<_> = (0..shards)
+        .map(|shard| {
+            std::thread::spawn(move || {
+                let _g = held::enable_ident3_for_test();
+                let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+                let mut failed = Vec::new();
+                for seed in (1..=cases).filter(|s| s % shards == shard) {
+                    match std::panic::catch_unwind(|| history(seed, false)) {
+                        Ok(more) => more.into_iter().for_each(|(k, n)| *seen.entry(k).or_default() += n),
+                        Err(e) => {
+                            let text = e.downcast_ref::<String>().cloned().unwrap_or_else(|| "?".into());
+                            failed.push(text.lines().next().unwrap_or_default().chars().take(160).collect::<String>());
+                        }
+                    }
+                }
+                (seen, failed)
+            })
+        })
+        .collect();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut failed = Vec::new();
+    for run in runs {
+        let (s, f) = run.join().unwrap();
+        s.into_iter().for_each(|(k, n)| *seen.entry(k).or_default() += n);
+        failed.extend(f);
+    }
+    println!("{cases} histories: {seen:?}");
+    assert!(failed.is_empty(), "{} of {cases} histories failed:\n{}", failed.len(), failed.join("\n"));
+    // the histories reach what they are for
+    for need in [
+        "restored",
+        "refused unit",
+        "placed",
+        "rebuilt",
+        "purged",
+        "imported",
+        "brought back",
+        "lineage item",
+        "restored item",
+        "late item",
+        "clean ledger",
+    ] {
+        assert!(seen.get(need).copied().unwrap_or(0) as u64 >= cases / 20, "too few '{need}': {seen:?}");
+    }
+}
