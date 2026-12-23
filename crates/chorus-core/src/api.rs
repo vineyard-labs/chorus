@@ -1423,7 +1423,7 @@ impl JsonReplica {
     /// The mask the on-demand front histories of `account_id` fold under: the held view's, for the
     /// account this device syncs as; `None` (today's fold) otherwise.
     fn held_mask(&mut self, account_id: &str) -> Option<crate::front_history::Mask> {
-        if self.0.store.account.as_deref() != Some(account_id) {
+        if !self.0.store.is_own_account(account_id) {
             return None;
         }
         let o = &self.0.held_view()?.overlay;

@@ -2870,6 +2870,12 @@ impl MemStore {
     /// device must not show what only its own old copy says. It stays on the device (D-467 rule 2)
     /// and is shown again once the server accepts it or sends its own copy. Otherwise a refused op
     /// is shown as an issue and not as content, and every other copy as content.
+    /// Whether `account` is the one this device syncs as (the last Welcome's). Not an op's author:
+    /// [`MemStore::admits`] alone asks that.
+    pub fn is_own_account(&self, account: &str) -> bool {
+        self.account.as_deref() == Some(account)
+    }
+
     pub fn readable(&self, id: &str, read: Read) -> Option<&Op> {
         self.ops.get(id).map(Record::op).filter(|o| self.admits(o, read))
     }

@@ -107,14 +107,17 @@ pub fn on_welcome(store: &mut MemStore, wanted: bool, epoch: &str, reconcile: bo
 /// A chunk of held evidence: staged once whole, if it is this epoch's and this account's. True when
 /// a snapshot was staged.
 pub fn on_chunk(store: &mut MemStore, frame: Frame) -> bool {
-    let account = store.account.clone();
     let Some(hs) = store.held_sync.as_mut() else { return false };
     let Some(snap) = held_wire::assemble(&mut hs.assembling, frame) else { return false };
-    if snap.epoch != hs.epoch || Some(&snap.account_id) != account.as_ref() {
+    if snap.epoch != hs.epoch {
         return false;
     }
-    hs.staged = Some(snap);
-    true
+    let own = store.is_own_account(&snap.account_id);
+    let hs = store.held_sync.as_mut().expect("checked above");
+    if own {
+        hs.staged = Some(snap);
+    }
+    own
 }
 
 /// Adopt the staged snapshot once the device holds the account scope up to what it covers: its
@@ -143,7 +146,7 @@ pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
 /// Whether `o` is in the part of the log the held view depends on.
 pub fn concerns(store: &MemStore, o: &Op) -> bool {
     store.held_sync.is_some()
-        && o.scope.strip_prefix("account:").is_some_and(|a| store.account.as_deref() == Some(a))
+        && o.scope.strip_prefix("account:").is_some_and(|a| store.is_own_account(a))
         && held::is_relevant(o)
 }
 

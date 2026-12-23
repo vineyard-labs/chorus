@@ -561,7 +561,7 @@ impl Replica {
                 let wanted = held::wanted(&self.engine, enabled_caps);
                 // the view of the account the evidence was of, before a new epoch forgets it
                 self.refresh_held();
-                let same = self.store.account.as_deref() == Some(account_id.as_str());
+                let same = self.store.is_own_account(account_id);
                 let view = self.held_view.as_ref().filter(|_| same);
                 // another account's evidence is never this one's
                 let dropped = !same && self.store.held_sync.take().is_some();
@@ -902,7 +902,7 @@ impl Replica {
             let store = &self.store;
             // an op of the account's held ledger changed, or one left the store
             if !self.held_dirty
-                && touched.iter().any(|id| store.ops.get(id).is_none_or(|o| held::concerns(store, o.op())))
+                && touched.iter().any(|id| store.readable(id, Read::Status).is_none_or(|o| held::concerns(store, o)))
             {
                 self.held_dirty = true;
             }
@@ -929,7 +929,7 @@ impl Replica {
         let after = self.held_view.as_ref().map(|v| v.overlay.clone()).unwrap_or_default();
         if let Some(account) = self.store.account.clone() {
             let named = after.hidden.iter().any(|id| {
-                self.store.ops.get(id).is_some_and(|o| {
+                self.store.shown(id).is_some_and(|o| {
                     o.scope.strip_prefix("account:") == Some(account.as_str())
                         && crate::front_history::is_named_kind(&o.kind)
                 })
