@@ -832,3 +832,27 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   fingerprint. Symptom: a test whose outcome flips when any unrelated line (a print) changes.
   Never edit while a build runs; to confirm, rebuild with `$env:RUSTC_WRAPPER=''` after touching
   the file. The poisoned R2f2b text was never committed.
+
+## The held ledger: what one op does to earlier ones (I2a2a round 3, 2026-12-23, Claude Opus)
+
+- **Appending is not always enough.** A late remap brought back, a resolution, a placement or a
+  restored turn-on changes how *earlier* front ops are treated. `held::after_op` says so
+  (`AfterOp::shifted`, from core's `Ledger::shifts`), and then `project::after_insert_shifted`
+  derives the account's front, timeline, lineage and identity caches again, and followers and spaces
+  are narrowed. A new shortcut on a front or lineage path must honour `shifted`.
+- **Fold front ops through a mask.** Any reader of an account's front history uses
+  `front_effective::fold_masked` with the ledger's mask. The bare `front_effective::fold` drops placed
+  replacements and shows held switches; `access_choke_point.rs` refuses it in the server.
+- **What followers and spaces see comes only from `notifier::published_snapshot`**: entries, layer
+  names and visibility. Its cached path is allowed only while both publication masks equal the
+  ledger's own mask; otherwise core folds both.
+- **Projected rows must be a pure function of the log and the ledger.** A `remap` row left behind by a
+  reversal whose create is purged, or a review card the fold no longer makes, is harmless to look at
+  but makes `verify_for_backup` fail, and one such account stops every backup of the server.
+- **The clean-ledger shortcuts need no items, no wins, no unproven ops, and (for an append) no remap op
+  at all.** An account with one item, even a resolved one, folds its whole log several times per op.
+  The cost at 10,000 switches is what `held_hot_path_long_history_budget` prints; read it before
+  `CAP_IDENT3` is released.
+- **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
+  every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
+  A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.
