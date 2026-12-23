@@ -643,13 +643,21 @@ fn has_any_effect_or_veto(e: &Effects) -> bool {
 
 /// True when a non-edited row can affect any resolved fact, exclusivity winner, or reciprocal unit.
 fn row_can_act(cfg: &Config, row: &Relation) -> bool {
-    let Some(ty) = lookup_type(cfg, &row.type_id) else {
-        return false;
+    let acts = |ty: &RelType| {
+        !ty.deleted
+            && (ty.reciprocal
+                || ty.exclusive != Exclusive::Off
+                || if row.effects.is_all_inherit() {
+                    has_any_effect_or_veto(&ty.effects)
+                } else {
+                    has_any_effect_or_veto(&row.effects.merged_over(&ty.effects))
+                })
     };
-    !ty.deleted
-        && (ty.reciprocal
-            || ty.exclusive != Exclusive::Off
-            || has_any_effect_or_veto(&row.effects.merged_over(&ty.effects)))
+    // Asked of every row of the account: borrow the type, and leave the shipped fallback to the rest.
+    match cfg.types.get(&row.type_id) {
+        Some(ty) => acts(ty),
+        None => lookup_type(cfg, &row.type_id).is_some_and(|ty| acts(&ty)),
+    }
 }
 
 /// Weighted count of active effects on `e` for deterministic work estimation (fox r10 M1):
@@ -1122,11 +1130,20 @@ fn edited_rows(effective_relations: &[Relation], ty: &RelType, row_id: &Option<S
         .collect()
 }
 
+/// An edit proved over the row cap before any adjacency is built.
+struct OverRowCap {
+    /// The part of the config the edited rows' counts need, when that is less than all of it.
+    counts: Option<Config>,
+    /// Every relevant row, sorted.
+    ids: Vec<String>,
+}
+
 /// Prove the row cap before building adjacency when every acting row already touches
 /// an edited end. Otherwise only the full component walk can establish the warning ids.
 /// For counts, reciprocal units and exclusive claims compete within a type. Keep every
-/// edited row, and leave conditions, bridge preferences and remaps to the normal path.
-fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<String>)> {
+/// edited row, and leave group ends, conditions on more than one member, bridge preferences
+/// and remaps to the normal path.
+fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<OverRowCap> {
     let Change::Type(ty) = change else { return None };
     if cfg.relations.len() <= MAX_ROW_EVALS || !cfg.prefs.member_subsystem.is_empty() || !cfg.lineage.remaps.is_empty()
     {
@@ -1137,34 +1154,30 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<S
     if rows.iter().any(|r| r.deleted) {
         return None;
     }
-    let mut edited = BTreeSet::new();
-    let mut members = BTreeSet::new();
-    let mut seeds = BTreeSet::new();
     let live = |r: &Relation| r.until_at.is_none_or(|u| u > at);
-    let selected = edited_rows(rows, ty, &None);
-    if selected.len() > MAX_ROW_EVALS {
-        return None;
-    }
-    for r in &selected {
-        if r.condition.is_some() || r.ends.iter().any(|e| e.kind != EndKind::Member) {
+    let is_edited = |r: &Relation| r.type_id == ty.id;
+    let mut seeds = BTreeSet::new();
+    for r in rows.iter().filter(|r| is_edited(r)) {
+        let mut one_member = true;
+        if let Some(expr) = &r.condition {
+            condition::visit_present(expr, &mut |p| one_member &= p.who_member.is_some());
+        }
+        if !one_member || r.ends.iter().any(|e| e.kind != EndKind::Member) {
             return None;
         }
-        edited.insert(r.id.clone());
-        for e in &r.ends {
-            members.insert(e.id.clone());
-            if live(r) {
-                seeds.insert(e.id.as_str());
-            }
+        if live(r) {
+            seeds.extend(r.ends.iter().map(|e| e.id.as_str()));
         }
     }
     let mut ids = Vec::with_capacity(rows.len());
-    for r in rows {
-        let is_edited = edited.contains(&r.id);
-        if !live(r) || (!is_edited && !row_can_act(cfg, r)) {
-            continue;
-        }
-        if !is_edited && !r.ends.iter().any(|e| seeds.contains(e.id.as_str())) {
-            return None;
+    for r in rows.iter().filter(|r| live(r)) {
+        if !is_edited(r) {
+            if !row_can_act(cfg, r) {
+                continue;
+            }
+            if !r.ends.iter().any(|e| seeds.contains(e.id.as_str())) {
+                return None;
+            }
         }
         ids.push(r.id.as_str());
     }
@@ -1172,6 +1185,19 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<S
     ids.dedup();
     if ids.len() <= MAX_ROW_EVALS {
         return None;
+    }
+    let ids = ids.into_iter().map(str::to_owned).collect();
+    if rows.iter().all(is_edited) {
+        return Some(OverRowCap { counts: None, ids });
+    }
+    let mut edited = BTreeSet::new();
+    let mut members = BTreeSet::new();
+    for r in rows.iter().filter(|r| is_edited(r)) {
+        edited.insert(r.id.clone());
+        members.extend(r.ends.iter().map(|e| e.id.clone()));
+        if let Some(expr) = &r.condition {
+            condition::visit_present(expr, &mut |p| members.extend(p.who_member.map(str::to_owned)));
+        }
     }
     let counts = restrict_config(
         cfg,
@@ -1182,7 +1208,53 @@ fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<S
         &Chats::new(),
         &BTreeSet::from([ty.id.clone()]),
     );
-    Some((counts, ids.into_iter().map(str::to_owned).collect()))
+    Some(OverRowCap { counts: Some(counts), ids })
+}
+
+/// The banner's current-moment counts of the edited `rows`, from recorded presence. `old` is the
+/// edited type before and after, when the edit is of a type.
+fn count_rows(
+    p: &mut ImpactPreview,
+    after: &Config,
+    m: &Moment<'_>,
+    rows: &[Relation],
+    old: Option<(&RelType, &RelType)>,
+) {
+    let fronting = after.prefs.fronting_layers();
+    let presence = presence::resolve(&m.presence.system, &after.layer_follow, &after.locks, after.limit, &fronting);
+    let recorded = condition::recorded(&presence.value().fronts);
+    let (active, aside) = expand::row_views_with_presence(after, m.at, &recorded);
+    let active_keys: BTreeSet<(&str, &str)> = active
+        .iter()
+        .filter(|v| !expand::inactive_after_expansion(&v.expanded))
+        .map(|v| (v.id.as_str(), v.type_id.as_str()))
+        .collect();
+    let aside: BTreeSet<&str> = crate::sort::set(aside.iter().map(String::as_str));
+    for r in rows {
+        if let Some((old, new)) = old {
+            let (partial, full) = overrides(r, old, new);
+            p.partially_overridden += usize::from(partial);
+            p.fully_overridden += usize::from(full);
+        }
+        if active_keys.contains(&(r.id.as_str(), r.type_id.as_str())) {
+            p.active_now += 1;
+        }
+        let future = r.since_at.is_some_and(|at| at > m.at);
+        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(after, &recorded, m.at, e));
+        let lost = aside.contains(r.id.as_str());
+        if future {
+            p.future.push(r.id.clone());
+        }
+        if conditional {
+            p.false_condition.push(r.id.clone());
+        }
+        if lost {
+            p.set_aside.push(r.id.clone());
+        }
+        if future || conditional || lost {
+            p.conditional_or_future += 1;
+        }
+    }
 }
 
 pub fn impact(
@@ -1193,10 +1265,13 @@ pub fn impact(
     names: &Words,
     terminology: &Words,
 ) -> ImpactPreview {
-    impact_by(cfg, m, chats, change, names, terminology, enumerate)
+    let capped = over_row_cap(cfg, &change, m.at);
+    impact_by(cfg, m, chats, change, names, terminology, capped, enumerate)
 }
 
-/// [`impact`] over a given stage 3, which the tests also run with their slow reference.
+/// [`impact`] given its two shortcuts, which the tests also run without: the row cap's early proof
+/// and stage 3.
+#[allow(clippy::too_many_arguments)]
 fn impact_by(
     cfg: &Config,
     m: &Moment<'_>,
@@ -1204,11 +1279,11 @@ fn impact_by(
     change: Change,
     names: &Words,
     terminology: &Words,
+    capped: Option<OverRowCap>,
     enumerate: for<'a> fn(&Enumerable<'a>) -> Option<Enumeration<'a>>,
 ) -> ImpactPreview {
     let mut p = ImpactPreview::default();
-    let capped = over_row_cap(cfg, &change, m.at);
-    let cfg = capped.as_ref().map_or(cfg, |(counts, _)| counts);
+    let cfg = capped.as_ref().and_then(|c| c.counts.as_ref()).unwrap_or(cfg);
     let copy = Copy { names, terms: terminology };
     let mut after = cfg.clone();
     let mut row_id = None;
@@ -1237,7 +1312,6 @@ fn impact_by(
         return p;
     }
     let old = lookup_type(cfg, &ty.id).unwrap_or_default();
-    let eff_before = expand::preview_rows(cfg);
     let eff_after = expand::preview_rows(&after);
     let rows = edited_rows(&eff_after, &ty, &row_id);
     p.total_rows = rows.len();
@@ -1263,6 +1337,16 @@ fn impact_by(
         return p;
     }
 
+    let type_edit = row_id.is_none().then_some((&old, &ty));
+    if let Some(OverRowCap { ids, .. }) = capped {
+        count_rows(&mut p, &after, m, &rows, type_edit);
+        p.incomplete = ids;
+        p.banner();
+        p.set_warning(false);
+        return p;
+    }
+
+    let eff_before = expand::preview_rows(cfg);
     // Stage 1: relevant effective rows, chats, and remaps via connected component closure.
     // An effectless partner can complete a reciprocal unit or claim an exclusive slot.
     let is_edited = |r: &Relation| row_id.as_ref().map_or(r.type_id == ty.id, |id| r.id == *id);
@@ -1373,56 +1457,12 @@ fn impact_by(
 
     // Current-moment counts (uses recorded presence "now" without running stage-3 graph expansion
     // before the Stage-2 work budget gate).
-    let fronting_now = sub_after.prefs.fronting_layers();
-    let presence_now = presence::resolve(
-        &m.presence.system,
-        &sub_after.layer_follow,
-        &sub_after.locks,
-        sub_after.limit,
-        &fronting_now,
-    );
-    let recorded_now = condition::recorded(&presence_now.value().fronts);
-    let (active, aside) = expand::row_views_with_presence(&sub_after, m.at, &recorded_now);
-    let active_keys: BTreeSet<(&str, &str)> = active
-        .iter()
-        .filter(|v| !expand::inactive_after_expansion(&v.expanded))
-        .map(|v| (v.id.as_str(), v.type_id.as_str()))
-        .collect();
+    count_rows(&mut p, &sub_after, m, &rows, type_edit);
     let mut ends = BTreeSet::new();
     for r in &rows {
-        if row_id.is_none() {
-            let (partial, full) = overrides(r, &old, &ty);
-            p.partially_overridden += usize::from(partial);
-            p.fully_overridden += usize::from(full);
-        }
-        if active_keys.contains(&(r.id.as_str(), r.type_id.as_str())) {
-            p.active_now += 1;
-        }
-        let future = r.since_at.is_some_and(|at| at > m.at);
-        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(&sub_after, &recorded_now, m.at, e));
-        let lost = aside.contains(&r.id);
-        if future {
-            p.future.push(r.id.clone());
-        }
-        if conditional {
-            p.false_condition.push(r.id.clone());
-        }
-        if lost {
-            p.set_aside.push(r.id.clone());
-        }
-        if future || conditional || lost {
-            p.conditional_or_future += 1;
-        }
         for (_, ids) in expand::expanded_ends(&sub_before, &r.ends, m.at) {
             ends.extend(ids);
         }
-    }
-
-    if let Some((_, ids)) = capped {
-        p.incomplete = ids;
-        p.banner();
-        p.set_warning(false);
-        return p;
     }
 
     let cond_or_timed = |r: &Relation| {

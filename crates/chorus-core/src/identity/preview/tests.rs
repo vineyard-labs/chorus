@@ -216,7 +216,7 @@ fn shared_answers_equal_resolving_every_assignment() {
         };
         let words = Words::default();
         let fast = impact(&cfg, &moment, &chat_map, change(), &words, &words);
-        let slow = impact_by(&cfg, &moment, &chat_map, change(), &words, &words, reference::enumerate);
+        let slow = impact_by(&cfg, &moment, &chat_map, change(), &words, &words, None, reference::enumerate);
         let (fast_json, slow_json) = (serde_json::to_string(&fast).unwrap(), serde_json::to_string(&slow).unwrap());
         assert_eq!(fast_json, slow_json, "case {case_idx}: config {config}\nchats {chats}\nedit {edit}");
         let lines = fast.gains.len() + fast.losses.len() + fast.conditional.len();
@@ -231,4 +231,67 @@ fn shared_answers_equal_resolving_every_assignment() {
         "{complete} complete, {conditional} conditional, {named} naming chats, {warned} partly warned, {remapped} remapped"
     );
     assert!(complete > 300 && conditional > 300 && named > 200 && warned > 20 && remapped > 100);
+}
+
+/// Past the row cap the early proof ([`over_row_cap`]) and the full component walk say the same.
+#[test]
+fn the_early_row_cap_equals_the_component_walk() {
+    let mut r = Rng(0xD545_0CA9_0000_BEEF);
+    let (mut all_edited, mut conditional) = (0, 0);
+    for case_idx in 0..24 {
+        // A few hubs that every row touches, and a type nobody edits in half the cases.
+        let (unedited, with_conditions) = (case_idx % 2 == 0, case_idx % 3 != 0);
+        let members: Vec<String> = (0..60).map(|i| format!("m{i}")).collect();
+        let mut relations = Vec::new();
+        for i in 0..MAX_ROW_EVALS + 20 + r.below(300) {
+            let edited = i < 10 || !unedited || r.often(3);
+            let (from, hub) = (&members[3 + r.below(57)], &members[r.below(3)]);
+            let mut row = json!({"id": format!("r{i}"), "type_id": if edited { "t" } else { "u" }, "created_seq": r.below(999),
+                "ends": [{"role":"from","kind":"member","id":from},{"role":"to","kind":"member","id":hub}]});
+            if with_conditions && r.often(3) {
+                let present = json!({"present":{"who":{"member":r.pick(&members)}}});
+                row["condition"] = if r.often(5) { json!({"not": present}) } else { present };
+            }
+            if i % 700 == 9 {
+                row["until_at"] = json!(r.below(3) as i64 - 1);
+            }
+            if i % 700 == 8 {
+                row["since_at"] = json!(DAY);
+            }
+            if r.often(1) {
+                row["effects"] = json!({"see": "off"});
+            }
+            relations.push(row);
+        }
+        let exclusive = r.pick(&[json!(false), json!(true), json!("from")]).clone();
+        let ty = |effects: Value| json!({"id":"t","directional":true,"exclusive":exclusive,"effects":effects});
+        let cfg: Config = serde_json::from_value(json!({
+            "account_id": "us", "relations": relations,
+            "members": members.iter().map(|m| (m.clone(), json!({"id":m}))).collect::<serde_json::Map<_, _>>(),
+            "types": {"t": ty(json!({"see": "back"})), "u": {"id":"u","directional":true,"effects":{"act":"forward"}}},
+        }))
+        .unwrap();
+        let system = System::legacy(
+            "us",
+            (0..r.below(4))
+                .map(|_| Presence {
+                    subject_type: SubjectType::Member,
+                    subject_id: r.pick(&members).clone(),
+                    layer_id: "front".into(),
+                    is_primary: false,
+                })
+                .collect(),
+        );
+        let presence = crate::front_projection::Current { resolved: system.resolve(), system };
+        let moment = Moment { at: 0, presence: &presence, reader: None };
+        let change = || Change::Type(serde_json::from_value(ty(json!({"see": "both", "act": "forward"}))).unwrap());
+        assert!(over_row_cap(&cfg, &change(), 0).is_some(), "case {case_idx} takes the early proof");
+        let (words, none) = (Words::default(), Chats::new());
+        let early = impact(&cfg, &moment, &none, change(), &words, &words);
+        let walked = impact_by(&cfg, &moment, &none, change(), &words, &words, None, enumerate);
+        assert_eq!(serde_json::to_string(&early).unwrap(), serde_json::to_string(&walked).unwrap(), "case {case_idx}");
+        all_edited += usize::from(early.total_rows == cfg.relations.len());
+        conditional += usize::from(!early.false_condition.is_empty() && early.active_now > 0);
+    }
+    assert!(all_edited > 5 && conditional > 5, "{all_edited} {conditional}");
 }
