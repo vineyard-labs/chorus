@@ -122,6 +122,13 @@ struct Queued {
     /// it. Never the raw id: a cause may be on a front the follower can't see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cause: Option<String>,
+    /// The other ops it comes from: a held switch can be placed as several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<String>,
+    /// The decision that let a held switch in (IDENTITY §8.5), hashed: it is told once
+    /// ([`release_told`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    released: Option<String>,
     /// D-531: what the follower knew, or was about to, when this was planned: what undoing it
     /// gives back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -612,6 +619,29 @@ fn cause_of(op_id: &str) -> String {
     format!("{:x}", Sha256::digest(op_id))
 }
 
+/// What a reveal comes from, as its row names it: the ops that fold for it, so that undoing one finds
+/// it, and for a held switch the decision that let it in.
+#[derive(Clone, Default)]
+struct Origin {
+    cause: Option<String>,
+    also: Vec<String>,
+    released: Option<String>,
+}
+
+impl Origin {
+    fn of(trigger: &Trigger) -> Origin {
+        match trigger {
+            Trigger::Front(op, _) => Origin { cause: Some(cause_of(&op.id)), ..Origin::default() },
+            Trigger::Released(c, _) => {
+                let mut ops = c.folds.iter().map(|id| cause_of(id));
+                let released = Some(cause_of(&format!("released:{}:{}", c.item_id, c.resolution_op_id)));
+                Origin { cause: ops.next(), also: ops.collect(), released }
+            }
+            _ => Origin::default(),
+        }
+    }
+}
+
 /// Who was in each front before an op, on either kind of account (D-531).
 pub struct Before {
     current: Option<Current>,
@@ -1022,18 +1052,31 @@ fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row
     Ok(out)
 }
 
-/// What `op` told this follower about `front`. `undone` picks a telling that was undone, for a redo.
-fn told(conn: &Connection, f: &Follow, front: &str, op: &str, undone: bool) -> anyhow::Result<Option<Queued>> {
+/// What `op`, undone since, told this follower about `front`: what a redo gives back.
+fn told(conn: &Connection, f: &Follow, front: &str, op: &str) -> anyhow::Result<Option<Queued>> {
     let row: Option<(String, String)> = conn
         .prepare_cached(&format!(
             "SELECT id, payload FROM notification WHERE {OF_FRONT_SQL}
-               AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5)
-               AND coalesce(json_extract(payload, '$.undone'), 0) = ?6
+               AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5
+                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.also') WHERE value = ?4))
+               AND coalesce(json_extract(payload, '$.undone'), 0) = 1
              ORDER BY rowid DESC LIMIT 1"
         ))?
-        .query_row(params![f.follower, f.id, front, cause_of(op), op, undone], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![f.follower, f.id, front, cause_of(op), op], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     Ok(row.and_then(|(id, payload)| read_row(&id, &payload)))
+}
+
+/// Was this follower told of the release `key` ([`Origin::released`]) on `front`? A row from before the
+/// field has the key as its `cause`.
+fn release_told(conn: &Connection, f: &Follow, front: &str, key: &str) -> anyhow::Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM notification WHERE {OF_FRONT_SQL}
+               AND ?4 IN (json_extract(payload, '$.released'), json_extract(payload, '$.cause'))
+               AND coalesce(json_extract(payload, '$.undone'), 0) = 0)"
+        ))?
+        .query_row(params![f.follower, f.id, front, key], |r| r.get(0))?)
 }
 
 /// Where a row stands in line: when it is due, and its id.
@@ -1047,6 +1090,8 @@ struct Told<'a> {
     undone: bool,
     #[serde(default)]
     cause: Option<String>,
+    #[serde(default)]
+    also: Vec<String>,
     #[serde(default)]
     base: Option<String>,
     #[serde(default)]
@@ -1072,6 +1117,8 @@ struct Link {
     moved: bool,
     linked: bool,
     taken: bool,
+    /// it also tells of an op that isn't taken back with the others
+    stands: bool,
 }
 
 /// Ops taken back together, by each name a row can have for one: hashed once, whatever the number of
@@ -1092,7 +1139,8 @@ impl TakenBack {
 /// what came after one now follows what came before it. A row it had replaced, with nothing since, waits
 /// again exactly as it was (id, due time, draws, alert). Otherwise, for each: who the follower knew
 /// before it and the others taken back with it, and the place in line after which they belong. The order
-/// of `ops` changes nothing.
+/// of `ops` changes nothing. A row that also tells of an op that isn't one of them (a held switch placed as
+/// several) stays where it is, and only gives back who the follower knew before it.
 ///
 /// The chain is read once, whatever the number of ops: a remap can take back thousands (D-548).
 fn undo(
@@ -1103,7 +1151,7 @@ fn undo(
     now: i64,
 ) -> anyhow::Result<Vec<(Vec<Seen>, Option<Place>)>> {
     // put in order here: SQLite would sort the payloads too
-    let mut read: Vec<(i64, [Option<usize>; 2], Link)> = Vec::new();
+    let mut read: Vec<(i64, Vec<usize>, Link)> = Vec::new();
     // the last row that tells each op; the rows that follow a row, and those one replaced
     let mut told: Vec<Option<usize>> = vec![None; ops.ops];
     let mut after: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1116,6 +1164,9 @@ fn undo(
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
         let Some(q) = read_row::<Told>(&id, r.get_ref(6)?.as_str()?) else { continue };
+        let source: Option<String> = r.get(5)?;
+        let op = |name: &String| ops.by_name.get(name).copied().filter(|_| !q.undone);
+        let tells: Vec<usize> = q.cause.iter().chain(&q.also).chain(&source).filter_map(op).collect();
         let link = Link {
             id,
             due: r.get(1)?,
@@ -1130,14 +1181,14 @@ fn undo(
             moved: false,
             linked: false,
             taken: false,
+            stands: q.also.iter().chain(&q.cause).any(|name| !ops.by_name.contains_key(name)),
         };
-        let tells = [q.cause, r.get(5)?].map(|cause| ops.by_name.get(&cause?).copied().filter(|_| !link.undone));
         read.push((r.get(7)?, tells, link));
     }
     read.sort_unstable_by_key(|(rowid, ..)| *rowid);
     let mut chain: Vec<Link> = Vec::with_capacity(read.len());
     for (n, (_, tells, link)) in read.into_iter().enumerate() {
-        for op in tells.into_iter().flatten() {
+        for op in tells {
             told[op] = Some(n);
         }
         if let Some(base) = &link.base {
@@ -1153,6 +1204,11 @@ fn undo(
         let r = &mut chain[n];
         let before = r.before.clone();
         let live = r.pending && !r.delivered && r.cancelled_at.is_none();
+        if r.stands {
+            // (the empty id: it comes after that place itself, so its own view gets them back too)
+            back.push((n, live.then(|| (r.due, String::new()))));
+            continue;
+        }
         (r.undone, r.taken) = (true, true);
         if live {
             (r.cancelled_at, r.moved) = (Some(now), true);
@@ -1319,15 +1375,7 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
         return Ok(());
     }
     let sharing = Sharing::load(conn, account)?;
-    let cause = match trigger {
-        Trigger::Front(op, _) => Some(cause_of(&op.id)),
-        Trigger::Released(c, _) => Some(cause_of(&format!("released:{}:{}", c.item_id, c.resolution_op_id))),
-        _ => None,
-    };
-    let released_key = match trigger {
-        Trigger::Released(c, _) => Some(format!("released:{}:{}", c.item_id, c.resolution_op_id)),
-        _ => None,
-    };
+    let origin = Origin::of(&trigger);
     // only these can take a front away from a follower: a front that left the publication (its
     // ledger is quarantined, a restored delete waits) goes like one whose grant ended
     let grants = matches!(trigger, Trigger::Policy)
@@ -1344,8 +1392,8 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
         }
         let viewer = crate::profiles::Viewer::of(conn, &f.follower, account)?;
         for (front_id, front_name) in granted {
-            if let Some(ref key) = released_key
-                && told(conn, &f, &front_id, key, false)?.is_some()
+            if let Some(key) = &origin.released
+                && release_told(conn, &f, &front_id, key)?
             {
                 continue;
             }
@@ -1358,7 +1406,7 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
             let set = matches!(trigger, Trigger::States { set: true });
             let ctx = FrontCtx { id: front_id, name: front_name, here, states: visible, set, how };
             let audience = sharing.audience(&ceiling, &buckets);
-            queue_for_front(conn, &sharing, &f, &audience, &ctx, cause.as_deref(), now)?;
+            queue_for_front(conn, &sharing, &f, &audience, &ctx, &origin, now)?;
         }
     }
     Ok(())
@@ -1435,7 +1483,7 @@ fn queue_for_front(
     f: &Follow,
     audience: &Audience,
     ctx: &FrontCtx,
-    cause: Option<&str>,
+    origin: &Origin,
     now: i64,
 ) -> anyhow::Result<()> {
     let ceiling = audience.ceiling;
@@ -1445,7 +1493,10 @@ fn queue_for_front(
         _ => Vec::new(),
     };
     let redo = match &ctx.how {
-        How::Redo(op) => told(conn, f, &ctx.id, op, true)?.map(|q| (q, cause_of(op))),
+        How::Redo(op) => told(conn, f, &ctx.id, op)?.map(|q| {
+            let origin = Origin { cause: Some(cause_of(op)), released: q.released.clone(), ..Origin::default() };
+            (q, origin)
+        }),
         _ => None,
     };
     let mut queued = pending(conn, f, &ctx.id)?;
@@ -1506,7 +1557,9 @@ fn queue_for_front(
         let seen = s.narrow(&ctx.id, &view, audience);
         if seen != base && (at.is_some() || queued.is_empty()) {
             let mut q = plan(view, at.unwrap_or(&quiet));
-            q.cause = redo.map(|(_, cause)| cause).or(at.and(cause).map(Into::into));
+            let from = redo.map(|(_, origin)| origin).or_else(|| at.map(|_| origin.clone()));
+            let Origin { cause, also, released } = from.unwrap_or_default();
+            (q.cause, q.also, q.released) = (cause, also, released);
             source = at.and_then(|at| at.id.clone());
             if let Some(last) = queued.last() {
                 (q.states_due, q.states_at) = (last.q.states_due, last.q.states_at);

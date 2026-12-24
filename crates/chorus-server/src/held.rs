@@ -166,6 +166,9 @@ pub struct ReleasedCause {
     pub item_id: String,
     pub resolution_op_id: String,
     pub target_op_id: String,
+    /// The ops that fold for it: the target itself, or those it was placed as. Undoing the release
+    /// undoes one of these.
+    pub folds: Vec<String>,
     pub front_id: String,
     pub occurred_at: i64,
     pub tz_offset_min: i32,
@@ -244,6 +247,7 @@ pub fn released_causes(
             item_id,
             resolution_op_id,
             target_op_id: op_id.clone(),
+            folds: if now.is_empty() { vec![op_id.clone()] } else { now.to_vec() },
             front_id: ev.front_id,
             occurred_at: ev.occurred_at,
             tz_offset_min: ev.tz_offset_min,

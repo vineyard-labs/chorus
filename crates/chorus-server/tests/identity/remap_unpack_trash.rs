@@ -695,6 +695,179 @@ fn a_held_switch_goes_to_trash_as_by_hand() {
     }
 }
 
+/// Rin is in front and shown to bob; then Alice lets in a switch that was held: as it was (a restore had
+/// brought it back, on hold), or placed as Kb. Returns the op that folds for it, and whom it puts in front.
+fn let_in(w: &World, placed: bool, at: i64) -> (String, String) {
+    use chorus_core::identity::held::{Part, item_id};
+    push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+    w.deliver(T + HOUR);
+    let rin = [(String::new(), w.rin.clone())];
+    assert_eq!(members("", &w.shown("")), rin, "precondition: bob is shown Rin");
+    let (n, who) = if placed {
+        let split = crate::identity_held::split_op(&w.s1, 37, &uid(51), &w.kit, &w.kb, &w.kc, 0);
+        push(&w.conn, &w.s1, split, T + HOUR, false);
+        let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 38, &w.kit, T + 1), T + HOUR, false);
+        place(w, 70, &item_id(&sw.id, &Part::Lineage), &w.kb, at);
+        (70, &w.kb)
+    } else {
+        let sw = push(&w.conn, &w.s2, switch_op(&w.s2, 38, &w.kit, T + 1), T + HOUR, true);
+        let item = item_id(&sw.id, &Part::Restored);
+        push(&w.conn, &w.s2, resolve_op(&w.s2, 39, &item, "hold"), T + HOUR, true);
+        let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
+        assert!(ledger.mask.out.contains(&sw.id), "precondition: it waits");
+        push(&w.conn, &w.s1, resolve_op(&w.s1, 70, &item, "apply"), at, false);
+        (38, &w.kit)
+    };
+    assert_eq!(published_body_ids(&w.conn, &w.acct), std::slice::from_ref(who), "precondition: let in");
+    (uid(n), who.clone())
+}
+
+fn correct(w: &World, n: u64, action: &str, target: &str, at: i64) {
+    let payload = json!({"action": action, "target_op_id": target});
+    push(&w.conn, &w.s1, mk_op(&w.s1, n, "front.change", 1, Some(&w.acct), 0, payload), at, false);
+}
+
+/// A held switch that was let in is told as any other, and taken back as any other, by hand or by a
+/// plan: bob goes on seeing whom he knew before it, or sees them again, nobody is said to have left, and
+/// a redo tells it again.
+#[test]
+fn a_released_switch_is_taken_back_as_any_other() {
+    let _g = held::enable_ident3_for_test();
+    for i in 0..8 {
+        let (placed, was_shown, by_hand) = (i & 1 != 0, i & 2 != 0, i & 4 != 0);
+        let at = format!("placed={placed} was_shown={was_shown} by_hand={by_hand}");
+        let w = shared(&format!("tr-released-{placed}-{was_shown}-{by_hand}"), 1800);
+        w.conn
+            .execute(
+                "UPDATE follow SET ceiling = json_set(ceiling, '$.announce_leaving', json('true')),
+                   prefs = json_set(prefs, '$.switch_outs', json('true'))",
+                [],
+            )
+            .unwrap();
+        let (switch, who) = let_in(&w, placed, T + 2 * HOUR);
+        let only = |m: &String| [(String::new(), m.clone())];
+        let mut now = T + 2 * HOUR + HOUR / 6;
+        if was_shown {
+            now = T + 4 * HOUR;
+            w.deliver(now);
+            assert_eq!(members("", &w.shown("")), only(&who), "{at}: precondition");
+        }
+        let told = || rows(&w.conn, "SELECT id FROM notification WHERE delivered_at IS NOT NULL ORDER BY id");
+        let before = told();
+        if by_hand {
+            correct(&w, 80, "retract", &switch, now);
+        } else {
+            let h = push(&w.conn, &w.s1, header(&w.s1, 80, &w.rin, &[&w.kc], vec![], &[&switch]), now, false);
+            assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])), "{at}");
+        }
+        assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin), "{at}");
+        for hours in [1, 24] {
+            w.deliver(now + hours * HOUR);
+            assert_eq!(members("", &w.shown("")), only(&w.rin), "{at}: {hours} h later");
+        }
+        assert_eq!((told(), waiting(&w)), (before, vec![]), "{at}: nobody is told anything");
+
+        let later = now + 25 * HOUR;
+        correct(&w, 90, "unretract", &switch, later);
+        assert_eq!(published_body_ids(&w.conn, &w.acct), std::slice::from_ref(&who), "{at}");
+        w.deliver(later + HOUR);
+        assert_eq!(members("", &w.shown("")), only(&who), "{at}: after a redo");
+        w.backup_ok();
+    }
+}
+
+/// A held switch placed as two: taking back one of them leaves the other told, and gives bob back whom he
+/// knew; taking back both leaves nothing of it.
+#[test]
+fn a_switch_placed_as_two_can_lose_one_of_them() {
+    use chorus_core::identity::held::{Part, item_id};
+    let _g = held::enable_ident3_for_test();
+    for (was_shown, together) in [(false, false), (false, true), (true, false), (true, true)] {
+        let at = format!("was_shown={was_shown} together={together}");
+        let w = shared(&format!("tr-placed-as-two-{was_shown}-{together}"), 1800);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+        w.deliver(T + HOUR);
+        let split = crate::identity_held::split_op(&w.s1, 37, &uid(51), &w.kit, &w.kb, &w.kc, 0);
+        push(&w.conn, &w.s1, split, T + HOUR, false);
+        let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 38, &w.kit, T + 1), T + HOUR, false);
+        let item = item_id(&sw.id, &Part::Lineage);
+        let entry = |m: &str| json!({"subject_type": "member", "subject_id": m, "layer_id": "front"});
+        for (n, who) in [
+            (70, json!({"action": "switch", "entries": [entry(&w.kb)]})),
+            (71, json!({"action": "add", "entry": entry(&w.kc)})),
+        ] {
+            let mut payload = who;
+            payload["history_only"] = json!(true);
+            payload["effective_at"] = json!(T + n as i64);
+            payload["replaces"] = json!([item]);
+            push(&w.conn, &w.s1, mk_op(&w.s1, n, "front.change", 2, Some(&w.acct), 0, payload), T + 2 * HOUR, false);
+        }
+        let mut placed = resolve_op(&w.s1, 72, &item, "replaced");
+        placed.payload["by"] = json!([uid(70), uid(71)]);
+        push(&w.conn, &w.s1, placed, T + 2 * HOUR, false);
+        let front = |who: &[&String]| who.iter().map(|m| (String::new(), m.to_string())).collect::<BTreeSet<_>>();
+        let mut now = T + 2 * HOUR + HOUR / 6;
+        if was_shown {
+            now = T + 4 * HOUR;
+            w.deliver(now);
+        }
+        let before = if was_shown { front(&[&w.kb, &w.kc]) } else { front(&[&w.rin]) };
+        assert_eq!(shown_to_bob(&w), before, "{at}: precondition");
+        if together {
+            push(&w.conn, &w.s1, header(&w.s1, 80, &w.rin, &[&w.kc], vec![], &[&uid(70), &uid(71)]), now, false);
+        } else {
+            correct(&w, 80, "retract", &uid(70), now);
+            w.deliver(now + HOUR);
+            assert_eq!(shown_to_bob(&w), front(&[&w.rin, &w.kc]), "{at}: Kc is still added");
+            now += 2 * HOUR;
+            correct(&w, 81, "retract", &uid(71), now);
+        }
+        for hours in [1, 24] {
+            w.deliver(now + hours * HOUR);
+            assert_eq!(shown_to_bob(&w), front(&[&w.rin]), "{at}: {hours} h later");
+        }
+        w.backup_ok();
+    }
+}
+
+/// One release is told once, whoever asks again: also when its row is from before rows had a field for
+/// it, and named the release where they now name the switch.
+#[test]
+fn a_release_is_told_once_by_rows_of_either_shape() {
+    use chorus_core::identity::held::{Part, item_id};
+    use sha2::{Digest, Sha256};
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-told-once", 0);
+    let before = notifier::Before::load(&w.conn, &w.acct).unwrap();
+    let (switch, kit) = let_in(&w, false, T + 2 * HOUR);
+    w.deliver(T + 3 * HOUR);
+    let item = item_id(&switch, &Part::Restored);
+    let again = |resolution: &str| {
+        // as if bob had seen nothing yet: what is told is new to him
+        w.conn.execute("DELETE FROM follower_front_view", []).unwrap();
+        let cause = held::ReleasedCause {
+            item_id: item.clone(),
+            resolution_op_id: resolution.into(),
+            target_op_id: switch.clone(),
+            folds: vec![switch.clone()],
+            front_id: w.acct.clone(),
+            occurred_at: T + 1,
+            tz_offset_min: 0,
+            notify: chorus_core::front::Notify::Default,
+        };
+        notifier::on_released_causes(&w.conn, &w.acct, &[cause], &before, T + 4 * HOUR).unwrap();
+        waiting(&w).len()
+    };
+    let released = "SELECT count(*) FROM notification WHERE json_extract(payload, '$.released') IS NOT NULL";
+    assert_eq!((again(&uid(70)), rows(&w.conn, released)), (0, vec!["1".into()]));
+    let key = format!("{:x}", Sha256::digest(format!("released:{item}:{}", uid(70))));
+    let old = "UPDATE notification SET payload = json_set(json_remove(payload, '$.released'), '$.cause', ?1)
+                WHERE json_extract(payload, '$.released') IS NOT NULL";
+    assert_eq!(w.conn.execute(old, [&key]).unwrap(), 1);
+    assert_eq!(again(&uid(70)), 0, "a row of the old shape");
+    assert_eq!(again(&uid(71)), 1, "another decision is told: {kit}");
+}
+
 /// The switch that put someone in front goes to Trash: whoever was there before is in front again, on
 /// every surface, at once for the account and by the usual rules for bob and the space.
 #[test]

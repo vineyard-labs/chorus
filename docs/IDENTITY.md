@@ -2407,6 +2407,8 @@ compares every surface of two other accounts before, while a remap with a plan w
   resolutions trigger no switch, own-switch or handover hook. A released change triggers those
   hooks only for a real confirmed transition, keyed by `(item id, resolution op id)` so replay
   cannot double-deliver and a second `locked` item of the same op still releases its own change.
+  The follower's reveal is named by the ops that now fold (the target of an `apply`, each op in `by`
+  of a placement), so taking one of them back finds it as it does for any switch (D-531).
   **Replacements never fire on their own.** A replacement written for a held item carries
   `replaces: ["held:<item>", …]` (plain, `history_only` `front.change` v2 under `ident3`, frozen to
   single-layer v1 entry shapes; I6 multi-layer/lock/blend replacements use `front.change` v3 under
