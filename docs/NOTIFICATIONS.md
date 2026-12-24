@@ -319,7 +319,9 @@ Rules:
    default 15, drawn between it and 1.5×) + extra delays (`notify: extra_delay`, a member's
    `extra_delay_range`), counted from when the server accepted the change, never from an earlier
    switch time and never shortened by `notify: now`; a newer change replaces the pending one with
-   its own due time. Names are snapshotted when queued; no avatars, states, times, history, stats,
+   its own due time. What held review takes back leaves what waits without moving it, unless somebody
+   the space already sees goes: that is moved to a whole delay from then. Names are snapshotted when
+   queued; no avatars, states, times, history, stats,
    inbox items or pings. Switching it off, leaving or being removed deletes the view at once (and
    switching it on again starts with a fresh delayed reveal); a viewer who leaves gets 404. The
    delay is the sharer's choice and may be shorter than its followers' ceiling: a space member who

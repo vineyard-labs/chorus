@@ -71,6 +71,34 @@ fn shown(conn: &Connection, account: &str, view: &[Seen]) -> anyhow::Result<Vec<
         .collect())
 }
 
+/// When a change that the server took in at `now` may show: the space's whole delay later.
+fn reveal_at(
+    ceiling: &notify::Ceiling,
+    delay_min: i64,
+    how: chorus_core::front::Notify,
+    member_extra: &[DelayRange],
+    now: i64,
+) -> i64 {
+    let mut c = ceiling.clone();
+    c.delay = DelayRange { min_s: delay_min * 60, max_s: delay_min * 90 };
+    c.allow_now = false;
+    notify::due_at(
+        &c,
+        &ScheduleIn {
+            occurred_at: now,
+            accepted_at: now,
+            notify: how,
+            settle_ms: notify::DEFAULT_SETTLE_MS,
+            member_extra,
+            draws: Draws { delay: rand::random(), extra: rand::random(), late: rand::random(), jitter: rand::random() },
+        },
+    )
+}
+
+fn seen_in(entries: &[Shown]) -> Vec<Seen> {
+    entries.iter().map(|s| s.seen.clone()).collect()
+}
+
 fn parse(s: Option<String>) -> Option<Vec<Shown>> {
     s.and_then(|s| serde_json::from_str(&s).ok())
 }
@@ -97,8 +125,7 @@ pub fn on_change(conn: &Connection, account: &str, extra: bool, now: i64) -> any
             .query_row(params![space, account], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let (entries, pending) = row.map(|(e, p)| (parse(e), parse(p))).unwrap_or((None, None));
-        let seen = |v: &Option<Vec<Shown>>| v.as_ref().map(|v| v.iter().map(|s| s.seen.clone()).collect::<Vec<_>>());
-        let (shown_seen, pending_seen) = (seen(&entries), seen(&pending));
+        let (shown_seen, pending_seen) = (entries.as_deref().map(seen_in), pending.as_deref().map(seen_in));
         if pending_seen.as_ref().or(shown_seen.as_ref()) == Some(&view) {
             continue; // nothing new to tell
         }
@@ -121,22 +148,8 @@ pub fn on_change(conn: &Connection, account: &str, extra: bool, now: i64) -> any
                 _ => None,
             })
             .collect();
-        let mut c = ceiling.clone();
-        c.delay = DelayRange { min_s: delay_min * 60, max_s: delay_min * 90 };
-        c.allow_now = false;
-        let d = Draws { delay: rand::random(), extra: rand::random(), late: rand::random(), jitter: rand::random() };
         let how = if extra { chorus_core::front::Notify::ExtraDelay } else { chorus_core::front::Notify::Default };
-        let due = notify::due_at(
-            &c,
-            &ScheduleIn {
-                occurred_at: now,
-                accepted_at: now,
-                notify: how,
-                settle_ms: notify::DEFAULT_SETTLE_MS,
-                member_extra: &member_extra,
-                draws: d,
-            },
-        );
+        let due = reveal_at(&ceiling, delay_min, how, &member_extra, now);
         let pending = serde_json::to_string(&shown(conn, account, &view)?)?;
         conn.execute(
             "INSERT INTO space_front_view(space_id, account_id, pending, due_at) VALUES (?1, ?2, ?3, ?4)
@@ -176,7 +189,9 @@ fn intersect_shown_with_safe(entries: &[Shown], safe: &[Seen]) -> Vec<Shown> {
 }
 
 /// Withdraw-only narrowing of pending and shown space views against the current safe publication
-/// fold (Astra H1, Opus M1/M2): never adds new reveals and never advances existing deadlines.
+/// fold (Astra H1, Opus M1/M2): never adds new reveals and never advances existing deadlines. When
+/// somebody the space already sees goes, that is news as any other: what waits is moved to a whole delay
+/// from now, if it was due sooner.
 pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
     let spaces = sharing_spaces(conn, account)?;
     if spaces.is_empty() {
@@ -195,43 +210,29 @@ pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> a
         let pending = parse(pending_raw);
         if let Some(pend) = pending {
             let narrowed = intersect_shown_with_safe(&pend, &safe_view);
-            let narrowed_seen: Vec<Seen> = narrowed.iter().map(|s| s.seen.clone()).collect();
-            let shown_seen: Option<Vec<Seen>> = entries.as_ref().map(|v| v.iter().map(|s| s.seen.clone()).collect());
-            if shown_seen.as_ref() == Some(&narrowed_seen) {
+            let narrowed_seen = seen_in(&narrowed);
+            if entries.as_deref().map(seen_in).as_ref() == Some(&narrowed_seen) {
                 conn.execute(
                     "UPDATE space_front_view SET pending = NULL, due_at = NULL WHERE space_id = ?1 AND account_id = ?2",
                     params![space, account],
                 )?;
             } else {
-                // Keep the original `due_at` unchanged so narrowing never advances a deadline.
+                let shown = entries.unwrap_or_default();
+                let stay = |view: &[Seen]| intersect_shown_with_safe(&shown, view).len();
+                let mut due = due_at;
+                if stay(&narrowed_seen) < stay(&seen_in(&pend)) {
+                    let whole = reveal_at(&ceiling, delay_min, chorus_core::front::Notify::Default, &[], now);
+                    due = due.max(Some(whole));
+                }
                 conn.execute(
                     "UPDATE space_front_view SET pending = ?3, due_at = ?4 WHERE space_id = ?1 AND account_id = ?2",
-                    params![space, account, serde_json::to_string(&narrowed)?, due_at],
+                    params![space, account, serde_json::to_string(&narrowed)?, due],
                 )?;
             }
         } else if let Some(ent) = entries {
             let narrowed = intersect_shown_with_safe(&ent, &safe_view);
             if narrowed.len() < ent.len() {
-                let mut c = ceiling.clone();
-                c.delay = DelayRange { min_s: delay_min * 60, max_s: delay_min * 90 };
-                c.allow_now = false;
-                let d = Draws {
-                    delay: rand::random(),
-                    extra: rand::random(),
-                    late: rand::random(),
-                    jitter: rand::random(),
-                };
-                let due = notify::due_at(
-                    &c,
-                    &ScheduleIn {
-                        occurred_at: now,
-                        accepted_at: now,
-                        notify: chorus_core::front::Notify::Default,
-                        settle_ms: notify::DEFAULT_SETTLE_MS,
-                        member_extra: &[],
-                        draws: d,
-                    },
-                );
+                let due = reveal_at(&ceiling, delay_min, chorus_core::front::Notify::Default, &[], now);
                 conn.execute(
                     "UPDATE space_front_view SET pending = ?3, due_at = ?4 WHERE space_id = ?1 AND account_id = ?2",
                     params![space, account, serde_json::to_string(&narrowed)?, due],
@@ -283,9 +284,8 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<usize> {
             let pend = parse(pending_raw).unwrap_or_default();
             let narrowed = intersect_shown_with_safe(&pend, safe);
             let existing = parse(entries_raw);
-            let narrowed_seen: Vec<Seen> = narrowed.iter().map(|s| s.seen.clone()).collect();
-            let existing_seen: Option<Vec<Seen>> =
-                existing.as_ref().map(|v| v.iter().map(|s| s.seen.clone()).collect());
+            let narrowed_seen = seen_in(&narrowed);
+            let existing_seen = existing.as_deref().map(seen_in);
             if existing_seen.as_ref() == Some(&narrowed_seen) || (existing.is_none() && narrowed.is_empty()) {
                 conn.execute(
                     "UPDATE space_front_view SET pending = NULL, due_at = NULL WHERE space_id = ?1 AND account_id = ?2",
