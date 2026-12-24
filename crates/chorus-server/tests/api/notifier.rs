@@ -2478,6 +2478,34 @@ fn an_undo_elsewhere_leaves_someone_archived_who_is_still_in_front() {
     }
 }
 
+/// Kai, archived or deleted, goes back to a layer the friend can't see when a mistake is undone: they are gone
+/// from the friend's view, as they would be had nobody been archived.
+#[test]
+fn an_undo_that_moves_someone_archived_to_a_hidden_layer_takes_them_away() {
+    for named in [false, true] {
+        for gone in [None, Some("member.archive"), Some("member.delete")] {
+            let (mut w, kai, june) = slow_world(named);
+            let entry = |m: &str, level: &str| json!({"subject_type":"member","subject_id":m,"level":level});
+            let before = json!({"entries": [entry(&kai, "cocon"), entry(&june, "front")]});
+            w.body(named, "switch", before, NOW);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            assert_eq!(w.view(), ["June"], "precondition: the friend sees the front layer only");
+            let mistake = json!({"entries": [entry(&kai, "front"), entry(&june, "front")]});
+            let mistake = w.body(named, "switch", mistake, NOW + HOUR);
+            notifier::process_due(&w.c, FIRST + HOUR).unwrap();
+            assert_eq!(w.view().len(), 2, "precondition");
+            if let Some(gone) = gone {
+                w.push(gone, &kai, json!({}), NOW + 2 * HOUR);
+            }
+            w.body(named, "retract", json!({"target_op_id":mistake}), NOW + 3 * HOUR);
+            notifier::process_due(&w.c, FIRST + 3 * HOUR - 1).unwrap();
+            assert_eq!(w.view().len(), 2, "named {named} {gone:?}: after the usual delay");
+            notifier::process_due(&w.c, FIRST + 3 * HOUR).unwrap();
+            assert_eq!(w.view(), ["June"], "named {named} {gone:?}");
+        }
+    }
+}
+
 impl World {
     /// Held review on, from before what the test does next. `waiting`: one older switch is held and stays so,
     /// and what followers may see leaves it out from then on.

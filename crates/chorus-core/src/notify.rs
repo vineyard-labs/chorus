@@ -398,7 +398,7 @@ impl Seen {
     }
 
     /// Is this named entry `e`, in the same layer? Who is primary doesn't matter.
-    fn is_at(&self, e: &crate::front_system::Presence) -> bool {
+    pub fn is_at(&self, e: &crate::front_system::Presence) -> bool {
         matches!(self, Seen::Subject { subject_type, subject_id, level, .. }
             if *subject_type == e.subject_type && *subject_id == e.subject_id && *level == e.layer_id)
     }

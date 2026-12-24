@@ -792,14 +792,14 @@ impl Sharing {
         Ok(p)
     }
 
-    /// Is this subject in `front`, deleted or archived as they may be?
-    fn still_in(&self, conn: &Connection, front: &str, subject: &str) -> anyhow::Result<bool> {
+    /// Is `e` in `front`, in the layer they were shown in, deleted or archived as they may be?
+    fn still_in(&self, conn: &Connection, front: &str, e: &Seen) -> anyhow::Result<bool> {
         let id = if front.is_empty() { &self.account } else { front };
         let here = match &self.published {
             Some(p) => p.view.fronts.get(id).map(|f| f.notifications.clone()).unwrap_or_default(),
             None => front_presence_from_current(conn, &self.account, self.current.as_ref(), front)?,
         };
-        Ok(here.iter().any(|e| e.subject_id == subject))
+        Ok(here.iter().any(|there| e.is_at(there)))
     }
 
     fn safe_front_name(&self, front_id: &str) -> Option<String> {
@@ -841,14 +841,14 @@ impl Sharing {
     }
 
     /// What of the shown `view` a correction starts from: what differs from it is news. [`Sharing::allowed`],
-    /// and also whoever was deleted or archived and is in `front` no more: they are what it takes away, in
-    /// whichever order they went. Whoever is gone but still in front is left out by who they are, before
-    /// the rules can make them "someone".
+    /// and also whoever was deleted or archived and is no more where `view` has them, out of `front` or in
+    /// another layer: they are what it takes away, in whichever order they went. Whoever is gone but still
+    /// there is left out by who they are, before the rules can make them "someone".
     fn standing(&self, conn: &Connection, front: &str, view: &[Seen], a: &Audience) -> anyhow::Result<Vec<Seen>> {
         let mut here = Vec::new();
         for e in view {
             let gone = matches!(e, Seen::Subject { subject_id, .. }
-                if self.absent.contains(subject_id) && self.still_in(conn, front, subject_id)?);
+                if self.absent.contains(subject_id) && self.still_in(conn, front, e)?);
             if !gone {
                 here.push(e);
             }
