@@ -478,6 +478,55 @@ fn a_turn_on_going_back_as_a_copy_keeps_out_what_came_before_it() {
     assert!(held::fold_with_unproven(&account(), &then, &Evidence::default(), &ids).mask.out.contains(&then[0].id));
 }
 
+/// This device turned it on, but another's turn-on came first, and the ack of its own comes before that one:
+/// evidence that names an op it lacks can't be folded, so it is not adopted, whatever seq the device holds.
+/// Taken early it let everything held show, and this device's own turn-on stood for the one named.
+#[test]
+fn evidence_waits_for_the_ops_it_names_when_an_own_ack_overtakes_them() {
+    let log = history();
+    let hold = |n: u64, seq, op: &Op| {
+        let p = json!({"review_id": held::item_id(&op.id, &held::Part::Restored), "resolution": "hold"});
+        Op { v: 2, ..acked(n, seq, "front.review_resolve", None, p) }
+    };
+    // all of it restored by another device: a switch and its hold, a split, the turn-on
+    let mut there = vec![log[0].clone(), hold(20, 2, &log[0]), Op { seq: Some(3), ..log[3].clone() }];
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    evidence(&mut r, &restored_snapshot("E", &there, &[1, 2, 3]));
+    r.on_frame(ops_frame(&there), 0);
+    caught(&mut r, &there);
+    r.disconnect();
+    let mut out = r.on_frame(welcome("E", false, true), 0);
+    for f in held_wire::to_frames(&restored_snapshot("E", &there, &[1, 2, 3]), 512) {
+        out.extend(r.on_frame(f, 0));
+    }
+    let own = r.store.ops.values().map(|x| x.op()).find(|o| held::is_turn_on(o)).cloned().expect("written");
+    caught(&mut r, &there);
+    let batch = out
+        .iter()
+        .find_map(|f| match f {
+            Frame::Push { batch, ops, .. } if ops[0].id == own.id => Some(batch.clone()),
+            _ => None,
+        })
+        .expect("sent");
+    there.push(Op { seq: Some(4), ..log[1].clone() });
+    there.push(Op { seq: Some(5), account_id: Some(account()), device_id: Some("tab".into()), ..own.clone() });
+    let snap = restored_snapshot("E", &there, &[1, 2, 3, 4]);
+    assert_eq!(snap.evidence.t_held_op.as_ref(), Some(&log[1].id), "the server's first");
+    evidence(&mut r, &snap);
+    let check = |r: &mut Replica, when: &str| {
+        for o in [&there[0], &there[2]] {
+            assert!(hidden(r, &o.id), "{when}: {} waits on the server", o.kind);
+        }
+    };
+    crate::replica::turn_on::tests::take(&mut r, &batch, &[own], 5);
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.as_ref().is_some_and(|s| !s.active()), "not adopted yet");
+    check(&mut r, "acked");
+    r.on_frame(ops_frame(&there[3..4]), 0);
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.as_ref().is_some_and(Snapshot::active));
+    check(&mut r, "adopted");
+}
+
 /// M3: while a newer snapshot is staged, the account scope is being pulled, or the device is offline,
 /// it does not know the server's answer yet: nothing may be erased. Both end, and the answer comes back.
 #[test]

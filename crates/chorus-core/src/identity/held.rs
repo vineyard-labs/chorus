@@ -1151,14 +1151,9 @@ pub fn restore_frontier_refs(
     Ok(fold_inner(account, frontier.to_vec(), &pins, restored, true))
 }
 
-/// The frontier of [`fold_frontier`] chosen from an account's whole log, as the server's
-/// `held::load_frontier` chooses it from its indexes (its rules 1 to 5, closed under 4 and 5): what
-/// a device folds instead of its whole log. `log` is the account scope's ops, in any order; the
-/// frontier keeps it. One pass over the log, then lookups only for the ids the frontier names.
-pub fn frontier_of<'a>(log: &[&'a Op], evidence: &Evidence, unproven: &BTreeSet<String>) -> Vec<&'a Op> {
-    let through = evidence.through_seq.unwrap_or(i64::MIN);
-    let is_unproven =
-        |o: &Op| unproven.contains(&o.id) || o.seq.is_some_and(|s| in_ranges(&evidence.unproven_ranges, s));
+/// The ops `evidence` names (rule 1 of [`fold_frontier`]): a log without one of them cannot fold it
+/// ([`restore_evidence`] refuses).
+fn evidence_names(evidence: &Evidence) -> BTreeSet<&str> {
     let mut named: BTreeSet<&str> = BTreeSet::new();
     named.extend(evidence.t_held_op.iter().map(String::as_str));
     for p in evidence.items.values() {
@@ -1167,6 +1162,23 @@ pub fn frontier_of<'a>(log: &[&'a Op], evidence: &Evidence, unproven: &BTreeSet<
     }
     named.extend(evidence.applied.iter().map(String::as_str));
     named.extend(evidence.ever_won.iter().map(String::as_str));
+    named
+}
+
+/// Whether a log that `holds` these ops has every op `evidence` names.
+pub fn is_bound(evidence: &Evidence, holds: impl Fn(&str) -> bool) -> bool {
+    evidence_names(evidence).iter().all(|id| holds(id))
+}
+
+/// The frontier of [`fold_frontier`] chosen from an account's whole log, as the server's
+/// `held::load_frontier` chooses it from its indexes (its rules 1 to 5, closed under 4 and 5): what
+/// a device folds instead of its whole log. `log` is the account scope's ops, in any order; the
+/// frontier keeps it. One pass over the log, then lookups only for the ids the frontier names.
+pub fn frontier_of<'a>(log: &[&'a Op], evidence: &Evidence, unproven: &BTreeSet<String>) -> Vec<&'a Op> {
+    let through = evidence.through_seq.unwrap_or(i64::MIN);
+    let is_unproven =
+        |o: &Op| unproven.contains(&o.id) || o.seq.is_some_and(|s| in_ranges(&evidence.unproven_ranges, s));
+    let named = evidence_names(evidence);
     let mut set: BTreeSet<&str> = BTreeSet::new();
     let mut work: Vec<&'a Op> = Vec::new();
     // corrections by the op they correct (rule 5), and every op by id once a name needs it (rule 4)

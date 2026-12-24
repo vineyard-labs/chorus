@@ -955,8 +955,12 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **The pusher never gets an Ops frame for its own op**, only its ack (`fan_out`'s `skip`). Evidence
   that covers that op arrives before the ack, and the device's cursor stays below its `covered`. A
   device therefore adopts a staged snapshot when its cursor reaches `covered` or, while the scope is
-  not being pulled, when the highest seq it holds in the scope does (`replica/held.rs`, `try_adopt`):
-  live ops reach a device in seq order before the evidence that follows them.
+  not being pulled, when the highest seq it holds in the scope does **and it has every op the evidence
+  names** (`replica/held.rs`, `try_adopt`). The server queues live ops in seq order, ahead of the ack
+  of a later op, but the device does not rely on that: with only the seq, an own ack that overtook
+  another device's turn-on adopted evidence that names it, the fold could not bind it, and everything
+  held showed until the turn-on came (I2a2b step 5; replay seeds 43, 212 and 252, once devices wrote
+  turn-ons of their own).
 - **Held-out ops leave the device projection like refused ops**, so every reader of the projection
   (lineage rows, fronts, the front system) needs no mask of its own. Two things are not covered by
   that: replacements the ledger *selects* must be folded in (`Projector::set_selected`), and an

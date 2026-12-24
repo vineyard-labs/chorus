@@ -158,10 +158,11 @@ pub fn on_chunk(store: &mut MemStore, frame: Frame) -> bool {
 }
 
 /// Adopt the staged snapshot once the device holds the account scope up to what it covers: its
-/// cursor reached it, or (live, nothing being pulled) the scope's ops up to it are all here, since
-/// a live batch's ops reach a device before the evidence that follows them and the pusher holds its
-/// own. Then forget the restore copies it covers, and end stale mode once none is left on its way or
-/// above it. True when anything changed.
+/// cursor reached it, or (live, nothing being pulled) an op at least as high is here **and every op
+/// the snapshot names**. The highest seq alone says little (an own op's ack may overtake what other
+/// devices wrote below it), and evidence naming an op the log lacks can't be folded: adopted, what
+/// it holds would show ([`closed`]). Then forget the restore copies it covers, and end stale mode
+/// once none is left on its way or above it. True when anything changed.
 pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
     let Some(scope) = own_scope(store) else { return false };
     let Some(hs) = store.held_sync.as_ref() else { return false };
@@ -171,7 +172,10 @@ pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
         // the scan is for the pusher (its own op moves no cursor), only while the cursor is short
         if held_to < covered && !engine.is_pulling(&scope) {
             let top = store.visible().filter(|o| o.scope == scope).filter_map(|o| o.seq).max().unwrap_or(0);
-            held_to = held_to.max(top);
+            let acked = |id: &str| store.shown(id).is_some_and(|o| o.seq.is_some());
+            if top >= covered && hs.staged.as_ref().is_some_and(|s| held::is_bound(&s.evidence, acked)) {
+                held_to = top;
+            }
         }
         if held_to >= covered {
             let hs = store.held_sync.as_mut().expect("checked above");
