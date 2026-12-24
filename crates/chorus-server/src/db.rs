@@ -71,6 +71,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0047_front_time", include_str!("../migrations/0047_front_time.sql")),
     ("0048_identity_release", include_str!("../migrations/0048_identity_release.sql")),
     ("0049_identity_held", include_str!("../migrations/0049_identity_held.sql")),
+    ("0050_space_waits", include_str!("../migrations/0050_space_waits.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -105,6 +106,16 @@ fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
         && tx.query_row("SELECT count(*) > 0 FROM pragma_table_info('op') WHERE name = 'unproven'", [], |r| {
             r.get::<_, bool>(0)
         })?
+    {
+        return Ok(());
+    }
+    // 0050 is one column. A rewound snapshot may already have it.
+    if name == "0050_space_waits"
+        && tx.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('space_front_view') WHERE name = 'waits'",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
     {
         return Ok(());
     }

@@ -465,7 +465,7 @@ fn world() -> World {
     );
     exec(
         &w.c,
-        "INSERT INTO space_front_view(space_id,account_id,entries,revealed_at) VALUES (?1,?2,'[{\"name\":\"zqxaspacefront\"},{\"name\":\"zqxomember\"}]',0)",
+        "INSERT INTO space_front_view(space_id,account_id,entries,revealed_at,waits) VALUES (?1,?2,'[{\"name\":\"zqxaspacefront\"},{\"name\":\"zqxomember\"}]',0,'[{\"op\":\"zqxaspacewait\"},{\"op\":\"zqxomember\"}]')",
         params![SHARED, A],
     );
     // notifications in B's inbox about A (the shapes notifier.rs and post_alerts.rs write)

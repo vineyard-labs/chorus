@@ -561,6 +561,9 @@ CREATE TABLE space_sharing (
 CREATE TABLE space_front_view (
   space_id TEXT NOT NULL, account_id TEXT NOT NULL,
   entries TEXT, revealed_at INTEGER, pending TEXT, due_at INTEGER,
+  -- 0050 (D-550): the switches with an extra delay that the space is still to be told of, JSON
+  -- [{op, due, came, went, ended}]: ids and times only; NULL = none, and every row from before 0050
+  waits TEXT,
   PRIMARY KEY (space_id, account_id)
 ) WITHOUT ROWID;
 

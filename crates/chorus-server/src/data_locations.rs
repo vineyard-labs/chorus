@@ -591,7 +591,7 @@ pub const TABLES: &[Table] = &[
     },
     Table {
         name: "space_front_view",
-        content: &["entries", "pending"],
+        content: &["entries", "pending", "waits"],
         plain: &[("space_id", ID), ("account_id", ACCOUNT_ID)],
         // what a shared space was shown of the account's front, and every view of a space it
         // owned (the space goes with it); a purged front op takes the author's rows (D-461)

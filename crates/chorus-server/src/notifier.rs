@@ -199,7 +199,7 @@ fn same_one(a: &Seen, b: &Seen) -> bool {
 }
 
 /// Who comes and who goes from `before` to `after`.
-fn turns(before: &[Seen], after: &[Seen]) -> (Vec<Seen>, Vec<Seen>) {
+pub(crate) fn turns(before: &[Seen], after: &[Seen]) -> (Vec<Seen>, Vec<Seen>) {
     let came = after.iter().filter(|e| !before.contains(e));
     let went = before.iter().filter(|e| !has(after, e));
     (came.cloned().collect(), went.cloned().collect())
@@ -207,7 +207,7 @@ fn turns(before: &[Seen], after: &[Seen]) -> (Vec<Seen>, Vec<Seen>) {
 
 /// **D-550, for friends and spaces alike:** is anything of what waited, `came` and `went`, still news in `view` to
 /// somebody who is `shown` that? Somebody who came may be in another layer by now.
-fn untold((came, went): (&[Seen], &[Seen]), view: &[Seen], shown: &[Seen]) -> bool {
+pub(crate) fn untold((came, went): (&[Seen], &[Seen]), view: &[Seen], shown: &[Seen]) -> bool {
     came.iter().any(|e| view.iter().any(|now| same_one(now, e) && !shown.contains(now)))
         || went.iter().any(|e| !has(view, e) && has(shown, e))
 }

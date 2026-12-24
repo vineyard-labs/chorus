@@ -299,13 +299,97 @@ fn an_undo_leaves_who_went_to_the_next_change() {
     }
 }
 
-/// **Not solved:** a space keeps no history of what waited, so after `now` is undone the first switch has only the
-/// usual delay there, from the undo on. It would need a column.
+/// A space remembers the extra delay that a `now` overrode, or a mistaken switch took away: undone, it waits as it
+/// did, also when something else came in between, or was told.
 #[test]
-#[ignore = "known gap (D-550): a space forgets an extra delay that an undone `now` overrode"]
-fn a_space_remembers_an_extra_delay_after_now_is_undone() {
-    let mut h = waits(false, "add", "Kai");
-    let newer = h.send("add", &["June"], "now", CAME + MINUTE);
-    h.undo(&newer, CAME + MINUTE + 5_000);
-    assert_eq!(h.space().1, Some(h.space_due));
+fn a_space_remembers_an_extra_delay_after_an_undo() {
+    for named in [false, true] {
+        for (action, who, then) in [("add", "Kai", &["Kai", "Lee", "Rin"][..]), ("remove", "Rin", &["Lee"])] {
+            for (what, view) in [("add", &["June"][..]), ("switch", &["Rin", "Lee"]), ("switch", &["Lee", "June"])] {
+                for notify in ["default", "now", "silent"] {
+                    let at = format!("named {named}: {action} {who}; {what} {view:?}, {notify}");
+                    let mut h = waits(named, action, who);
+                    let newer = h.send(what, view, notify, CAME + MINUTE);
+                    h.undo(&newer, CAME + MINUTE + 10_000);
+                    assert_eq!(h.space().1, Some(h.space_due), "{at}");
+                    h.told(&at, CAME + LONG, h.space_due, then);
+
+                    let mut h = waits(named, action, who);
+                    let mistake = h.send("switch", &["Rin", "Lee"], notify, CAME + MINUTE);
+                    h.send("add", &["June"], "default", CAME + 2 * MINUTE);
+                    notifier::process_due(&h.w.c, CAME + 40 * MINUTE).unwrap();
+                    assert_eq!(h.space(), (["June", "Lee", "Rin"].map(String::from).to_vec(), None), "{at}");
+                    h.undo(&mistake, CAME + 41 * MINUTE);
+                    assert_eq!(h.space().1, Some(h.space_due), "{at}: something was told since");
+                }
+            }
+        }
+    }
+}
+
+/// Nothing holds a space longer than it must: once Kai is told, or came back by a switch of their own, or `now`
+/// stands, the first switch's extra delay is over, whatever is undone later.
+#[test]
+fn a_space_forgets_an_extra_delay_that_is_over() {
+    let usual = |h: &Waits, at: i64, what: &str| {
+        let due = h.space().1.unwrap() - at - SETTLE;
+        assert!((15 * MINUTE..=23 * MINUTE).contains(&due), "named {}: {what}: {}", h.named, due / MINUTE);
+    };
+    for named in [false, true] {
+        let mut h = waits(named, "add", "Kai");
+        h.send("switch", &["Rin", "Lee"], "default", CAME + MINUTE);
+        h.send("add", &["Kai"], "default", CAME + 2 * MINUTE);
+        usual(&h, CAME + 2 * MINUTE, "came back");
+        let mistake = h.send("remove", &["Kai"], "default", CAME + 3 * MINUTE);
+        h.undo(&mistake, CAME + 4 * MINUTE);
+        usual(&h, CAME + 4 * MINUTE, "came back, and an undo");
+
+        let mut h = waits(named, "add", "Kai");
+        h.send("add", &["June"], "now", CAME + MINUTE);
+        let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + 2 * MINUTE);
+        h.undo(&mistake, CAME + 3 * MINUTE);
+        usual(&h, CAME + 3 * MINUTE, "now stands");
+
+        let mut h = waits(named, "add", "Kai");
+        h.send("add", &["June"], "now", CAME + MINUTE);
+        notifier::process_due(&h.w.c, CAME + 30 * MINUTE).unwrap();
+        let waits: Option<String> = h.w.c.query_row("SELECT waits FROM space_front_view", [], |r| r.get(0)).unwrap();
+        assert_eq!(waits, None, "named {named}: told");
+    }
+}
+
+/// It is over for each of them alone. Kai came and Rin left with an extra delay; a mistaken switch takes that back, and
+/// Kai comes back by a switch of their own. The mistake undone, Rin's leave still waits as it did.
+#[test]
+fn a_space_forgets_an_extra_delay_for_one_of_two() {
+    for named in [false, true] {
+        for notify in ["default", "now"] {
+            let mut h = known(named);
+            h.send("switch", &["Lee", "Kai"], "extra_delay", CAME);
+            let due = h.space().1.unwrap();
+            let mistake = h.send("switch", &["Rin", "Lee"], notify, CAME + MINUTE);
+            h.send("add", &["Kai"], "default", CAME + 2 * MINUTE);
+            let kai = h.space().1.unwrap();
+            assert!(kai <= CAME + 2 * MINUTE + SETTLE + 23 * MINUTE, "named {named}, {notify}: Kai alone");
+            h.undo(&mistake, CAME + 3 * MINUTE);
+            assert_eq!(h.space().1, Some(due), "named {named}, {notify}: Rin's leave");
+        }
+    }
+}
+
+/// A row from before the column has none, and does as it did: what waits keeps its time under a newer switch, and
+/// an undone mistake has the usual delay.
+#[test]
+fn a_space_row_of_an_older_build() {
+    for named in [false, true] {
+        let mut h = waits(named, "add", "Kai");
+        h.w.c.execute("UPDATE space_front_view SET waits = NULL", []).unwrap();
+        h.send("add", &["June"], "default", CAME + MINUTE);
+        assert_eq!(h.space().1, Some(h.space_due), "named {named}");
+        let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + 2 * MINUTE);
+        let at = CAME + 3 * MINUTE;
+        h.undo(&mistake, at);
+        let due = h.space().1.unwrap() - at - SETTLE;
+        assert!((15 * MINUTE..=23 * MINUTE).contains(&due), "named {named}: {}", due / MINUTE);
+    }
 }
