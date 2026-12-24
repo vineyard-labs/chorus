@@ -74,7 +74,10 @@ impl Replica {
             user_time: None,
         };
         match self.local_op(id, n, &DeviceNow { now, tz_offset_min: 0, mono: None, boot_id: None }) {
-            Ok(_) => self.store.local_order.rotate_right(1),
+            Ok(o) => {
+                self.store.local_order.pop();
+                self.store.local_order.insert(0, o.id);
+            }
             Err(e) => debug_assert!(false, "the turn-on is a valid op: {e:?}"),
         }
     }

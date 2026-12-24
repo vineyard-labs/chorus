@@ -1271,7 +1271,11 @@ impl Creators {
         let own = created_dep(op);
         let mut first: Option<(Dep, bool)> = None;
         // a restore copy goes back in its old order, the turn-on's own copy among them
-        for dep in deps(op).into_iter().chain((!restore).then(|| turn_on_named(op)).flatten()) {
+        let mut named = deps(op);
+        if let Some(on) = turn_on_named(op).filter(|_| !restore) {
+            named.insert(on);
+        }
+        for dep in named {
             if Some(&dep) == own.as_ref() {
                 continue;
             }
@@ -1716,13 +1720,15 @@ impl ClientEngine {
             while self.in_flight.len() < MAX_IN_FLIGHT {
                 // in flight or held, including the batches this pump chose: what they create is out
                 // of reach until their ack, so a dependent waits a round trip per level (P-3)
-                let taken: BTreeSet<String> = crate::sort::set(
+                let mut taken: BTreeSet<String> = crate::sort::set(
                     self.in_flight
                         .values()
                         .flat_map(|f| f.ids.iter().map(|(id, _)| id.clone()))
-                        .chain(self.held.keys().cloned())
-                        .chain(self.parked.iter().cloned()),
+                        .chain(self.held.keys().cloned()),
                 );
+                for id in &self.parked {
+                    taken.insert(id.clone());
+                }
                 let (records, cut_short) = self.fill_batch(store, &taken, &mut creators, restore, egress);
                 if records.is_empty() {
                     // A walk cut short by PUMP_SCAN with nothing in flight has no ack to resume it
