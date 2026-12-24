@@ -32,6 +32,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # the reason as an annotation: readable on the run's page without a login
+          trap { "::error::$($_.Exception.Message -replace "`r?`n", ' ')"; exit 1 }
           $exe = "$PWD\target\release\chorus-server.exe"
           & $exe install --no-browser
           if ($LASTEXITCODE) { throw "install failed ($LASTEXITCODE)" }

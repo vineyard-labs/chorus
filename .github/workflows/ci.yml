@@ -18,7 +18,7 @@ env:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,14 +41,22 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test -p chorus-core --lib --profile gate
       # gate: the convergence simulator and proptests are CPU-heavy (verify.py does the same)
-      - run: cargo test --workspace --profile gate
+      - name: cargo test --workspace --profile gate
+        # each failed test becomes an annotation: readable on the run's page without a login
+        run: |
+          set -o pipefail
+          cargo test --workspace --profile gate --no-fail-fast 2>&1 | tee test.log || {
+            sed 's/\x1b\[[0-9;]*m//g' test.log | grep -E '^test .* FAILED$|^error' | sort -u | head -10 | sed 's/^/::error::/'
+            exit 1
+          }
         env:
           CHORUS_SIM_SEEDS: "1000"
           # timing budgets hold on the reference machine (verify.py); shared runners get 2x
           CHORUS_BUDGET_SCALE: "2"
 
   web:
-    runs-on: ubuntu-latest
+    # a named release: Playwright installs system packages only on releases it knows
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +93,7 @@ jobs:
 
   # the browser suite (web/e2e, scripts/e2e-web.sh): a real server, three browsers, the v1 flows
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
