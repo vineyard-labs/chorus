@@ -462,6 +462,18 @@ def option_changed(argv):
     return None
 
 
+OPTIONS = {'--quick', '--android', '--changed', '--release', '--perf', '--fail-fast', '--offline'}
+
+
+def option_problem(argv):
+    """The first argument the gate does not know, or None: a typo must not start (or shrink) a long run."""
+    for at, arg in enumerate(argv):
+        revision = at > 0 and argv[at - 1] == '--changed' and not arg.startswith('-')
+        if arg not in OPTIONS and not arg.startswith('--changed=') and not revision:
+            return arg
+    return None
+
+
 def quick_checks(editor):
     """What reads only the sources and docs. Every run has them."""
     if shutil.which('node'):
@@ -542,6 +554,12 @@ def main():
     global LOG, FAIL_FAST
     wall_start = time.monotonic()
     steps.utf8_output()
+    if {'-h', '--help'} & set(sys.argv[1:]):
+        print(__doc__)
+        return
+    unknown = option_problem(sys.argv[1:])
+    if unknown:
+        sys.exit(f'verify.py does not know {unknown!r}; see python scripts/verify.py --help')
     buildenv.apply()
     LOG = steps.new_log('verify.log')
     FAILED.clear()

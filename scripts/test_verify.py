@@ -25,6 +25,25 @@ def rust_stage_patches(timing=()):
         yield
 
 
+class OptionTests(unittest.TestCase):
+    def test_help_and_unknown_options_start_nothing(self):
+        for argv in (["--help"], ["-h"], ["--andriod"], ["main"], ["--changed", "main", "HEAD"]):
+            with (
+                self.subTest(argv=argv),
+                patch.object(sys, "argv", ["verify.py", *argv]),
+                patch.object(verify.buildenv, "apply", side_effect=AssertionError("the gate started")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                if "-h" in argv or "--help" in argv:
+                    verify.main()
+                else:
+                    self.assertRaises(SystemExit, verify.main)
+
+    def test_known_options_pass(self):
+        for argv in ([], ["--changed", "--perf"], ["--changed", "HEAD~1", "--android"], ["--changed=main", "--offline"]):
+            self.assertIsNone(verify.option_problem(argv), argv)
+
+
 class WebBuildTests(unittest.TestCase):
     def test_build_paths_share_the_optimized_core(self):
         root = Path(verify.ROOT)
