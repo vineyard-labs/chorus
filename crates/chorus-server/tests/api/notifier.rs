@@ -833,7 +833,9 @@ fn follower_surfaces_only_change_at_reveal_times() {
         assert!(past.is_shown_as(last, &shown), "seed {seed}: in the end {shown:?}, not {:?}", past.states[last]);
         assert!(!surfaces(&w, t).contains("Secret"), "seed {seed}: a hidden member was named in the end");
     }
-    // delays are drawn on the server, so count reveals across all seeds, not per seed
+    println!("{total_reveals} reveals; moved to Trash: {taken_back} shown, {never_shown} not");
+    // Delays are drawn on the server, so count reveals across all seeds, not per seed. Twelve runs gave 313
+    // to 343 reveals, 84 to 100 shown, 231 to 247 not.
     assert!(total_reveals >= 80, "too few reveals overall: {total_reveals}");
     assert!(taken_back >= 10 && never_shown >= 10, "moved to Trash: {taken_back} shown, {never_shown} not");
 }
@@ -2636,6 +2638,58 @@ fn held_review_shows_who_came_and_went_in_order() {
             assert_eq!(both, ["June", "Kai"], "named {named} waiting {waiting}");
             notifier::process_due(&w.c, FIRST + 5 * MINUTE).unwrap();
             assert_eq!(w.view(), ["Kai"], "named {named} waiting {waiting}");
+        }
+    }
+}
+
+/// **A fault, not fixed yet** (found by reading in I2a2b step 4; live without held review). Kai came at two and
+/// waits for the usual half hour. At five past two an offline tablet sends that Rin had left before that. With
+/// `collapse` the reveal of that older change replaces Kai's, with Kai in it, at the older change's time: they are
+/// shown within two minutes of it arriving, instead of at half past two.
+#[test]
+#[ignore = "known fault: a late, older change shows somebody newer before their delay"]
+fn a_late_older_change_shows_nobody_newer_too_soon() {
+    for named in [false, true] {
+        for stacking in ["sequence", "collapse"] {
+            let (mut w, kai, june) = slow_world(named);
+            let rin = w.member("Rin", json!({"announce": "everyone"}));
+            w.rules(json!({"stacking": stacking}), NOW - 1_500);
+            w.put(named, &[&june, &rin], NOW);
+            notifier::process_due(&w.c, NOW + HOUR).unwrap();
+            let came = NOW + 2 * HOUR;
+            let entry = json!({"subject_type": "member", "subject_id": kai, "level": "front"});
+            w.body(named, "add", json!({"entry": entry}), came);
+            let gone = json!({"subject_type": "member", "subject_id": rin});
+            let o = w.body_op(named, "remove", gone, came - 28 * MINUTE);
+            w.accept_from("tablet", o, came + 5 * MINUTE);
+            for minutes in 5..30 {
+                notifier::process_due(&w.c, came + minutes * MINUTE).unwrap();
+                assert!(!w.view().contains(&"Kai".into()), "named {named} {stacking}: after {minutes} minutes");
+            }
+        }
+    }
+}
+
+/// With `sequence`, somebody whom a correction takes out of a waiting reveal's switch stays in that reveal when
+/// they had left again anyway (D-531). Held review that holds nothing leaves it so.
+#[test]
+fn a_corrected_switch_is_revealed_alike_with_held_review_that_holds_nothing() {
+    for named in [false, true] {
+        for held in [false, true] {
+            let _g = held.then(chorus_server::held::enable_ident3_for_test);
+            let (mut w, kai, june) = slow_world(named);
+            w.rules(json!({"stacking": "sequence"}), NOW - 1_500);
+            if held {
+                w.held_review(named, false);
+            }
+            let came = w.put(named, &[&june, &kai], NOW);
+            w.put(named, &[&kai], NOW + 5 * MINUTE);
+            let entry = json!({"subject_type": "member", "subject_id": kai, "level": "front"});
+            w.body(named, "amend", json!({"target_op_id": came, "entries": [entry]}), NOW + 6 * MINUTE);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            let mut both = w.view();
+            both.sort();
+            assert_eq!(both, ["June", "Kai"], "named {named} held {held}");
         }
     }
 }
