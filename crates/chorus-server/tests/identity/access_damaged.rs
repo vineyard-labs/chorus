@@ -2810,6 +2810,42 @@ fn refusal_of_answers_as_judge_did() {
     }
 }
 
+/// Step 1 review M2: core lists the kinds only the server writes once (`SERVER_ONLY_KINDS`, which
+/// also protects a restore copy that lost its device marker), and each of them is refused from a
+/// device, on the server and in the reference alike. A kind added to the list needs its payload here
+/// and its refusal in both; a kind ingest refuses as server-only without being in the list is what M2
+/// found, so its refusals are read from the source.
+#[test]
+fn server_only_kinds_refused_from_devices() {
+    let mut w = FixtureWorld::new("sonly");
+    let (a, b) = (w.alpha.clone(), w.bravo.clone());
+    let (sc_a, sc_space) = (format!("account:{a}"), w.sc_shared.clone());
+    let now = w.now + 400;
+    for (n, kind) in (0u16..).zip(chorus_core::server_auth::SERVER_ONLY_KINDS) {
+        let id = w.next_id(960 + n);
+        let scope = if kind.starts_with("message.") { &sc_space } else { &sc_a };
+        let payload = match *kind {
+            "follow.request" => json!({"followee": b}),
+            "follow.set_prefs" => json!({"prefs": {}}),
+            "message.poll_tally" => json!({"channel_id": w.ch_open, "counts": {}, "voters": 0}),
+            "post.poll_tally" => json!({"counts": {}, "voters": 0}),
+            "remap.unpacked" => json!({"remap_op_id": w.next_id(980), "part": "edits", "outcomes": []}),
+            other => panic!("{other}: give this server-only kind a payload"),
+        };
+        let mut op = make_op(id.clone(), kind, scope, Some(&id), now, 1, 1, payload);
+        let (code, _, retry) = server_and_reference(&w, &w.world(), &a, &op, now);
+        assert_eq!((code.as_str(), retry), ("forbidden", false), "{kind}");
+        // and the server's own stamped copy is a protected record even without the device marker
+        op.device_id = None;
+        assert!(chorus_core::server_auth::claims_server_authority(&op), "{kind}");
+    }
+    let ingest = include_str!("../../src/ingest.rs");
+    let refused: BTreeSet<&str> = (ingest.lines().filter(|l| l.contains("&& !server_authored {")))
+        .flat_map(|l| l.split('"').skip(1).step_by(2))
+        .collect();
+    assert_eq!(refused, chorus_core::server_auth::SERVER_ONLY_KINDS.iter().copied().collect::<BTreeSet<_>>());
+}
+
 /// D-548: `remap.unpacked` is the server's record of the plan entries it did not make. A device's
 /// push is refused live and in a restore replay (standing G1, as a poll tally), on the server and
 /// in the reference alike; the server's own copy, pushed back preserved by a restore, is stored, and

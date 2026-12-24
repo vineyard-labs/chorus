@@ -346,7 +346,7 @@ G0 reads the payload and the op's own scope; it never looks at a message or chan
   check, live only (`LevelGate`). Those exceptions are then judged as any device's are, and a
   final refusal of one is answered `upgrade_required` too, whichever rule gave it (D-528; a hold
   stays a hold); `SERVER_DEVICE`-only kinds (`*.poll_tally`,
-  `follow.request`, `follow.set_prefs`); the `server` scope only for `is_admin`; the op's scope must
+  `follow.request`, `follow.set_prefs`, `remap.unpacked`; core's `SERVER_ONLY_KINDS`); the `server` scope only for `is_admin`; the op's scope must
   be writable and accessible to the session (`can_write`, `can_access`).
 - The `seal1` version gate (ENCRYPTION §9.1, D-487, D-503; E2a): a device of a sealed account whose
   `hello.caps` lacks what `account.needs` names writes **nothing** — every push is refused

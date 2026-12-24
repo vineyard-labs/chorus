@@ -342,9 +342,7 @@ fn g0_write_shape(
             || matches!(op.kind.as_str(), "handover.ack" | "checklist.set"))
         && w.spaces.contains_key(op.scope.strip_prefix("space:").unwrap_or(""));
     let defer_post_poll_close = !preserved && op.kind == "post.poll_close";
-    let defer_server_only =
-        matches!(op.kind.as_str(), "message.poll_tally" | "post.poll_tally" | "follow.request" | "follow.set_prefs")
-            || op.kind == "remap.unpacked";
+    let defer_server_only = crate::server_auth::SERVER_ONLY_KINDS.contains(&op.kind.as_str());
     if !defer_space_entity
         && !defer_post_poll_close
         && !defer_server_only

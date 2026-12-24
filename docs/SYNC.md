@@ -1128,8 +1128,8 @@ for byte. The legacy pump and facade never select a receipt-bearing copy: it sta
 `restoring_blobs()` lists the files of every unsent record, receipt-bearing ones included.
 A restore copy is *protected* when it carries a receipt, or when it is a server copy (it has the
 server's stamps) whose body claims server authority: the `server` device, a server-only kind
-(`follow.request`, `follow.set_prefs`, `message.poll_tally`, `post.poll_tally`) or an erasure
-tombstone (`server_auth::claims_server_authority`, RESTORE_AUTH §3). A protected copy takes only
+(`follow.request`, `follow.set_prefs`, `message.poll_tally`, `post.poll_tally`, `remap.unpacked`)
+or an erasure tombstone (`server_auth::claims_server_authority`, RESTORE_AUTH §3). A protected copy takes only
 the ack of the restore batch this connection has in flight that carried exactly the record it holds
 (the frozen record, or the bare op of a legacy batch). That ack gives it the ack's `seq` and nothing
 else of the stamp. It leaves the restore queue and goes on `MemStore::awaiting_canonical`, saved with

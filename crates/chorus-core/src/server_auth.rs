@@ -224,8 +224,10 @@ pub enum CopyChange {
 pub const SERVER_DEVICE: &str = "server";
 
 /// The kinds only the server writes (RESTORE_AUTH §3, ACCESS §2.2 G1): protected even when a copy
-/// omits the server device marker.
-pub const SERVER_ONLY_KINDS: &[&str] = &["follow.request", "follow.set_prefs", "message.poll_tally", "post.poll_tally"];
+/// omits the server device marker, and refused from a device (`server_only_kinds_refused_from_devices`
+/// asks the server and the access reference about every kind here).
+pub const SERVER_ONLY_KINDS: &[&str] =
+    &["follow.request", "follow.set_prefs", "message.poll_tally", "post.poll_tally", "remap.unpacked"];
 
 /// Whether `op` claims server authority (RESTORE_AUTH §3): the **server** device, a server-only
 /// kind, or an erasure tombstone. The kind and tombstone checks hold without the device marker.

@@ -146,8 +146,8 @@ typed columns and raw decoder without adding evidence to the database.
 ## 3. Restore acceptance and recovery limits
 
 An unseen replica record is protected if it claims the **server** device, has kind
-**follow.request**, **follow.set_prefs**, **message.poll_tally** or **post.poll_tally**, or is an
-erasure tombstone. The kind and tombstone checks still apply when the replica omits the server
+**follow.request**, **follow.set_prefs**, **message.poll_tally**, **post.poll_tally** or
+**remap.unpacked**, or is an erasure tombstone. The kind and tombstone checks still apply when the replica omits the server
 device marker. A supplied receipt must follow the authenticated path, even if another input field
 would otherwise allow ordinary unsigned replay. A protected record needs a matching purpose,
 valid same-lineage evidence under an authorized suite and key, an open restore window and the standing checks in
