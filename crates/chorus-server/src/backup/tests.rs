@@ -88,6 +88,60 @@ async fn the_nightly_loop_remembers_that_today_is_done() {
     assert!(nightly_step(&cfg, &mut None).await.is_some(), "a restart looks again");
 }
 
+/// A push that holds the writer for longer than the backup waits for its reservation (a remap that moves
+/// thousands of switches, D-548) costs that minute's backup and nothing else: nothing half made is
+/// published or left behind, the push commits whole, today is not taken for done, and the next minute's
+/// step takes a backup with everything in it.
+#[tokio::test]
+async fn a_backup_that_meets_a_long_push_is_taken_the_minute_after() {
+    let root = test_tree("nightly-long-push");
+    let (mut cfg, conn) = init_server(&root.0);
+    const STARS: &str = "0192f8c2-0000-7000-8000-0000000000f1";
+    let scope = format!("account:{STARS}");
+    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','stars',0)", [STARS]).unwrap();
+    crate::access::scope::grant(&conn, STARS, &scope).unwrap();
+    cfg.backup.time = "00:00".into();
+    let backups = root.0.join("backups");
+    let named = move |prefix: &str| -> Vec<String> {
+        let names = fs::read_dir(&backups).into_iter().flatten().map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with(prefix)).collect()
+    };
+    let look = named.clone();
+    let push = std::thread::spawn(move || {
+        let wait_until = |staged: bool| {
+            let started = std::time::Instant::now();
+            while look(STAGING).is_empty() == staged {
+                assert!(started.elapsed() < Duration::from_secs(60), "no backup began or ended");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            started.elapsed()
+        };
+        // it begins once the backup has, and ends only when the backup gave up
+        wait_until(true);
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let name = serde_json::json!({"name": "Kai"});
+        let kai = "0192f8c2-0000-7000-8000-0000000000f2";
+        let op = crate::ingest::server_op(&conn, STARS, "member.create", &scope, Some(kai), name, 1000);
+        let held = wait_until(false);
+        conn.execute_batch("COMMIT").unwrap();
+        (held, op.unwrap().op.id)
+    });
+    let mut done = None;
+    let made = nightly_step(&cfg, &mut done).await;
+    let (held, op) = push.join().unwrap();
+    assert!(held > Duration::from_secs(4), "precondition: the backup waited for its reservation ({held:?})");
+    assert_eq!((made, &done), (None, &None), "no backup, and today is still to be done");
+    assert_eq!((named(STAGING), named("chorus-")), (vec![], vec![]), "nothing is left or published");
+    let live = db::open(&cfg.db_path()).unwrap();
+    assert!(db::meta(&live, "last_error").unwrap().unwrap().contains("local nightly backup failed"));
+    assert!(crate::oplog::by_id(&live, &op).unwrap().is_some(), "the push committed");
+
+    let snapshot = nightly_step(&cfg, &mut done).await.expect("the next minute's step takes it");
+    assert!(done.is_some() && snapshot.join(VERIFIED).exists());
+    let copy = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).unwrap();
+    assert!(crate::oplog::by_id(&copy, &op).unwrap().is_some(), "with the push in it");
+}
+
 #[tokio::test]
 async fn projection_mismatch_error_tells_operator_to_run_rebuild_with_server_stopped() {
     let root = test_tree("nightly-mismatch");
