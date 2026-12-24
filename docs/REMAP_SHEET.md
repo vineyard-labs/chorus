@@ -351,6 +351,11 @@ Not built in the apps yet. Core gives codes and entries; the words live here and
     "Made before the update: make this remap again." **Without** "Members it created or archived stay that way.":
     of what the sheet wrote only the new members were sent, as ordinary private members. They are there to pick in the
     remap made again; its archives, handles, groups and moves to Trash are not made.
+    One case differs: the connection was lost halfway through sending the batch before the update (or it had over 500
+    ops), and the server has some of it. The rule: if any of the header's `companion_ids` that is not a `member.create`
+    is `confirmed` (core's `op_status`), "Members it created or archived stay that way." is added after all.
+    **Follow-up for I2b (web) and I2c (Android):** neither app does this yet. They can't tell a new member's op id
+    from the others by `op_status` alone, so core should answer it in the issue's payload.
   - kind `remap.unpacked`, code `remap_unpacked`, `entity_id` the remap, payload `{unpacked}` as the list has it: name
     the entries by their `indexes` in the list row's `plan[part]` (`edits`: `{kind, entity_id?, payload}`; `trash`: op ids of
     switches), the `refused` outcomes only; `superseded` ones say nothing. One issue for a remap, on each device; Dismiss
