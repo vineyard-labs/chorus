@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
+use crate::identity::held;
 use crate::op::{self, Op, OpError, Scope};
 use crate::server_auth::Record;
 use crate::time::{self, ClockSample};
@@ -1109,6 +1110,40 @@ pub(crate) fn written_dep(op: &Op) -> Option<Dep> {
     Some(Dep { table: entity_table(op)?, id: id.to_string() })
 }
 
+/// The table of the wait for an account's turn-on ([`turn_on_made`]): a name for the send order only, no
+/// projection table, so [`deps`] and the parent states never see it.
+const TURN_ON: &str = "held review";
+
+/// §8.2's barrier (D-551) in the send order's own terms: the account's turn-on brings "held review" of
+/// the account into being, and each of its front and remap ops names it. So none of them leaves while a
+/// turn-on of this device is unaccepted, wherever the two sit in the outbox. Without `ident3` no device
+/// writes a turn-on, and nothing waits.
+fn turn_on_made(op: &Op) -> Option<Dep> {
+    held::is_turn_on(op).then(|| Dep { table: TURN_ON, id: op.scope.clone() })
+}
+
+fn turn_on_named(op: &Op) -> Option<Dep> {
+    held::waits_for_turn_on(op).then(|| Dep { table: TURN_ON, id: op.scope.clone() })
+}
+
+/// What the send order waits for of `op` ([`Creators`]): the entity it creates, or the turn-on.
+fn made_for_send(op: &Op) -> Option<Dep> {
+    created_dep(op).or_else(|| turn_on_made(op))
+}
+
+/// What this connection knows of the account's turn-on, beside what the outbox holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TurnOn {
+    /// Nothing more to learn: only an unaccepted turn-on in the outbox is waited for.
+    #[default]
+    Settled,
+    /// Nobody has said yet whether the account has held review on: what depends on it waits.
+    Asking,
+    /// The server does not let the account turn it on now ([`ClientEngine::parked`]): ordinary switches go,
+    /// as for any account without it.
+    Refused,
+}
+
 /// Who still has to create each `(table, entity)` pair (SYNC §6.5): what the send-ordering rule
 /// checks every candidate against, for both queues of the outbox.
 #[derive(Debug, Default)]
@@ -1123,6 +1158,8 @@ struct Creators {
     /// first time a check meets it: every hit asks [`ClientStore::unaccepted`] first, so an entry
     /// can never hold anything after its op left.
     restore: Option<(u64, BTreeMap<Dep, BTreeSet<String>>)>,
+    /// Whether the account's front and remap ops wait for more than the outbox shows.
+    turn_on: TurnOn,
 }
 
 impl Creators {
@@ -1179,6 +1216,14 @@ impl Creators {
     fn holders(&mut self, dep: &Dep, me: &str, restore: bool, store: &dyn ClientStore) -> Vec<(String, bool)> {
         let tables: &[&'static str] =
             if dep.table == "poll" { &["poll", "message", "post"] } else { std::slice::from_ref(&dep.table) };
+        if dep.table == TURN_ON {
+            match self.turn_on {
+                TurnOn::Settled => {}
+                // out of this queue's hands, like a restore copy: no op here can end the wait
+                TurnOn::Asking => return vec![(String::new(), true)],
+                TurnOn::Refused => return Vec::new(),
+            }
+        }
         let mut out = Vec::new();
         for &table in tables {
             let key = Dep { table, id: dep.id.clone() };
@@ -1225,7 +1270,8 @@ impl Creators {
     ) -> Option<(Dep, bool)> {
         let own = created_dep(op);
         let mut first: Option<(Dep, bool)> = None;
-        for dep in deps(op) {
+        // a restore copy goes back in its old order, the turn-on's own copy among them
+        for dep in deps(op).into_iter().chain((!restore).then(|| turn_on_named(op)).flatten()) {
             if Some(&dep) == own.as_ref() {
                 continue;
             }
@@ -1497,6 +1543,10 @@ pub struct ClientEngine {
     /// Ops of units the pump found too heavy to send in one push ([`UNIT_MAX_BYTES`], a unit an
     /// older build queued): refused on the device at the next frame, never sent (Astra d547 H3).
     too_heavy: BTreeSet<String>,
+    /// Ops the server refused `upgrade_required` *for now* (`retry`: the account is not let in to what they
+    /// need, I2a2c). Nothing on this connection can change that, so they stay in the outbox and go again
+    /// after the next Welcome.
+    parked: BTreeSet<String>,
     /// Who still has to create what (both queues): see [`Creators`].
     creators: Creators,
     /// Candidate ops the last `pump` examined (tests: the walk's cost, see [`PUMP_SCAN`]).
@@ -1537,6 +1587,7 @@ impl ClientEngine {
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
             too_heavy: BTreeSet::new(),
+            parked: BTreeSet::new(),
             creators: Creators::default(),
             #[cfg(test)]
             scanned: std::cell::Cell::new(0),
@@ -1610,6 +1661,15 @@ impl ClientEngine {
         self.pump_with(store, Egress::Records)
     }
 
+    /// What this connection knows of the account's turn-on ([`TurnOn`]).
+    pub(crate) fn turn_on(&self) -> TurnOn {
+        self.creators.turn_on
+    }
+
+    pub(crate) fn set_turn_on(&mut self, turn_on: TurnOn) {
+        self.creators.turn_on = turn_on;
+    }
+
     /// Whether op `id` is in a push batch that has not been answered yet.
     pub(crate) fn is_in_flight(&self, id: &str) -> bool {
         self.in_flight.values().any(|f| f.ids.iter().any(|(i, _)| i == id))
@@ -1660,7 +1720,8 @@ impl ClientEngine {
                     self.in_flight
                         .values()
                         .flat_map(|f| f.ids.iter().map(|(id, _)| id.clone()))
-                        .chain(self.held.keys().cloned()),
+                        .chain(self.held.keys().cloned())
+                        .chain(self.parked.iter().cloned()),
                 );
                 let (records, cut_short) = self.fill_batch(store, &taken, &mut creators, restore, egress);
                 if records.is_empty() {
@@ -1806,6 +1867,15 @@ impl ClientEngine {
                     skip.insert(op.id.clone());
                     hard_seen |= out_of_hand;
                     continue;
+                }
+                // the turn-on goes in a push of its own (§8.2): what waits for it waits for nothing else
+                if !restore && held::is_turn_on(&op) {
+                    if chosen.is_empty() {
+                        self.blocked_pending.remove(&op.id);
+                        chosen.push(op);
+                    }
+                    full = true;
+                    break;
                 }
                 let weight = wire_bytes(&op);
                 if !chosen.is_empty() && bytes + weight > BATCH_BYTES {
@@ -2248,6 +2318,7 @@ impl ClientEngine {
                 self.repairing.clear();
                 self.repair_attempts.clear();
                 self.deferred.clear();
+                self.parked.clear();
                 // the catch-up of every scope ends with a `caught` (on a reconcile, the pulls below)
                 self.pulls_out = crate::sort::map(scopes.iter().map(|s| (s.clone(), 1)));
                 store.set_scopes(&scopes);
@@ -2330,6 +2401,16 @@ impl ClientEngine {
                             self.unknown_parent_since.remove(&r.id);
                             self.unknown_parent_retries.remove(&r.id);
                             store.reject_sent(&r.id, e, sent(&r.id));
+                        }
+                        (_, _, Some(e)) if e.code == UPGRADE_REQUIRED => {
+                            if let Some(ms) = e.retry_after_ms {
+                                self.held.insert(r.id.clone(), self.now.saturating_add(ms));
+                            } else {
+                                self.parked.insert(r.id.clone());
+                            }
+                            if sent(&r.id).and_then(|s| s.frozen).is_some_and(|o| held::is_turn_on(o)) {
+                                self.creators.turn_on = TurnOn::Refused;
+                            }
                         }
                         (_, _, Some(mut e)) if e.code == "unknown_parent" => {
                             let expired = match store.parent_state(&r.id) {
@@ -3266,10 +3347,10 @@ impl ClientStore for MemStore {
     }
     fn pending_creates(&self) -> Vec<(String, Dep)> {
         // no op copies: this runs once per pump
-        self.pending_records(false).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+        self.pending_records(false).filter_map(|o| made_for_send(o).map(|dep| (o.id.clone(), dep))).collect()
     }
     fn restoring_creates(&self) -> Vec<(String, Dep)> {
-        self.pending_records(true).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+        self.pending_records(true).filter_map(|o| made_for_send(o).map(|dep| (o.id.clone(), dep))).collect()
     }
     fn restore_version(&self) -> u64 {
         self.restore_version

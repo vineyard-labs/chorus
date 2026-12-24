@@ -19,6 +19,7 @@ use crate::sync::{
 use crate::time::TimeSource;
 
 pub mod held;
+mod turn_on;
 
 /// An op the server asked for again later (slow mode, D-076): it goes out at `until` (device ms).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -50,9 +51,15 @@ pub struct SyncIssue {
 /// op's own time, its random part derived from that op's id, so every tab and every rebuild that
 /// makes it makes the same op (the server keeps one). `now` only when the id carries no time.
 fn cancel_delete_id(sent: &str, now: i64) -> String {
-    use sha2::{Digest as _, Sha256};
     let ms = crate::id::id_time_ms(sent).unwrap_or(now.max(0) as u64);
-    let h = Sha256::digest(format!("chorus/D-482/cancelled/{sent}").as_bytes());
+    derived_id(ms, &format!("chorus/D-482/cancelled/{sent}"))
+}
+
+/// The id of an op core makes by itself (it has no randomness of its own): a UUIDv7 at `ms`, its random part
+/// the hash of what it is for.
+fn derived_id(ms: u64, what: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let h = Sha256::digest(what.as_bytes());
     let mut random = [0u8; 10];
     random.copy_from_slice(&h[..10]);
     crate::id::new_id(ms, random)
@@ -568,6 +575,7 @@ impl Replica {
                 if held::on_welcome(&mut self.store, wanted, epoch, *reconcile, view) || dropped {
                     self.held_changed();
                 }
+                self.ask_turn_on(wanted);
             }
             Frame::HeldEvidence { .. } => {
                 if held::on_chunk(&mut self.store, frame) {
@@ -576,7 +584,8 @@ impl Replica {
                         self.held_changed();
                     }
                 }
-                return Vec::new();
+                let go = self.settle_turn_on(now);
+                return if go { self.engine.pump_with(&self.store, egress) } else { Vec::new() };
             }
             _ => {}
         }
@@ -633,7 +642,8 @@ impl Replica {
 
     fn finish_frame(&mut self, mut out: Vec<Outgoing>, now: i64, egress: Egress) -> Vec<Outgoing> {
         // only the syncing tab hears frames: it alone turns a raced cancel into a delete (D-482)
-        if self.delete_cancelled_sends(now) {
+        let deleted = self.delete_cancelled_sends(now);
+        if self.settle_turn_on(now) || deleted {
             out.extend(self.engine.pump_with(&self.store, egress));
         }
         out

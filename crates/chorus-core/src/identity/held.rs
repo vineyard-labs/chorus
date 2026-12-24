@@ -1069,6 +1069,18 @@ pub fn is_relevant(o: &Op) -> bool {
                 && o.payload.get("device").and_then(Value::as_str) == Some("")))
 }
 
+/// Whether `o` turns held review on for its account (§8.2), as a device writes it: the one front or remap op
+/// of the account that waits for nothing ([`waits_for_turn_on`]).
+pub fn is_turn_on(o: &Op) -> bool {
+    o.kind == "pref.set" && is_relevant(o)
+}
+
+/// Whether `o` is judged by the held ledger of an account that has it on: while the turn-on is on its way, a
+/// device sends none of these (§8.2's barrier, D-551).
+pub fn waits_for_turn_on(o: &Op) -> bool {
+    is_deciding_kind(&o.kind) && o.scope.starts_with("account:")
+}
+
 fn is_holds_on_pref(o: &Op) -> bool {
     !crate::op::is_purged(&o.payload)
         && o.kind == "pref.set"

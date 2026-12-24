@@ -9,7 +9,7 @@
 //! The scan fails when:
 //! 1. core decides "another account's restore copy" a second time: `self.account.` / `store.account.`
 //!    compared with an op's `account_id` anywhere but `MemStore::admits`;
-//! 2. the host-facing surface reads stored ops past the rule: a `fn` of `replica.rs` other than the
+//! 2. the host-facing surface reads stored ops past the rule: a `fn` of `replica.rs` or its modules other than the
 //!    sync machinery named in `ENGINE` touches `store.ops` or `store.rejected`, or `api.rs`, the wasm
 //!    or the UniFFI binding touches them at all;
 //! 3. the web reads stored ops outside `persist.ts`'s `loadOps`, parses a saved snapshot's
@@ -56,7 +56,15 @@ const ENGINE: &[&str] = &[
     // a cancel that raced a sent copy becomes a delete op in the outbox (D-482): it shows nothing
     "delete_cancelled_sends",
     "dismiss_issue",
+    // the turn-on of the account in any state, a refused one too (D-551): it shows nothing
+    "holds_turn_on",
 ];
+
+/// `replica.rs` or one of its modules (their tests may do what they like).
+fn is_replica(rel: &str) -> bool {
+    let module = rel.strip_prefix("crates/chorus-core/src/replica/");
+    rel == REPLICA || module.is_some_and(|m| !m.ends_with("tests.rs"))
+}
 
 /// What Android may ask of the `ops` table: the rows the one restore reads (with the key each is
 /// stored under, which the core checks against the record, r16), their count, and
@@ -123,7 +131,7 @@ fn scan_rust(rel: &str, text: &str) -> Vec<String> {
     }
     // 2. the host-facing surface reads stored ops past the rule
     let host = HOST_SURFACE.contains(&rel);
-    if rel == REPLICA || host {
+    if is_replica(rel) || host {
         for pat in ["store.ops", "store.rejected"] {
             for p in find_all(code, pat) {
                 if in_tests(p) || (p > 0 && is_ident(code[p - 1])) {
@@ -370,6 +378,11 @@ fn guard_catches_planted_bypasses() {
     );
     let v = scan_rust(REPLICA, &planted);
     assert!(v.iter().any(|m| m.contains("read in `search`")), "{v:?}");
+    // the same in a module of it
+    let module = "crates/chorus-core/src/replica/turn_on.rs";
+    assert!(scan_rust(module, &real(module)).is_empty(), "{:?}", scan_rust(module, &real(module)));
+    let planted = "impl Replica { pub fn all(&self) -> usize { self.store.ops.len() } }";
+    assert!(scan_rust(module, planted).iter().any(|m| m.contains("read in `all`")));
     // core: Sync issues straight from the refusals again (finding 4)
     let planted =
         format!("{replica}\nimpl Replica {{ pub fn issues_again(&self) -> usize {{ self.store.rejected.len() }} }}\n");
