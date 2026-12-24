@@ -77,7 +77,8 @@ S ─▶ settle ─▶ per-switch ─▶ visible diff for F ─▶ per-member �
    because the phone was offline), `due_at = now + uniform(0, 120 s)`.
 8. **Supersede** (ceiling `stacking`):
    - `collapse` (default): a newer pending notification to F about A cancels older pending ones;
-     the survivor describes the latest visible state ("Kai & June are fronting").
+     the survivor describes the latest visible state ("Kai & June are fronting"). One that tells of an
+     older change than an item it cancels takes that item's `due_at` if it is later (§3, D-549).
    - `sequence`: every switch is delivered, in order; `due_at` is bumped so order is preserved.
 9. **Fuzz displayed time** (§3 `time`). The notification shows `displayed_time`, never the raw
    time. Guarantee: `displayed_time ≤ delivered_at` and non-decreasing per (F, A).
@@ -119,12 +120,17 @@ them: they come in alone, from then on.
 
 **One after another, or only the latest.** With `collapse`, a new switch replaces what waits. With
 `sequence` it joins the end of the line, also when it goes back to who the friend already sees.
+An older change that reaches us late (D-549) replaces what waits too, and brings none of it forward: its
+reveal is due no sooner than each newer change it replaced was, whatever delay the older one asked for. It
+shows who is in front now, so it says the time of the newest change in it, and alerts as that one asked. A
+newer switch sent with `now` is still told at once.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
 it had replaced waits again as it was, with its time, delay and alert. If the mistake was already
 shown, the friend goes back to who they knew, after the usual delay and without an alert. That holds
 for someone archived or deleted too, whether that was before the undo or after it; archiving someone who is
-still in front tells the friend nothing. Taking away
+still in front tells the friend nothing. Undoing a change whose place an older one took leaves the older
+one's reveal, with its own time and alert, when it was due. Taking away
 access to a front, or deleting it, ends this for good: an undo never brings back something from before.
 
 **A status that waits (D-138)** has its own delay, and holds back the reveal it joins. Made private,
@@ -245,7 +251,8 @@ Rules:
 1. The server maintains `follower_front_view` per (follower, account, granted front; '' = Body). It is updated **only at
    reveal time** — the `due_at` computed in §2.7 — whether or not a notification is delivered
    (muted, silent switch, prefs-filtered, digest). Silent switches still reveal on the default
-   schedule; `silent` means "don't ping", not "rewrite history".
+   schedule; `silent` means "don't ping", not "rewrite history". A late, older change never brings a
+   waiting reveal forward (D-549).
    *Exception:* `switch_notifications: false` + `share_current_front: false` → never revealed.
 2. `displayed_since` in the view is fuzzed with the same `time` rule.
 3. View-sync frames for F are emitted at reveal time only. No version bumps, counters or `ETag`s

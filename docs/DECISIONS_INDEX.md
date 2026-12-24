@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 405 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 406 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -426,3 +426,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-546** *(Owner, 2026-12-20)*: Narrow pref tombstone and quarantine scope for held review (owner, 2026-12-20; IDENTITY §8.2…
 - **D-547** *(Claude Opus 5.5 (R2d2b), orchestrator)*: Sync atomic op units (2026-12-21; SYNC §6.5, DATA_MODEL §2; R2d2b r2). A client may mark ops…
 - **D-548** *(Claude Opus 5.5 (I2a2b design v3; step 1 records it))*: A remap's companion edits are a plan the server unpacks when the remap first applies…
+- **D-549** *(Someone who came at two under a half hour's delay was shown at 1–2 minutes past five past two when an offline tablet then sent that somebody else had left at 1:32: earlier than the followers were promised to learn it (D-016).)*: A late, older change never brings a waiting reveal forward (2026-12-24; amends NOTIFICATIONS…

@@ -131,6 +131,13 @@ struct Queued {
     /// ([`release_told`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     released: Option<String>,
+    /// When its change happened, if the reveal counts from later than that (`occurred_at`): sharing was edited
+    /// in between, or it is a redo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    happened_at: Option<i64>,
+    /// D-549: what this older change replaced though it is newer, and carries in its view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    carries: Vec<Carried>,
     /// D-531: what the follower knew, or was about to, when this was planned: what undoing it
     /// gives back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -144,6 +151,61 @@ struct Queued {
     /// D-531: that op was undone, or the grant it was planned under ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     undone: bool,
+}
+
+/// A change that waited when an older one was told and took its place (D-549): its time, delay and
+/// alert are those of the reveal that carries it now.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Carried {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+    occurred_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    happened_at: Option<i64>,
+    tz_offset_min: i32,
+    notify: Notify,
+    draws: Draws,
+}
+
+impl Carried {
+    fn happened(&self) -> i64 {
+        self.happened_at.unwrap_or(self.occurred_at)
+    }
+}
+
+impl Queued {
+    fn happened(&self) -> i64 {
+        self.happened_at.unwrap_or(self.occurred_at)
+    }
+
+    /// **D-549, and its one place:** a reveal that takes the place of `waiting` keeps what of it is newer
+    /// than itself. Whether there was any: then it is due no sooner than `waiting` was.
+    fn carry(&mut self, waiting: &Queued) -> bool {
+        let own = Carried {
+            cause: waiting.cause.clone(),
+            occurred_at: waiting.occurred_at,
+            happened_at: waiting.happened_at,
+            tz_offset_min: waiting.tz_offset_min,
+            notify: waiting.notify,
+            draws: waiting.draws,
+        };
+        let (had, happened) = (self.carries.len(), self.happened());
+        let newer = waiting.carries.iter().chain([&own]).filter(|c| c.happened() > happened);
+        self.carries.extend(newer.cloned());
+        self.carries.len() > had
+    }
+
+    /// The time this reveal says, where that was, and its alert: those of the newest change in it, but no time
+    /// before the one its own counts from. A silent correction has neither to give.
+    fn says(&self) -> (i64, i32, Notify) {
+        let tells = |c: &&Carried| c.cause.is_some() || c.notify != Notify::Silent;
+        let own = (self.occurred_at, self.tz_offset_min);
+        let Some(newest) = self.carries.iter().filter(tells).max_by_key(|c| c.happened()) else {
+            return (own.0, own.1, self.notify);
+        };
+        let (at, tz) = if newest.occurred_at < own.0 { own } else { (newest.occurred_at, newest.tz_offset_min) };
+        (at, tz, newest.notify)
+    }
 }
 
 fn is_zero(v: &i64) -> bool {
@@ -240,7 +302,8 @@ impl PastFronts {
         }
         // the last ones first: what waits was told a short time ago
         let named = |cause: &String| ops.iter().rev().find(|o| cause_of(&o.id) == *cause).map(|o| o.id.as_str());
-        let causes: Vec<&str> = q.cause.iter().chain(&q.also).filter_map(named).collect();
+        let carried = q.carries.iter().filter_map(|c| c.cause.as_ref());
+        let causes: Vec<&str> = q.cause.iter().chain(&q.also).chain(carried).filter_map(named).collect();
         let mut out = Vec::new();
         for (mask, stays) in masks.iter().zip(&self.fronts[front]) {
             let moments: Vec<i64> = if causes.is_empty() {
@@ -325,6 +388,8 @@ struct Latest {
     /// the legacy switch row, when this is one
     id: Option<String>,
     occurred_at: i64,
+    /// [`Queued::happened_at`]
+    happened_at: Option<i64>,
     tz_offset_min: i32,
     notify: Notify,
 }
@@ -977,7 +1042,8 @@ fn how(
         Trigger::Undone(ops) => return Ok(How::Undo(Rc::clone(ops))),
         Trigger::LateParent(id) => {
             let placed = is.iter().filter(|e| e.subject_id == *id).cloned().collect();
-            let at = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Default };
+            let at =
+                Latest { id: None, occurred_at: now, happened_at: None, tz_offset_min: 0, notify: Notify::Default };
             return Ok(How::Placed(placed, at));
         }
         Trigger::Released(cause, before) => {
@@ -997,6 +1063,7 @@ fn how(
             let at = Latest {
                 id: None,
                 occurred_at: if late { now } else { cause.occurred_at },
+                happened_at: late.then_some(cause.occurred_at),
                 tz_offset_min: cause.tz_offset_min,
                 notify: cause.notify,
             };
@@ -1041,6 +1108,7 @@ fn how(
         // No raw cause crosses the follower boundary, even when Body follows a private front.
         id: event.legacy.is_some().then(|| op.id.clone()).filter(|_| real && is_legacy(trigger)),
         occurred_at: if late { now } else { event.occurred_at },
+        happened_at: late.then_some(event.occurred_at),
         tz_offset_min: event.tz_offset_min,
         notify,
     };
@@ -1159,6 +1227,8 @@ struct Told<'a> {
     #[serde(default)]
     also: Vec<String>,
     #[serde(default)]
+    carries: Vec<Carried>,
+    #[serde(default)]
     base: Option<String>,
     #[serde(default)]
     revealed_at: Option<i64>,
@@ -1185,6 +1255,8 @@ struct Link {
     taken: bool,
     /// it also tells of an op that isn't taken back with the others
     stands: bool,
+    /// `Queued::carries` as JSON without what is taken back, if any of it is
+    carries: Option<String>,
 }
 
 /// Ops taken back together, by each name a row can have for one: hashed once, whatever the number of
@@ -1206,7 +1278,8 @@ impl TakenBack {
 /// again exactly as it was (id, due time, draws, alert). Otherwise, for each: who the follower knew
 /// before it and the others taken back with it, and the place in line after which they belong. The order
 /// of `ops` changes nothing. A row that also tells of an op that isn't one of them (a held switch placed as
-/// several) stays where it is, and only gives back who the follower knew before it.
+/// several) stays where it is, and only gives back who the follower knew before it. One that carries a change
+/// taken back (D-549) has its own time and alert again.
 ///
 /// The chain is read once, whatever the number of ops: a remap can take back thousands (D-548).
 fn undo(
@@ -1235,6 +1308,9 @@ fn undo(
         let source: Option<String> = r.get(5)?;
         let op = |name: &String| ops.by_name.get(name).copied().filter(|_| !q.undone);
         let tells: Vec<usize> = q.cause.iter().chain(&q.also).chain(&source).filter_map(op).collect();
+        let gone = |c: &&Carried| c.cause.as_ref().is_some_and(|name| ops.by_name.contains_key(name));
+        let left =
+            q.carries.iter().any(|c| gone(&c)).then(|| q.carries.iter().filter(|c| !gone(c)).collect::<Vec<_>>());
         let link = Link {
             id,
             due: r.get(1)?,
@@ -1250,6 +1326,7 @@ fn undo(
             linked: false,
             taken: false,
             stands: q.also.iter().chain(&q.cause).any(|name| !ops.by_name.contains_key(name)),
+            carries: left.and_then(|left| serde_json::to_string(&left).ok()),
         };
         read.push((r.get(7)?, tells, link));
     }
@@ -1335,7 +1412,12 @@ fn undo(
     let mut take = conn.prepare_cached(
         "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')) WHERE id = ?1",
     )?;
+    let mut lighten = conn
+        .prepare_cached("UPDATE notification SET payload = json_set(payload, '$.carries', json(?2)) WHERE id = ?1")?;
     for r in &chain {
+        if let Some(carries) = &r.carries {
+            lighten.execute([&r.id, carries])?;
+        }
         if r.moved {
             place.execute(params![r.id, r.cancelled_at, r.into])?;
         }
@@ -1594,12 +1676,13 @@ fn queue_for_front(
         stored: None,
     };
     let behind = queued.last().map(|r| r.id.clone()).or(shown.revealed_at.map(|at| at.to_string()));
-    let quiet = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Silent };
+    let quiet = Latest { id: None, occurred_at: now, happened_at: None, tz_offset_min: 0, notify: Notify::Silent };
     let plan = |view: Vec<Seen>, at: &Latest| Queued {
         target_account_id: s.account.clone(),
         follow_id: f.id.clone(),
         view,
         occurred_at: at.occurred_at,
+        happened_at: at.happened_at,
         tz_offset_min: at.tz_offset_min,
         notify: at.notify,
         draws: draws(),
@@ -1611,6 +1694,7 @@ fn queue_for_front(
     };
     // `at`: a switch with its own time and alert, for this follower; else a correction
     let again = redo.as_ref().map(|(q, _)| Latest {
+        happened_at: Some(q.happened()),
         notify: if q.state == QueueState::Pending { q.notify } else { Notify::Silent },
         ..quiet.clone()
     });
@@ -1640,6 +1724,11 @@ fn queue_for_front(
             let waiting: Vec<Pending> = queued.iter().map(|r| Pending { id: r.id.clone(), due_at: r.due }).collect();
             let (cancel, due) = notify::supersede(ceiling.stacking, &waiting, new.due);
             new.due = due;
+            for r in queued.iter().filter(|r| cancel.contains(&r.id)) {
+                if new.q.carry(&r.q) {
+                    new.due = new.due.max(r.due);
+                }
+            }
             for id in &cancel {
                 conn.execute(
                     "UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1",
@@ -1748,12 +1837,14 @@ fn schedule<'a>(r: &Row, new: impl Iterator<Item = &'a Seen>, a: &Audience) -> (
             _ => None,
         })
         .collect();
-    let at = |occurred_at, accepted_at, notify, member_extra| {
-        let (settle_ms, draws) = (notify::DEFAULT_SETTLE_MS, r.q.draws);
+    let at = |occurred_at, accepted_at, notify, member_extra, draws| {
+        let settle_ms = notify::DEFAULT_SETTLE_MS;
         notify::due_at(a.ceiling, &ScheduleIn { occurred_at, accepted_at, notify, settle_ms, member_extra, draws })
     };
-    let states = r.q.states_at.map_or(0, |t| at(t, t, Notify::Default, &[])).max(r.q.states_due);
-    (r.due.max(at(r.q.occurred_at, r.accepted_at, r.q.notify, &extra)).max(states), states)
+    let states = r.q.states_at.map_or(0, |t| at(t, t, Notify::Default, &[], r.q.draws)).max(r.q.states_due);
+    let own = at(r.q.occurred_at, r.accepted_at, r.q.notify, &extra, r.q.draws);
+    let carried = r.q.carries.iter().map(|c| at(c.occurred_at, r.accepted_at, c.notify, &extra, c.draws)).max();
+    (r.due.max(own).max(carried.unwrap_or(own)).max(states), states)
 }
 
 fn level_phrase(q: &Queued, level: &str, n: usize) -> String {
@@ -1972,8 +2063,8 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             for (id, name) in before.names {
                 q.names.entry(id).or_insert(name);
             }
-            let shown_since =
-                notify::displayed(q.occurred_at, now, ceiling.time, q.tz_offset_min, before.since, q.draws.jitter);
+            let (at, tz_offset_min, alert) = q.says();
+            let shown_since = notify::displayed(at, now, ceiling.time, tz_offset_min, before.since, q.draws.jitter);
             conn.execute(
                 "INSERT INTO follower_front_view
                    (follower_account_id, target_account_id, front_id, front_name, entries, displayed_since, revealed_at)
@@ -2013,10 +2104,10 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             let diff_empty = q.diff_arrived.is_empty() && q.diff_left.is_empty();
             let route = notify::route(&RouteIn {
                 due_at: now,
-                notify: q.notify,
+                notify: alert,
                 diff_empty,
                 sent_today: sent_today(conn, &follower, &q.target_account_id, now)?,
-                tz_offset_min: q.tz_offset_min,
+                tz_offset_min,
                 // one stable spread per (follower, account), so a day's items share one digest
                 digest_draw: digest_draw(&follower, &q.target_account_id),
                 ceiling: &ceiling,

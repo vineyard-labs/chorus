@@ -1762,6 +1762,16 @@ impl World {
         self.body(named, "switch", json!({"entries":entries}), at)
     }
 
+    fn sorted_view(&self) -> Vec<String> {
+        let mut view = self.view();
+        view.sort();
+        view
+    }
+
+    fn id_of(&self, name: &str) -> String {
+        self.c.query_row("SELECT id FROM member WHERE name = ?1", [name], |r| r.get(0)).unwrap()
+    }
+
     fn since(&self) -> i64 {
         notifier::follower_view(&self.c, &self.friend, &self.sys).unwrap().unwrap()["since"].as_i64().unwrap()
     }
@@ -2599,7 +2609,8 @@ fn held_review_shows_a_leave_no_sooner() {
                     Late => {
                         // she left before Kai came, on a tablet that was offline: from then on, as ever
                         let then = came - 10 * MINUTE;
-                        due = if stacking == "sequence" { came + DELAYED + 1000 } else { then + DELAYED };
+                        // (with `collapse` in the one reveal that shows Kai too: no sooner than his, D-549)
+                        due = came + DELAYED + if stacking == "sequence" { 1000 } else { 0 };
                         let gone = json!({"subject_type": "member", "subject_id": june});
                         let o = w.body_op(named, "remove", gone, then);
                         w.accept_from("tablet", o, came + MINUTE);
@@ -2642,31 +2653,168 @@ fn held_review_shows_who_came_and_went_in_order() {
     }
 }
 
-/// **A fault, not fixed yet** (found by reading in I2a2b step 4; live without held review). Kai came at two and
-/// waits for the usual half hour. At five past two an offline tablet sends that Rin had left before that. With
-/// `collapse` the reveal of that older change replaces Kai's, with Kai in it, at the older change's time: they are
-/// shown within two minutes of it arriving, instead of at half past two.
+/// D-549: Rin is known to be in front. `newer` happens at the time returned; five minutes later an offline tablet
+/// sends `older`, from 28 minutes before it. Each is an action, who it is about, and the alert it asks for. The
+/// friend hears of leaves too.
+type Told<'a> = (&'a str, &'a str, &'a str);
+
+fn late_older(named: bool, mut rules: Value, newer: Told, older: Told) -> (World, i64, [String; 2]) {
+    let (mut w, kai, june) = slow_world(named);
+    let rin = w.member("Rin", json!({"announce": "everyone"}));
+    rules["announce_leaving"] = json!(true);
+    w.rules(rules, NOW - 1_500);
+    w.c.execute("UPDATE follow SET prefs = json_set(prefs, '$.switch_outs', json('true'))", []).unwrap();
+    w.put(named, &[&june, &rin], NOW);
+    notifier::process_due(&w.c, NOW + HOUR).unwrap();
+    let came = NOW + 2 * HOUR;
+    let mut op = |(action, who, notify): Told, at| {
+        let id = [("Kai", &kai), ("June", &june), ("Rin", &rin)].into_iter().find(|(name, _)| *name == who).unwrap().1;
+        let mut payload = match action {
+            "add" => json!({"entry": {"subject_type": "member", "subject_id": id, "level": "front"}}),
+            _ => json!({"subject_type": "member", "subject_id": id}),
+        };
+        payload["notify"] = json!(notify);
+        w.body_op(named, action, payload, at)
+    };
+    let (n, o) = (op(newer, came), op(older, came - 28 * MINUTE));
+    let ids = [n.id.clone(), o.id.clone()];
+    w.accept(n, came);
+    w.accept_from("tablet", o, came + 5 * MINUTE);
+    (w, came, ids)
+}
+
+const KAI_CAME: Told = ("add", "Kai", "default");
+const RIN_LEFT: Told = ("remove", "Rin", "default");
+
+/// D-549. Kai came at two and waits for the usual half hour. At five past two an offline tablet sends that Rin had
+/// left before that. With `collapse` the reveal of that older change takes the place of Kai's, with Kai in it: it
+/// is due when Kai's was, says when Kai came, and alerts as Kai's would have. A leave waits as an arrival does.
 #[test]
-#[ignore = "known fault: a late, older change shows somebody newer before their delay"]
 fn a_late_older_change_shows_nobody_newer_too_soon() {
     for named in [false, true] {
-        for stacking in ["sequence", "collapse"] {
-            let (mut w, kai, june) = slow_world(named);
-            let rin = w.member("Rin", json!({"announce": "everyone"}));
-            w.rules(json!({"stacking": stacking}), NOW - 1_500);
-            w.put(named, &[&june, &rin], NOW);
-            notifier::process_due(&w.c, NOW + HOUR).unwrap();
-            let came = NOW + 2 * HOUR;
-            let entry = json!({"subject_type": "member", "subject_id": kai, "level": "front"});
-            w.body(named, "add", json!({"entry": entry}), came);
-            let gone = json!({"subject_type": "member", "subject_id": rin});
-            let o = w.body_op(named, "remove", gone, came - 28 * MINUTE);
-            w.accept_from("tablet", o, came + 5 * MINUTE);
-            for minutes in 5..30 {
-                notifier::process_due(&w.c, came + minutes * MINUTE).unwrap();
-                assert!(!w.view().contains(&"Kai".into()), "named {named} {stacking}: after {minutes} minutes");
+        for (stacking, newer) in
+            [("sequence", KAI_CAME), ("collapse", KAI_CAME), ("collapse", ("remove", "June", "default"))]
+        {
+            let (w, came, _) = late_older(named, json!({"stacking": stacking}), newer, RIN_LEFT);
+            let due = came + SETTLE + 30 * MINUTE;
+            let known = |w: &World| w.view().contains(&newer.1.to_string()) == (newer.0 == "remove");
+            assert!(known(&w));
+            for at in (5..31).map(|m| came + m * MINUTE).filter(|at| *at < due).chain([due - 1]) {
+                notifier::process_due(&w.c, at).unwrap();
+                assert!(known(&w), "named {named} {stacking} {newer:?}: after {} s", (at - came) / 1000);
+            }
+            if stacking == "collapse" {
+                notifier::process_due(&w.c, due).unwrap();
+                let (view, text): (&[&str], _) = match newer.0 {
+                    "add" => (&["June", "Kai"], "Kai is fronting · Rin left"),
+                    _ => (&[], "June & Rin left"),
+                };
+                assert_eq!(w.sorted_view(), view, "named {named} {newer:?}");
+                assert_eq!(w.since(), came, "named {named} {newer:?}");
+                assert_eq!((w.inbox().len(), w.inbox()[0].as_str()), (2, text), "named {named} {newer:?}");
             }
         }
+    }
+}
+
+/// D-549: `now` on the older change does not bring the newer one forward. On the newer one it still tells at once,
+/// by the owner's choice, whatever older change arrives before it is told.
+#[test]
+fn now_on_a_late_older_change_brings_no_newer_one_forward() {
+    let rules = json!({"stacking": "collapse", "allow_now": true});
+    for named in [false, true] {
+        let (w, came, _) = late_older(named, rules.clone(), KAI_CAME, ("remove", "Rin", "now"));
+        let due = came + SETTLE + 30 * MINUTE;
+        assert_eq!(pending_reveals(&w).iter().map(|(_, at)| *at).collect::<Vec<_>>(), [due], "named {named}");
+        // …and a newer change sent with it takes the place of all that waits
+        let (mut w, came, _) = late_older(named, rules.clone(), KAI_CAME, RIN_LEFT);
+        let june = json!({"subject_type": "member", "subject_id": w.id_of("June"), "notify": "now"});
+        let at = came + 6 * MINUTE;
+        w.body(named, "remove", june, at);
+        notifier::process_due(&w.c, at + SETTLE).unwrap();
+        assert_eq!((w.view(), w.since()), (vec!["Kai".to_string()], at), "named {named}");
+    }
+}
+
+/// D-549: the reveal alerts as the newest change in it asked: a silent newer one gives none, and a silent older one
+/// takes none away. A silent correction that waits is no change with an alert or a time of its own.
+#[test]
+fn a_late_older_change_keeps_the_newer_ones_alert() {
+    let rules = json!({"stacking": "collapse"});
+    let end = SETTLE + 30 * MINUTE;
+    for named in [false, true] {
+        for (newer, older, alerts) in [("silent", "default", 1), ("default", "silent", 2), ("silent", "silent", 1)] {
+            let (w, came, _) = late_older(named, rules.clone(), ("add", "Kai", newer), ("remove", "Rin", older));
+            notifier::process_due(&w.c, came + end).unwrap();
+            assert_eq!((w.since(), w.inbox().len()), (came, alerts), "named {named}: {newer} then {older}");
+        }
+        // Kai was a mistake already shown; its quiet correction waits when June's older leave arrives
+        let (mut w, came, [kai, _]) = late_older(named, rules.clone(), KAI_CAME, RIN_LEFT);
+        notifier::process_due(&w.c, came + end).unwrap();
+        let undone = came + 2 * HOUR;
+        w.body(named, "retract", json!({"target_op_id": kai}), undone);
+        let june = json!({"subject_type": "member", "subject_id": w.id_of("June")});
+        let left = came + HOUR;
+        let o = w.body_op(named, "remove", june, left);
+        w.accept_from("tablet", o, undone + MINUTE);
+        notifier::process_due(&w.c, undone + end - 1).unwrap();
+        assert_eq!(w.sorted_view(), ["June", "Kai"], "named {named}");
+        notifier::process_due(&w.c, undone + end).unwrap();
+        assert_eq!((w.view().len(), w.since(), w.inbox().len()), (0, left, 3), "named {named}");
+    }
+}
+
+/// D-549: another older change, and a longer delay set meanwhile, keep the limit; an undo of the older change
+/// gives the newer one's reveal back exactly as it was, and one of the newer leaves the older its own time.
+#[test]
+fn a_late_older_change_keeps_the_limit_through_what_follows() {
+    let rules = json!({"stacking": "collapse"});
+    for named in [false, true] {
+        let world = || late_older(named, rules.clone(), KAI_CAME, RIN_LEFT);
+        let due = |w: &World| pending_reveals(w).iter().map(|(_, at)| *at).collect::<Vec<_>>();
+        let (mut w, came, [kai, rin]) = world();
+        let end = came + SETTLE + 30 * MINUTE;
+        let one = pending_for(&w, &w.friend);
+        let june = json!({"subject_type": "member", "subject_id": w.id_of("June")});
+        let o = w.body_op(named, "remove", june, came - 27 * MINUTE);
+        let again = w.accept_from("tablet", o, came + 6 * MINUTE).id;
+        assert_eq!(due(&w), [end], "named {named}: another older change");
+        w.body(named, "retract", json!({"target_op_id": again}), came + 7 * MINUTE);
+        assert_eq!(pending_for(&w, &w.friend), one, "named {named}");
+        w.body(named, "retract", json!({"target_op_id": rin}), came + 8 * MINUTE);
+        let back = pending_for(&w, &w.friend);
+        assert!(back.len() == 1 && back[0].1 == end && !back[0].2.contains("carries"), "named {named}: {back:?}");
+        notifier::process_due(&w.c, end).unwrap();
+        assert_eq!(w.sorted_view(), ["June", "Kai", "Rin"], "named {named}");
+        assert_eq!(w.since(), came, "named {named}");
+        assert_eq!(w.inbox()[0], "Kai is fronting");
+
+        // the newer one undone: what is left is Rin's, and says when Rin left
+        let (mut w, _, _) = world();
+        w.body(named, "retract", json!({"target_op_id": kai}), came + 7 * MINUTE);
+        assert_eq!(due(&w), [end], "named {named}: nothing brings a reveal forward");
+        notifier::process_due(&w.c, end).unwrap();
+        assert_eq!((w.view(), w.since()), (vec!["June".to_string()], came - 28 * MINUTE), "named {named}");
+        assert_eq!(w.inbox()[0], "Rin left");
+
+        // a longer delay counts from when Kai came
+        let (mut w, _, _) = world();
+        w.rules(json!({"stacking": "collapse", "delay": {"min_s": 3600, "max_s": 3600}}), came + 7 * MINUTE);
+        assert_eq!(due(&w), [came + SETTLE + HOUR], "named {named}: a longer delay");
+        // …and once a reveal was moved for it, neither a shorter one nor another older change brings it back:
+        // that change counts from when it was told, now that sharing was edited, and so does a redo of it
+        w.rules(json!({"stacking": "collapse"}), came + 8 * MINUTE);
+        let june = json!({"subject_type": "member", "subject_id": w.id_of("June")});
+        let o = w.body_op(named, "remove", june, came - 27 * MINUTE);
+        let o = w.accept_from("tablet", o, came + 9 * MINUTE).id;
+        assert_eq!(due(&w), [came + SETTLE + HOUR], "named {named}: a shorter delay");
+        w.body(named, "retract", json!({"target_op_id": o}), came + 10 * MINUTE);
+        let redo = came + 11 * MINUTE;
+        w.body(named, "unretract", json!({"target_op_id": o}), redo);
+        assert_eq!(due(&w), [came + SETTLE + HOUR], "named {named}: a redo");
+        notifier::process_due(&w.c, came + SETTLE + HOUR).unwrap();
+        assert_eq!((w.view(), w.since()), (vec!["Kai".to_string()], redo), "named {named}");
+        assert_eq!(w.inbox()[0], "Kai is fronting", "named {named}: as Kai's asked");
     }
 }
 
@@ -2761,7 +2909,9 @@ fn held_review_that_holds_nothing_changes_nothing() {
         w.runs(t, t + 3 * HOUR, &mut seen);
         let mut st =
             w.c.prepare(
-                "SELECT json_remove(payload, '$.draws', '$.base', '$.follow_id'), created_at, due_at, delivered_at,
+                "SELECT json_set(json_remove(payload, '$.draws', '$.base', '$.follow_id'), '$.carries',
+                          (SELECT json_group_array(json_remove(value, '$.draws')) FROM json_each(payload, '$.carries'))),
+                        created_at, due_at, delivered_at,
                         cancelled_at, collapsed_into IS NOT NULL
                    FROM notification WHERE kind = 'switch' ORDER BY created_at, rowid",
             )

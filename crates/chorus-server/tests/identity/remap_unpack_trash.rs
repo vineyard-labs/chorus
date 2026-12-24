@@ -1396,3 +1396,50 @@ fn a_due_reveal_that_asks_the_past_of_10k_switches() {
     let limited = limited.expect("measured");
     assert!(limited <= std::time::Duration::from_secs(1), "p50 {limited:?}");
 }
+
+/// D-549: a held switch that Alice places is older than the arrival that waits, and brings it no closer, also when
+/// she edited her sharing in between, so that what she places counts from now.
+#[test]
+fn an_older_switch_let_in_brings_no_newer_one_forward() {
+    use chorus_core::identity::held::{Part, item_id};
+    let _g = held::enable_ident3_for_test();
+    for edited in [false, true] {
+        let w = shared(&format!("tr-older-{edited}"), 1800);
+        w.conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'collapse')", []).unwrap();
+        push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+        w.deliver(T + HOUR);
+        let split = crate::identity_held::split_op(&w.s1, 37, &uid(51), &w.kit, &w.kb, &w.kc, 0);
+        push(&w.conn, &w.s1, split, T + HOUR, false);
+        let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 38, &w.kit, T + 1), T + HOUR, false);
+        let add = |n: u64, more: Value, now: i64| {
+            let entry = |m: &str| json!({"subject_type": "member", "subject_id": m, "layer_id": "front"});
+            let mut payload = json!({"action": "add", "entry": entry(if n == 70 { &w.kc } else { &w.kb })});
+            payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let v = if n == 70 { 2 } else { 1 };
+            push(&w.conn, &w.s1, mk_op(&w.s1, n, "front.change", v, Some(&w.acct), 0, payload), now, false);
+        };
+        let came = T + 2 * HOUR;
+        let slow = json!({"min_s": 3600, "max_s": 3600});
+        w.conn
+            .execute("UPDATE follow SET ceiling = json_set(ceiling, '$.extra_delay', json(?1))", [slow.to_string()])
+            .unwrap();
+        add(85, json!({"effective_at": came, "notify": "extra_delay"}), came);
+        let due =
+            || rows(&w.conn, "SELECT due_at FROM notification WHERE delivered_at IS NULL AND cancelled_at IS NULL");
+        let before = due();
+        assert_eq!(before.len(), 1, "precondition: Kb waits");
+        if edited {
+            let policy = json!({"notify_policy": {"announce": "everyone"}});
+            let mut edit = mk_op(&w.s1, 86, "member.set", 1, Some(&w.kb), 0, policy);
+            edit.device_at = came + 1000;
+            push(&w.conn, &w.s1, edit, came + 1000, false);
+        }
+        let item = item_id(&sw.id, &Part::Lineage);
+        add(70, json!({"history_only": true, "effective_at": T + 2, "replaces": [item]}), came + 2000);
+        let mut placed = resolve_op(&w.s1, 71, &item, "replaced");
+        placed.payload["by"] = json!([uid(70)]);
+        push(&w.conn, &w.s1, placed, came + 3000, false);
+        assert_eq!(published_body_ids(&w.conn, &w.acct).len(), 3, "precondition: Kc is let in");
+        assert_eq!(due(), before, "edited={edited}");
+    }
+}
