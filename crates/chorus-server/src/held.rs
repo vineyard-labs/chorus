@@ -935,25 +935,27 @@ fn refresh_account_projections(
 }
 
 /// Quarantine changes every answer about the account at once. The flag itself is what makes the
-/// readers fail closed, so a step that fails here is reported and does not undo it.
-fn refresh_quarantined_projections(conn: &Connection, account: &str) {
+/// readers fail closed, so a step that fails here is reported and does not undo it. Only one that ended
+/// the caller's transaction, and the flag with it, stops here: what followed would be committed alone.
+fn refresh_quarantined_projections(conn: &Connection, account: &str) -> anyhow::Result<()> {
+    let within = !conn.is_autocommit();
     let report = |step: &str, done: anyhow::Result<()>| {
-        if let Err(e) = done {
-            tracing::error!(account, step, error = %format!("{e:#}"), "quarantined account not fully refreshed");
-        }
+        let Err(e) = done else { return Ok(()) };
+        tracing::error!(account, step, error = %format!("{e:#}"), "quarantined account not fully refreshed");
+        if within && conn.is_autocommit() { Err(e) } else { Ok(()) }
     };
     // No op bumps a revision here, so what the threads cached of the old lineage and front is made
     // unreachable the way a rebuild does it.
-    report("caches", crate::db::rotate_generation(conn).map(drop));
+    report("caches", crate::db::rotate_generation(conn).map(drop))?;
     let projections = load_ledger(conn, account).and_then(|l| match l {
         Some(l) => refresh_account_projections(conn, account, &l.excluded_reversals),
         None => Ok(()),
     });
-    report("projections", projections);
+    report("projections", projections)?;
     // Astra H1: immediately narrow any pending/shown follower and space reveals on quarantine.
     let now = crate::now_ms();
-    report("followers", crate::notifier::narrow_pending_and_shown(conn, account, now));
-    report("spaces", crate::space_fronts::narrow_pending_and_shown(conn, account, now));
+    report("followers", crate::notifier::narrow_pending_and_shown(conn, account, now))?;
+    report("spaces", crate::space_fronts::narrow_pending_and_shown(conn, account, now))
 }
 
 /// A purge can hold back a switch that was let in (the reversal or the decision that freed it is gone):
@@ -978,8 +980,7 @@ pub(crate) fn refresh_shifted(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 fn mark_quarantined_existing(conn: &Connection, account: &str, reason: &str) -> anyhow::Result<()> {
     tracing::error!(account, reason, "held-evidence integrity check failed; quarantining account (sticky)");
     conn.execute("UPDATE identity_ledger_checkpoint SET quarantined = 1 WHERE account_id = ?1", [account])?;
-    refresh_quarantined_projections(conn, account);
-    Ok(())
+    refresh_quarantined_projections(conn, account)
 }
 
 fn insert_quarantined_shell(conn: &Connection, account: &str, reason: &str) -> anyhow::Result<()> {
@@ -995,8 +996,7 @@ fn insert_quarantined_shell(conn: &Connection, account: &str, reason: &str) -> a
          ON CONFLICT(account_id) DO UPDATE SET quarantined = 1",
         params![account, HELD_RULES_VERSION],
     )?;
-    refresh_quarantined_projections(conn, account);
-    Ok(())
+    refresh_quarantined_projections(conn, account)
 }
 
 /// The evidence of these rows, if they are signed and fit the log. Says nothing of the quarantine mark.

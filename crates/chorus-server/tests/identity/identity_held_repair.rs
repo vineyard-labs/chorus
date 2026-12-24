@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use chorus_core::identity::held::{self as core_held, Part};
-use chorus_server::{backup, held, project, purge};
+use chorus_server::{backup, held, ingest, project, purge};
 use rusqlite::{Connection, params};
 
 use crate::identity_held::{
@@ -281,4 +281,40 @@ fn a_damaged_ledger_still_holds_what_its_rows_say() {
     assert_eq!((report.repaired, report.withheld), (true, 1), "{report:?}");
     assert_eq!(own_body_ids(&w.conn, &w.acct), [w.kit.clone()]);
     stays_repaired(w, &[]);
+}
+
+/// The damage is found while an op is stored, and a step of the quarantine fails in a way that makes
+/// SQLite end the whole transaction. The steps after it write nothing alone, and the push fails, to be
+/// sent again.
+#[test]
+fn a_quarantine_that_loses_its_transaction_stops() {
+    let _g = held::enable_ident3_for_test();
+    let w = world("hr-over", &[]);
+    push(&w.conn, &w.s1, switch_op(&w.s1, 31, &w.kit, T), T, false);
+    w.conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'x'", []).unwrap();
+    w.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fatal BEFORE DELETE ON main.front_publication_cache
+             BEGIN SELECT RAISE(ROLLBACK, 'planted'); END",
+        )
+        .unwrap();
+    let waiting = || -> i64 {
+        let sql = "SELECT count(*) FROM notification WHERE delivered_at IS NULL AND cancelled_at IS NULL";
+        w.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(waiting(), 1, "precondition: a reveal waits");
+    let next = switch_op(&w.s1, 32, &w.rin, T + 1);
+    w.conn.execute_batch("BEGIN").unwrap();
+    let answer = ingest::accept(&w.conn, &w.s1, next.clone(), T + 1, false);
+    assert!(w.conn.is_autocommit(), "precondition: SQLite ended the transaction");
+    assert_eq!(waiting(), 1, "nothing is committed alone");
+    assert!(!is_quarantined(&w.conn, &w.acct), "nor half of a quarantine left");
+    let error = answer.expect_err("the push fails, and the device sends it again");
+    assert!(format!("{error:#}").contains("planted"), "{error:#}");
+
+    w.conn.execute_batch("DROP TRIGGER fatal").unwrap();
+    push(&w.conn, &w.s1, next, T + 1, false);
+    assert!(is_quarantined(&w.conn, &w.acct));
+    w.deliver(chorus_server::now_ms() + 24 * 3_600_000); // quarantine is judged on the server's clock
+    assert!(!w.shown("").contains(&w.kit), "and what waited is not shown: {}", w.shown(""));
 }
