@@ -8,9 +8,14 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::metrics::{self, Class};
 
-/// Each connection gets a 2 MiB page cache. Reader mmap is disabled, so a pool of N readers
+/// Each reader gets a 2 MiB page cache. Reader mmap is disabled, so a pool of N readers
 /// budgets N * 2 MiB for page caches (not result buffers, prepared statements or temp tables).
 const CACHE_KIB: i64 = 2048;
+
+/// The one writer's page cache. A transaction that changes more pages than fit writes them to the WAL
+/// and reads them back, again and again, so a long one waits for the disk (numbers: OPS.md §7). 32 and
+/// 64 MiB gained little more. SQLite takes the memory as pages come in, and keeps it.
+pub const WRITER_CACHE_KIB: i64 = 16 * 1024;
 
 /// All shared-state SQLite access. Catch-up validates its snapshot before the writer-held
 /// tail/registration handoff; ordinary reads use the short-lease reader pool.
@@ -41,7 +46,7 @@ impl Db {
         anyhow::ensure!(conn.is_autocommit(), "Db needs a connection outside a transaction");
         // The writer's transactions take the write lock at BEGIN, however it was opened (D-519).
         super::write_immediately(&mut conn);
-        conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
+        conn.pragma_update(None, "cache_size", -WRITER_CACHE_KIB)?;
         let path = conn.path().unwrap_or_default();
         // Private in-memory and temporary databases cannot be reopened as WAL readers. Tests
         // retain their real private database and serialize reads on the writer in this mode.
@@ -304,6 +309,23 @@ mod tests {
         assert!(!writer.is_reader());
         assert!(writer.is_autocommit());
         writer.execute_batch("CREATE TABLE allowed(n)").unwrap();
+    }
+
+    /// Only the writer has the large page cache: not the readers, nor a connection outside the pool
+    /// (backup, rebuild, a command).
+    #[test]
+    fn only_the_writer_has_the_large_page_cache() {
+        let path = std::env::temp_dir().join(format!("chorus-page-cache-{}.db", std::process::id()));
+        let cache = |c: &Connection| c.pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0)).unwrap();
+        let db = Db::new(crate::db::open(&path).unwrap(), 2).unwrap();
+        let (a, b) = (db.read(Class::Other), db.read(Class::Other));
+        assert_eq!((cache(&a), cache(&b)), (-CACHE_KIB, -CACHE_KIB));
+        assert_eq!(cache(&db.snapshot(Class::Other).unwrap()), -CACHE_KIB);
+        assert_eq!(cache(&db.write(Class::Other)), -WRITER_CACHE_KIB);
+        assert_eq!(cache(&crate::db::open(&path).unwrap()), -2000, "SQLite's own default");
+        drop((a, b));
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

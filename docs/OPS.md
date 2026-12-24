@@ -444,6 +444,13 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
   Blob GET/HEAD also retain the writer because they can repair upload completion metadata.
   Front/search/feed/stream reads that can rebuild a stale named-front cache also use the writer.
 
+- **Page caches (2026-12-24):** the one writer connection keeps up to 16 MiB of the database in memory
+  (`db/pool.rs` `WRITER_CACHE_KIB`), 14 MiB more than before, once per server; each reader keeps 2 MiB.
+  A push that changes more than fits spills to the WAL and depends on the disk. Applying a remap that
+  moves 5,000 old switches to Trash held the writer about 5 s with 2 MiB and 4.3 s with 16 MiB on the
+  owner's PC; while other work kept the disk busy, up to 9 s and 4 s. Everybody else's push waits that
+  long and is then answered as usual: that wait has no limit, SQLite's 5 s apply only to another
+  connection.
 - Digest cache counters: `chorus_digests_total{result="cached"|"recomputed"|"dropped"}` count
   digest responses from the table, full refolds (including new window cutoffs), and actual
   rows invalidated, respectively. A miss fills on the writer; a read-only snapshot refolds without
