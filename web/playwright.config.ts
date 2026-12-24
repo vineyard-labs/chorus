@@ -10,7 +10,8 @@ export default defineConfig({
   timeout: 120_000,
   expect: { timeout: 15_000 },
   retries: 0,
-  reporter: [['list']],
+  // on GitHub each failure is also an annotation: readable on the run's page without a login
+  reporter: process.env.GITHUB_ACTIONS ? [['list'], ['github']] : [['list']],
   use: {
     baseURL: process.env.CHORUS_E2E_BASE ?? 'http://127.0.0.1:5399',
     browserName: 'chromium',

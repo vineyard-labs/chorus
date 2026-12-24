@@ -18,7 +18,7 @@ env:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,14 +41,24 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test -p chorus-core --lib --profile gate
       # gate: the convergence simulator and proptests are CPU-heavy (verify.py does the same)
-      - run: cargo test --workspace --profile gate
+      - name: cargo test --workspace --profile gate
+        # each failed test becomes an annotation: readable on the run's page without a login
+        run: |
+          set -o pipefail
+          # timing budgets hold on the reference machine and run there alone (verify.py --perf)
+          mapfile -t skips < <(python3 -c "import sys; sys.path.insert(0, 'scripts'); import verify; print(*(f'--skip={t}' for t in verify.TIMING_TESTS), sep='\n')")
+          cargo test --workspace --profile gate --no-fail-fast -- "${skips[@]}" 2>&1 | tee test.log || {
+            sed 's/\x1b\[[0-9;]*m//g' test.log | grep -E '^test .* FAILED$|^error' | sort -u | head -10 | sed 's/^/::error::/'
+            exit 1
+          }
         env:
           CHORUS_SIM_SEEDS: "1000"
-          # timing budgets hold on the reference machine (verify.py); shared runners get 2x
+          # what other budgets there are hold on the reference machine; shared runners get 2x
           CHORUS_BUDGET_SCALE: "2"
 
   web:
-    runs-on: ubuntu-latest
+    # a named release: Playwright installs system packages only on releases it knows
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +73,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
+      # Playwright 1.56 never finishes unpacking its browser on Node 26 (microsoft/playwright#40724,
+      # said to be fixed in 1.60): install it on Node 22, then test on the version in use here
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -70,11 +82,15 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      # the unit tests need it too: mounted Search runs real Svelte client state in Chromium
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+        timeout-minutes: 8
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
       - run: node web/build-core.mjs
       - run: npm run check
-        working-directory: web
-      # Mounted Search regressions exercise real Svelte client state in Chromium.
-      - run: npx playwright install --with-deps chromium
         working-directory: web
       - run: npm test
         working-directory: web
@@ -85,7 +101,7 @@ jobs:
 
   # the browser suite (web/e2e, scripts/e2e-web.sh): a real server, three browsers, the v1 flows
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -99,6 +115,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
+      # Playwright 1.56 never finishes unpacking its browser on Node 26 (microsoft/playwright#40724,
+      # said to be fixed in 1.60): install it on Node 22, then test on the version in use here
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -106,8 +124,13 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      # the unit tests need it too: mounted Search runs real Svelte client state in Chromium
       - run: npx playwright install --with-deps chromium
         working-directory: web
+        timeout-minutes: 8
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
       - run: bash scripts/e2e-web.sh
       - uses: actions/upload-artifact@v4
         if: failure()

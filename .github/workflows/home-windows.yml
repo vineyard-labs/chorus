@@ -32,6 +32,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # the reason as an annotation: readable on the run's page without a login
+          trap { "::error::$($_.Exception.Message -replace "`r?`n", ' ')"; exit 1 }
           $exe = "$PWD\target\release\chorus-server.exe"
           & $exe install --no-browser
           if ($LASTEXITCODE) { throw "install failed ($LASTEXITCODE)" }
@@ -60,6 +62,9 @@ jobs:
           $tls = curl.exe -sk "https://127.0.0.1:$($port + 1)/api/v1/server" | ConvertFrom-Json
           if ($tls.tls_pin -ne $info.tls_pin) { throw 'TLS listener not answering' }
 
+          # a backup is due at once, whatever the time of day (the default is 04:00)
+          $toml = "$env:ProgramData\Chorus Home\chorus.toml"
+          (Get-Content $toml -Raw) -replace '\[backup\]', "[backup]`ntime = `"00:00`"" | Set-Content $toml -NoNewline
           # run again: an update in place keeps the config and comes back up
           & $exe install --no-browser
           if ($LASTEXITCODE) { throw "update failed ($LASTEXITCODE)" }
@@ -70,8 +75,13 @@ jobs:
           if ((Get-Service ChorusHome).Status -ne 'Stopped') { throw 'did not stop' }
           Start-Service ChorusHome
 
-          & $exe uninstall --delete-data
-          if ($LASTEXITCODE) { throw "uninstall failed ($LASTEXITCODE)" }
+          # the service keeps its backups private to itself (SYSTEM); uninstall must delete them too
+          $backups = "$env:ProgramData\Chorus Home\backups"
+          foreach ($i in 1..60) { if (Test-Path $backups) { break }; Start-Sleep -Milliseconds 500 }
+          if (-not (Test-Path $backups)) { throw 'the service made no backup' }
+          $out = & $exe uninstall --delete-data 2>&1 | Out-String
+          $out
+          if ($LASTEXITCODE) { throw "uninstall failed ($LASTEXITCODE): $out" }
           if (Get-Service ChorusHome -ErrorAction SilentlyContinue) { throw 'service still there' }
           Start-Sleep -Seconds 5
           if (Test-Path "$env:ProgramData\Chorus Home") { throw 'data left behind after --delete-data' }
