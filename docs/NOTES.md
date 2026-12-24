@@ -876,6 +876,11 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   that came first may let it in at once; the first fold must then write it to `applied`, because a fold
   from the stored items meets the decision with the item already there and does (replay seed 1124: a
   restored `remap.reverse` settled only its remap).
+- **Changing what core's held fold answers** needs a new `HELD_RULES_VERSION` once `ident3` is on for
+  anybody: `replay_mismatch` compares each stored ledger of the same version with a fresh fold, and a
+  difference ("replay front_held mismatch") stops every backup until `repair-held`. Before the cap is
+  turned on there are no stored ledgers, so it stays 1 (as with `7ba72de1`, 2026-12-24, which can turn `front_held.applied`
+  of a restored reversal from 0 to 1); a test server that ran an older build with `ident3` needs `repair-held`.
 - **The ledger folds its frontier, not the log** (I2a2a S1). `held::load_frontier` reads what can
   still change an answer (core's `fold_frontier` lists the rules) through the indexes of 0049; core
   stops with `NeedsWhole` where a step would read every switch (a fresh `remap.create`, a held remap
