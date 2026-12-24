@@ -1945,6 +1945,10 @@ async fn a_newer_socket_evicts_one_whose_work_waits() {
 /// 1. a lock held for less than `busy_timeout` is waited for, and the push is simply accepted;
 /// 2. a lock held longer is the retryable `busy` (never `internal`), for a push and for a hello;
 /// 3. once it is released, the device's reconnect and its resent push succeed.
+///
+/// Another account's long push is neither: the server has one writer connection, and who waits for it
+/// waits on a mutex without a limit. A push behind one that takes longer than `busy_timeout` (a remap that
+/// moves thousands of switches, D-548) is answered late, with its ordinary ack (case 0).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_locked_by_another_connection_is_waited_for_then_retried_never_internal() {
     use futures_util::{SinkExt, StreamExt};
@@ -2046,6 +2050,28 @@ async fn a_database_locked_by_another_connection_is_waited_for_then_retried_neve
     };
     let mut ws = connect().await;
     wait_registered(&s, &mut ws, &device).await;
+
+    // 0. The server's own writer is in use for longer than busy_timeout: waited for.
+    set_timeout(200);
+    let queued = op(0);
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let state = s.clone();
+    let holder = std::thread::spawn(move || {
+        let writer = state.db.write(Class::Ingest);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        held.send(()).unwrap();
+        let _ = wait.recv();
+        writer.execute_batch("COMMIT").unwrap();
+    });
+    is_held.recv().unwrap();
+    ws.send(push("behind-a-long-push", &queued)).await.unwrap();
+    let early = tokio::time::timeout(std::time::Duration::from_secs(1), answer(&mut ws)).await;
+    assert!(early.is_err(), "it waits, five times busy_timeout long, and is told nothing: {early:?}");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    accepted(answer(&mut ws).await, "behind-a-long-push");
+    assert!(stored(&queued));
 
     // 1. Held for less than busy_timeout: waited for, not an error.
     set_timeout(30_000);
