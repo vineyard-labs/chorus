@@ -2260,22 +2260,31 @@ fn an_undo_takes_away_someone_archived_or_deleted_in_either_order() {
 }
 
 /// Kai is archived or deleted but still in front, and a mistake from before is undone: nobody left, so
-/// the undo changes nothing for the friend.
+/// the undo changes nothing for the friend. The same when Kai was hidden first, and is "someone" to them
+/// by the rules of now.
 #[test]
 fn an_undo_elsewhere_leaves_someone_archived_who_is_still_in_front() {
-    for named in [false, true] {
+    let cases = [false, true].map(|named| [false, true].map(|hidden| (named, hidden)));
+    for (named, hidden) in cases.into_iter().flatten() {
         for gone in ["member.archive", "member.delete"] {
             let (mut w, kai, june) = slow_world(named);
+            if hidden {
+                w.rules(json!({"hidden_subjects":"someone"}), NOW - 1500);
+            }
             let old = w.put(named, &[&june], NOW - 100 * MINUTE);
             notifier::process_due(&w.c, NOW - 1).unwrap();
             w.put(named, &[&kai], NOW);
             notifier::process_due(&w.c, FIRST).unwrap();
             assert_eq!(w.view(), ["Kai"], "precondition");
+            if hidden {
+                w.announce(&kai, json!("nobody"), NOW + HOUR - MINUTE);
+            }
             w.push(gone, &kai, json!({}), NOW + HOUR);
             w.body(named, "retract", json!({"target_op_id":old}), NOW + 2 * HOUR);
-            assert!(pending_for(&w, &w.friend).is_empty(), "named {named} {gone}: nothing to tell");
+            let at = format!("named {named} hidden {hidden} {gone}");
+            assert!(pending_for(&w, &w.friend).is_empty(), "{at}: nothing to tell");
             notifier::process_due(&w.c, NOW + 9 * HOUR).unwrap();
-            assert_eq!(w.view(), ["Kai"], "named {named} {gone}");
+            assert_eq!(w.view(), ["Kai"], "{at}");
         }
     }
 }
