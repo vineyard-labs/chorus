@@ -1100,7 +1100,7 @@ fn unpack_edits_250_10k_switches() {
         let list: Vec<(&str, &str)> = ms.iter().map(|m| (m.as_str(), "M")).collect();
         seed_members(conn, &w.s1, &list, 2000);
         let switches = remap_unpack_trash::long_history(&w, false);
-        remap_unpack_trash::audience(&w, &ms, &switches);
+        remap_unpack_trash::audience(&w, 4, &ms, &switches);
         for m in 0..60u64 {
             let own = [format!("handle_{m}")];
             let own: Vec<&str> = own.iter().map(String::as_str).collect();

@@ -823,8 +823,8 @@ impl Sharing {
 enum Trigger<'a> {
     Front(&'a chorus_core::op::Op, &'a Before),
     Released(&'a crate::held::ReleasedCause, &'a Before),
-    /// The ops with these ids were taken back together.
-    Undone(&'a Rc<[String]>),
+    /// These ops were taken back together.
+    Undone(&'a Rc<TakenBack>),
     /// Withdraw-only narrowing when a resolution, unproven restriction, or quarantine narrows or
     /// removes published presence (`Some(before)` stays silent on true no-ops; `None` always
     /// narrows pending/shown against current safe publication).
@@ -849,8 +849,8 @@ enum How {
     Placed(Vec<Presence>, Latest),
     /// A correction of the past, or a removal.
     Narrow,
-    /// An undo of the ops with these ids.
-    Undo(Rc<[String]>),
+    /// An undo of these ops.
+    Undo(Rc<TakenBack>),
     /// That op after all.
     Redo(String),
     /// Nobody comes or goes: the sharing rules or only a state changed.
@@ -917,7 +917,9 @@ fn how(
     let changed = was != is;
     let direct = event.front_id == if front.is_empty() { account } else { front };
     let notify = match &event.action {
-        Action::Change(Change::Retract { target_op_id }) => return Ok(How::Undo([target_op_id.clone()].into())),
+        Action::Change(Change::Retract { target_op_id }) => {
+            return Ok(How::Undo(Rc::new(TakenBack::new(std::slice::from_ref(target_op_id)))));
+        },
         Action::Change(Change::Unretract { target_op_id }) => return Ok(How::Redo(target_op_id.clone())),
         Action::Change(Change::Amend { .. }) => None,
         Action::Change(_) if event.history_only => None,
@@ -1071,6 +1073,20 @@ struct Link {
     taken: bool,
 }
 
+/// Ops taken back together, by each name a row can have for one: hashed once, whatever the number of
+/// followers and fronts.
+struct TakenBack {
+    ops: usize,
+    by_name: HashMap<String, usize>,
+}
+
+impl TakenBack {
+    fn new(ops: &[String]) -> TakenBack {
+        let names = ops.iter().enumerate().flat_map(|(n, op)| [(op.clone(), n), (cause_of(op), n)]);
+        TakenBack { ops: ops.len(), by_name: names.collect() }
+    }
+}
+
 /// Take the rows of `ops`, the last one told first, out of the chain of what this follower was told:
 /// what came after one now follows what came before it. A row it had replaced, with nothing since, waits
 /// again exactly as it was (id, due time, draws, alert). Otherwise, for each: who the follower knew
@@ -1082,17 +1098,13 @@ fn undo(
     conn: &Connection,
     f: &Follow,
     front: &str,
-    ops: &[String],
+    ops: &TakenBack,
     now: i64,
 ) -> anyhow::Result<Vec<(Vec<Seen>, Option<Place>)>> {
-    let mut wanted: HashMap<String, usize> = HashMap::new();
-    for (n, op) in ops.iter().enumerate() {
-        wanted.extend([(op.clone(), n), (cause_of(op), n)]);
-    }
     // put in order here: SQLite would sort the payloads too
     let mut read: Vec<(i64, [Option<usize>; 2], Link)> = Vec::new();
     // the last row that tells each op; the rows that follow a row, and those one replaced
-    let mut told: Vec<Option<usize>> = vec![None; ops.len()];
+    let mut told: Vec<Option<usize>> = vec![None; ops.ops];
     let mut after: HashMap<String, Vec<usize>> = HashMap::new();
     let mut replaced: HashMap<String, Vec<usize>> = HashMap::new();
     let mut st = conn.prepare_cached(&format!(
@@ -1118,7 +1130,7 @@ fn undo(
             linked: false,
             taken: false,
         };
-        let tells = [q.cause, r.get(5)?].map(|cause| wanted.get(&cause?).copied().filter(|_| !link.undone));
+        let tells = [q.cause, r.get(5)?].map(|cause| ops.by_name.get(&cause?).copied().filter(|_| !link.undone));
         read.push((r.get(7)?, tells, link));
     }
     read.sort_unstable_by_key(|(rowid, ..)| *rowid);
@@ -1238,7 +1250,7 @@ pub fn on_released_causes(
 /// [`on_front_op`] for many ops taken back at once (`ingest::close_unpacked`): the answer of
 /// undoing them one by one, the oldest first, without what each step in between would have shown.
 pub fn on_undone(conn: &Connection, account: &str, ops: Vec<String>, now: i64) -> anyhow::Result<()> {
-    queue_front_change(conn, account, Trigger::Undone(&ops.into()), now)
+    queue_front_change(conn, account, Trigger::Undone(&Rc::new(TakenBack::new(&ops))), now)
 }
 
 /// Withdraw already-shown or pending follower presence when a live resolution removes a folded

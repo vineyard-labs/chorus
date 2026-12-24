@@ -820,14 +820,14 @@ pub(crate) fn long_history(w: &World, legacy: bool) -> Vec<String> {
     ids
 }
 
-/// Three followers more, each of the four told every one of `switches`, and 100 relations they may see
+/// `followers` in all, bob the first, each told every one of `switches`, and 100 relations they may see
 /// among `members`: what an unpack has to work out for others.
-pub(crate) fn audience(w: &World, members: &[String], switches: &[String]) {
+pub(crate) fn audience(w: &World, followers: usize, members: &[String], switches: &[String]) {
     use sha2::{Digest, Sha256};
     let tx = w.conn.unchecked_transaction().unwrap();
     let mut follows = vec![(uid(4), w.bob.clone())];
-    for n in 0..3u64 {
-        let (follow, follower) = (uid(300 + n), uid(310 + n));
+    for n in 0..followers as u64 - 1 {
+        let (follow, follower) = (uid(340 + n), uid(370 + n));
         make_account(&tx, &follower, &format!("follower{n}"));
         crate::identity_held::add_follow(&tx, &follow, &follower, &w.acct);
         follows.push((follow, follower));
@@ -871,7 +871,7 @@ pub(crate) fn audience(w: &World, members: &[String], switches: &[String]) {
     }
     tx.commit().unwrap();
     chorus_server::identity_release::stage_relations(&w.conn, &w.acct, T).unwrap();
-    assert_eq!(rows(&w.conn, "SELECT 1 FROM identity_release_viewer WHERE staged IS NOT NULL").len(), 4);
+    assert_eq!(rows(&w.conn, "SELECT 1 FROM identity_release_viewer WHERE staged IS NOT NULL").len(), followers);
 }
 
 /// Moves are timed on one world again and again: each round is rolled back.
@@ -887,8 +887,10 @@ pub(crate) fn rolled_back<R>(conn: &Connection, f: impl FnOnce() -> R) -> (std::
 /// The budget for the Trash part (D-548): moving 5,000 switches of an account with 10,000 to Trash, with
 /// four followers who were told every one of them. The limit is on one number: p50 at most 2 s for the
 /// unpack alone, on named fronts. Printed without a limit: the same on switches from before named fronts,
-/// and without followers; the whole push of the Apply that causes it; the same Apply without a plan; and
-/// how long another account's push waits for the writer meanwhile (as long as the whole push takes).
+/// with twenty followers, and with none; the whole push of the Apply that causes it, and once with its
+/// commit; the same Apply without a plan; and how long another account's push waits for the writer
+/// meanwhile (as long as the whole push takes). The server also sends the ops out before it lets the
+/// writer go, which is not in any of them.
 /// It means something on a quiet machine only.
 ///
 /// Run with: `cargo test -p chorus-server --profile gate --test identity
@@ -899,14 +901,14 @@ fn unpack_trash_5000_of_10k_switches() {
     let _g = held::enable_ident3_for_test();
     const ROUNDS: usize = 9;
     let mut limited = std::time::Duration::ZERO;
-    for (legacy, followed) in [(true, true), (false, true), (false, false)] {
-        let w = system(&format!("tr-bench-{legacy}-{followed}"));
+    for (legacy, followers) in [(true, 4), (false, 4), (false, 20), (false, 0)] {
+        let w = system(&format!("tr-bench-{legacy}-{followers}"));
         let conn = &w.conn;
         // as the server's writer has it
         conn.pragma_update(None, "cache_size", -chorus_server::db::WRITER_CACHE_KIB).unwrap();
         let ids = long_history(&w, legacy);
-        if followed {
-            audience(&w, &[w.kit.clone(), w.kb.clone(), w.kc.clone(), w.rin.clone()], &ids);
+        if followers > 0 {
+            audience(&w, followers, &[w.kit.clone(), w.kb.clone(), w.kc.clone(), w.rin.clone()], &ids);
         }
         let trash: Vec<&str> = ids.iter().skip(1).step_by(2).map(String::as_str).collect();
         assert_eq!(trash.len(), chorus_core::identity::plan::MAX_TRASH);
@@ -952,21 +954,25 @@ fn unpack_trash_5000_of_10k_switches() {
             push_took.push(took);
             waited.push(wait);
         }
+        let start = std::time::Instant::now();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         apply();
+        conn.execute_batch("COMMIT").unwrap();
+        let committed = start.elapsed();
         assert_eq!(trash_outcomes(conn, &h), Some(json!([])));
         resolve(&w, 200_011, &h, "hold");
         let (without, ()) = rolled_back(conn, || resolve(&w, 200_012, &h, "apply"));
         [&mut alone, &mut push_took, &mut waited].iter_mut().for_each(|v| v.sort());
         println!(
-            "legacy {legacy} followed {followed}: unpack alone p50 {:?} max {:?}; whole push p50 {:?}, another push \
-             waited p50 {:?} max {:?}; the Apply without a plan {without:?}",
+            "legacy {legacy} followers {followers}: unpack alone p50 {:?} max {:?}; whole push p50 {:?}, with its commit \
+             {committed:?}; another push waited p50 {:?} max {:?}; the Apply without a plan {without:?}",
             alone[ROUNDS / 2],
             alone[ROUNDS - 1],
             push_took[1],
             waited[1],
             waited[2]
         );
-        if followed && !legacy {
+        if followers == 4 && !legacy {
             limited = alone[ROUNDS / 2];
         }
     }
