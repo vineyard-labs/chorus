@@ -905,10 +905,10 @@ impl Remaps {
         };
         let stored = |w: &World, id: &str| chorus_server::oplog::by_id(&w.c, id).unwrap().is_some();
         let (op, heir) = match self.held.take() {
-            None if next() % 8 == 0 && !recent.is_empty() => {
+            None if next().is_multiple_of(8) && !recent.is_empty() => {
                 self.n += 1;
                 let heir = w.member(&format!("Secret {}", self.n), json!({"announce": "nobody"}));
-                let trash: Vec<&String> = recent.iter().filter(|_| next() % 3 == 0).collect();
+                let trash: Vec<&String> = recent.iter().filter(|_| next().is_multiple_of(3)).collect();
                 let edits = json!([
                     {"kind": "member.archive", "entity_id": self.hidden, "payload": {}},
                     {"kind": "handle.move", "payload": {"handle": "wren", "from": self.hidden, "to": heir}},
@@ -921,7 +921,7 @@ impl Remaps {
                 let id = new_id(4, [self.n as u8; 10]);
                 (w.push_v("laptop", ("remap.create", 2), Some(&id), payload, t).id, heir)
             }
-            Some((op, heir)) if next() % 5 == 0 => {
+            Some((op, heir)) if next().is_multiple_of(5) => {
                 let whole = chorus_core::identity::held::item_id(&op, &chorus_core::identity::held::Part::Whole);
                 let decision = match next() % 6 {
                     0 | 1 => json!({"review_id": whole, "resolution": "hold"}),

@@ -335,22 +335,22 @@ fn a_day_passes(w: &World, now: i64) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum How {
-    OnePass,
+    Together,
     /// the plan names the last switch first
-    OnePassReversed,
-    OneByOne,
+    TogetherReversed,
+    Singly,
 }
 
 fn unpack(seed: u64, fronts: Fronts, steps: u64, how: How) -> Unpacked {
     let (w, mut h, now) = history(&format!("tr-{fronts:?}-{seed}-{how:?}"), seed, fronts, steps, &[]);
-    if how == How::OnePassReversed {
+    if how == How::TogetherReversed {
         h.payload["plan"]["trash"].as_array_mut().unwrap().reverse();
     }
     let start = shown_to_bob(&w);
     let times = "SELECT due_at FROM notification UNION SELECT due_at FROM space_front_view";
     let times = rows(&w.conn, times);
     let accept = || push(&w.conn, &w.s1, h.clone(), now, false);
-    let h = if how == How::OneByOne { op_by_op(accept) } else { accept() };
+    let h = if how == How::Singly { op_by_op(accept) } else { accept() };
     assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])));
     let (projected, waits) = (projected(&w), waiting(&w));
     w.deliver(now + 1000);
@@ -394,7 +394,7 @@ fn unpack_one_pass_equals_n_passes() {
     for fronts in [Fronts::Legacy, Fronts::Named, Fronts::Both] {
         for seed in 0..12u64 {
             let [one, reversed, many] =
-                [How::OnePass, How::OnePassReversed, How::OneByOne].map(|how| unpack(seed, fronts, 8, how));
+                [How::Together, How::TogetherReversed, How::Singly].map(|how| unpack(seed, fronts, 8, how));
             let at = format!("{fronts:?} {seed}");
             worlds += 1;
             let but_the_log = |u: &Unpacked| {
