@@ -690,7 +690,9 @@ pub(crate) fn store_unpacked(conn: &Connection, o: &mut Op, now: i64) -> anyhow:
 /// one [`store`] gives op by op (`unpack_one_pass_equals_n_passes`), at the cost of one history fold
 /// instead of one for each switch.
 ///
-/// Nobody is pinged: `activity::on_op` has nothing to say about these kinds, and is not asked.
+/// Nobody is pinged about them: `activity::on_op` has nothing to say about these kinds, and is not asked.
+/// Only a handover that waited for the next switch rings if, without the switches that are gone, it has
+/// been delivered.
 pub(crate) fn close_unpacked(conn: &Connection, ops: &[Op], record: &mut Op, now: i64) -> anyhow::Result<()> {
     if N_PASSES.with(std::cell::Cell::get) {
         return store(conn, record, false, false, false, now).map(drop);
@@ -707,6 +709,7 @@ pub(crate) fn close_unpacked(conn: &Connection, ops: &[Op], record: &mut Op, now
         // Not a narrowing: with the switch that is current gone, who was there before is in front again.
         crate::notifier::on_undone(conn, account, undone, now)?;
         crate::space_fronts::on_change(conn, account, false, now)?;
+        crate::activity::handovers_after_front(conn, account, record, now)?;
     } else if shifted {
         crate::notifier::narrow_pending_and_shown(conn, account, now)?;
         crate::space_fronts::narrow_pending_and_shown(conn, account, now)?;

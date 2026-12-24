@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use chorus_core::op::Op;
-use chorus_server::{held, ingest, notifier, oplog, remap};
+use chorus_server::{activity, held, ingest, notifier, oplog, remap};
 use rusqlite::{Connection, params, types::ValueRef};
 use serde_json::{Value, json};
 
@@ -637,6 +637,54 @@ fn taking_back_two_switches_brings_in_nobody_who_was_never_shown() {
         assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.kit), "Kit is in front");
         w.deliver(T + 24 * HOUR);
         assert_eq!(members("", &w.shown("")), [], "newest first: {newest_first}");
+    }
+}
+
+/// A handover waits for the next switch: Kit was in front already when it was written, so Kit's switch
+/// after it is none. With the switch before it in Trash, Kit came only after it: it rings, once, as it
+/// does when that switch is undone by hand.
+#[test]
+fn a_handover_that_a_trashed_switch_held_back_rings() {
+    let _g = held::enable_ident3_for_test();
+    for legacy in [false, true] {
+        for by_hand in [false, true] {
+            let at = format!("legacy={legacy} by_hand={by_hand}");
+            let w = shared(&format!("tr-handover-{legacy}-{by_hand}"), 0);
+            // only a person is given a space of their own to hold the channel
+            for kind in ["person", "system"] {
+                w.conn.execute("UPDATE account SET kind = ?1 WHERE id = ?2", [kind, &w.acct]).unwrap();
+                chorus_server::handover::ensure(&w.conn, &w.acct, T).unwrap();
+            }
+            let switch = |n: u64, m: &str, at: i64| {
+                let o = if legacy { legacy_switch(&w.s1, n, m, at) } else { switch_op(&w.s1, n, m, at) };
+                push(&w.conn, &w.s1, o, at, false)
+            };
+            switch(40, &w.rin, T);
+            let kit = switch(41, &w.kit, T + HOUR);
+            let of = "SELECT c.id, 'space:' || c.space_id FROM channel c WHERE c.special = 'handover'";
+            let (channel, scope): (String, String) =
+                w.conn.query_row(of, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let said = json!({"channel_id": channel, "authors": [w.kit], "text": "Feed the cat", "entities": [],
+                              "handover": {"deliver": "next_switch"}});
+            let mut said = mk_op(&w.s1, 42, "message.send", 1, Some(&uid(42)), 0, said);
+            (said.scope, said.device_at) = (scope, T + 2 * HOUR);
+            push(&w.conn, &w.s1, said, T + 2 * HOUR, false);
+            switch(43, &w.kit, T + 3 * HOUR);
+            let rung = |now: i64| {
+                activity::process_due(&w.conn, now).unwrap();
+                rows(&w.conn, "SELECT delivered_at FROM notification WHERE kind = 'handover' AND delivered_at IS NOT NULL")
+            };
+            assert_eq!(rung(T + 4 * HOUR), Vec::<String>::new(), "{at}: precondition: it waits");
+            let now = T + 5 * HOUR;
+            if by_hand {
+                let undo = json!({"target_op_id": kit.id});
+                push(&w.conn, &w.s1, mk_op(&w.s1, 50, "front.retract", 1, Some(&uid(50)), 0, undo), now, false);
+            } else {
+                push(&w.conn, &w.s1, header(&w.s1, 50, &w.kit, &[&w.kb], vec![], &[&kit.id]), now, false);
+            }
+            assert_eq!(rung(now), [now.to_string()], "{at}");
+            assert_eq!(rung(now + 24 * HOUR), [now.to_string()], "{at}: once");
+        }
     }
 }
 
