@@ -1780,6 +1780,39 @@ impl World {
     }
 }
 
+/// Kai is shown by a switch and is in front by an older one too. The first is undone, and then the one that took
+/// everybody out: Kai is in front, and was all along as far as the friend knows, so nobody is told that Kai left.
+#[test]
+fn undos_never_tell_that_somebody_left_who_is_in_front() {
+    for (named, stacking) in [(false, "collapse"), (false, "sequence"), (true, "collapse"), (true, "sequence")] {
+        let (mut w, kai, june) = slow_world(named);
+        w.rules(json!({"stacking": stacking}), NOW - 1_500);
+        let [rin, lee] = ["Rin", "Lee"].map(|name| w.member(name, json!({"announce": "everyone"})));
+        w.put(named, &[&rin], NOW);
+        let first = w.put(named, &[&rin, &kai], NOW + HOUR);
+        let kai_too = json!({"entry": {"subject_type": "member", "subject_id": kai, "level": "front"}});
+        let late = w.body_op(named, "add", kai_too, NOW + 30 * MINUTE);
+        let mut t = NOW + 2 * HOUR;
+        w.accept_from("tablet", late, t);
+        notifier::process_due(&w.c, t + HOUR).unwrap();
+        assert_eq!(w.sorted_view(), ["Kai", "Rin"], "named {named}: precondition");
+        t += 2 * HOUR;
+        let out = w.put(named, &[], t);
+        w.body(named, "retract", json!({"target_op_id": first}), t + MINUTE);
+        for (n, who) in [(2, &june), (3, &lee)] {
+            let add = json!({"entry": {"subject_type": "member", "subject_id": who, "level": "front"}});
+            w.body(named, "add", add, t + n * MINUTE);
+        }
+        w.body(named, "retract", json!({"target_op_id": out}), t + 4 * MINUTE);
+        for minutes in 4..70 {
+            notifier::process_due(&w.c, t + minutes * MINUTE).unwrap();
+            let view = w.sorted_view();
+            assert!(view.contains(&"Kai".to_string()), "named {named}, {stacking}, {minutes} min: {view:?}");
+        }
+        assert_eq!(w.sorted_view(), ["June", "Kai", "Lee", "Rin"], "named {named}, {stacking}");
+    }
+}
+
 /// Review finding 1: June was in front, hidden, since 12:25 and is allowed at 14:00. Nothing but a
 /// real switch may show her, and an undo leaves exactly what there was before the mistake.
 #[test]

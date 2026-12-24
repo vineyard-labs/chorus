@@ -136,7 +136,8 @@ extra delay, and the usual one is left.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
 it had replaced waits again as it was, with its time, delay and alert. If the mistake was already
-shown, the friend goes back to who they knew, after the usual delay and without an alert. That holds
+shown, the friend goes back to who they knew, after the usual delay and without an alert. Whoever they see and
+who is in front once it is undone, by whatever switch, stays: nobody is told that they left. That holds
 for someone archived or deleted too, whether that was before the undo or after it; archiving someone who is
 still in front tells the friend nothing. Undoing a change whose place an older one took leaves the older
 one's reveal, with its own time and alert, when it was due. Taking away
