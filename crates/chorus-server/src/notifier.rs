@@ -135,7 +135,8 @@ struct Queued {
     /// in between, or it is a redo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     happened_at: Option<i64>,
-    /// D-549: what this older change replaced though it is newer, and carries in its view.
+    /// D-549: what this older change replaced though it is newer, and carries in its view; and the correction
+    /// that joined it last ([`Queued::corrected`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     carries: Vec<Carried>,
     /// D-531: what the follower knew, or was about to, when this was planned: what undoing it
@@ -153,8 +154,8 @@ struct Queued {
     undone: bool,
 }
 
-/// A change that waited when an older one was told and took its place (D-549): its time, delay and
-/// alert are those of the reveal that carries it now.
+/// A change that waited when an older one was told and took its place (D-549), or a correction that joined the
+/// reveal: its time, delay and alert are those of the reveal that carries it now.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Carried {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +171,11 @@ struct Carried {
 impl Carried {
     fn happened(&self) -> i64 {
         self.happened_at.unwrap_or(self.occurred_at)
+    }
+
+    /// Whether it has a time and an alert to give: a silent correction has neither.
+    fn tells(&self) -> bool {
+        self.cause.is_some() || self.notify != Notify::Silent
     }
 }
 
@@ -195,12 +201,26 @@ impl Queued {
         self.carries.len() > had
     }
 
+    /// A correction made at `now` joined this reveal and moved it. An older change that takes its place keeps
+    /// that limit as any newer change's ([`Queued::carry`]). It has no time or alert to give, and the last one
+    /// counts.
+    fn corrected(&mut self, now: i64) {
+        self.carries.retain(Carried::tells);
+        self.carries.push(Carried {
+            cause: None,
+            occurred_at: now,
+            happened_at: None,
+            tz_offset_min: 0,
+            notify: Notify::Silent,
+            draws: self.draws,
+        });
+    }
+
     /// The time this reveal says, where that was, and its alert: those of the newest change in it, but no time
     /// before the one its own counts from. A silent correction has neither to give.
     fn says(&self) -> (i64, i32, Notify) {
-        let tells = |c: &&Carried| c.cause.is_some() || c.notify != Notify::Silent;
         let own = (self.occurred_at, self.tz_offset_min);
-        let Some(newest) = self.carries.iter().filter(tells).max_by_key(|c| c.happened()) else {
+        let Some(newest) = self.carries.iter().filter(|c| c.tells()).max_by_key(|c| c.happened()) else {
             return (own.0, own.1, self.notify);
         };
         let (at, tz) = if newest.occurred_at < own.0 { own } else { (newest.occurred_at, newest.tz_offset_min) };
@@ -1785,6 +1805,7 @@ fn queue_for_front(
                     draws: last.q.draws,
                 };
                 last.due = last.due.max(notify::due_at(ceiling, &due));
+                last.q.corrected(now);
             }
             last.q.view = view;
         }

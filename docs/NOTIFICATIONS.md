@@ -123,6 +123,7 @@ them: they come in alone, from then on.
 An older change that reaches us late (D-549) replaces what waits too, and brings none of it forward: its
 reveal is due no sooner than each newer change it replaced was, whatever delay the older one asked for. It
 shows who is in front now, so it says the time of the newest change in it, and alerts as that one asked. A
+correction that joined what waited, and moved it, counts as a change from when it was made. A
 newer switch sent with `now` is still told at once.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal

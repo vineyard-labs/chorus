@@ -2818,6 +2818,64 @@ fn a_late_older_change_keeps_the_limit_through_what_follows() {
     }
 }
 
+/// D-549 for a correction that joined the reveal that waits: it takes away somebody shown, or gives somebody back,
+/// a whole delay after it was made. A change from before it that syncs later takes that reveal's place, with the
+/// correction in it, and brings it no closer, `now` or not. Undone, it gives the reveal back as it was.
+#[test]
+fn a_late_change_brings_no_correction_forward() {
+    let rules = json!({"stacking": "collapse", "allow_now": true});
+    for named in [false, true] {
+        for (how, notify) in ["undo", "amend", "give back"].into_iter().flat_map(|h| [(h, "default"), (h, "now")]) {
+            let at = format!("named {named}: {how}, then {notify}");
+            let (mut w, kai, june) = slow_world(named);
+            let [rin, lee] = ["Rin", "Lee"].map(|name| w.member(name, json!({"announce": "everyone"})));
+            w.rules(rules.clone(), NOW - 1_500);
+            let entry = |id: &str| json!({"subject_type": "member", "subject_id": id, "level": "front"});
+            w.put(named, &[&june, &rin], NOW);
+            let first = match how {
+                "undo" => {
+                    w.put(named, &[&rin], NOW);
+                    w.body(named, "add", json!({"entry": entry(&june)}), NOW + MINUTE)
+                }
+                "amend" => w.put(named, &[&june, &rin], NOW + MINUTE),
+                _ => w.body(named, "remove", json!({"subject_type": "member", "subject_id": june}), NOW + MINUTE),
+            };
+            notifier::process_due(&w.c, NOW + HOUR).unwrap();
+            let gives = how == "give back";
+            assert_eq!(w.view().contains(&"June".to_string()), !gives, "precondition: {at}");
+            // Kai's arrival waits; then June's part is corrected
+            let came = NOW + 2 * HOUR;
+            w.body(named, "add", json!({"entry": entry(&kai)}), came);
+            let corrected = came + 20 * MINUTE;
+            match how {
+                "amend" => {
+                    w.body(named, "amend", json!({"target_op_id": first, "entries": [entry(&rin)]}), corrected);
+                }
+                _ => drop(w.body(named, "retract", json!({"target_op_id": first}), corrected)),
+            }
+            let due = corrected + SETTLE + 30 * MINUTE;
+            let one = pending_for(&w, &w.friend);
+            assert_eq!(one.iter().map(|r| r.1).collect::<Vec<_>>(), [due], "precondition: {at}");
+            // and an offline tablet tells that Lee came two minutes after Kai
+            let o = w.body_op(named, "add", json!({"entry": entry(&lee), "notify": notify}), came + 2 * MINUTE);
+            let late = w.accept_from("tablet", o, corrected + MINUTE).id;
+            assert_eq!(pending_reveals(&w).iter().map(|r| r.1).collect::<Vec<_>>(), [due], "{at}");
+            w.body(named, "retract", json!({"target_op_id": late}), corrected + 2 * MINUTE);
+            assert_eq!(pending_for(&w, &w.friend), one, "{at}: undone");
+            w.body(named, "unretract", json!({"target_op_id": late}), corrected + 3 * MINUTE);
+            // (the redo counts from when it was made, unless it asked for `now`)
+            let due = if notify == "now" { due } else { due + 3 * MINUTE };
+            notifier::process_due(&w.c, due - 1).unwrap();
+            assert_eq!(w.view().contains(&"June".to_string()), !gives, "{at}: too soon");
+            notifier::process_due(&w.c, due).unwrap();
+            let all: &[&str] = if gives { &["June", "Kai", "Lee", "Rin"] } else { &["Kai", "Lee", "Rin"] };
+            assert_eq!(w.sorted_view(), all, "{at}");
+            let text = if gives { "Kai, June & Lee are fronting" } else { "Kai & Lee are fronting" };
+            assert_eq!(w.inbox()[0], text, "{at}");
+        }
+    }
+}
+
 /// With `sequence`, somebody whom a correction takes out of a waiting reveal's switch stays in that reveal when
 /// they had left again anyway (D-531). Held review that holds nothing leaves it so.
 #[test]

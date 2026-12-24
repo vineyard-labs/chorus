@@ -110,6 +110,9 @@ fn waiting(w: &World) -> Vec<(String, i64)> {
     for row in rows {
         let (text, made, due) = row.unwrap();
         let mut q: Value = serde_json::from_str(&text).unwrap();
+        for carried in q["carries"].as_array_mut().into_iter().flatten() {
+            carried.as_object_mut().unwrap().remove("draws");
+        }
         let shown = serde_json::from_str(&w.shown(q["front_id"].as_str().unwrap())).unwrap_or_default();
         if q.get("cause").is_none() {
             if who(&q["view"]) == who(&shown) {
