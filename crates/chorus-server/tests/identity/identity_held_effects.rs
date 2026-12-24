@@ -355,7 +355,7 @@ fn a_reader_answers_the_publication_question_with_a_stale_cache() {
     assert_eq!(seen.iter().map(|p| p.subject_id.clone()).collect::<Vec<_>>(), vec![w.kit.clone()]);
 }
 
-fn place(w: &World, n: u64, item: &str, member: &str, at: i64) {
+pub(crate) fn place(w: &World, n: u64, item: &str, member: &str, at: i64) {
     let entries = json!([{"subject_type": "member", "subject_id": member, "layer_id": "front"}]);
     let payload = json!({"action": "switch", "history_only": true, "effective_at": T + 1, "entries": entries,
         "replaces": [item]});

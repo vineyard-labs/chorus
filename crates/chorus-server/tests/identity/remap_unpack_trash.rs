@@ -9,10 +9,10 @@ use rusqlite::{Connection, params, types::ValueRef};
 use serde_json::{Value, json};
 
 use crate::identity_held::{make_account, mk_op, own_body_ids, published_body_ids, push, resolve_op, switch_op, uid};
-use crate::identity_held_effects::{T, World, legacy_switch, reverse};
+use crate::identity_held_effects::{T, World, legacy_switch, place, reverse};
 use crate::remap_unpack::{
-    HOUR, archived, derived, devices_agree, header, held_header, made, refused, release, remap_id, resolve, superseded,
-    system, usual, whole,
+    HOUR, archive, archived, derived, devices_agree, header, held_header, made, refused, release, remap_id, resolve,
+    superseded, system, usual, whole,
 };
 
 /// The outcomes of the header's Trash record; `None` while the part is open.
@@ -594,6 +594,107 @@ fn trash_only_on_fold_never_on_release() {
     w.backup_ok();
 }
 
+/// The server came back from a backup made before the unpack, and a device sent back some of what it had
+/// of the moves to Trash. Nothing is moved by that; when the person applies the remap again only what is
+/// missing is written, as it was, and the switches are in Trash for everybody.
+#[test]
+fn a_partial_restore_writes_only_the_missing_moves_to_trash() {
+    let _g = held::enable_ident3_for_test();
+    // one switch before Kit's, which is the one `held_header` makes (40)
+    let trash = [uid(36), uid(40)];
+    let start = |tag: &str| {
+        let w = shared(tag, 0);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+        let h = held_header(&w, 40, vec![archive(&w.kc)], &[&trash[0], &trash[1]]);
+        w.deliver(T + HOUR / 2);
+        assert_eq!(members("", &w.shown("")), [(String::new(), w.kit.clone())], "precondition: bob is shown Kit");
+        (w, h)
+    };
+    let (w, h) = start("tr-restore-first");
+    resolve(&w, 60, &h, "apply");
+    let first = made(&w.conn);
+    let ids: Vec<String> = first.iter().map(|o| o.id.clone()).collect();
+    assert_eq!(ids, ["edits:0", "edits:marker", "trash:0", "trash:1", "trash:marker"].map(|n| derived(&h, n)));
+    // what the order of the log gives a copy: everything else about it must be the same
+    let same = |o: &Op| Op { seq: None, seen_seq: 0, received_at: None, ..o.clone() };
+    for kept in [vec![], vec![2], vec![3], vec![2, 3], vec![0, 1], vec![0, 1, 3], vec![0, 1, 2, 3], vec![4]] {
+        let at = format!("{kept:?}");
+        let (w, again) = start(&format!("tr-restore-{}", kept.iter().map(|i| i.to_string()).collect::<String>()));
+        assert_eq!(again.id, h.id);
+        chorus_server::reconcile::start(&w.conn, T + 3).unwrap();
+        for i in &kept {
+            let (ack, accepted) = ingest::accept(&w.conn, &w.s1, first[*i].clone(), T + 3, true).unwrap();
+            assert!(ack.error.is_none() && accepted.unwrap().derived.is_empty(), "{at}: {:?}", ack.error);
+        }
+        assert_eq!(made(&w.conn).len(), kept.len(), "{at}: a restore unpacks nothing");
+        resolve(&w, 90, &h, "apply");
+        let closed = kept.contains(&4); // the record says the part is done
+        let mut now: Vec<Op> = made(&w.conn).iter().map(same).collect();
+        let mut want: Vec<Op> = first.iter().map(same).collect();
+        if closed {
+            want.retain(|o| !o.kind.starts_with("front."));
+        }
+        now.sort_by(|a, b| a.id.cmp(&b.id));
+        want.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(now, want, "{at}");
+        if !closed {
+            assert_eq!(own_body_ids(&w.conn, &w.acct), Vec::<String>::new(), "{at}: nobody is left in front");
+            w.deliver(T + 24 * HOUR);
+            assert_eq!(members("", &w.shown("")), [], "{at}");
+            assert!(!w.space_view().contains(&w.kit), "{at}: {}", w.space_view());
+            devices_agree(&w);
+        }
+        w.backup_ok();
+    }
+}
+
+/// The switch to move is held itself: it names Kit, who became two members, and waits to be placed. It
+/// goes to Trash as by hand: nobody is shown it, and what waits, what is in front and what bob and the
+/// space see are the same as if it had been undone by hand; also when the person places it all the same,
+/// which is a later choice of theirs and stands.
+#[test]
+fn a_held_switch_goes_to_trash_as_by_hand() {
+    let _g = held::enable_ident3_for_test();
+    let run = |by_hand: bool| {
+        let w = shared(&format!("tr-target-held-{by_hand}"), 0);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+        let split = crate::identity_held::split_op(&w.s1, 37, &uid(51), &w.kit, &w.kb, &w.kc, 0);
+        push(&w.conn, &w.s1, split, T + 1, false);
+        let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 38, &w.kit, T + 2), T + 2, false);
+        let held = || rows(&w.conn, "SELECT item_id, reason, resolution FROM front_held ORDER BY item_id");
+        assert_eq!(held().len(), 1, "precondition: the switch waits to be placed: {:?}", held());
+        w.deliver(T + HOUR);
+        let seen = || {
+            let shown = shown_to_bob(&w);
+            let (own, published) = (own_body_ids(&w.conn, &w.acct), published_body_ids(&w.conn, &w.acct));
+            (shown, own, published, w.space_view(), held())
+        };
+        let mut out = vec![seen()];
+        if by_hand {
+            let retract = json!({"action": "retract", "target_op_id": sw.id});
+            push(&w.conn, &w.s1, mk_op(&w.s1, 50, "front.change", 1, Some(&w.acct), 0, retract), T + HOUR, false);
+        } else {
+            let h = header(&w.s1, 50, &w.rin, &[&w.kc], vec![], &[&sw.id]);
+            let h = push(&w.conn, &w.s1, h, T + HOUR, false);
+            assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])));
+        }
+        w.deliver(T + 2 * HOUR);
+        out.push(seen());
+        let item = chorus_core::identity::held::item_id(&sw.id, &chorus_core::identity::held::Part::Lineage);
+        place(&w, 70, &item, &w.kb, T + 3 * HOUR);
+        w.deliver(T + 9 * HOUR);
+        out.push(seen());
+        w.backup_ok();
+        (out, w.rin.clone(), w.kb.clone())
+    };
+    let ((plan, rin, kb), (hand, ..)) = (run(false), run(true));
+    assert_eq!(plan, hand);
+    for ((shown, own, published, ..), who) in plan.iter().zip([&rin, &rin, &kb]) {
+        assert_eq!((&own[..], &published[..]), (std::slice::from_ref(who), std::slice::from_ref(who)));
+        assert_eq!(*shown, [(String::new(), who.clone())].into());
+    }
+}
+
 /// The switch that put someone in front goes to Trash: whoever was there before is in front again, on
 /// every surface, at once for the account and by the usual rules for bob and the space.
 #[test]
@@ -697,8 +798,7 @@ fn a_handover_that_a_trashed_switch_held_back_rings() {
             switch(40, &w.rin, T);
             let kit = switch(41, &w.kit, T + HOUR);
             let of = "SELECT c.id, 'space:' || c.space_id FROM channel c WHERE c.special = 'handover'";
-            let (channel, scope): (String, String) =
-                w.conn.query_row(of, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let (channel, scope): (String, String) = w.conn.query_row(of, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
             let said = json!({"channel_id": channel, "authors": [w.kit], "text": "Feed the cat", "entities": [],
                               "handover": {"deliver": "next_switch"}});
             let mut said = mk_op(&w.s1, 42, "message.send", 1, Some(&uid(42)), 0, said);
@@ -707,7 +807,10 @@ fn a_handover_that_a_trashed_switch_held_back_rings() {
             switch(43, &w.kit, T + 3 * HOUR);
             let rung = |now: i64| {
                 activity::process_due(&w.conn, now).unwrap();
-                rows(&w.conn, "SELECT delivered_at FROM notification WHERE kind = 'handover' AND delivered_at IS NOT NULL")
+                rows(
+                    &w.conn,
+                    "SELECT delivered_at FROM notification WHERE kind = 'handover' AND delivered_at IS NOT NULL",
+                )
             };
             assert_eq!(rung(T + 4 * HOUR), Vec::<String>::new(), "{at}: precondition: it waits");
             let now = T + 5 * HOUR;
