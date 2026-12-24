@@ -2139,7 +2139,7 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         // the branch for an account without a ledger
         ("crates/chorus-server/src/fronts.rs", "index_from_ops"),
         // the legacy fold has no masked form: the held ops are taken out before it
-        ("crates/chorus-server/src/project.rs", "account_front"),
+        ("crates/chorus-server/src/project.rs", "account_front_of"),
     ];
 
     const HELD: &str = "crates/chorus-server/src/held.rs";

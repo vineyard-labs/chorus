@@ -1493,11 +1493,16 @@ fn rebuild_daily(conn: &Connection) -> anyhow::Result<()> {
 /// ops: a full refold, for amends, retracts and switches that arrive out of order.
 pub fn account_front(conn: &Connection, scope: &str) -> anyhow::Result<()> {
     let Some(account) = account_of(scope) else { return Ok(()) };
+    account_front_of(conn, account, &crate::fronts::account_ops(conn, account)?)
+}
+
+/// [`account_front`] for a caller that has read the account's front ops (`fronts::account_ops`).
+pub(crate) fn account_front_of(conn: &Connection, account: &str, ops: &[Op]) -> anyhow::Result<()> {
     let upto = REPLAYED_UPTO.with(std::cell::Cell::get);
     let ledger = crate::held::load_ledger(conn, account)?;
     let held = ledger.is_some();
     let mask = ledger.map(|l| l.mask).unwrap_or_default();
-    let ops: Vec<FrontOp> = oplog::for_scope_kinds(conn, scope, "front.")?
+    let ops: Vec<FrontOp> = ops
         .iter()
         .filter(|o| o.seq.is_none_or(|seq| seq <= upto) && !mask.out.contains(&o.id))
         .filter_map(|o| FrontOp::from_op(o).ok())

@@ -337,12 +337,16 @@ pub fn rebuild_account(conn: &Connection, account: &str) -> anyhow::Result<Optio
 }
 
 fn rebuild_account_in(conn: &Connection, account: &str) -> anyhow::Result<Option<Current>> {
-    let ops = account_ops(conn, account)?;
-    if !any_named(account, &ops) {
+    rebuild_account_of(conn, account, &account_ops(conn, account)?)
+}
+
+/// [`rebuild_account`] in the caller's transaction, which has read the ops ([`account_ops`]).
+pub(crate) fn rebuild_account_of(conn: &Connection, account: &str, ops: &[Op]) -> anyhow::Result<Option<Current>> {
+    if !any_named(account, ops) {
         clear_account(conn, account)?;
         return Ok(None);
     }
-    let index = index_from_ops(conn, account, &ops)?;
+    let index = index_from_ops(conn, account, ops)?;
     clear_account(conn, account)?;
     write(conn, account, &index, None)?;
     Ok(Some(index.current))

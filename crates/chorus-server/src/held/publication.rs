@@ -64,7 +64,7 @@ pub(crate) fn published(conn: &Connection, account: &str) -> anyhow::Result<Opti
     let sides = match cached.and_then(|r| decode(account, &r)) {
         Some(sides) => sides,
         None => {
-            let sides = build(conn, account, &ledger, seq)?;
+            let sides = build(account, &ledger, seq, &crate::fronts::account_ops(conn, account)?);
             // a reader may not write (`Db::read()` is `query_only`); it only folds
             if !super::read_only(conn)? {
                 store(conn, account, &sides, seq, &digest)?;
@@ -83,7 +83,8 @@ pub(super) fn after_op(conn: &Connection, account: &str, o: &Op, ledger: &Ledger
     if shifted {
         return delete(conn, account);
     }
-    let Some(row) = row(conn, account)? else { return rebuild_with(conn, account, ledger) };
+    let again = || rebuild_with(conn, account, ledger, &crate::fronts::account_ops(conn, account)?);
+    let Some(row) = row(conn, account)? else { return again() };
     let digest = masks(ledger);
     let seq = front_seq(conn, account, None)?;
     if row.last_front_seq == seq && row.masks == digest && row.version == VERSION {
@@ -99,23 +100,28 @@ pub(super) fn after_op(conn: &Connection, account: &str, o: &Op, ledger: &Ledger
     {
         return store(conn, account, &sides, seq, &digest);
     }
-    rebuild_with(conn, account, ledger)
+    again()
 }
 
 /// Make the account's row again from its log, or delete it: quarantined or held review off.
 pub(crate) fn rebuild(conn: &Connection, account: &str) -> anyhow::Result<()> {
+    rebuild_of(conn, account, &crate::fronts::account_ops(conn, account)?)
+}
+
+/// [`rebuild`] for a caller that has read the account's front ops (`fronts::account_ops`).
+pub(super) fn rebuild_of(conn: &Connection, account: &str, ops: &[Op]) -> anyhow::Result<()> {
     match super::load_ledger(conn, account)? {
-        Some(ledger) => rebuild_with(conn, account, &ledger),
+        Some(ledger) => rebuild_with(conn, account, &ledger, ops),
         None => delete(conn, account),
     }
 }
 
-fn rebuild_with(conn: &Connection, account: &str, ledger: &Ledger) -> anyhow::Result<()> {
+fn rebuild_with(conn: &Connection, account: &str, ledger: &Ledger, ops: &[Op]) -> anyhow::Result<()> {
     if ledger.quarantined {
         return delete(conn, account);
     }
     let seq = front_seq(conn, account, None)?;
-    let sides = build(conn, account, ledger, seq)?;
+    let sides = build(account, ledger, seq, ops);
     store(conn, account, &sides, seq, &masks(ledger))
 }
 
@@ -141,12 +147,11 @@ fn append(account: &str, sides: &mut Sides, o: &Op, ledger: &Ledger) -> bool {
     true
 }
 
-fn build(conn: &Connection, account: &str, ledger: &Ledger, seq: i64) -> anyhow::Result<Sides> {
+fn build(account: &str, ledger: &Ledger, seq: i64, ops: &[Op]) -> Sides {
     BUILDS.with(|c| c.set(c.get() + 1));
-    let ops = crate::fronts::account_ops(conn, account)?;
-    let side = |mask| Index::from_ops_masked(account, &ops, mask, Some(seq));
+    let side = |mask| Index::from_ops_masked(account, ops, mask, Some(seq));
     let with = (ledger.pub_without_unproven != ledger.pub_with_unproven).then(|| side(&ledger.pub_with_unproven));
-    Ok(Sides { without: side(&ledger.pub_without_unproven), with })
+    Sides { without: side(&ledger.pub_without_unproven), with }
 }
 
 /// The masks a row was folded under. A row whose digest differs answers nothing.

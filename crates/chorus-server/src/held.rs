@@ -927,9 +927,11 @@ fn refresh_account_projections(
     excluded_reversals: &BTreeSet<String>,
 ) -> anyhow::Result<()> {
     crate::remap::recompute_reversals(conn, account, excluded_reversals)?;
-    crate::project::account_front(conn, &format!("account:{account}"))?;
-    crate::fronts::rebuild_account(conn, account)?;
-    publication::rebuild(conn, account)
+    // the three histories fold the same ops, each with its own mask
+    let ops = crate::fronts::account_ops(conn, account)?;
+    crate::project::account_front_of(conn, account, &ops)?;
+    crate::fronts::rebuild_account_of(conn, account, &ops)?;
+    publication::rebuild_of(conn, account, &ops)
 }
 
 /// Quarantine changes every answer about the account at once. The flag itself is what makes the
