@@ -2876,6 +2876,38 @@ fn a_late_change_brings_no_correction_forward() {
     }
 }
 
+/// D-549 for a redo that waits: it tells its change a whole delay after it was made, however old the change is.
+/// A change from before the redo that syncs later brings it no closer, and keeps its own time and alert.
+#[test]
+fn a_late_change_brings_no_redo_forward() {
+    let rules = json!({"stacking": "collapse", "allow_now": true});
+    for named in [false, true] {
+        for notify in ["default", "now"] {
+            let (mut w, kai, june) = slow_world(named);
+            let rin = w.member("Rin", json!({"announce": "everyone"}));
+            w.rules(rules.clone(), NOW - 1_500);
+            let entry = |id: &str| json!({"subject_type": "member", "subject_id": id, "level": "front"});
+            w.put(named, &[&rin], NOW);
+            let kai_in = w.body(named, "add", json!({"entry": entry(&kai)}), NOW + MINUTE);
+            notifier::process_due(&w.c, NOW + HOUR).unwrap();
+            w.body(named, "retract", json!({"target_op_id": kai_in}), NOW + HOUR);
+            notifier::process_due(&w.c, NOW + 2 * HOUR).unwrap();
+            assert_eq!(w.view(), ["Rin"], "precondition");
+            let redo = NOW + 3 * HOUR;
+            w.body(named, "unretract", json!({"target_op_id": kai_in}), redo);
+            let came = redo - 29 * MINUTE;
+            let o = w.body_op(named, "add", json!({"entry": entry(&june), "notify": notify}), came);
+            w.accept_from("tablet", o, redo + 3 * MINUTE);
+            let due = redo + SETTLE + 30 * MINUTE;
+            notifier::process_due(&w.c, due - 1).unwrap();
+            assert_eq!(w.view(), ["Rin"], "named {named} {notify}: too soon");
+            notifier::process_due(&w.c, due).unwrap();
+            assert_eq!((w.view().len(), w.since()), (3, came), "named {named} {notify}");
+            assert_eq!(w.inbox()[0], "Kai & June are fronting", "named {named} {notify}");
+        }
+    }
+}
+
 /// With `sequence`, somebody whom a correction takes out of a waiting reveal's switch stays in that reveal when
 /// they had left again anyway (D-531). Held review that holds nothing leaves it so.
 #[test]

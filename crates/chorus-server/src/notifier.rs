@@ -185,7 +185,8 @@ impl Queued {
     }
 
     /// **D-549, and its one place:** a reveal that takes the place of `waiting` keeps what of it is newer
-    /// than itself. Whether there was any: then it is due no sooner than `waiting` was.
+    /// than itself, or counts from later (a redo of an older change). Whether there was any: then it is due no
+    /// sooner than `waiting` was.
     fn carry(&mut self, waiting: &Queued) -> bool {
         let own = Carried {
             cause: waiting.cause.clone(),
@@ -196,7 +197,7 @@ impl Queued {
             draws: waiting.draws,
         };
         let (had, happened) = (self.carries.len(), self.happened());
-        let newer = waiting.carries.iter().chain([&own]).filter(|c| c.happened() > happened);
+        let newer = waiting.carries.iter().chain([&own]).filter(|c| c.happened().max(c.occurred_at) > happened);
         self.carries.extend(newer.cloned());
         self.carries.len() > had
     }
@@ -216,11 +217,13 @@ impl Queued {
         });
     }
 
-    /// The time this reveal says, where that was, and its alert: those of the newest change in it, but no time
-    /// before the one its own counts from. A silent correction has neither to give.
+    /// The time this reveal says, where that was, and its alert: those of the newest change in it, whether its
+    /// own or one it carries, but no time before the one its own counts from. A silent correction has neither to
+    /// give.
     fn says(&self) -> (i64, i32, Notify) {
         let own = (self.occurred_at, self.tz_offset_min);
-        let Some(newest) = self.carries.iter().filter(|c| c.tells()).max_by_key(|c| c.happened()) else {
+        let newer = self.carries.iter().filter(|c| c.tells() && c.happened() > self.happened());
+        let Some(newest) = newer.max_by_key(|c| c.happened()) else {
             return (own.0, own.1, self.notify);
         };
         let (at, tz) = if newest.occurred_at < own.0 { own } else { (newest.occurred_at, newest.tz_offset_min) };
