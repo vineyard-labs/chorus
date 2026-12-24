@@ -1085,8 +1085,9 @@ struct Row {
 const OF_FRONT_SQL: &str = "recipient_account_id = ?1 AND kind = 'switch'
     AND json_extract(payload, '$.follow_id') = ?2 AND coalesce(json_extract(payload, '$.front_id'), '') = ?3";
 
-/// What a reveal's row says. One that can't be read (damaged, or a newer build's) is passed over: it
-/// never keeps the owner from switching or undoing.
+/// What a reveal's row says. JSON of a shape this build doesn't know (a newer build's row) is passed over,
+/// and doesn't keep the owner from switching or undoing. A payload that is no JSON at all still does: SQLite
+/// refuses it before, in [`OF_FRONT_SQL`]. Nothing writes one.
 fn read_row<'a, T: Deserialize<'a>>(id: &str, payload: &'a str) -> Option<T> {
     let read = serde_json::from_str(payload);
     if let Err(e) = &read {
