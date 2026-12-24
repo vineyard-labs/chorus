@@ -29,4 +29,5 @@ mod identity_release;
 mod identity_switch_perms;
 mod identity_time_rules;
 mod remap_unpack;
+mod remap_unpack_privacy;
 mod remap_unpack_trash;

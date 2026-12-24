@@ -1199,7 +1199,7 @@ fn section_8_4_follower_surfaces_table_matrix() {
                 0,
                 json!({
                     "text": format!("hello from {mid}"),
-                    "author_ids": [mid],
+                    "authors": [mid],
                     "visibility": {"mode": "followers"},
                 }),
             ),
