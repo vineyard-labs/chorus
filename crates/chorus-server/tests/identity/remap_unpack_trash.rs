@@ -1331,8 +1331,9 @@ fn unpack_trash_5000_of_10k_switches() {
 
 /// What a due reveal costs the writer when it has to ask the past (`Sharing::seen_now`): somebody it names
 /// has left again and something is held, so the 10,000 front ops of the account are read and folded, once
-/// for the tick, whoever follows. Next to it the same with nothing held, which doesn't ask.
-/// It means something on a quiet machine only.
+/// for the tick, whoever follows. Next to it the same with nothing held, which doesn't ask. The limit is on
+/// one number: p50 at most 1 s with one follower, on named fronts (measured: 0.3 s, and under 2 ms with
+/// nothing held). It means something on a quiet machine only.
 ///
 /// Run with: `cargo test -p chorus-server --profile gate --test identity
 /// remap_unpack_trash::a_due_reveal_that_asks_the_past_of_10k_switches -- --exact --ignored --nocapture`
@@ -1342,6 +1343,7 @@ fn a_due_reveal_that_asks_the_past_of_10k_switches() {
     use chorus_core::identity::held::{Part, item_id};
     let _g = held::enable_ident3_for_test();
     const ROUNDS: usize = 9;
+    let mut limited = None;
     for (legacy, holds, followers) in
         [(false, false, 1), (false, true, 1), (false, true, 20), (true, false, 1), (true, true, 1)]
     {
@@ -1385,7 +1387,12 @@ fn a_due_reveal_that_asks_the_past_of_10k_switches() {
             took[ROUNDS / 2],
             took[ROUNDS - 1]
         );
+        if (legacy, holds, followers) == (false, true, 1) {
+            limited = Some(took[ROUNDS / 2]);
+        }
         notifier::process_due(conn, due).unwrap();
         assert_eq!(members("", &w.shown("")), [(String::new(), w.kb.clone())], "who came and went");
     }
+    let limited = limited.expect("measured");
+    assert!(limited <= std::time::Duration::from_secs(1), "p50 {limited:?}");
 }
