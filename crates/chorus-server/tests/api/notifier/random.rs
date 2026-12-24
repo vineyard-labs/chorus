@@ -226,7 +226,7 @@ impl History {
                     let undone = |(n, t): &(usize, &Turn)| *n > 0 && t.undone;
                     let turns = p.turns.iter().rev().enumerate().filter(|t| !unsaid(t) && !undone(t));
                     let mut last = turns.map(|(_, t)| t).take_while(|t| t.here == shown);
-                    Some(p.turns.len()).filter(|_| last.any(|t| t.due <= at))
+                    last.any(|t| t.due <= at).then_some(p.turns.len())
                 } else {
                     let ready = |t: &Turn| t.here == shown && t.due <= at;
                     p.turns.iter().skip(p.told).position(ready).map(|n| p.told + n + 1)

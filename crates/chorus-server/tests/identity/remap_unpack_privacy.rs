@@ -559,7 +559,7 @@ fn a_remap_after_its_own_reversal_changes_nothing() {
             assert_eq!(own(w), had, "{what}: {step}");
             let load = remap::load(&w.conn, &w.acct).unwrap();
             let kit = lineage::resolve_current(&load, std::slice::from_ref(&w.kit), at);
-            assert_eq!(kit, [w.kit.clone()], "{what}: {step}");
+            assert_eq!(kit, std::slice::from_ref(&w.kit), "{what}: {step}");
         };
 
         let back = accept(&w, &w.s1, reverse(&w.s1, 52, &remap_id(), true), LATER);
