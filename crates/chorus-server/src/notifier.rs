@@ -13,7 +13,8 @@
 //!
 //! Random draws come from the OS CSPRNG once and are stored in the row, so restarts don't redraw.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use chorus_core::front::{Notify, SubjectType};
 use chorus_core::front_projection::Current;
@@ -824,6 +825,8 @@ impl Sharing {
 enum Trigger<'a> {
     Front(&'a chorus_core::op::Op, &'a Before),
     Released(&'a crate::held::ReleasedCause, &'a Before),
+    /// The ops with these ids were taken back together.
+    Undone(&'a Rc<[String]>),
     /// Withdraw-only narrowing when a resolution, unproven restriction, or quarantine narrows or
     /// removes published presence (`Some(before)` stays silent on true no-ops; `None` always
     /// narrows pending/shown against current safe publication).
@@ -848,8 +851,8 @@ enum How {
     Placed(Vec<Presence>, Latest),
     /// A correction of the past, or a removal.
     Narrow,
-    /// An undo of the op with this id.
-    Undo(String),
+    /// An undo of the ops with these ids.
+    Undo(Rc<[String]>),
     /// That op after all.
     Redo(String),
     /// Nobody comes or goes: the sharing rules or only a state changed.
@@ -878,6 +881,7 @@ fn how(
             return Ok(if was == is { How::Same } else { How::Narrow });
         }
         Trigger::Narrowed(None) => return Ok(How::Narrow),
+        Trigger::Undone(ops) => return Ok(How::Undo(Rc::clone(ops))),
         Trigger::LateParent(id) => {
             let placed = is.iter().filter(|e| e.subject_id == *id).cloned().collect();
             let at = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Default };
@@ -915,7 +919,7 @@ fn how(
     let changed = was != is;
     let direct = event.front_id == if front.is_empty() { account } else { front };
     let notify = match &event.action {
-        Action::Change(Change::Retract { target_op_id }) => return Ok(How::Undo(target_op_id.clone())),
+        Action::Change(Change::Retract { target_op_id }) => return Ok(How::Undo([target_op_id.clone()].into())),
         Action::Change(Change::Unretract { target_op_id }) => return Ok(How::Redo(target_op_id.clone())),
         Action::Change(Change::Amend { .. }) => None,
         Action::Change(_) if event.history_only => None,
@@ -1007,83 +1011,185 @@ fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row
     Ok(out)
 }
 
-/// What `op` told this follower about `front`: `(id, which row replaced it, still waiting)`.
-/// `undone` picks a telling that was undone, for a redo.
-fn told(
-    conn: &Connection,
-    f: &Follow,
-    front: &str,
-    op: &str,
-    undone: bool,
-) -> anyhow::Result<Option<(Row, Option<String>, bool)>> {
-    let row = conn
+/// What `op` told this follower about `front`. `undone` picks a telling that was undone, for a redo.
+fn told(conn: &Connection, f: &Follow, front: &str, op: &str, undone: bool) -> anyhow::Result<Option<Queued>> {
+    let payload: Option<String> = conn
         .prepare_cached(&format!(
-            "SELECT id, due_at, created_at, payload, collapsed_into, delivered_at IS NULL AND cancelled_at IS NULL
-             FROM notification WHERE {OF_FRONT_SQL}
+            "SELECT payload FROM notification WHERE {OF_FRONT_SQL}
                AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5)
                AND coalesce(json_extract(payload, '$.undone'), 0) = ?6
              ORDER BY rowid DESC LIMIT 1"
         ))?
-        .query_row(params![f.follower, f.id, front, cause_of(op), op, undone], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get(5)?))
-        })
+        .query_row(params![f.follower, f.id, front, cause_of(op), op, undone], |r| r.get(0))
         .optional()?;
-    let Some((id, due, accepted_at, payload, into, live)) = row else { return Ok(None) };
-    let q: Queued = serde_json::from_str(&payload)?;
-    let live = live && q.state == QueueState::Pending;
-    Ok(Some((Row { id, due, accepted_at, q, stored: Some(payload) }, into, live)))
+    Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
 }
 
 /// Where a row stands in line: when it is due, and its id.
 type Place = (i64, String);
 
-/// Take `op`'s row out of the chain of what this follower was told: what came after it now follows
-/// what came before it. A row it had replaced, with nothing since, waits again exactly as it was
-/// (id, due time, draws, alert). Otherwise: who the follower knew before it, and the place in line
-/// after which they belong.
-fn undo(conn: &Connection, f: &Follow, front: &str, op: &str, now: i64) -> anyhow::Result<(Vec<Seen>, Option<Place>)> {
-    let Some((r, into, live)) = told(conn, f, front, op, false)? else { return Ok(Default::default()) };
-    conn.execute(
-        &format!(
-            "UPDATE notification SET payload = json_set(payload, '$.base', ?4, '$.before', json(?5))
-             WHERE {OF_FRONT_SQL} AND json_extract(payload, '$.base') IN (?6, ?7)"
-        ),
-        params![
-            f.follower,
-            f.id,
-            front,
-            r.q.base,
-            serde_json::to_string(&r.q.before)?,
-            r.id,
-            r.q.revealed_at.map(|at| at.to_string())
-        ],
-    )?;
-    conn.execute(
-        "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')),
-           cancelled_at = CASE WHEN ?2 THEN ?3 ELSE cancelled_at END WHERE id = ?1",
-        params![r.id, live, now],
-    )?;
-    let replaced = format!(
-        "collapsed_into = ?1 AND recipient_account_id = ?2 AND kind = 'switch' AND {PENDING_SQL}
-         AND coalesce(json_extract(payload, '$.undone'), 0) = 0"
-    );
-    if live {
-        let back = conn.execute(
-            &format!("UPDATE notification SET cancelled_at = NULL, collapsed_into = NULL WHERE {replaced}"),
-            params![r.id, f.follower],
-        )?;
-        if back > 0 {
-            return Ok(Default::default());
+/// What [`undo`] reads of a [`Queued`].
+#[derive(Deserialize)]
+struct Told<'a> {
+    state: QueueState,
+    #[serde(default)]
+    undone: bool,
+    #[serde(default)]
+    cause: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    revealed_at: Option<i64>,
+    #[serde(default, borrow)]
+    before: Option<&'a serde_json::value::RawValue>,
+}
+
+/// One reveal as it stands in the chain of what a follower was told about a front.
+struct Link {
+    id: String,
+    due: i64,
+    cancelled_at: Option<i64>,
+    into: Option<String>,
+    delivered: bool,
+    pending: bool,
+    undone: bool,
+    base: Option<String>,
+    revealed_at: Option<String>,
+    /// `Queued::before` as JSON
+    before: Rc<str>,
+    /// what has to be written: where it stands in line, what it follows, that it is undone
+    moved: bool,
+    linked: bool,
+    taken: bool,
+}
+
+/// Take the rows of `ops`, the last one told first, out of the chain of what this follower was told:
+/// what came after one now follows what came before it. A row it had replaced, with nothing since, waits
+/// again exactly as it was (id, due time, draws, alert). Otherwise, for each: who the follower knew
+/// before it, and the place in line after which they belong.
+///
+/// The chain is read once, whatever the number of ops: a remap can take back thousands (D-548).
+fn undo(
+    conn: &Connection,
+    f: &Follow,
+    front: &str,
+    ops: &[String],
+    now: i64,
+) -> anyhow::Result<Vec<(Vec<Seen>, Option<Place>)>> {
+    let mut wanted: HashMap<String, usize> = HashMap::new();
+    for (n, op) in ops.iter().enumerate() {
+        wanted.extend([(op.clone(), n), (cause_of(op), n)]);
+    }
+    // put in order here: SQLite would sort the payloads too
+    let mut read: Vec<(i64, [Option<usize>; 2], Link)> = Vec::new();
+    // the last row that tells each op; the rows that follow a row, and those one replaced
+    let mut told: Vec<Option<usize>> = vec![None; ops.len()];
+    let mut after: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut replaced: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT id, due_at, cancelled_at, collapsed_into, delivered_at IS NOT NULL, source_op_id, payload, rowid
+         FROM notification WHERE {OF_FRONT_SQL}"
+    ))?;
+    let mut rows = st.query(params![f.follower, f.id, front])?;
+    while let Some(r) = rows.next()? {
+        let q: Told = serde_json::from_str(r.get_ref(6)?.as_str()?)?;
+        let link = Link {
+            id: r.get(0)?,
+            due: r.get(1)?,
+            cancelled_at: r.get(2)?,
+            into: r.get(3)?,
+            delivered: r.get(4)?,
+            pending: q.state == QueueState::Pending,
+            undone: q.undone,
+            base: q.base,
+            revealed_at: q.revealed_at.map(|at| at.to_string()),
+            before: q.before.map_or_else(|| "[]".into(), |v| v.get().into()),
+            moved: false,
+            linked: false,
+            taken: false,
+        };
+        let tells = [q.cause, r.get(5)?].map(|cause| wanted.get(&cause?).copied().filter(|_| !link.undone));
+        read.push((r.get(7)?, tells, link));
+    }
+    read.sort_unstable_by_key(|(rowid, ..)| *rowid);
+    let mut chain: Vec<Link> = Vec::with_capacity(read.len());
+    for (n, (_, tells, link)) in read.into_iter().enumerate() {
+        for op in tells.into_iter().flatten() {
+            told[op] = Some(n);
         }
-        return Ok((r.q.before, Some((r.due, r.id))));
+        if let Some(base) = &link.base {
+            after.entry(base.clone()).or_default().push(n);
+        }
+        if let Some(into) = &link.into {
+            replaced.entry(into.clone()).or_default().push(n);
+        }
+        chain.push(link);
     }
-    if r.q.state == QueueState::Pending {
-        conn.execute(
-            &format!("UPDATE notification SET collapsed_into = ?3 WHERE {replaced}"),
-            params![r.id, f.follower, into],
-        )?;
+    let mut back = Vec::new();
+    for n in told.into_iter().flatten().collect::<BTreeSet<_>>().into_iter().rev() {
+        let r = &mut chain[n];
+        let before = r.before.clone();
+        let live = r.pending && !r.delivered && r.cancelled_at.is_none();
+        (r.undone, r.taken) = (true, true);
+        if live {
+            (r.cancelled_at, r.moved) = (Some(now), true);
+        }
+        let (id, due, base, into) = (r.id.clone(), r.due, r.base.clone(), r.into.clone());
+        let (was_pending, revealed_at) = (r.pending, r.revealed_at.clone());
+        let next: Vec<usize> = [Some(id.clone()), revealed_at]
+            .iter()
+            .flatten()
+            .flat_map(|at| after.remove(at).unwrap_or_default())
+            .collect();
+        for &m in &next {
+            let row = &mut chain[m];
+            (row.base, row.before, row.linked) = (base.clone(), before.clone(), true);
+        }
+        if let Some(base) = base {
+            after.entry(base).or_default().extend(next);
+        }
+        let (waits, kept): (Vec<usize>, Vec<usize>) =
+            replaced.remove(&id).unwrap_or_default().into_iter().partition(|m| chain[*m].pending && !chain[*m].undone);
+        if !kept.is_empty() {
+            replaced.insert(id.clone(), kept);
+        }
+        if live && !waits.is_empty() {
+            for m in waits {
+                let row = &mut chain[m];
+                (row.cancelled_at, row.into, row.moved) = (None, None, true);
+            }
+            continue;
+        }
+        if was_pending && !live {
+            for &m in &waits {
+                (chain[m].into, chain[m].moved) = (into.clone(), true);
+            }
+            if let Some(into) = into {
+                replaced.entry(into).or_default().extend(waits);
+            }
+        }
+        back.push((serde_json::from_str(&before)?, live.then_some((due, id))));
     }
-    Ok((r.q.before, None))
+    let mut place =
+        conn.prepare_cached("UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1")?;
+    let mut link = conn.prepare_cached(
+        "UPDATE notification SET payload = json_set(payload, '$.base', ?2, '$.before', json(?3)) WHERE id = ?1",
+    )?;
+    let mut take = conn.prepare_cached(
+        "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')) WHERE id = ?1",
+    )?;
+    for r in &chain {
+        if r.moved {
+            place.execute(params![r.id, r.cancelled_at, r.into])?;
+        }
+        if r.linked {
+            link.execute(params![r.id, r.base, r.before])?;
+        }
+        if r.taken {
+            take.execute([&r.id])?;
+        }
+    }
+    Ok(back)
 }
 
 /// Queue follower notifications after a `front.*` op of `account` (inside the ingest tx).
@@ -1111,6 +1217,12 @@ pub fn on_released_causes(
         queue_front_change(conn, account, Trigger::Released(cause, before), now)?;
     }
     Ok(())
+}
+
+/// [`on_front_op`] for many ops taken back at once (`ingest::close_unpacked`): the answer of
+/// undoing them one by one, the last first, without what each step in between would have shown.
+pub fn on_undone(conn: &Connection, account: &str, ops: Vec<String>, now: i64) -> anyhow::Result<()> {
+    queue_front_change(conn, account, Trigger::Undone(&ops.into()), now)
 }
 
 /// Withdraw already-shown or pending follower presence when a live resolution removes a folded
@@ -1299,12 +1411,12 @@ fn queue_for_front(
 ) -> anyhow::Result<()> {
     let ceiling = audience.ceiling;
     let shown = revealed(conn, &f.follower, &s.account, &ctx.id)?;
-    let (back, undone_at) = match &ctx.how {
-        How::Undo(op) => undo(conn, f, &ctx.id, op, now)?,
-        _ => Default::default(),
+    let undone = match &ctx.how {
+        How::Undo(ops) => undo(conn, f, &ctx.id, ops, now)?,
+        _ => Vec::new(),
     };
     let redo = match &ctx.how {
-        How::Redo(op) => told(conn, f, &ctx.id, op, true)?.map(|(r, ..)| (r.q, cause_of(op))),
+        How::Redo(op) => told(conn, f, &ctx.id, op, true)?.map(|q| (q, cause_of(op))),
         _ => None,
     };
     let mut queued = pending(conn, f, &ctx.id)?;
@@ -1358,7 +1470,8 @@ fn queue_for_front(
     let mut source = None;
     if !matches!(ctx.how, How::Same) {
         let mut from = known.clone();
-        from.extend(back.iter().cloned());
+        let back: BTreeSet<&Seen> = undone.iter().flat_map(|(back, _)| back).collect();
+        from.extend(back.into_iter().cloned());
         from.extend(redo.iter().flat_map(|(q, _)| q.view.clone()));
         let view = notify::plan(&from, placed, ctx.here, audience);
         let seen = s.narrow(&ctx.id, &view, audience);
@@ -1387,11 +1500,13 @@ fn queue_for_front(
             // last row's, from now.
             for r in earlier {
                 r.q.view.retain(|e| has(&view, e) || !has(&known, e) || has(&shown.view, e));
-                if undone_at.as_ref().is_none_or(|at| *at < (r.due, r.id.clone())) {
-                    let back = back.iter().filter(|e| has(&view, e) && has(&shown.view, e));
-                    let back: Vec<Seen> = back.filter(|e| !has(&r.q.view, e)).cloned().collect();
-                    r.q.view.extend(back);
-                    r.q.view.sort();
+                for (back, undone_at) in &undone {
+                    if undone_at.as_ref().is_none_or(|at| *at < (r.due, r.id.clone())) {
+                        let back = back.iter().filter(|e| has(&view, e) && has(&shown.view, e));
+                        let back: Vec<Seen> = back.filter(|e| !has(&r.q.view, e)).cloned().collect();
+                        r.q.view.extend(back);
+                        r.q.view.sort();
+                    }
                 }
             }
             let gone = base.iter().any(|e| !has(&seen, e) && has(&shown.view, e));
