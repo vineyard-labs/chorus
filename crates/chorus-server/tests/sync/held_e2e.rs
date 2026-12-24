@@ -533,15 +533,51 @@ pub(crate) async fn follow(s: &Srv, friend: &Value, phone: &mut Dev, handle: &st
     assert!(r.status().is_success(), "{}", r.status());
 }
 
+/// How long a test waits for what must come, however busy the PC is.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// Wait until the server has op `id` (it was committed).
 pub(crate) async fn committed(s: &Srv, id: &str) {
-    for _ in 0..200 {
+    let start = std::time::Instant::now();
+    while start.elapsed() < PATIENCE {
         if chorus_server::oplog::by_id(&s.conn(), id).unwrap().is_some() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the server never committed {id}");
+}
+
+/// Read what the server sends `d`, which has something to send itself, until the server has op `id`.
+pub(crate) async fn committed_by(s: &Srv, d: &mut Dev, id: &str) {
+    let start = std::time::Instant::now();
+    while chorus_server::oplog::by_id(&s.conn(), id).unwrap().is_none() {
+        assert!(start.elapsed() < PATIENCE, "the server never committed {id} of {}", d.name);
+        if d.step(Q).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// Read what the server sends `d` until it has every op of `ids` and the held items the server has now, and
+/// then until the socket is quiet. A quiet socket alone may only mean that the server is still busy.
+pub(crate) async fn caught_up(s: &Srv, d: &mut Dev, ids: &[String]) {
+    let start = std::time::Instant::now();
+    loop {
+        d.drain().await;
+        let missing: Vec<&String> = ids.iter().filter(|id| !d.rows.contains_key(*id)).collect();
+        let items = chorus_core::replica::held::items(d.replica.held_view_for_erase());
+        if missing.is_empty() && items == held_items(s, &d.account()) {
+            return;
+        }
+        assert!(start.elapsed() < PATIENCE, "{} never got {missing:?}, or the held items; it has {items:?}", d.name);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn held_items(s: &Srv, account: &str) -> Vec<chorus_core::identity::held::HeldItem> {
+    let _g = s.ident3().then(held::enable_ident3_for_test);
+    held::load_whole_ledger(&s.conn(), account).unwrap().map(|l| l.items).unwrap_or_default()
 }
 
 // ─── 1. a crash after the commit, and a stale device after a purge ──────────

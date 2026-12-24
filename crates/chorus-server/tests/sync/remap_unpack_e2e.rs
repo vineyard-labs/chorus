@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::common;
 use crate::held_e2e::{
-    Dev, Srv, Watch, agree, committed, config, enrol, follow, follower_never_sees, held_account, link, member,
-    none_lost, serve, switch,
+    Dev, Srv, Watch, agree, caught_up, committed, committed_by, config, enrol, follow, follower_never_sees,
+    held_account, link, member, none_lost, serve, switch,
 };
 
 const MINUTE: i64 = 60_000;
@@ -60,13 +60,14 @@ impl Planned {
         d.write("remap.create", &scope, Some(&remap), payload).await
     }
 
-    /// Two switches of this device from before the one in front: Kit, and then Rin.
-    async fn earlier_switches(&self, d: &mut Dev) {
+    /// Two switches of this device from before the one in front, Kit, and then Rin, which `s` then has.
+    async fn earlier_switches(&self, s: &Srv, d: &mut Dev) {
         let (scope, account, now) = (d.own_scope(), d.account(), chorus_server::now_ms());
         for (who, at) in [(&self.kit, now - 5 * MINUTE), (&self.rin, now - 4 * MINUTE)] {
             let entries = json!([{"subject_type": "member", "subject_id": who, "layer_id": "front"}]);
             let payload = json!({"action": "switch", "effective_at": at, "entries": entries});
-            d.write("front.change", &scope, Some(&account), payload).await;
+            let op = d.write("front.change", &scope, Some(&account), payload).await;
+            committed(s, &op).await;
         }
     }
 }
@@ -156,18 +157,18 @@ async fn e2e_held_remap_with_a_plan_across_a_restart() {
     let held_switch = switch(&mut phone, &p.zed).await;
     phone.drain().await;
     laptop.connect(&s).await;
-    laptop.drain().await;
+    caught_up(&s, &mut laptop, &[p.switched.clone(), held_switch.clone()]).await;
     let held = [p.zed.as_str(), p.kb.as_str(), "Zed", "Kb"];
     follower_never_sees(&s, &watch, &held, Some(&p.kit), "set up");
     agree(&s, &mut laptop, "set up");
 
     laptop.drop_socket();
     let header = p.replace(&mut laptop, &[&p.switched, &held_switch]).await;
-    p.earlier_switches(&mut phone).await;
+    p.earlier_switches(&s, &mut phone).await;
     phone.drain().await;
     laptop.connect(&s).await;
-    laptop.drain().await;
-    phone.drain().await;
+    committed_by(&s, &mut laptop, &header).await;
+    caught_up(&s, &mut phone, std::slice::from_ref(&header)).await;
     assert!(waits(&s, &watch.target, &header), "precondition: held");
     let all_agree = |s: &Srv, phone: &mut Dev, laptop: &mut Dev, want: (bool, Value, Value, bool), tag: &str| {
         assert_eq!(edited(s, &p), want, "{tag}: the server");
@@ -197,9 +198,10 @@ async fn e2e_held_remap_with_a_plan_across_a_restart() {
     assert!(sees.contains(&p.kit) && !sees.contains(&p.rin), "Kit does not go away early: {sees}");
     notifier::process_due(&s.conn(), chorus_server::now_ms()).unwrap();
     assert_eq!(follower_sees(&s, &watch), sees, "nor at the next tick");
-    phone.drain().await;
-    laptop.drain().await;
     assert_eq!(made(&s.conn()), unpacked(&header, 2));
+    for d in [&mut phone, &mut laptop] {
+        caught_up(&s, d, &unpacked(&header, 2)).await;
+    }
     all_agree(&s, &mut phone, &mut laptop, AFTER(), "applied");
     follower_never_sees(&s, &watch, &held, Some(&p.rin), "applied");
     assert!(!follower_sees(&s, &watch).contains(&p.kit), "who was there before Kit's switch is in front again");
@@ -237,30 +239,28 @@ async fn unpacked_ops_reach_the_pusher() {
         phone.drain().await;
         let p = planned(&mut phone).await;
         laptop.connect(&s).await;
-        laptop.drain().await;
+        caught_up(&s, &mut laptop, std::slice::from_ref(&p.switched)).await;
         let header = if held_first {
             laptop.drop_socket();
             let header = p.replace(&mut laptop, &[&p.switched]).await;
-            p.earlier_switches(&mut phone).await;
+            p.earlier_switches(&s, &mut phone).await;
             phone.drain().await;
             laptop.connect(&s).await;
-            laptop.drain().await;
-            phone.drain().await;
+            committed_by(&s, &mut laptop, &header).await;
+            caught_up(&s, &mut phone, std::slice::from_ref(&header)).await;
             assert_eq!(made(&s.conn()), Vec::<String>::new(), "precondition: held");
             apply(&mut phone, &header).await;
             header
         } else {
             p.replace(&mut phone, &[&p.switched]).await
         };
-        // live, over the sockets that are open
-        phone.drain().await;
-        laptop.drain().await;
         let want = unpacked(&header, 1);
-        assert_eq!(made(&s.conn()), want);
+        committed(&s, &derived(&header, "trash:marker")).await;
+        assert_eq!(made(&s.conn()), want, "held first: {held_first}");
+        // live, over the sockets that are open
         for d in [&mut phone, &mut laptop] {
-            let got: Vec<&String> = want.iter().filter(|id| d.rows.contains_key(*id)).collect();
-            assert_eq!(got, want.iter().collect::<Vec<_>>(), "held first: {held_first}");
-            assert_eq!(edited_on(d, &p), AFTER());
+            caught_up(&s, d, &want).await;
+            assert_eq!(edited_on(d, &p), AFTER(), "held first: {held_first}");
             agree(&s, d, "unpacked");
         }
         none_lost(&s, &[&phone, &laptop], "unpacked");
@@ -379,14 +379,14 @@ async fn killed_in_the_middle_of_an_unpack_nothing_is_half_made() {
         phone.drain().await;
         let p = planned(&mut phone).await;
         laptop.connect(&s).await;
-        laptop.drain().await;
+        caught_up(&s, &mut laptop, std::slice::from_ref(&p.switched)).await;
         laptop.drop_socket();
         let header = p.replace(&mut laptop, &[&p.switched]).await;
-        p.earlier_switches(&mut phone).await;
+        p.earlier_switches(&s, &mut phone).await;
         phone.drain().await;
         laptop.connect(&s).await;
-        laptop.drain().await;
-        phone.drain().await;
+        committed_by(&s, &mut laptop, &header).await;
+        caught_up(&s, &mut phone, std::slice::from_ref(&header)).await;
         assert!(waits(&s, &account, &header), "precondition: held");
         phone.drop_socket();
         laptop.drop_socket();
@@ -398,8 +398,9 @@ async fn killed_in_the_middle_of_an_unpack_nothing_is_half_made() {
             refuse(&cfg, Some("NEW.kind = 'remap.unpacked'"));
             s = serve(cfg, true).await;
             phone.connect(&s).await;
-            decided = Some(apply(&mut phone, &header).await);
-            phone.drain().await;
+            let op = apply(&mut phone, &header).await;
+            committed_by(&s, &mut phone, &op).await;
+            decided = Some(op);
             phone.drop_socket();
             assert!(!waits(&s, &account, &header) && made(&s.conn()).is_empty(), "precondition: applied, not unpacked");
             cfg = s.stop().await;
@@ -435,12 +436,15 @@ async fn killed_in_the_middle_of_an_unpack_nothing_is_half_made() {
             assert_eq!(made(&s.conn()), Vec::<String>::new(), "{tag}: it still waits");
             assert_eq!(edited(&s, &p), BEFORE(), "{tag}: it still waits");
         }
+        // the phone sends the Apply again, if the server doesn't have it
+        phone.reload();
+        phone.connect(&s).await;
+        committed_by(&s, &mut phone, &derived(&header, "trash:marker")).await;
+        laptop.reload();
+        laptop.connect(&s).await;
         for d in [&mut phone, &mut laptop] {
-            d.reload();
-            d.connect(&s).await;
-            d.drain().await;
+            caught_up(&s, d, &unpacked(&header, 1)).await;
         }
-        laptop.drain().await;
         assert_eq!(made(&s.conn()), unpacked(&header, 1), "{tag}: made once");
         assert_eq!(edited(&s, &p), AFTER(), "{tag}");
         for d in [&mut phone, &mut laptop] {
