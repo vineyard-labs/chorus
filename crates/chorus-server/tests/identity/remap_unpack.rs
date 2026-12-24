@@ -292,7 +292,7 @@ fn handle_move_stamp_beats_the_edit_it_rebased_on() {
         let sets: Vec<Op> = made(&w.conn).into_iter().filter(|o| o.kind == "member.set").collect();
         let last = kit.hlc.max(kb.hlc);
         assert_eq!(sets[0].hlc, Hlc { c: last.c + 1, node: SERVER_NODE, ..last }, "just after the last handle edit");
-        assert_eq!(sets[1].hlc, Hlc { c: last.c + 2, node: SERVER_NODE, ..last });
+        assert_eq!(sets[1].hlc, sets[0].hlc, "one stamp for both lists");
         assert_eq!(handles(&w.conn, &w.kb), ["ash", "wren"]);
         devices_agree(&w);
         // and a handle edit the person makes after that wins as usual
@@ -492,22 +492,98 @@ fn transient_error_fails_the_push() {
     assert_eq!(noted, 1, "the entry is what met the lock");
 }
 
-/// The header's counter is about to run out: the stamps carry into the next millisecond, in order.
+/// A device whose clock is ahead of its wall clock stamps op after op in one millisecond, counting up.
+/// What the person changes right after confirming still wins over the plan: every entry and record has
+/// the header's own time and counter.
 #[test]
-fn unpack_stamps_carry_past_u16() {
+fn an_edit_right_after_confirming_wins_while_held() {
+    let _g = held::enable_ident3_for_test();
+    let w = system("up-next");
+    let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+    let plan = vec![archive(&w.kc), archive(&w.rin), archive(&w.kit), add_to(&group(), &w.kb)];
+    let h = held_header(&w, 40, plan, &[&sw.id]);
+    let retract = |action: &str| json!({"action": action, "target_op_id": sw.id});
+    for (n, kind, entity, payload) in [
+        (50, "member.archive", &w.kit, json!({})),
+        (51, "member.unarchive", &w.kit, json!({})),
+        (52, "group.add_member", &group(), json!({"member_id": w.kb})),
+        (53, "group.remove_member", &group(), json!({"member_id": w.kb})),
+        (54, "front.change", &w.acct, retract("retract")),
+        (55, "front.change", &w.acct, retract("unretract")),
+    ] {
+        let mut o = mk_op(&w.s1, n, kind, 1, Some(entity), 0, payload);
+        o.hlc = Hlc { c: h.hlc.c + 1 + (n - 50) as u16, ..h.hlc };
+        push(&w.conn, &w.s1, o, T + 2, false);
+    }
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([superseded(&[2, 3])])));
+    assert_eq!((archived(&w.conn, &w.kit), in_group(&w.conn, &w.kb)), (false, false));
+    let trash = oplog::by_id(&w.conn, &derived(&h, "trash:marker")).unwrap().unwrap();
+    assert_eq!(trash.payload["outcomes"], json!([superseded(&[0])]), "the switch stays out of Trash");
+    let at = Hlc { node: SERVER_NODE, ..h.hlc };
+    assert!(made(&w.conn).iter().all(|o| o.hlc == at), "{:?}", made(&w.conn));
+    devices_agree(&w);
+    w.backup_ok();
+}
+
+/// The same offline: the remap and a handle edit made right after it arrive in one push. The remap
+/// unpacks first; the edit is kept.
+#[test]
+fn an_edit_right_after_confirming_wins_in_one_push() {
+    let _g = held::enable_ident3_for_test();
+    let w = system("up-next-push");
+    let h = header(&w.s1, 40, &w.kit, &[&w.kb], usual(&w), &[]);
+    let mut edit = set_handles(&w.s1, 50, &w.kb, &["ash"]);
+    edit.hlc = Hlc { c: h.hlc.c + 1, ..h.hlc };
+    let h = push(&w.conn, &w.s1, h, T + 1, false);
+    assert_eq!(handles(&w.conn, &w.kb), ["wren"]);
+    push(&w.conn, &w.s1, edit, T + 1, false);
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([])));
+    assert_eq!(handles(&w.conn, &w.kb), ["ash"]);
+    devices_agree(&w);
+}
+
+/// Two devices confirm a remap each at one time and counter, so their plans have one stamp. No two ops
+/// may write a field with it: which one wins would depend on the order they arrive in.
+#[test]
+fn two_plans_with_one_stamp_never_write_one_field() {
+    let _g = held::enable_ident3_for_test();
+    let w = system("up-tie");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["wren", "robin"]), T, false);
+    let first = header(&w.s1, 40, &w.kit, &[&w.kb], usual(&w), &[]);
+    let first = push(&w.conn, &w.s1, first, T + 1, false);
+    let plan = vec![archive(&w.kit), add_to(&group(), &w.kb), move_handle("robin", &w.kit, &w.kb)];
+    let mut second = header(&w.s2, 41, &w.kit, &[&w.kb], plan, &[]);
+    second.entity_id = Some(uid(151));
+    second.hlc = Hlc { node: first.hlc.node + 1, ..first.hlc };
+    second.seen_seq = oplog::max_seq(&w.conn, &first.scope).unwrap();
+    let second = push(&w.conn, &w.s2, second, T + 1, false);
+    assert_eq!(outcomes(&w.conn, &second), Some(json!([superseded(&[0, 1])])));
+    assert_eq!(handles(&w.conn, &w.kb), ["wren", "robin"]);
+    let at = Hlc { node: SERVER_NODE, ..first.hlc };
+    let sets: Vec<Hlc> = made(&w.conn).into_iter().filter(|o| o.kind == "member.set").map(|o| o.hlc).collect();
+    assert_eq!(sets, [at, at, Hlc { c: at.c + 1, ..at }, Hlc { c: at.c + 1, ..at }]);
+    devices_agree(&w);
+    w.backup_ok();
+}
+
+/// A second handle move of the same members goes just after the first; a counter that runs out carries
+/// into the next millisecond.
+#[test]
+fn a_second_handle_move_goes_after_the_first() {
     let _g = held::enable_ident3_for_test();
     let w = system("up-carry");
-    let mut op = header(&w.s1, 40, &w.kit, &[&w.kb], vec![archive(&w.kit), archive(&w.rin), archive(&w.kc)], &[]);
-    op.hlc.c = u16::MAX - 1;
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["wren", "robin"]), T, false);
+    let plan = vec![move_handle("wren", &w.kit, &w.kb), move_handle("robin", &w.kit, &w.kb)];
+    let mut op = header(&w.s1, 40, &w.kit, &[&w.kb], plan, &[]);
+    op.hlc.c = u16::MAX;
     let h = push(&w.conn, &w.s1, op, T + 1, false);
-    let stamps: Vec<Hlc> = made(&w.conn).iter().map(|o| o.hlc).collect();
-    let at = |pt: u64, c: u16| Hlc { pt, c, node: SERVER_NODE };
-    assert_eq!(
-        stamps,
-        [at(h.hlc.pt, u16::MAX), at(h.hlc.pt + 1, 0), at(h.hlc.pt + 1, 1), at(h.hlc.pt + 1, 2), at(h.hlc.pt + 1, 3)]
-    );
-    assert!(stamps.iter().all(|s| *s > h.hlc));
+    let at = Hlc { node: SERVER_NODE, ..h.hlc };
+    let next = Hlc { pt: at.pt + 1, c: 0, ..at };
+    assert_eq!(made(&w.conn).iter().map(|o| o.hlc).collect::<Vec<_>>(), [at, at, next, next, at, at]);
     assert_eq!(outcomes(&w.conn, &h), Some(json!([])));
+    assert_eq!(handles(&w.conn, &w.kb), ["wren", "robin"]);
+    devices_agree(&w);
 }
 
 /// Another op, ours or somebody else's, is under an id the server derives: it stays, and the entry says so.

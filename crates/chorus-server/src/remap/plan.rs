@@ -12,8 +12,8 @@
 //! - **Once**: each part ends with the server's `remap.unpacked`, whose id is derived from the header. It
 //!   is in the log, so a rebuild, a backup and every device have it, and it is the only state.
 //! - **What**: ids `UUIDv5(header id, "<part>:<index>")` (a handle move's second op adds `:to`, a part's
-//!   record is `<part>:marker`), device `server`, the header's times, and stamps just after the header's,
-//!   so that anything the person wrote after confirming wins.
+//!   record is `<part>:marker`), device `server`, the header's times, and the header's stamp with the
+//!   server's node, so that anything the person wrote after confirming wins.
 //! - **Each entry stands alone** ([`Unpack::entry`]): judged by the checks a pushed op gets
 //!   (`ingest::refusal_of`) and stored in its own savepoint, one after the other. An entry that can't be
 //!   made is recorded by code and nothing else is lost; only a failure that says nothing about the entry
@@ -180,18 +180,12 @@ fn unpack(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result
         now,
     };
     let entries = |part: &str| plan[part].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut clock = HlcClock::resume(SERVER_NODE, header.hlc);
-    if part == TRASH {
-        // the plan's order: after the edits and their record, whether or not they were made
-        for _ in entries(EDITS) {
-            clock.tick(0);
-        }
-        clock.tick(0);
-    }
+    // One stamp for all: above the header by its node, and below whatever the device writes next, which counts
+    // one up at least. Entries need no order among themselves: no two write one field, but for handle moves.
+    let at = Hlc { node: SERVER_NODE, ..header.hlc };
     let mut made = Vec::new();
     let mut not_made: BTreeMap<NotMade, Vec<usize>> = BTreeMap::new();
     for (index, entry) in entries(part).iter().enumerate() {
-        let at = clock.tick(0);
         let make = || if part == EDITS { u.edit(index, entry, at) } else { u.trash(index, entry, at) };
         match db::savepoint(conn, "unpack_entry", make) {
             Ok(ops) => made.extend(ops),
@@ -207,7 +201,7 @@ fn unpack(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result
     }
     let outcomes: Vec<Value> = not_made.iter().map(|(why, indexes)| why.outcome(indexes)).collect();
     let record = json!({"remap_op_id": header.id, "part": part, "outcomes": outcomes});
-    let mut record = u.judged(marker_id(&id, part), "remap.unpacked", None, record, clock.tick(0))?;
+    let mut record = u.judged(marker_id(&id, part), "remap.unpacked", None, record, at)?;
     ingest::close_unpacked(conn, &made, &mut record, now)?;
     made.push(record);
     Ok(Some(made))
@@ -303,8 +297,8 @@ impl Unpack<'_> {
     }
 
     /// `handle.move` is intent: both lists are the current ones, less and more the handle, so an edit of
-    /// another handle of either member is kept. They are stamped just after the last handle edit they
-    /// were rebased on, or the row's per-field clock would drop them.
+    /// another handle of either member is kept. A list that was edited at `at` or later is stamped just
+    /// after that edit, or the row's per-field clock would drop it. Both ops have one stamp.
     fn move_handle(
         &self,
         index: usize,
@@ -322,21 +316,26 @@ impl Unpack<'_> {
         if !off && !on && !holds {
             return Err(NotMade::Superseded.into());
         }
-        // ticked for what is written only: a half that is there already is the clock the other half was
-        // stamped after, so what a restore lost comes back with the stamp it had
-        let edited = [&giver, &heir].into_iter().flatten().filter_map(|m| m.clock("handles")).max();
-        let mut clock = HlcClock::resume(SERVER_NODE, edited.map_or(at, |e| e.max(at)));
+        // of the lists that are written: a half that is there already has the stamp the other one had, so
+        // what a restore lost comes back with it
+        let half = if off { oplog::by_id(self.conn, &id)? } else { oplog::by_id(self.conn, &to_id)? };
+        let at = half.map_or(at, |o| o.hlc);
+        let written = [(!off, &giver), (!on, &heir)].into_iter().filter_map(|(w, m)| m.as_ref().filter(|_| w));
+        let at = match written.filter_map(|m| m.clock("handles")).max() {
+            Some(edited) if edited >= at => HlcClock::resume(SERVER_NODE, edited).tick(0),
+            _ => at,
+        };
         let mut made = Vec::new();
         if let Some(m) = giver.filter(|_| !off && holds) {
             let left: Vec<_> = m.handles.into_iter().filter(|h| h != handle).collect();
-            made.push(self.write(id, SET, Some(from), json!({"handles": left}), clock.tick(0))?);
+            made.push(self.write(id, SET, Some(from), json!({"handles": left}), at)?);
         }
         if !on {
             let mut handles = heir.filter(|m| !m.deleted).ok_or(NotMade::GONE)?.handles;
             if !handles.iter().any(|h| h == handle) {
                 handles.push(handle.into());
             }
-            made.push(self.write(to_id, SET, Some(to), json!({"handles": handles}), clock.tick(0))?);
+            made.push(self.write(to_id, SET, Some(to), json!({"handles": handles}), at)?);
         }
         Ok(made)
     }
@@ -405,8 +404,10 @@ impl Unpack<'_> {
             && o.scope == self.header.scope
     }
 
+    /// An edit has a later stamp than `at`. One with the same stamp is another plan's (two devices can
+    /// confirm at one time and counter) and did the same: two ops never write a field with one stamp.
     fn not_superseded(&self, edited: Option<Hlc>, at: Hlc) -> anyhow::Result<()> {
-        if edited.is_some_and(|e| e > at) { Err(NotMade::Superseded.into()) } else { Ok(()) }
+        if edited.is_some_and(|e| e >= at) { Err(NotMade::Superseded.into()) } else { Ok(()) }
     }
 
     fn member(&self, id: &str) -> anyhow::Result<Option<Member>> {

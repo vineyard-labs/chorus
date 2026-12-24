@@ -755,12 +755,13 @@ has no record is made there, in the same transaction, and its ops go out with th
 restore push, an import, a rebuild and a quarantined account make nothing; a server that starts looks
 once more (32 headers or 2 s, the rest in `/admin/health`) for what a repair or a crash left.
 
-- Each op has device `server`, the header's times and offset, and a stamp just after the header's, in the
-  plan's order (the counter carries into the next millisecond), so anything the person changed after
-  confirming wins and is recorded `superseded`.
+- Each op has device `server`, the header's times and offset, and one stamp: the header's time and
+  counter with the server's node. That is after the header and before the device's next write, also when
+  the device's clock is ahead and it only counts up, so anything the person changed after confirming
+  wins and is recorded `superseded`. Entries need no order among themselves: no two write one field.
 - `handle.move` reads both members' lists as they are now, takes the handle off one and puts it on the
-  other, both or neither, stamped just after the last handle edit of either. It is superseded only when
-  `from` no longer has the handle.
+  other, both or neither. If a handle edit of either is at or above the stamp (another move of the plan
+  is), both ops are stamped just after it. It is superseded only when `from` no longer has the handle.
 - An entry stands alone: judged as a pushed op (`ingest::refusal_of`) and stored in a savepoint of its
   own before the next is judged. What can't be made is recorded by code: `gone` (no such member or group
   in this account, or a deleted group), `deleted` (a deleted member archived or added to a group),
