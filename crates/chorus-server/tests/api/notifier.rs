@@ -2201,3 +2201,81 @@ fn rows_from_an_older_build_get_the_owners_whole_delay_at_start() {
         }
     }
 }
+
+/// The switch that put Kai in front is undone, and Kai is archived or deleted, in either order: the
+/// friend goes back to who they knew before, or to nobody, once: after the delay from the undo, with no
+/// alert and nothing that says why.
+#[test]
+fn an_undo_takes_away_someone_archived_or_deleted_in_either_order() {
+    let mut cases = Vec::new();
+    for named in [false, true] {
+        for gone in ["member.archive", "member.delete"] {
+            for blurred in [false, true] {
+                for june_before in [false, true] {
+                    cases.push((named, gone, blurred, june_before));
+                }
+            }
+        }
+    }
+    for case in cases {
+        let (named, gone, blurred, june_before) = case;
+        let run = |gone_first: bool| {
+            let (mut w, kai, june) = slow_world(named);
+            if blurred {
+                w.rules(json!({"hidden_subjects":"someone"}), NOW - 1500);
+                w.announce(&kai, json!("nobody"), NOW - 1400);
+            }
+            if june_before {
+                w.put(named, &[&june], NOW - 100 * MINUTE);
+                notifier::process_due(&w.c, NOW - 1).unwrap();
+            }
+            let switch = w.put(named, &[&kai], NOW);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            let shown = if blurred { "Someone" } else { "Kai" };
+            assert_eq!(w.view(), [shown], "{case:?}: precondition");
+            let (inbox, undo) = (w.inbox(), NOW + 2 * HOUR);
+            if gone_first {
+                w.push(gone, &kai, json!({}), undo - MINUTE);
+            }
+            w.body(named, "retract", json!({"target_op_id":switch}), undo);
+            if !gone_first {
+                w.push(gone, &kai, json!({}), undo + MINUTE);
+            }
+            let due = undo + SETTLE + 30 * MINUTE;
+            notifier::process_due(&w.c, due - 1).unwrap();
+            assert_eq!(w.view(), [shown], "{case:?} gone first {gone_first}: not before the delay");
+            notifier::process_due(&w.c, due).unwrap();
+            let left: &[&str] = if june_before { &["June"] } else { &[] };
+            assert_eq!(w.view(), left, "{case:?} gone first {gone_first}");
+            assert_eq!(w.inbox(), inbox, "{case:?} gone first {gone_first}: no alert");
+            assert!(pending_for(&w, &w.friend).is_empty(), "{case:?}");
+            let view = notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap().to_string();
+            assert!(!view.contains("archiv") && !view.contains("delet"), "{view}");
+            view
+        };
+        // the ids are the clock's and the worlds' own; the rest is the same whichever came first
+        let ids = |v: String| v.split('"').filter(|s| !s.starts_with("01")).collect::<Vec<_>>().join("\"");
+        assert_eq!(ids(run(true)), ids(run(false)), "{case:?}");
+    }
+}
+
+/// Kai is archived or deleted but still in front, and a mistake from before is undone: nobody left, so
+/// the undo changes nothing for the friend.
+#[test]
+fn an_undo_elsewhere_leaves_someone_archived_who_is_still_in_front() {
+    for named in [false, true] {
+        for gone in ["member.archive", "member.delete"] {
+            let (mut w, kai, june) = slow_world(named);
+            let old = w.put(named, &[&june], NOW - 100 * MINUTE);
+            notifier::process_due(&w.c, NOW - 1).unwrap();
+            w.put(named, &[&kai], NOW);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            assert_eq!(w.view(), ["Kai"], "precondition");
+            w.push(gone, &kai, json!({}), NOW + HOUR);
+            w.body(named, "retract", json!({"target_op_id":old}), NOW + 2 * HOUR);
+            assert!(pending_for(&w, &w.friend).is_empty(), "named {named} {gone}: nothing to tell");
+            notifier::process_due(&w.c, NOW + 9 * HOUR).unwrap();
+            assert_eq!(w.view(), ["Kai"], "named {named} {gone}");
+        }
+    }
+}

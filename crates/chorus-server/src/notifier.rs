@@ -729,6 +729,16 @@ impl Sharing {
         Ok(p)
     }
 
+    /// Is this subject in `front`, deleted or archived as they may be?
+    fn still_in(&self, conn: &Connection, front: &str, subject: &str) -> anyhow::Result<bool> {
+        let id = if front.is_empty() { &self.account } else { front };
+        let here = match &self.published {
+            Some(p) => p.view.fronts.get(id).map(|f| f.notifications.clone()).unwrap_or_default(),
+            None => front_presence_from_current(conn, &self.account, self.current.as_ref(), front)?,
+        };
+        Ok(here.iter().any(|e| e.subject_id == subject))
+    }
+
     fn safe_front_name(&self, front_id: &str) -> Option<String> {
         if front_id.is_empty() {
             return None;
@@ -765,6 +775,24 @@ impl Sharing {
     fn allowed(&self, view: &[Seen], a: &Audience) -> Vec<Seen> {
         let here = |s: &&Seen| !matches!(s, Seen::Subject { subject_id, .. } if self.absent.contains(subject_id));
         notify::narrow(view.iter().filter(here), a)
+    }
+
+    /// What of the shown `view` a correction starts from: what differs from it is news. [`Sharing::allowed`],
+    /// and also whoever was deleted or archived and is in `front` no more: they are what it takes away, in
+    /// whichever order they went.
+    fn standing(&self, conn: &Connection, front: &str, view: &[Seen], a: &Audience) -> anyhow::Result<Vec<Seen>> {
+        let mut out = notify::narrow(view, a);
+        let mut still = BTreeSet::new();
+        for e in &out {
+            if let Seen::Subject { subject_id, .. } = e
+                && self.absent.contains(subject_id)
+                && self.still_in(conn, front, subject_id)?
+            {
+                still.insert(subject_id.clone());
+            }
+        }
+        out.retain(|e| !matches!(e, Seen::Subject { subject_id, .. } if still.contains(subject_id)));
+        Ok(out)
     }
 
     /// [`Sharing::allowed`], less the layers `front` doesn't notify about, named or "someone".
@@ -1292,7 +1320,7 @@ fn queue_for_front(
         Some(r) => s.seen_now(&r.q, audience, &ctx.states, &shown.states),
         None if matches!(ctx.how, How::Switch(_)) => (shown.view.clone(), shown.states.clone()),
         // a layer taken out just now is news
-        None => (s.allowed(&known, audience), shown.states.clone()),
+        None => (s.standing(conn, &ctx.id, &known, audience)?, shown.states.clone()),
     };
     let row = |q: Queued| Row {
         id: chorus_core::id::new_id(now as u64, rand::random()),

@@ -122,7 +122,9 @@ them: they come in alone, from then on.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
 it had replaced waits again as it was, with its time, delay and alert. If the mistake was already
-shown, the friend goes back to who they knew, after the usual delay and without an alert. Taking away
+shown, the friend goes back to who they knew, after the usual delay and without an alert. That holds
+for someone archived or deleted too, whether that was before the undo or after it; archiving someone who is
+still in front tells the friend nothing. Taking away
 access to a front, or deleting it, ends this for good: an undo never brings back something from before.
 
 **A status that waits (D-138)** has its own delay, and holds back the reveal it joins. Made private,
