@@ -6,7 +6,7 @@
 //!   rebuild). For each active follower it computes the privacy-filtered view; if that differs
 //!   from what is already revealed or queued, it queues one `notification` row with a randomized
 //!   `due_at` (settle + delay; late arrivals spread over 2 min) and collapses older pending rows.
-//!   A retraction that brings the view back to what was revealed cancels what's pending.
+//!   An undo takes the rows of what it undoes out again (`undo`): a reveal they had replaced waits again.
 //! - [`process_due`] runs every few seconds. At `due_at` it **reveals** the view (the follower
 //!   view changes only here, §5) and then delivers, holds (quiet hours), queues for a digest, or
 //!   just reveals (silent/muted/filtered).
@@ -1145,9 +1145,6 @@ fn how(
             let was = before.pool(conn, account, front)?;
             let changed = was != is;
             let direct = cause.front_id == if front.is_empty() { account } else { front };
-            if !changed && !direct {
-                return Ok(How::Same);
-            }
             if !changed {
                 return Ok(How::Same);
             }
