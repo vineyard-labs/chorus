@@ -754,7 +754,10 @@ ends by asking which of the account's plans are due: the header folds applied an
 was discarded with `companion_action: "release"` (edits only, reversed or not). A plan that is due and
 has no record is made there, in the same transaction, and its ops go out with the op that caused it. A
 restore push, an import, a rebuild and a quarantined account make nothing; a server that starts looks
-once more (32 headers or 2 s, the rest in `/admin/health`) for what a repair or a crash left.
+once more (32 headers or 2 s, the rest in `/admin/health`) for what a repair or a crash left, the
+accounts the last start left first. An unpack that fails as a whole refuses nothing: it is counted in
+`/admin/health` and tried again by the next start or a new decision about that remap (applied,
+discarded, reversed), not by every switch.
 
 - Each op has device `server`, the header's times and offset, and one stamp: the header's time and
   counter with the server's node. That is after the header and before the device's next write, also when

@@ -46,9 +46,8 @@ use crate::{db, held, oplog};
 const EDITS: &str = "edits";
 const TRASH: &str = "trash";
 
-/// `server_meta` key: what the last [`catch_up`] left, as one missing record of each header, for
-/// [`waiting`].
-const LEFT_KEY: &str = "remap_catch_up_left";
+/// `server_meta` key: the plans that are to be unpacked and are not ([`Waits`]).
+const WAITS_KEY: &str = "remap_unpack_waits";
 
 /// An account's remaps with a plan, oldest first.
 const HEADERS: &str = "SELECT r.id, r.op_id, r.reversed_at IS NOT NULL FROM remap r JOIN op o ON o.id = r.op_id
@@ -100,6 +99,50 @@ fn open_headers(conn: &Connection, account: &str) -> anyhow::Result<Vec<Header>>
     Ok(open)
 }
 
+/// The plans that are to be unpacked and are not, by header op: what the last [`catch_up`] had no time for,
+/// and what failed as a whole since. Bookkeeping for `/admin/health` and for when to try again; whether a
+/// part was made is never read from it. It holds ids only.
+struct Waits {
+    stored: String,
+    by_header: BTreeMap<String, Wait>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Wait {
+    account: String,
+    /// It was tried under this [`decision`] and failed: trying again costs the whole plan, so it is not
+    /// done at every switch, but at the next start or with a new decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_under: Option<String>,
+}
+
+impl Waits {
+    fn load(conn: &Connection) -> anyhow::Result<Waits> {
+        let stored = db::meta(conn, WAITS_KEY)?.unwrap_or_else(|| "{}".into());
+        // unreadable counts as empty: bookkeeping refuses nobody's push
+        Ok(Waits { by_header: serde_json::from_str(&stored).unwrap_or_default(), stored })
+    }
+
+    fn save(&self, conn: &Connection) -> anyhow::Result<()> {
+        let text = serde_json::to_string(&self.by_header)?;
+        if text != self.stored {
+            db::set_meta(conn, WAITS_KEY, &text)?;
+        }
+        Ok(())
+    }
+
+    fn failed(&mut self, h: &Header, account: &str, decision: String) {
+        self.by_header.insert(h.op_id.clone(), Wait { account: account.into(), failed_under: Some(decision) });
+    }
+}
+
+/// What the person's decisions about `h` are now, to tell a new one from the one an unpack failed under.
+fn decision(ledger: &Ledger, h: &Header) -> String {
+    let by = ledger.items.iter().filter(|i| i.op_id == h.op_id).filter_map(|i| i.resolution_op.as_deref());
+    let reversed = ledger.reversed_overrides.get(&h.remap).copied().unwrap_or(h.reversed);
+    format!("{reversed}:{}", by.collect::<Vec<_>>().join(","))
+}
+
 /// The open parts of `h` that are to be made now (D-548): all of them once the header folds applied and
 /// participates; only the edits when the discard that won asks for them, which stands whether or not the
 /// remap was reversed. Asked of the ledger alone, so a restored remap that still waits is not due, and an
@@ -130,26 +173,53 @@ pub fn after_ledger(conn: &Connection, account: &str, ledger: &Ledger, now: i64)
     if ledger.quarantined {
         return Ok(made);
     }
+    let open = open_headers(conn, account)?;
+    if open.is_empty() {
+        return Ok(made);
+    }
+    let mut waits = Waits::load(conn)?;
     // `ledger` answers for every header, also after one was unpacked: whether a remap applies is decided
     // by resolutions and reversals, and no plan makes either
-    for h in open_headers(conn, account)? {
-        for (part, _) in parts_due(conn, ledger, &h)? {
-            made.extend(unpack_apart(conn, &h, part, now)?.unwrap_or_default());
+    for h in &open {
+        let due = parts_due(conn, ledger, h)?;
+        let decision = decision(ledger, h);
+        let failed_under = waits.by_header.get(&h.op_id).and_then(|w| w.failed_under.as_ref());
+        if !due.is_empty() && failed_under == Some(&decision) {
+            continue;
+        }
+        waits.by_header.remove(&h.op_id);
+        for (part, _) in due {
+            match unpack_apart(conn, h, part, now)? {
+                Unpacked::Made(ops) => made.extend(ops),
+                Unpacked::NoPlan => {}
+                Unpacked::Failed => waits.failed(h, account, decision.clone()),
+            }
         }
     }
+    waits.save(conn)?;
     Ok(made)
 }
 
-/// [`unpack`] in a savepoint of its own. What fails outside an entry (its record can't be stored)
-/// is logged and leaves the part open for the next write or start: it says nothing about the op that
-/// made the remap apply, which must not be refused for it.
-fn unpack_apart(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result<Option<Vec<Op>>> {
+/// What became of one part of a plan.
+enum Unpacked {
+    Made(Vec<Op>),
+    /// There is no plan to read (a purged header).
+    NoPlan,
+    /// Something outside its entries failed (its record can't be stored), and the part is still open.
+    Failed,
+}
+
+/// [`unpack`] in a savepoint of its own. What fails outside an entry is logged and leaves the part open:
+/// it says nothing about the op that made the remap apply, which must not be refused for it.
+fn unpack_apart(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result<Unpacked> {
     match db::savepoint(conn, "unpack_part", || unpack(conn, h, part, now)) {
-        Err(e) if !ingest::is_transient(&e) => {
+        Ok(Some(ops)) => Ok(Unpacked::Made(ops)),
+        Ok(None) => Ok(Unpacked::NoPlan),
+        Err(e) if ingest::is_transient(&e) => Err(e),
+        Err(e) => {
             tracing::error!(header = %h.op_id, part, error = %format!("{e:#}"), "a remap's plan could not be unpacked");
-            Ok(None)
+            Ok(Unpacked::Failed)
         }
-        other => other,
     }
 }
 
@@ -519,32 +589,45 @@ impl Default for Budget {
     }
 }
 
-/// The record a header is still waiting for, whatever part is due.
-fn first_record(h: Header) -> Option<String> {
-    h.open.into_iter().next().map(|(_, record)| record)
-}
-
 /// Unpack what is due and no live write saw: a remap that folds applied since a repair, or one a stop
-/// cut short. Last in start-up, over final checkpoints, a transaction for each header. Quarantined
-/// accounts wait for their repair. What the budget leaves is counted in `/admin/health` ([`waiting`])
-/// and is unpacked by the account's next ledger write or the next start; nothing is lost by stopping,
-/// because the records in the log are the only state. Returns how many were unpacked.
+/// cut short, and what failed before, once more. Last in start-up, over final checkpoints, a transaction
+/// for each header. Quarantined accounts wait for their repair. What the budget leaves is counted in
+/// `/admin/health` ([`waiting`]) and is unpacked by the account's next ledger write or the next start;
+/// nothing is lost by stopping, because the records in the log are the only state. A failure uses the
+/// budget as a success does. The accounts the last start left go first: one whose plans never come due
+/// is folded at every start, and would keep the ones after it waiting. So do the plans it left, before
+/// the ones that failed. Returns how many were unpacked.
 pub fn catch_up(conn: &Connection, now: i64, budget: Budget) -> anyhow::Result<usize> {
     let started = Instant::now();
-    let (mut done, mut folds) = (0, 0);
-    let mut left: Vec<String> = Vec::new();
-    for account in held::checkpoint_accounts(conn)? {
+    let (mut done, mut tried, mut folds) = (0, 0, 0);
+    let mut waits = Waits::load(conn)?;
+    let before = std::mem::take(&mut waits.by_header);
+    let mut accounts = held::checkpoint_accounts(conn)?;
+    accounts.sort_by_key(|a| !before.values().any(|w| w.account == *a && w.failed_under.is_none()));
+    for account in accounts {
         if held::marked_quarantined(conn, &account)? {
             continue;
         }
-        let open = open_headers(conn, &account)?;
+        let mut open = open_headers(conn, &account)?;
         if open.is_empty() {
             continue;
         }
+        open.sort_by_key(|h| before.get(&h.op_id).is_some_and(|w| w.failed_under.is_some()));
+        let still =
+            |h: &Header| before.get(&h.op_id).cloned().unwrap_or(Wait { account: account.clone(), failed_under: None });
+        // Which of an account's plans are due is not known without its ledger. One whose edits are made and
+        // whose switches are not is a released one, as a rule, and not waiting.
+        let unasked = |waits: &mut Waits| {
+            for h in &open {
+                if before.contains_key(&h.op_id) || h.open.iter().any(|(part, _)| *part == EDITS) {
+                    waits.by_header.insert(h.op_id.clone(), still(h));
+                }
+            }
+        };
         // the first account is always asked, or a slow one would keep every start from getting anywhere
-        let spent = |done: usize, begun: bool| done >= budget.headers || (begun && started.elapsed() >= budget.time);
-        if spent(done, folds > 0) {
-            left.extend(open.into_iter().filter_map(first_record));
+        let spent = |tried: usize, begun: bool| tried >= budget.headers || (begun && started.elapsed() >= budget.time);
+        if spent(tried, folds > 0) {
+            unasked(&mut waits);
             continue;
         }
         folds += 1;
@@ -553,52 +636,53 @@ pub fn catch_up(conn: &Connection, now: i64, budget: Budget) -> anyhow::Result<u
             Ok(_) => continue,
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "a held ledger could not be read: its remaps wait");
-                left.extend(open.into_iter().filter_map(first_record));
+                unasked(&mut waits);
                 continue;
             }
         };
-        for h in open {
-            let due = parts_due(conn, &ledger, &h)?;
-            // both parts are made or left together, so the last one's record speaks for the header
-            let Some((_, last)) = due.last() else { continue };
-            if spent(done, done > 0) {
-                left.push(last.clone());
+        for h in &open {
+            let due = parts_due(conn, &ledger, h)?;
+            if due.is_empty() {
                 continue;
             }
-            let made = db::savepoint(conn, "unpack_header", || {
-                due.iter().try_fold(false, |any, (part, _)| Ok(unpack_apart(conn, &h, part, now)?.is_some() || any))
+            if spent(tried, tried > 0) {
+                waits.by_header.insert(h.op_id.clone(), still(h));
+                continue;
+            }
+            let parts = db::savepoint(conn, "unpack_header", || {
+                due.iter().map(|(part, _)| unpack_apart(conn, h, part, now)).collect::<anyhow::Result<Vec<_>>>()
             });
-            match made {
-                Ok(made) => done += usize::from(made),
+            match parts {
+                Ok(parts) if parts.iter().any(|p| matches!(p, Unpacked::Failed)) => {
+                    tried += 1;
+                    waits.failed(h, &account, decision(&ledger, h));
+                }
+                Ok(parts) => {
+                    let made = usize::from(parts.iter().any(|p| matches!(p, Unpacked::Made(_))));
+                    (tried, done) = (tried + made, done + made);
+                }
                 Err(e) => {
-                    tracing::error!(header = %h.op_id, error = %format!("{e:#}"), "a remap's plan waits for the next start");
-                    left.push(last.clone());
+                    tracing::error!(header = %h.op_id, error = %format!("{e:#}"), "a remap's plan waits for the next write or start");
+                    tried += 1;
+                    waits.by_header.insert(h.op_id.clone(), still(h));
                 }
             }
         }
     }
-    let text = serde_json::to_string(&left)?;
-    if db::meta(conn, LEFT_KEY)?.unwrap_or_else(|| "[]".into()) != text {
-        db::set_meta(conn, LEFT_KEY, &text)?;
-    }
-    if done > 0 || !left.is_empty() {
+    waits.save(conn)?;
+    if done > 0 || !waits.by_header.is_empty() {
         tracing::info!(
             unpacked = done,
-            left = left.len(),
+            left = waits.by_header.len(),
             "unpacked the plans of remaps that apply since the last run"
         );
     }
     Ok(done)
 }
 
-/// How many remaps the last [`catch_up`] left and nothing has unpacked since. Of an account it had no
-/// time to ask, every plan not yet unpacked counts, one that is waiting for the person included.
+/// How many remaps are to be unpacked and are not: what the last [`catch_up`] left, and what failed. Of an
+/// account it had no time to ask, every plan whose edits are not made counts, one that is waiting for the
+/// person included.
 pub fn waiting(conn: &Connection) -> anyhow::Result<usize> {
-    let left: Vec<String> =
-        db::meta(conn, LEFT_KEY)?.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default();
-    let mut n = 0;
-    for record in left {
-        n += usize::from(!closed(conn, &record)?);
-    }
-    Ok(n)
+    Ok(Waits::load(conn)?.by_header.len())
 }

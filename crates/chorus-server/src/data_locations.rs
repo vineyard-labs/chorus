@@ -794,7 +794,8 @@ pub const TABLES: &[Table] = &[
                  `branch_id` and `restored_from_branch` are random ids a \
                  restore writes (the history branch the database is on, and the one it was restored \
                  from: round 7 item 2, D-466); `key_records_after_seq` is the last op number stored before \
-                 key records were checked (E2a)",
+                 key records were checked (E2a); `remap_unpack_waits` names the remaps whose plan is still to \
+                 be unpacked, by op and account id (D-548)",
             ),
         ],
         // D-466: the offsite uploader is parked, but a database from a build that ran it may still

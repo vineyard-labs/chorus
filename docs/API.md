@@ -736,7 +736,7 @@ POST /admin/backup                      run a backup now
 GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count
                                         (maintained, not scanned per request), connected devices,
                                         pending notifications, remaps_waiting_to_unpack (plans the
-                                        last start left for the next, D-548), latest backup
+                                        last start left, or that failed, D-548), latest backup
                                         {at,size_bytes}, backups_before_restore (how many backups
                                         from before a restore rotation keeps until the owner
                                         removes them, OPS §5), last recorded error (a backup whose

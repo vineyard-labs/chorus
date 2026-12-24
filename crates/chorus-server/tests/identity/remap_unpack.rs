@@ -14,7 +14,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::identity_held::{Env, is_quarantined, make_account, mk_op, push, resolve_op, seed_members, switch_op, uid};
+use crate::identity_held::{
+    Env, holds_on_op, is_quarantined, make_account, mk_op, push, resolve_op, seed_members, switch_op, uid,
+};
 use crate::identity_held_effects::{T, World, reverse, world};
 
 pub(crate) const HOUR: i64 = 3_600_000;
@@ -815,6 +817,122 @@ fn catch_up_stops_at_budget_and_finishes_next_start() {
     let health = chorus_server::health::snapshot_db(&w.conn, 0).unwrap();
     assert_eq!(health["remaps_waiting_to_unpack"], 0);
     assert!(headers.iter().all(|h| outcomes(&w.conn, h) == Some(json!([]))));
+}
+
+fn waiting_to_unpack(conn: &Connection) -> u64 {
+    chorus_server::health::snapshot_db(conn, 0).unwrap()["remaps_waiting_to_unpack"].as_u64().unwrap()
+}
+
+/// No part can be closed until the trigger is dropped, so every unpack fails as a whole.
+fn break_records(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER no_record BEFORE INSERT ON main.op WHEN NEW.kind = 'remap.unpacked'
+         BEGIN SELECT RAISE(ABORT, 'planted'); END",
+    )
+    .unwrap();
+}
+
+/// An unpack that fails as a whole refuses nothing and is counted until it is made. Doing it again costs
+/// all of it, so it is tried again by the next start or a new decision about that remap, not by every
+/// switch.
+#[test]
+fn a_failed_unpack_waits_for_a_decision_or_a_start() {
+    let _g = held::enable_ident3_for_test();
+    for next in ["start", "apply", "hold, apply", "reverse, unreverse", "release"] {
+        let w = system(&format!("up-failed-{}", &next[..4]));
+        let h = held_header(&w, 40, usual(&w), &[]);
+        break_records(&w.conn);
+        resolve(&w, 60, &h, "apply");
+        assert_eq!((made(&w.conn), waiting_to_unpack(&w.conn)), (vec![], 1), "{next}");
+        w.conn.execute_batch("DROP TRIGGER no_record").unwrap();
+        push(&w.conn, &w.s1, switch_op(&w.s1, 61, &w.rin, T + HOUR), T + HOUR, false);
+        assert_eq!((made(&w.conn), waiting_to_unpack(&w.conn)), (vec![], 1), "{next}: a switch is no decision");
+        let w = match next {
+            "start" => w.restarted(),
+            "apply" | "hold, apply" => {
+                for (n, resolution) in (70..).zip(next.split(", ")) {
+                    resolve(&w, n, &h, resolution);
+                }
+                w
+            }
+            "release" => {
+                push(&w.conn, &w.s1, release(&w, 70, &h), T + HOUR, false);
+                w
+            }
+            _ => {
+                push(&w.conn, &w.s1, reverse(&w.s1, 70, &remap_id(), true), T + HOUR, false);
+                assert_eq!(waiting_to_unpack(&w.conn), 0, "a remap that is undone waits for nothing");
+                push(&w.conn, &w.s1, reverse(&w.s1, 71, &remap_id(), false), T + HOUR, false);
+                w
+            }
+        };
+        assert_usual_made(&w, &h);
+        assert_eq!(waiting_to_unpack(&w.conn), 0, "{next}");
+    }
+}
+
+/// What fails at a start uses up its budget as what is made does, and is counted with what is left.
+#[test]
+fn a_start_spends_its_budget_on_failures_too() {
+    let _g = held::enable_ident3_for_test();
+    let long = Duration::from_secs(600);
+    for (budget, tried) in [(Budget { headers: 2, time: long }, 4), (Budget { headers: 32, time: Duration::ZERO }, 2)] {
+        let w = system(&format!("up-spent-{tried}"));
+        w.conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'x'", []).unwrap();
+        for i in 0..5 {
+            let mut o = header(&w.s1, 40 + i, &w.kit, &[&w.kb], vec![add_to(&group(), &w.kb)], &[]);
+            o.entity_id = Some(uid(150 + i));
+            push(&w.conn, &w.s1, o, T + 1, false);
+        }
+        assert!(held::repair_account(&w.conn, &w.acct).unwrap().repaired);
+        break_records(&w.conn);
+        for start in ["first", "second"] {
+            assert_eq!(catch_up(&w.conn, T, budget).unwrap(), 0, "{start}");
+            assert_eq!((made(&w.conn), waiting_to_unpack(&w.conn)), (vec![], 5), "{start}: all are counted");
+        }
+        // which were tried shows at the next switch: it makes the others. The second start tried other
+        // ones than the first: what keeps failing keeps nothing from its turn
+        w.conn.execute_batch("DROP TRIGGER no_record").unwrap();
+        push(&w.conn, &w.s1, switch_op(&w.s1, 61, &w.rin, T + HOUR), T + HOUR, false);
+        assert_eq!(waiting_to_unpack(&w.conn), tried);
+        assert_eq!(catch_up(&w.conn, T, Budget::default()).unwrap() as u64, tried);
+        assert_eq!(waiting_to_unpack(&w.conn), 0);
+    }
+}
+
+/// An account whose plans never come due is folded at every start; the ones a start had no time for go
+/// before it at the next. A released remap's switches stay where they are, so its open Trash is not
+/// counted as waiting.
+#[test]
+fn accounts_left_by_the_last_start_go_first() {
+    let _g = held::enable_ident3_for_test();
+    let w = system("up-order");
+    let h = held_header(&w, 40, usual(&w), &[]);
+    push(&w.conn, &w.s1, release(&w, 60, &h), T + HOUR, false);
+    // bob's remap applies while his account is quarantined, and he writes nothing after the repair
+    let sb = Session {
+        caps: Vec::new(),
+        account_id: w.bob.clone(),
+        device_id: "dev1-bob".into(),
+        sample: chorus_core::time::ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let (kay, kim) = (uid(110), uid(111));
+    seed_members(&w.conn, &sb, &[(&kay, "Kay"), (&kim, "Kim")], 120);
+    push(&w.conn, &sb, holds_on_op(&sb, 130), T, false);
+    w.conn
+        .execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'x' WHERE account_id = ?1", [&w.bob])
+        .unwrap();
+    let mut his = header(&sb, 140, &kay, &[&kim], vec![archive(&kay)], &[]);
+    his.entity_id = Some(uid(150));
+    push(&w.conn, &sb, his, T + 1, false);
+    assert!(held::repair_account(&w.conn, &w.bob).unwrap().repaired);
+    assert!(w.acct < w.bob, "precondition: alice is asked first");
+
+    let no_time = Budget { headers: 32, time: Duration::ZERO };
+    assert_eq!(catch_up(&w.conn, T, no_time).unwrap(), 0);
+    assert_eq!((archived(&w.conn, &kay), waiting_to_unpack(&w.conn)), (false, 1));
+    assert_eq!(catch_up(&w.conn, T, no_time).unwrap(), 1);
+    assert_eq!((archived(&w.conn, &kay), waiting_to_unpack(&w.conn)), (true, 0));
 }
 
 /// Kit's switch waits to be shown when the remap that moves it to Trash is applied: the reveal is taken
