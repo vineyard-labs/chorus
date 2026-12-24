@@ -5,7 +5,7 @@
 //!   person while those would not, so a batch still unsent when `ident3` first comes is not sent: it is refused
 //!   on the device as one Sync issue. Only its new members go, for what was written as them meanwhile does.
 //! - **Undone before it was sent** ([`Replica::withdraw_undone`]). The server judges a header before its
-//!   reversal and would make the plan's edits in between. Neither op is sent.
+//!   reversal and would make the plan's edits in between. Only the reversal is sent.
 //! - **What the plan became** ([`MemStore::plan_of`], [`MemStore::outcome_issues`]): read from the server's
 //!   `remap.unpacked` records, in codes; the hosts have the words.
 
@@ -100,9 +100,15 @@ impl MemStore {
         any
     }
 
-    /// Whether the server's log here has a reversal of the remap `header` makes, either way round.
-    pub(super) fn is_reversed_remap(&self, header: &Op) -> bool {
-        self.ops.values().any(|o| o.seq.is_some() && o.kind == "remap.reverse" && o.entity() == header.entity())
+    /// Whether the person undid the remap `header` makes: by the last of the reversals still to go.
+    fn is_undone(&self, header: &Op) -> bool {
+        let mut last = None;
+        for o in self.local_order.iter().filter_map(|id| self.ops.get(id)) {
+            if o.kind == "remap.reverse" && o.entity() == header.entity() && self.may_still_go(o) {
+                last = last.max(Some((o.hlc, o.payload["reversed"] == true)));
+            }
+        }
+        last.is_some_and(|(_, reversed)| reversed)
     }
 
     /// What the server recorded of each part it has unpacked of the plan of `header` (an op id), its edits
@@ -209,44 +215,27 @@ impl Replica {
         }
     }
 
-    /// Take back every remap with a plan that the person undid before it was sent (owner, 2026-12-24), with
-    /// its reversals: nothing is lost, since none of them left and its new members stay. Not one on its way
-    /// on this connection, whose reversal goes after it like any other.
+    /// Take back every remap with a plan that the person undid before it was sent (owner, 2026-12-24). Its new
+    /// members and its reversals go. Not one on its way on this connection, whose reversal goes after it like any
+    /// other.
     ///
-    /// A push of an earlier connection may have carried it all the same, its ack lost. So it is remembered as
-    /// cancelled ([`MemStore::cancelled`], D-482's own machinery): should the server's copy ever come, the
-    /// device reverses it there.
+    /// A push of an earlier connection may have carried it all the same, its ack lost, or may yet reach the
+    /// server. The reversal answers for that, whichever comes first: the server takes one before its remap,
+    /// and makes nothing of the plan of a remap that is reversed already.
     pub(super) fn withdraw_undone(&mut self) {
-        let store = &self.store;
-        let (mut headers, mut undone) = (Vec::new(), Vec::new());
-        for id in &store.planned {
-            let Some(header) = store.ops.get(id).filter(|o| self.is_unsent(o)) else { continue };
-            let (mut unit, mut last) = (vec![id.clone()], None);
-            for id in &store.local_order {
-                let Some(o) = store.ops.get(id).filter(|o| o.kind == "remap.reverse" && self.is_unsent(o)) else {
-                    continue;
-                };
-                if o.entity() == header.entity() {
-                    unit.push(id.clone());
-                    last = last.max(Some((o.hlc, o.payload["reversed"] == true)));
-                }
+        let mut undone = Vec::new();
+        for id in &self.store.planned {
+            if let Some(o) = self.store.ops.get(id)
+                && self.store.may_still_go(o)
+                && !self.engine.is_in_flight(id)
+                && self.store.is_undone(o)
+            {
+                undone.push(id.clone());
             }
-            if last.is_some_and(|(_, reversed)| reversed) {
-                headers.push(id.clone());
-                undone.append(&mut unit);
-            }
-        }
-        for id in headers {
-            self.store.cancelled.insert(id);
         }
         for id in undone {
-            self.drop_local_op(&id);
+            self.withdraw_local_op(&id);
         }
-    }
-
-    /// Whether `o` is still to go and not on its way.
-    fn is_unsent(&self, o: &Op) -> bool {
-        self.store.may_still_go(o) && !self.engine.is_in_flight(&o.id)
     }
 }
 

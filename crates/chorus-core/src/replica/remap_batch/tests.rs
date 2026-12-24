@@ -255,7 +255,8 @@ fn undone(r: &mut Replica) -> (Op, Op, Op) {
 }
 
 /// Owner, 2026-12-24: the edits of a remap that was undone before its first sync are not made. The server
-/// judges the header first, so neither op is sent; the new member stays, an ordinary member.
+/// judges the header first, so it is not sent; its reversal is, and holds should the header be there after all. The
+/// new member stays, an ordinary member.
 #[test]
 fn a_remap_undone_before_its_first_sync_is_never_sent() {
     let mut r = device(true);
@@ -263,12 +264,13 @@ fn a_remap_undone_before_its_first_sync_is_never_sent() {
     assert_eq!(r.remaps(&account()).iter().map(|m| m.reversed).collect::<Vec<_>>(), [true], "undone, offline");
     let mut r = reload(&mut r);
     let sent = sent_when_on(&mut r);
-    assert_eq!(kinds(&sent), ["member.create", "pref.set"]);
-    assert_eq!(sent[0].id, heir.id);
+    assert_eq!(kinds(&sent), ["member.create", "pref.set", "remap.reverse"]);
+    assert_eq!((&sent[0].id, &sent[2].id), (&heir.id, &back.id));
     assert!(r.remaps(&account()).is_empty() && r.sync_issues().is_empty() && r.pending_count() == 0);
     let mut r = reload(&mut r);
     assert!(pushes(r.on_frame(welcome("E", false, true), 6000)).is_empty());
-    assert_eq!((r.op_status(&header.id), r.op_status(&back.id)), ("unknown", "unknown"));
+    assert_eq!((r.op_status(&header.id), r.op_status(&back.id)), ("unknown", "confirmed"));
+    assert!(r.remaps(&account()).is_empty());
 
     // undone, then applied again, both offline: it goes, as the person left it
     let mut r = device(true);
@@ -286,7 +288,8 @@ fn a_remap_undone_before_its_first_sync_is_never_sent() {
 }
 
 /// Once a push may have carried the remap, undoing it is a reversal like any other: on its way it is not
-/// taken back, and if the server turns out to have it, it is reversed there.
+/// taken back, and if the server turns out to have it, or gets it late, it is reversed there by the undo itself, at
+/// the undo's own time: an earlier word of another device doesn't stand, a later one does.
 #[test]
 fn a_remap_that_may_have_been_sent_is_reversed() {
     // on its way on this connection
@@ -300,8 +303,9 @@ fn a_remap_that_may_have_been_sent_is_reversed() {
     let out = pushes(take(&mut r, &batch, &ops, 9));
     assert_eq!(out[0].1[0].id, back.id);
 
-    // sent on a connection that ended before the ack, and the server has it
-    for reversed_there in [false, true] {
+    // sent on a connection that ended before the ack, and the server has it; another device reversed it and
+    // applied it again there, at that time
+    for again_there in [None, Some(6000), Some(6002)] {
         let mut r = device(true);
         sent_when_on(&mut r);
         let (header, out) = write(&mut r, "remap.create", Some(&id(18)), planned(&kit()), 6000);
@@ -309,7 +313,8 @@ fn a_remap_that_may_have_been_sent_is_reversed() {
         r.disconnect();
         let (back, _) = write(&mut r, "remap.reverse", Some(&id(18)), json!({"reversed": true}), 6001);
         let mut r = reload(&mut r);
-        assert!(pushes(r.on_frame(welcome("E", false, true), 7000)).is_empty());
+        let (batch, sent) = pushes(r.on_frame(welcome("E", false, true), 7000)).remove(0);
+        assert_eq!(sent.iter().map(|o| &o.id).collect::<Vec<_>>(), [&back.id], "the undo itself, and not the remap");
         let stamped = |o: &Op, seq| Op {
             seq: Some(seq),
             account_id: Some(account()),
@@ -319,17 +324,17 @@ fn a_remap_that_may_have_been_sent_is_reversed() {
             ..o.clone()
         };
         let mut there = vec![stamped(&header, 9)];
-        if reversed_there {
-            there.push(stamped(&back, 10));
+        for (n, reversed) in [(1, true), (2, false)] {
+            let Some(at) = again_there else { continue };
+            let hlc = crate::hlc::Hlc { pt: at as u64, c: n, node: 9 };
+            let id = id(100 + n as u8);
+            there.push(Op { id, hlc, payload: json!({"reversed": reversed}), ..stamped(&back, 9 + i64::from(n)) });
         }
-        let sent: Vec<Op> = pushes(r.on_frame(ops_frame(&there), 7000)).into_iter().flat_map(|p| p.1).collect();
-        if reversed_there {
-            assert!(sent.is_empty(), "the server has its reversal too: {sent:?}");
-            continue;
-        }
-        assert_eq!(kinds(&sent), ["remap.reverse"]);
-        assert_eq!((sent[0].entity(), &sent[0].payload), (Some(id(18).as_str()), &json!({"reversed": true})));
-        assert_eq!(r.remaps(&account()).iter().map(|m| m.reversed).collect::<Vec<_>>(), [true]);
+        assert!(pushes(r.on_frame(ops_frame(&there), 7000)).is_empty(), "nothing more to say");
+        take(&mut r, &batch, &sent, 12);
+        let reversed = again_there != Some(6002);
+        assert_eq!(r.remaps(&account()).iter().map(|m| m.reversed).collect::<Vec<_>>(), [reversed], "{again_there:?}");
+        assert_eq!(r.pending_count(), 0);
     }
 }
 

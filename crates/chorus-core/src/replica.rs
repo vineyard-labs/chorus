@@ -701,14 +701,20 @@ impl Replica {
     }
 
     fn drop_local_op(&mut self, id: &str) {
-        if let Some(op) = self.store.ops.remove(id)
-            && let Some(dep) = crate::sync::created_dep(&op)
+        if let Some(op) = self.store.ops.get(id)
+            && let Some(dep) = crate::sync::created_dep(op)
         {
             // the one answer to "which entity did this op create" (D-443), so a refused or dismissed
             // upsert-only parent (`list.set`, or a rename of an existing row: a `set` counts as
             // creating there) marks its dependents `Rejected` like a refused send
             self.store.dismissed_parents.insert((dep.table.to_string(), dep.id));
         }
+        self.withdraw_local_op(id);
+    }
+
+    /// [`Replica::drop_local_op`], but what names the entity it would have made still goes.
+    fn withdraw_local_op(&mut self, id: &str) {
+        self.store.ops.remove(id);
         // given up for good, in every tab (r7 O0): out of both queues, and a tombstone saved with
         // the outbox, so a tab that missed this removal cannot send its copy after taking over
         self.store.local_order.retain(|x| x != id);
@@ -788,16 +794,14 @@ impl Replica {
             self.store.cancelled.remove(&sent.id);
             self.store.meta_dirty = true;
             let id = cancel_delete_id(&sent.id, now);
-            // a withdrawn remap (D-551) is reversed, unless the reversal had arrived with it
-            let remap = sent.kind == "remap.create";
-            if self.store.ops.contains_key(&id) || (remap && self.store.is_reversed_remap(&sent)) {
+            if self.store.ops.contains_key(&id) {
                 continue;
             }
             let n = NewOp {
-                kind: if remap { "remap.reverse" } else { "message.delete" }.into(),
+                kind: "message.delete".into(),
                 scope: sent.scope.clone(),
                 entity_id: sent.entity_id.clone(),
-                payload: if remap { serde_json::json!({"reversed": true}) } else { Value::Object(Default::default()) },
+                payload: Value::Object(Default::default()),
                 member_id: sent.member_id.clone(),
                 user_time: None,
             };

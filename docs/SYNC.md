@@ -942,6 +942,9 @@ and `front.review_resolve` of the account names, and it goes in a push of its ow
 not know yet whether the account has one (`TurnOn::Asking`: from the `welcome` to the evidence, at most to
 the scope's `caught`), those ops wait as well; after a refusal for now they do not. Without `ident3` on
 both sides nothing is written and nothing waits (`cap_off_outbox_unchanged`).
+A remap with a plan that the person undid before it was sent leaves the outbox without a trace, and its
+`remap.reverse` goes like any op. It is not one of the `cancelled` above: the reversal answers for a copy
+that an earlier connection brought, or still brings (D-551 (d)).
 
 On the web, the same writable welcome clears every upload refused for `upgrade_required` in
 one transaction for this device and account before sending files. A welcome during a flush

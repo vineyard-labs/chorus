@@ -99,7 +99,7 @@ async fn e2e_the_turn_on_comes_before_what_was_queued() {
     agree(&s, &mut tablet, "a new device");
 }
 
-/// Owner, 2026-12-24: a remap confirmed and undone offline makes no edits. The server never hears of it; the
+/// Owner, 2026-12-24: a remap confirmed and undone offline makes no edits. The server hears of the undo only; the
 /// new member is there. The same remap made again is an ordinary one.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_a_remap_undone_offline_makes_no_edits() {
@@ -119,7 +119,7 @@ async fn e2e_a_remap_undone_offline_makes_no_edits() {
     phone.reload();
     phone.connect(&s).await;
     phone.drain().await;
-    assert!(op(&s, &header).is_none() && op(&s, &undo).is_none(), "neither was sent");
+    assert!(op(&s, &header).is_none() && op(&s, &undo).is_some(), "the undo was sent, the remap was not");
     assert!(!archived(&s, &kit) && !archived(&s, &kb), "no edit was made, and the new member is there");
     assert!(phone.replica.sync_issues().is_empty() && phone.replica.pending_count() == 0);
     agree(&s, &mut phone, "undone");

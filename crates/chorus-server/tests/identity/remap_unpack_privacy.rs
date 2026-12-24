@@ -2,20 +2,20 @@
 //! account learn, and when. Nothing while the remap is held; once it applies, what the same edits made
 //! by hand at that moment would have shown, and never a ping.
 
-use chorus_core::identity::held as core_held;
+use chorus_core::identity::{held as core_held, lineage};
 use chorus_core::op::Op;
 use chorus_core::perms::{PERMISSIONS, SPACE_ONLY};
 use chorus_server::access::{self, rights};
 use chorus_server::api_data::Principal;
 use chorus_server::{
     activity, exports, feeds, follows, handles, held, identity_release, ingest, messages, notifier, oplog, posts,
-    profiles, push, space_fronts, spaces, webhooks,
+    profiles, push, remap, space_fronts, spaces, webhooks,
 };
 use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::identity_held::{make_account, mk_op, push, switch_op, uid};
-use crate::identity_held_effects::{T, World, legacy_switch};
+use crate::identity_held_effects::{T, World, legacy_switch, reverse};
 use crate::remap_unpack::{
     HOUR, add_to, archive, derived, group, header, in_group, made, move_handle, remap_id, resolve, set_handles, whole,
 };
@@ -530,5 +530,65 @@ fn unpacked_ops_ping_nobody() {
                 assert_eq!(pushes(&w, later + 4 * HOUR), ["dev1-bob", "dev2-bob"], "{at}: and bob, after the delay");
             }
         }
+    }
+}
+
+/// D-551 (d): undone before its first sync, a remap is not sent, only its reversal; an earlier connection may have
+/// carried the remap all the same, and then the server takes it after the reversal, held or not. It never applies:
+/// no edits, no move to Trash, nobody is shown or told anything, and nothing is held for it, then or later, also
+/// with a restart between any two of these.
+#[test]
+fn a_remap_after_its_own_reversal_changes_nothing() {
+    let _g = held::enable_ident3_for_test();
+    for (is_held, restarts) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("held={is_held} restarts={restarts}");
+        let mut w = audience(&format!("pa-reversal-first-{is_held}-{restarts}"));
+        let again = |w: World| if restarts { w.restarted() } else { w };
+        let sw = rin_then_kit(&w);
+        let at = T + 200 * HOUR;
+        let before = outside(&w, at);
+        let own = |w: &World| {
+            let mine = "SELECT id, archived_at, handles FROM member UNION ALL SELECT group_id, member_id, '' FROM
+                         group_membership UNION ALL SELECT id, start_switch_id, subject_id FROM front_interval ORDER BY 1, 2";
+            (rows(&w.conn, mine), crate::identity_held::own_body_ids(&w.conn, &w.acct))
+        };
+        let had = own(&w);
+        let check = |w: &World, step: &str| {
+            assert_eq!(made(&w.conn), vec![], "{what}: {step}");
+            assert_same(&before, &outside(w, at), &format!("{what}: {step}"));
+            assert_eq!(own(w), had, "{what}: {step}");
+            let load = remap::load(&w.conn, &w.acct).unwrap();
+            let kit = lineage::resolve_current(&load, std::slice::from_ref(&w.kit), at);
+            assert_eq!(kit, [w.kit.clone()], "{what}: {step}");
+        };
+
+        let back = accept(&w, &w.s1, reverse(&w.s1, 52, &remap_id(), true), LATER);
+        assert_eq!((back.len(), hooks(&w, &back)), (1, vec![]), "{what}");
+        check(&w, "the reversal alone");
+        w = again(w);
+        check(&w, "the reversal alone, later");
+
+        let s = if is_held { &w.s2 } else { &w.s1 };
+        let h = accept(&w, s, header(s, 50, &w.kit, &[&w.kc], to_the_private_heir(&w), &[&sw.id]), LATER);
+        assert_eq!((h.len(), hooks(&w, &h)), (1, vec![]), "{what}: only the header itself is stored");
+        let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
+        let waits = ledger.outcomes.get(&h[0].id) == Some(&core_held::Outcome::Waiting);
+        assert_eq!(waits, is_held, "{what}: precondition");
+        check(&w, "the remap");
+        w = again(w);
+        check(&w, "the remap, later");
+        if is_held {
+            resolve(&w, 760, &h[0], "apply");
+            check(&w, "the person says apply");
+        }
+        for later in [1, 24, 72] {
+            assert_eq!(pushes(&w, LATER + later * HOUR), Vec::<String>::new(), "{what}");
+        }
+        // Kit goes on as before: a later switch to them is an ordinary one
+        push(&w.conn, &w.s2, switch_op(&w.s2, 761, &w.kit, LATER + 73 * HOUR), LATER + 73 * HOUR, false);
+        let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
+        assert!(ledger.outcomes.get(&uid(761)).is_none_or(|o| *o == core_held::Outcome::Applied), "{what}");
+        assert_eq!(made(&w.conn), vec![], "{what}");
+        crate::remap_unpack::devices_agree(&w);
     }
 }

@@ -747,10 +747,11 @@ not reversed:
   server or for the account, a device's v2 header is refused `upgrade_required`, as the turn-on is on a
   server without it: nothing would unpack it. The device keeps it and sends it again at a later Welcome;
   one that states `ident3` sends no remap before its turn-on is acked (§8.2).
-- A remap that was undone before it was ever sent is not sent at all, nor its reversals; its heirs are
-  (D-551, `replica/remap_batch.rs`). A v1 remap with companions that is still unsent when the device
-  first meets `ident3` is kept back with all that was written with it but its new members, as one Sync
-  issue: "Made before the update: make this remap again."
+- A remap that was undone before it was ever sent is not sent; its heirs and its reversals are (D-551,
+  `replica/remap_batch.rs`). A reversal that is there first keeps the remap from ever applying, held or
+  not: no part of its plan is made (`a_remap_after_its_own_reversal_changes_nothing`). A v1 remap with
+  companions that is still unsent when the device first meets `ident3` is kept back with all that was
+  written with it but its new members, as one Sync issue: "Made before the update: make this remap again."
 - Each unpacked part ends with a server-only `remap.unpacked {remap_op_id, part, outcomes}` listing
   the entries not made (`superseded`, or `refused` with a code), codes only. Devices may not push it.
   Each device shows the refused ones of a remap as one Sync issue (D-551; the words:
