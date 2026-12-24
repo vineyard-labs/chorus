@@ -31,8 +31,8 @@ fn record_of(o: &Op) -> Option<&str> {
 
 impl MemStore {
     /// What a step-1 sheet wrote beside `header`, still held here: the ops it names, then the moves to Trash
-    /// right behind it in the outbox, up to the next op of another kind (two batches of one millisecond stay
-    /// two, so their time is not asked).
+    /// right behind it in the outbox, made in the same instant, up to the next op of another kind. Two batches
+    /// can share a millisecond, and a move made by hand can come next: it takes both to tell them apart.
     fn step1_batch(&self, header: &Op) -> Vec<String> {
         let mut out = Vec::new();
         for id in header.payload["companion_ids"].as_array().into_iter().flatten() {
@@ -41,7 +41,7 @@ impl MemStore {
         let mut behind = false;
         for id in &self.local_order {
             if behind {
-                if !self.ops.get(id).is_some_and(|o| is_retract(o)) {
+                if !self.ops.get(id).is_some_and(|o| is_retract(o) && o.device_at == header.device_at) {
                     break;
                 }
                 out.push(id.clone());

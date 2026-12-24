@@ -138,6 +138,24 @@ fn step1_keep_back_ignores_same_millisecond_batch() {
     assert_eq!(r.sync_issues().iter().map(|i| &i.id).collect::<Vec<_>>(), [&batch[2]]);
 }
 
+/// A switch moved to Trash by hand right after the remap is the person's own move, not the sheet's: it goes, and
+/// letting go of the remap leaves it.
+#[test]
+fn a_move_to_trash_by_hand_is_no_part_of_the_batch() {
+    let mut r = device(true);
+    let batch = step1(&mut r, 10, 1000);
+    let by_hand = write(&mut r, "front.retract", None, json!({"target_op_id": id(202)}), 1001).0;
+    let also = json!({"action": "retract", "target_op_id": id(203)});
+    let also = write(&mut r, "front.change", Some(&account()), also, 1002).0;
+    let sent: Vec<String> = sent_when_on(&mut r).into_iter().map(|o| o.id).collect();
+    assert!(sent.contains(&by_hand.id) && sent.contains(&also.id), "{sent:?}");
+    assert!(batch[3..].iter().all(|id| r.op_status(id) == "refused"), "the sheet's own two are kept back");
+    assert_eq!(r.sync_issues().iter().map(|i| &i.id).collect::<Vec<_>>(), [&batch[2]]);
+    assert!(r.dismiss_issue(&batch[2]));
+    assert_eq!((r.op_status(&by_hand.id), r.op_status(&also.id)), ("confirmed", "confirmed"));
+    assert!(batch[3..].iter().all(|id| r.op_status(id) == "unknown"));
+}
+
 /// The connection was lost halfway: what the server took of the batch stays as it is, and what it refused keeps
 /// its own reason. Only the rest is kept back, and dismissed.
 #[test]
