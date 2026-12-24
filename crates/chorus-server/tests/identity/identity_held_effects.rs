@@ -353,10 +353,13 @@ fn a_space_sees_who_was_held_back_go_no_sooner_than_any_other_change() {
         let w = world(&format!("fx-space-goes-{}", why.replace(' ', "-")), &[]);
         w.conn.execute("UPDATE space_sharing SET fronts_delay_min = 20", []).unwrap();
         let remap = uid(50);
-        push(&w.conn, &w.s1, split_op(&w.s1, 31, &remap, &w.kit, &w.kb, &w.kc, 0), T, false);
-        push(&w.conn, &w.s1, reverse(&w.s1, 32, &remap, true), T, false);
-        let kit = push(&w.conn, &w.s1, switch_op(&w.s1, 33, &w.kit, T + 1), T + 1, false);
+        let kit = push(&w.conn, &w.s1, switch_op(&w.s1, 31, &w.kit, T + 1), T + 1, false);
         w.deliver(T + HOUR);
+        // a split made elsewhere without having seen the switch, let in while it was taken back
+        let split = push(&w.conn, &w.s2, split_op(&w.s2, 32, &remap, &w.kit, &w.kb, &w.kc, 0), T + HOUR, false);
+        push(&w.conn, &w.s1, reverse(&w.s1, 33, &remap, true), T + HOUR, false);
+        let item = core_held::item_id(&split.id, &core_held::Part::Whole);
+        push(&w.conn, &w.s1, resolve_op(&w.s1, 36, &item, "apply"), T + HOUR, false);
         let space = || {
             let seen = w.space_view();
             [&w.kit, &w.rin, &w.kb].map(|m| seen.contains(m.as_str()))

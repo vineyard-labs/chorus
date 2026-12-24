@@ -703,7 +703,8 @@ fn a_held_switch_goes_to_trash_as_by_hand() {
 }
 
 /// Rin is in front and shown to bob; then Alice lets in a switch that was held: as it was (a restore had
-/// brought it back, on hold), or placed as Kb. Returns the op that folds for it, and whom it puts in front.
+/// brought it back, on hold; the decision came first, so that the switch never counted in between), or placed
+/// as Kb. Returns the op that folds for it, and whom it puts in front.
 fn let_in(w: &World, placed: bool, at: i64) -> (String, String) {
     use chorus_core::identity::held::{Part, item_id};
     push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
@@ -717,9 +718,10 @@ fn let_in(w: &World, placed: bool, at: i64) -> (String, String) {
         place(w, 70, &item_id(&sw.id, &Part::Lineage), &w.kb, at);
         (70, &w.kb)
     } else {
-        let sw = push(&w.conn, &w.s2, switch_op(&w.s2, 38, &w.kit, T + 1), T + HOUR, true);
+        let sw = switch_op(&w.s2, 38, &w.kit, T + 1);
         let item = item_id(&sw.id, &Part::Restored);
         push(&w.conn, &w.s2, resolve_op(&w.s2, 39, &item, "hold"), T + HOUR, true);
+        let sw = push(&w.conn, &w.s2, sw, T + HOUR, true);
         let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
         assert!(ledger.mask.out.contains(&sw.id), "precondition: it waits");
         push(&w.conn, &w.s1, resolve_op(&w.s1, 70, &item, "apply"), at, false);
@@ -798,7 +800,8 @@ fn a_switch_set_aside_again_is_in_no_reveal_that_waits() {
         push(&w.conn, &w.s1, switch_op(&w.s1, 75, &w.kc, at + HOUR / 6), at + HOUR / 6, false);
         let item = item_id(&uid(38), &if placed { Part::Lineage } else { Part::Restored });
         push(&w.conn, &w.s1, resolve_op(&w.s1, 76, &item, "discard"), at + HOUR / 5, false);
-        let waits = waiting(&w);
+        let mut waits = waiting(&w);
+        waits.retain(|(row, _)| row.starts_with('{')); // bob's, not the space's
         assert!(waits.len() == 2 && waits.iter().any(|(row, _)| row.contains(&who)), "precondition: {waits:?}");
         for minutes in 12..120 {
             w.deliver(at + minutes * 60_000);

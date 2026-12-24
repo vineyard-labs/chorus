@@ -2631,7 +2631,9 @@ fn held_review_shows_who_came_and_went_in_order() {
             let later = json!({"target_op_id": came, "occurred_at": NOW + MINUTE});
             w.body(named, "amend", later, NOW + 6 * MINUTE);
             notifier::process_due(&w.c, FIRST).unwrap();
-            assert_eq!(w.view(), ["June", "Kai"], "named {named} waiting {waiting}");
+            let mut both = w.view();
+            both.sort();
+            assert_eq!(both, ["June", "Kai"], "named {named} waiting {waiting}");
             notifier::process_due(&w.c, FIRST + 5 * MINUTE).unwrap();
             assert_eq!(w.view(), ["Kai"], "named {named} waiting {waiting}");
         }

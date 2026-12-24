@@ -168,7 +168,9 @@ async fn e2e_held_remap_with_a_plan_across_a_restart() {
     phone.drain().await;
     laptop.connect(&s).await;
     committed_by(&s, &mut laptop, &header).await;
-    caught_up(&s, &mut phone, std::slice::from_ref(&header)).await;
+    for d in [&mut phone, &mut laptop] {
+        caught_up(&s, d, std::slice::from_ref(&header)).await;
+    }
     assert!(waits(&s, &watch.target, &header), "precondition: held");
     let all_agree = |s: &Srv, phone: &mut Dev, laptop: &mut Dev, want: (bool, Value, Value, bool), tag: &str| {
         assert_eq!(edited(s, &p), want, "{tag}: the server");
