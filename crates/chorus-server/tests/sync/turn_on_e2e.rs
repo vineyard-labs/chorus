@@ -85,7 +85,7 @@ async fn e2e_the_turn_on_comes_before_what_was_queued() {
     assert!(archived(&s, &kit), "the plan was made");
     for d in [&mut phone, &mut laptop] {
         assert!(d.replica.sync_issues().is_empty() && d.replica.pending_count() == 0);
-        assert_eq!(d.replica.remaps(&d.account()).iter().map(|m| m.id.clone()).collect::<Vec<_>>(), [remap.clone()]);
+        assert_eq!(d.replica.remaps(&d.account()).iter().map(|m| &m.id).collect::<Vec<_>>(), [&remap]);
         agree(&s, d, "after the update");
     }
     none_lost(&s, &[&phone, &laptop], "after the update");
