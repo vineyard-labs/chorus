@@ -45,13 +45,15 @@ jobs:
         # each failed test becomes an annotation: readable on the run's page without a login
         run: |
           set -o pipefail
-          cargo test --workspace --profile gate --no-fail-fast 2>&1 | tee test.log || {
+          # timing budgets hold on the reference machine and run there alone (verify.py --perf)
+          mapfile -t skips < <(python3 -c "import sys; sys.path.insert(0, 'scripts'); import verify; print(*(f'--skip={t}' for t in verify.TIMING_TESTS), sep='\n')")
+          cargo test --workspace --profile gate --no-fail-fast -- "${skips[@]}" 2>&1 | tee test.log || {
             sed 's/\x1b\[[0-9;]*m//g' test.log | grep -E '^test .* FAILED$|^error' | sort -u | head -10 | sed 's/^/::error::/'
             exit 1
           }
         env:
           CHORUS_SIM_SEEDS: "1000"
-          # timing budgets hold on the reference machine (verify.py); shared runners get 2x
+          # what other budgets there are hold on the reference machine; shared runners get 2x
           CHORUS_BUDGET_SCALE: "2"
 
   web:
@@ -73,7 +75,7 @@ jobs:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
@@ -109,7 +111,7 @@ jobs:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
