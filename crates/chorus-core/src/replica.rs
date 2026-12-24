@@ -821,7 +821,7 @@ impl Replica {
 
     /// Ops the server refused, with why (SYNC §7 "Sync issues": shown with the reason, the text of
     /// a refused message can be copied), oldest first. A remap made before the update is one issue
-    /// ([`Replica::keep_back_step1`]).
+    /// ([`Replica::keep_back_step1`]), and so is what the server could not make of a remap's plan.
     pub fn sync_issues(&self) -> Vec<SyncIssue> {
         let beside = self.store.kept_beside_remaps();
         let mut v: Vec<SyncIssue> = self
@@ -840,6 +840,7 @@ impl Replica {
             })
             .collect();
         v.retain(|i| !beside.contains(&i.id));
+        self.store.outcome_issues(&mut v);
         crate::sort::by(&mut v, |a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
         v
     }
@@ -870,7 +871,7 @@ impl Replica {
     /// Let go of a refused op once the person has seen it (it's deleted from storage too).
     pub fn dismiss_issue(&mut self, id: &str) -> bool {
         if !self.store.rejected.contains_key(id) {
-            return false;
+            return self.store.see_outcomes(id);
         }
         for other in self.store.kept_with(id) {
             self.drop_local_op(&other);
@@ -1051,6 +1052,7 @@ impl MemStore {
             awaiting_canonical: self.awaiting_canonical.clone(),
             authored: Default::default(),
             held_sync: self.held_sync.clone(),
+            outcomes_seen: self.outcomes_seen.clone(),
             planned: Default::default(),
         }
     }

@@ -2596,6 +2596,10 @@ pub struct MemStore {
     /// where this device and the server both said `ident3`, so absent (and not saved) otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_sync: Option<Box<crate::replica::held::HeldSync>>,
+    /// The `remap.unpacked` records whose refused entries the person has seen and let go on this device
+    /// ([`crate::replica::Replica::dismiss_issue`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub outcomes_seen: BTreeSet<String>,
     /// The ids in `ops` of the remaps with a plan and the server's records of unpacking them (D-548), so that
     /// *Sync issues*, read after every change, never walks the log. Kept by [`MemStore::put_row`]; an id whose
     /// row left is passed over.

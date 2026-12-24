@@ -1,4 +1,4 @@
-//! A device's remaps around their first sync (D-551).
+//! A device's remaps around their first sync, and what the server made of their plans (D-548, D-551).
 //!
 //! - **Made before the update** ([`Replica::keep_back_step1`]). A step-1 remap wrote its archives, handles and
 //!   moves to Trash as ops of their own beside the header. Under held review the header may wait for the
@@ -6,8 +6,12 @@
 //!   refused on the device, whole, as one Sync issue.
 //! - **Undone before it was sent** ([`Replica::withdraw_undone`]). The server judges a header before its
 //!   reversal and would make the plan's edits in between. Neither op is sent.
+//! - **What the plan became** ([`MemStore::plan_of`], [`MemStore::outcome_issues`]): read from the server's
+//!   `remap.unpacked` records, in codes; the hosts have the words.
 
-use super::Replica;
+use serde_json::{Value, json};
+
+use super::{Replica, SyncIssue};
 use crate::op::Op;
 use crate::sync::{AckError, MemStore};
 
@@ -18,6 +22,11 @@ const MADE_BEFORE_UPDATE_TEXT: &str = "Made before the update: make this remap a
 /// A move of a switch to Trash.
 fn is_retract(o: &Op) -> bool {
     o.kind == "front.retract" || (o.kind == "front.change" && o.payload["action"] == "retract")
+}
+
+/// The header (its op id) whose plan `o` is a record of.
+fn record_of(o: &Op) -> Option<&str> {
+    o.payload["remap_op_id"].as_str().filter(|_| o.kind == "remap.unpacked")
 }
 
 impl MemStore {
@@ -91,6 +100,76 @@ impl MemStore {
     /// Whether the server's log here has a reversal of the remap `header` makes, either way round.
     pub(super) fn is_reversed_remap(&self, header: &Op) -> bool {
         self.ops.values().any(|o| o.seq.is_some() && o.kind == "remap.reverse" && o.entity() == header.entity())
+    }
+
+    /// What the server recorded of each part it has unpacked of the plan of `header` (an op id), its edits
+    /// first: `[{part, outcomes}]`.
+    fn unpacked(&self, header: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for id in &self.planned {
+            let Some(o) = self.shown(id).filter(|o| record_of(o) == Some(header)) else { continue };
+            let part = json!({"part": o.payload["part"], "outcomes": o.payload["outcomes"]});
+            out.insert(if part["part"] == "edits" { 0 } else { out.len() }, part);
+        }
+        out
+    }
+
+    /// The plan of the remap `entity`, and what the server recorded of it ([`MemStore::unpacked`]).
+    pub(crate) fn plan_of(&self, entity: &str) -> Option<(&Value, Vec<Value>)> {
+        for id in &self.planned {
+            if let Some(o) = self.shown(id).filter(|o| o.kind == "remap.create" && o.entity() == Some(entity)) {
+                return Some((o.payload.get("plan")?, self.unpacked(&o.id)));
+            }
+        }
+        None
+    }
+
+    /// One issue for each remap with entries the server refused, until it is let go of on this device: its id is
+    /// that of a record, its payload what the remap list has too. An entry that was `superseded` is nothing to
+    /// tell: the person changed that since.
+    pub(super) fn outcome_issues(&self, out: &mut Vec<SyncIssue>) {
+        for id in &self.planned {
+            let Some(record) = self.shown(id).filter(|o| !self.outcomes_seen.contains(&o.id)) else { continue };
+            let Some(header) = record_of(record).and_then(|id| self.shown(id)) else { continue };
+            let told = out.iter().any(|i| i.kind == record.kind && i.entity_id == header.entity_id);
+            let mut outcomes = record.payload["outcomes"].as_array().into_iter().flatten();
+            if told || !outcomes.any(|o| o["result"] == "refused") {
+                continue;
+            }
+            out.push(SyncIssue {
+                id: record.id.clone(),
+                kind: record.kind.clone(),
+                scope: header.scope.clone(),
+                entity_id: header.entity_id.clone(),
+                member_id: None,
+                payload: json!({"unpacked": self.unpacked(&header.id)}),
+                at: header.device_at,
+                code: "remap_unpacked".into(),
+                message: String::new(),
+            });
+        }
+    }
+
+    /// Let go of the issue `id` of [`MemStore::outcome_issues`]: every record of its remap there is now. False
+    /// if there was none.
+    pub(super) fn see_outcomes(&mut self, id: &str) -> bool {
+        let mut open = Vec::new();
+        self.outcome_issues(&mut open);
+        if !open.iter().any(|i| i.id == id) {
+            return false;
+        }
+        let mut seen = Vec::new();
+        let header = self.shown(id).and_then(record_of);
+        for id in &self.planned {
+            if self.shown(id).and_then(record_of) == header {
+                seen.push(id.clone());
+            }
+        }
+        for id in seen {
+            self.outcomes_seen.insert(id);
+        }
+        self.meta_dirty = true;
+        true
     }
 }
 

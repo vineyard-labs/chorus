@@ -1,9 +1,10 @@
-//! What a device does with its remaps around their first sync (D-551): a batch made before the
-//! update, and a remap undone before it was sent.
+//! What a device does with its remaps around their first sync (D-548, D-551): a batch made before the
+//! update, a remap undone before it was sent, and what the server could not make of a plan.
 
+use crate::api::JsonReplica;
 use crate::id::new_id;
 use crate::op::Op;
-use crate::replica::held::tests::{account, device, evidence, kit, ops_frame, scope, snapshot, welcome};
+use crate::replica::held::tests::{account, acked, device, evidence, kit, ops_frame, scope, snapshot, welcome};
 use crate::replica::turn_on::tests::{kinds, planned, pushes, refuse, remap_payload, take, write};
 use crate::replica::{DeviceNow, NewOp, Replica};
 use crate::sync::{AckError, CAP_IDENT3, Egress};
@@ -280,4 +281,101 @@ fn a_remap_that_may_have_been_sent_is_reversed() {
         assert_eq!((sent[0].entity(), &sent[0].payload), (Some(id(18).as_str()), &json!({"reversed": true})));
         assert_eq!(r.remaps(&account()).iter().map(|m| m.reversed).collect::<Vec<_>>(), [true]);
     }
+}
+
+// ─── what the server made of a plan ──────────────────────────────────────────
+
+/// A stored remap with a plan of three edits and two moves to Trash, and the server's records of it.
+fn unpacked(edits: Value, trash: Value) -> Vec<Op> {
+    let plan = json!({
+        "edits": [
+            {"kind": "member.archive", "entity_id": kit(), "payload": {}},
+            {"kind": "handle.move", "payload": {"handle": "wren", "from": kit(), "to": id(19)}},
+            {"kind": "group.add_member", "entity_id": id(70), "payload": {"member_id": id(19)}},
+        ],
+        "trash": [id(80), id(81)],
+    });
+    let header =
+        Op { v: 2, ..acked(3, 3, "remap.create", Some(&id(18)), remap_payload(&id(19), json!({"plan": plan}))) };
+    let record = |n, seq, part: &str, outcomes: Value| Op {
+        device_id: Some("server".into()),
+        ..acked(n, seq, "remap.unpacked", None, json!({"remap_op_id": header.id, "part": part, "outcomes": outcomes}))
+    };
+    vec![header.clone(), record(4, 4, "edits", edits), record(5, 5, "trash", trash)]
+}
+
+/// Whatever parts and codes there are, one issue for the remap, on each of the account's devices, with the
+/// entries it is about and their codes; what was changed since is passed over in silence. Dismissing it is
+/// each device's own, and lasts.
+#[test]
+fn unpacked_outcome_one_issue_on_every_device() {
+    let ops = unpacked(
+        json!([{"result": "refused", "why": "taken", "indexes": [1]}, {"result": "superseded", "indexes": [0]}]),
+        json!([{"result": "refused", "why": "gone", "indexes": [0, 1]}]),
+    );
+    let on_device = |name: &str| {
+        let mut r = Replica::new(name, 5);
+        r.set_caps(vec![CAP_IDENT3.into()]);
+        r.on_frame(welcome("E", false, true), 0);
+        r.on_frame(ops_frame(&ops), 0);
+        r
+    };
+    let mut want = None;
+    for name in ["pc", "phone", "tab"] {
+        let mut r = on_device(name);
+        let issues = r.sync_issues();
+        assert_eq!(issues.len(), 1, "{name}");
+        let i = &issues[0];
+        assert_eq!((i.kind.as_str(), i.code.as_str(), i.message.as_str()), ("remap.unpacked", "remap_unpacked", ""));
+        assert_eq!((i.entity_id.as_deref(), i.at), (Some(id(18).as_str()), ops[0].device_at));
+        assert_eq!(
+            i.payload["unpacked"],
+            json!([
+                {"part": "edits", "outcomes": ops[1].payload["outcomes"]},
+                {"part": "trash", "outcomes": ops[2].payload["outcomes"]},
+            ])
+        );
+        assert_eq!(want.get_or_insert_with(|| issues.clone()), &issues, "the same on every device");
+        assert!(r.dismiss_issue(&i.id));
+        assert!(r.sync_issues().is_empty() && !r.dismiss_issue(&i.id));
+        let mut r = reload(&mut r);
+        r.on_frame(welcome("E", false, true), 0);
+        r.on_frame(ops_frame(&ops), 0);
+        assert!(r.sync_issues().is_empty(), "{name}: still dismissed, also when the records come again");
+        assert!(r.store.holds(&ops[1].id), "the record itself stays");
+    }
+    // a reload with the issue open shows it again
+    let mut r = on_device("tab");
+    assert_eq!(reload(&mut r).sync_issues(), want.unwrap());
+    // nothing refused: nothing to say
+    let quiet = unpacked(json!([{"result": "superseded", "indexes": [0]}]), json!([]));
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    r.on_frame(ops_frame(&quiet), 0);
+    assert!(r.sync_issues().is_empty());
+}
+
+/// The remap list carries each remap's plan and what the server recorded of it; a remap without a plan is as
+/// it was.
+#[test]
+fn the_remap_list_has_the_plan_and_what_became_of_it() {
+    let taken = json!([{"result": "refused", "why": "taken", "indexes": [1]}]);
+    let ops = unpacked(taken.clone(), json!([]));
+    let mut j = JsonReplica::new("tab", 3);
+    j.0.on_frame(welcome("E", false, false), 0);
+    j.0.on_frame(ops_frame(&ops[..2]), 0);
+    let row = |j: &mut JsonReplica, n: usize| {
+        serde_json::from_str::<Value>(&j.remaps(&account())).unwrap()["remaps"][n].clone()
+    };
+    let r = row(&mut j, 0);
+    assert_eq!(r["plan"], ops[0].payload["plan"]);
+    assert_eq!(r["unpacked"], json!([{"part": "edits", "outcomes": taken}]), "Trash is not unpacked yet");
+    j.0.on_frame(ops_frame(&ops[2..]), 0);
+    assert_eq!(row(&mut j, 0)["unpacked"][1], json!({"part": "trash", "outcomes": []}));
+    // without a plan
+    let plain = acked(6, 6, "remap.create", Some(&id(60)), remap_payload(&id(19), json!({"effective_at": 9000})));
+    j.0.on_frame(ops_frame(&[plain]), 0);
+    let r = row(&mut j, 1);
+    assert_eq!(r["id"], json!(id(60)));
+    assert!(r.get("plan").is_none() && r.get("unpacked").is_none(), "{r}");
 }

@@ -1225,7 +1225,8 @@ impl JsonReplica {
 
     /// The account's remaps in their total order (IDENTITY §4.2), each with the `companions` this
     /// device holds (`[{id, kind, entity_id}]`): `{"remaps": […]}`, which is also a `Config`'s
-    /// `lineage` as it stands.
+    /// `lineage` as it stands. A remap with a plan (D-548) also has its `plan` as written and `unpacked`,
+    /// what the server recorded of each part it has unpacked (`[{part, outcomes}]`; empty: none yet).
     pub fn remaps(&mut self, account_id: &str) -> String {
         let mut out = String::from("{\"remaps\":[");
         for (i, r) in self.0.remaps(account_id).iter().enumerate() {
@@ -1235,6 +1236,12 @@ impl JsonReplica {
             out.push_str(remap.strip_suffix('}').unwrap_or("{"));
             out.push_str(",\"companions\":");
             out.push_str(&js(&self.0.op_lines(&r.companion_ids)));
+            if let Some((plan, unpacked)) = self.0.store.plan_of(&r.id) {
+                out.push_str(",\"plan\":");
+                out.push_str(&js(plan));
+                out.push_str(",\"unpacked\":");
+                out.push_str(&js(&unpacked));
+            }
             out.push('}');
         }
         out.push_str("]}");
@@ -1497,12 +1504,16 @@ impl JsonReplica {
     }
 
     /// Refused ops with why (JSON array of `{id, kind, scope, entity_id, member_id, payload, at,
-    /// code, message}`), for *Sync issues*.
+    /// code, message}`), for *Sync issues*. Two are not an op's refusal (D-551):
+    /// - code `made_before_update`: a step-1 remap kept back at the update, for all of its batch;
+    /// - kind `remap.unpacked`, code `remap_unpacked`: what the server could not make of a remap's plan, one
+    ///   for the remap (`entity_id`), its payload `{unpacked}` as [`JsonReplica::remaps`] has it beside the
+    ///   plan. No words: the hosts have those.
     pub fn sync_issues(&self) -> String {
         js(&self.0.sync_issues())
     }
 
-    /// Forget a refused op the person has seen; `false` if it wasn't one.
+    /// Forget what [`JsonReplica::sync_issues`] listed under this id; `false` if nothing was.
     pub fn dismiss_issue(&mut self, id: &str) -> bool {
         self.0.dismiss_issue(id)
     }
