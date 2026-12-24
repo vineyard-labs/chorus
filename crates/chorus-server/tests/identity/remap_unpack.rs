@@ -18,6 +18,7 @@ use crate::identity_held::{
     Env, holds_on_op, is_quarantined, make_account, mk_op, push, resolve_op, seed_members, switch_op, uid,
 };
 use crate::identity_held_effects::{T, World, reverse, world};
+use crate::remap_unpack_trash;
 
 pub(crate) const HOUR: i64 = 3_600_000;
 
@@ -1079,8 +1080,9 @@ fn marker_lists_codes_only() {
 }
 
 /// The budget for the edits part (SPEC §9, D-548): unpacking 250 edits of an account with 10,000 switches,
-/// p50 at most 0.5 s. The Apply that causes it folds and projects the whole history besides, plan or no
-/// plan; that is printed, as the time the writer is held in all.
+/// with four followers who were told every one of them and 100 relations among the members the plan
+/// archives: p50 at most 0.5 s. The Apply that causes it folds and projects the whole history besides,
+/// plan or no plan; that is printed, as the time the writer is held in all.
 ///
 /// Run with: `cargo test -p chorus-server --profile gate --test identity
 /// remap_unpack::unpack_edits_250_10k_switches -- --exact --ignored --nocapture`
@@ -1088,25 +1090,17 @@ fn marker_lists_codes_only() {
 #[ignore = "release-mode unpack budget (D-548)"]
 fn unpack_edits_250_10k_switches() {
     let _g = held::enable_ident3_for_test();
-    let base = 1_795_000_000_000i64;
     let mut took = Vec::new();
     for round in 0..7 {
         let w = system(&format!("up-bench-{round}"));
         let conn = &w.conn;
+        // as the server's writer has it
+        conn.pragma_update(None, "cache_size", -db::WRITER_CACHE_KIB).unwrap();
         let ms: Vec<String> = (0..125).map(|i| uid(1000 + i)).collect();
         let list: Vec<(&str, &str)> = ms.iter().map(|m| (m.as_str(), "M")).collect();
         seed_members(conn, &w.s1, &list, 2000);
-        let tx = conn.unchecked_transaction().unwrap();
-        for i in 0..10_000u64 {
-            let t = base + (i as i64) * 1000;
-            let mut o = switch_op(&w.s1, 100_000 + i, if i % 2 == 0 { &w.kc } else { &w.rin }, t);
-            o.account_id = Some(w.acct.clone());
-            (o.occurred_at, o.received_at) = (Some(t), Some(t));
-            oplog::insert_with_unproven(&tx, &o, false, false, false).unwrap();
-        }
-        tx.commit().unwrap();
-        chorus_server::fronts::rebuild_account(conn, &w.acct).unwrap();
-        project::account_front(conn, &format!("account:{}", w.acct)).unwrap();
+        let switches = remap_unpack_trash::long_history(&w, false);
+        remap_unpack_trash::audience(&w, &ms, &switches);
         for m in 0..60u64 {
             let own = [format!("handle_{m}")];
             let own: Vec<&str> = own.iter().map(String::as_str).collect();
