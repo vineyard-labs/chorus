@@ -533,6 +533,41 @@ fn trash_leaves_a_switch_restored_since() {
     }
 }
 
+/// The person corrected a switch while the remap waited: their later word stands, as with an edit. One
+/// corrected before the remap was confirmed is moved, correction and all.
+#[test]
+fn trash_leaves_a_switch_corrected_since() {
+    let _g = held::enable_ident3_for_test();
+    for legacy in [false, true] {
+        let w = shared(&format!("tr-amended-{legacy}"), 0);
+        let sw = |n: u64, m: &str| {
+            let o =
+                if legacy { legacy_switch(&w.s1, n, m, T + n as i64) } else { switch_op(&w.s1, n, m, T + n as i64) };
+            push(&w.conn, &w.s1, o, T + n as i64, false).id
+        };
+        let amend = |n: u64, target: &str| {
+            let o = if legacy {
+                let entry = json!({"subject_type": "member", "subject_id": w.kb, "level": "front"});
+                mk_op(&w.s1, n, "front.amend", 1, Some(&uid(n)), 0, json!({"target_op_id": target, "entries": [entry]}))
+            } else {
+                let entry = json!({"subject_type": "member", "subject_id": w.kb, "layer_id": "front"});
+                let p = json!({"action": "amend", "target_op_id": target, "entries": [entry]});
+                mk_op(&w.s1, n, "front.change", 1, Some(&w.acct), 0, p)
+            };
+            push(&w.conn, &w.s1, o, T + HOUR, false);
+        };
+        let (a, b) = (sw(35, &w.rin), sw(36, &w.kc));
+        amend(38, &a);
+        let h = held_header(&w, 40, vec![], &[&a, &b]);
+        amend(50, &b);
+        resolve(&w, 60, &h, "apply");
+        assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([superseded(&[1])])), "legacy={legacy}");
+        let targets: Vec<Value> = retracts(&w.conn).into_iter().map(|(.., p)| p["target_op_id"].clone()).collect();
+        assert_eq!(targets, [json!(a)], "legacy={legacy}");
+        w.backup_ok();
+    }
+}
+
 /// The moves to Trash are the remap's own: they are made when it folds and participates, once, and never
 /// by "discard, but keep the other edits".
 #[test]

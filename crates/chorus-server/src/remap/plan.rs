@@ -433,7 +433,7 @@ impl Unpack<'_> {
         if !change.is_presence() {
             return Err(NotMade::GONE.into());
         }
-        self.not_superseded(self.trashed_or_restored(target)?, at)?;
+        self.not_superseded(self.corrected(target)?, at)?;
         let op = if o.kind == CHANGE {
             self.write(id, CHANGE, o.entity(), json!({"action": "retract", "target_op_id": target}), at)?
         } else {
@@ -442,15 +442,16 @@ impl Unpack<'_> {
         Ok(vec![op])
     }
 
-    /// When the person last moved the switch to Trash or took it out. What a restore brought back
-    /// unconfirmed doesn't count: the switch is moved rather than left for followers to see.
-    fn trashed_or_restored(&self, target: &str) -> anyhow::Result<Option<Hlc>> {
+    /// When the person last corrected the switch: moved it to Trash, took it out, or amended it. What a
+    /// restore brought back unconfirmed doesn't count: the switch is moved rather than left for followers
+    /// to see.
+    fn corrected(&self, target: &str) -> anyhow::Result<Option<Hlc>> {
         let mut st = self.conn.prepare_cached(
             "SELECT hlc FROM op WHERE json_extract(payload, '$.target_op_id') = ?1 AND status = 'applied'
                AND kind GLOB 'front.*' AND json_extract(payload, '$.target_op_id') IS NOT NULL
                AND scope = ?2 AND restored = 0 AND unproven = 0
-               AND (kind IN ('front.retract', 'front.unretract')
-                    OR json_extract(payload, '$.action') IN ('retract', 'unretract'))",
+               AND (kind IN ('front.retract', 'front.unretract', 'front.amend')
+                    OR json_extract(payload, '$.action') IN ('retract', 'unretract', 'amend'))",
         )?;
         let stamps = st.query_map([target, &self.header.scope], |r| r.get::<_, String>(0))?;
         let stamps = stamps.collect::<Result<Vec<_>, _>>()?;
