@@ -873,6 +873,60 @@ fn a_switch_set_aside_again_gives_back_who_was_there() {
     }
 }
 
+/// A restored switch was let in as it was, then corrected to name Kit, who had become two: it was held again, and
+/// placed as Kb. Setting it aside takes back both forms of it, and gives bob back whom he knew before the first.
+#[test]
+fn a_switch_let_in_then_placed_is_taken_back_whole() {
+    use chorus_core::identity::held::{Part, item_id};
+    let _g = held::enable_ident3_for_test();
+    for i in 0..8 {
+        let (was_shown, on_hold, in_order) = (i & 1 != 0, i & 2 != 0, i & 4 != 0);
+        let at = format!("was_shown={was_shown} on_hold={on_hold} in_order={in_order}");
+        let w = shared(&format!("tr-both-forms-{i}"), 1800);
+        w.conn
+            .execute(
+                "UPDATE follow SET ceiling = json_set(ceiling, '$.announce_leaving', json('true'), '$.stacking', ?1),
+                   prefs = json_set(prefs, '$.switch_outs', json('true'))",
+                [if in_order { "sequence" } else { "collapse" }],
+            )
+            .unwrap();
+        push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+        w.deliver(T + HOUR);
+        let split = crate::identity_held::split_op(&w.s1, 37, &uid(51), &w.kit, &w.kb, &w.kc, 0);
+        push(&w.conn, &w.s1, split, T + HOUR, false);
+        let mut now = T + 2 * HOUR;
+        push(&w.conn, &w.s2, resolve_op(&w.s2, 39, &restored_item(38), "hold"), now, true);
+        push(&w.conn, &w.s2, switch_op(&w.s2, 38, &w.kc, T + 1), now, true);
+        let mut later = || {
+            now += HOUR / 6;
+            if was_shown {
+                now += 2 * HOUR;
+                w.deliver(now);
+            }
+            now
+        };
+        push(&w.conn, &w.s1, resolve_op(&w.s1, 70, &restored_item(38), "apply"), later(), false);
+        assert_eq!(published_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.kc), "{at}: let in");
+        let kit = json!([{"subject_type": "member", "subject_id": w.kit, "layer_id": "front"}]);
+        let amend = json!({"action": "amend", "target_op_id": uid(38), "entries": kit});
+        push(&w.conn, &w.s1, mk_op(&w.s1, 71, "front.change", 1, Some(&w.acct), 0, amend), later(), false);
+        let item = item_id(&uid(38), &Part::Lineage);
+        place(&w, 72, &item, &w.kb, later());
+        assert_eq!(published_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.kb), "{at}: placed");
+        let now = later();
+        let told = || rows(&w.conn, "SELECT id FROM notification WHERE delivered_at IS NOT NULL ORDER BY id");
+        let before = told();
+        push(&w.conn, &w.s1, resolve_op(&w.s1, 76, &item, if on_hold { "hold" } else { "discard" }), now, false);
+        assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin), "{at}");
+        for hours in [1, 24] {
+            w.deliver(now + hours * HOUR);
+            assert_eq!(members("", &w.shown("")), [(String::new(), w.rin.clone())], "{at}: {hours} h later");
+        }
+        assert_eq!(told(), before, "{at}: bob is told nothing");
+        w.backup_ok();
+    }
+}
+
 /// Rin is shown to bob. A device that was restored brings back switches of its own, `n` from 38 on, all from after
 /// Rin's: while they are not judged, nobody is shown to be in front.
 fn brought_back(w: &World, n: u64, at: i64) {

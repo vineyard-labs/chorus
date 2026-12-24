@@ -258,8 +258,8 @@ pub fn released_causes(
 }
 
 /// The ops that a live decision took out of the account's front again: a switch that had been let in and is
-/// set aside, or what it was placed as, with every earlier placement of it, so that what followers knew
-/// before all of them comes back.
+/// set aside, or what it was placed as; with every other form it had and has no more, the switch itself and
+/// each placement, so that what followers knew before all of them comes back.
 pub fn taken_back(
     conn: &Connection,
     account: &str,
@@ -267,22 +267,31 @@ pub fn taken_back(
     after: Option<&Ledger>,
 ) -> anyhow::Result<Vec<String>> {
     let (Some(before), Some(after)) = (before, after.filter(|l| !l.quarantined)) else { return Ok(Vec::new()) };
-    let mut out: Vec<String> = after.mask.out.difference(&before.mask.out).cloned().collect();
-    let placed: Vec<&String> = before.mask.selected.difference(&after.mask.selected).collect();
-    if placed.is_empty() {
-        return Ok(out);
+    let went: BTreeSet<&String> = after.mask.out.difference(&before.mask.out).collect();
+    let placed: BTreeSet<&String> = before.mask.selected.difference(&after.mask.selected).collect();
+    let items: Vec<&str> = after.items.iter().filter(|i| went.contains(&i.op_id)).map(|i| i.item_id.as_str()).collect();
+    let mut out: BTreeSet<String> = went.into_iter().cloned().collect();
+    if placed.is_empty() && items.is_empty() {
+        return Ok(out.into_iter().collect());
     }
+    // the placements of those items, and of the items that were placed so; and what each was placed for
     let mut st = conn.prepare_cached(
-        "WITH item(id) AS (SELECT r.value FROM op, json_each(op.payload, '$.replaces') r
+        "WITH item(id) AS (SELECT value FROM json_each(?3) UNION
+                           SELECT r.value FROM op, json_each(op.payload, '$.replaces') r
                             WHERE op.id IN (SELECT value FROM json_each(?2)))
-         SELECT id FROM op WHERE scope = 'account:' || ?1 AND kind = 'front.change' AND v = 2 AND status = 'applied'
-            AND EXISTS (SELECT 1 FROM json_each(op.payload, '$.replaces') WHERE value IN (SELECT id FROM item))",
+         SELECT op.id, r.value FROM op, json_each(op.payload, '$.replaces') r
+          WHERE scope = 'account:' || ?1 AND kind = 'front.change' AND v = 2 AND status = 'applied'
+            AND r.value IN (SELECT id FROM item)",
     )?;
-    let ids = st.query_map(rusqlite::params![account, serde_json::to_string(&placed)?], |r| r.get::<_, String>(0))?;
-    for id in ids {
-        out.extend(Some(id?).filter(|id| !after.mask.selected.contains(id)));
+    let named = rusqlite::params![account, serde_json::to_string(&placed)?, serde_json::to_string(&items)?];
+    let forms = st.query_map(named, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for form in forms {
+        let (placement, item) = form?;
+        let switch = core_held::parse_item(&item).map(|i| i.op_id.to_string());
+        out.extend(switch.filter(|id| after.mask.out.contains(id)));
+        out.extend(Some(placement).filter(|id| !after.mask.selected.contains(id)));
     }
-    Ok(out)
+    Ok(out.into_iter().collect())
 }
 
 /// Whether an op kind/payload can affect an account's held ledger.
