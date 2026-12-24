@@ -2369,7 +2369,8 @@ They read the server's fold, which already leaves held ops out: `follower_front_
 `@front` at a message's time, handover delivery (`handover::delivered_at`), own-switch
 notifications, and the `front` events of SSE and webhooks (own account). Held ops are never
 revealed. The reveal property test (`follower_surfaces_only_change_at_reveal_times`) gets held and
-resolved ops in its generator (case a51).
+resolved ops in its generator (case a51), remaps with plans among them; `privacy_audit_a51_a52_a53`
+compares every surface of two other accounts before, while a remap with a plan waits, and after it.
 
 ### 8.5 Resolving
 

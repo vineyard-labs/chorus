@@ -934,6 +934,14 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   keeps the first error and marks it (`db::transaction_is_over`), and `ingest::is_transient` answers yes
   for it, so whoever asks that before swallowing an error is safe. `RAISE(ROLLBACK, …)` in a TEMP trigger
   tests it (`a_failure_that_ends_the_transaction_stops_the_unpack`).
+- **A kill in the middle of a transaction can be tested without a hook in the code**
+  (`remap_unpack_e2e.rs`). The test starts itself again as a child process that serves the data
+  directory; a trigger refuses one op, the refusal is logged, and the child's log writer parks the thread
+  there, inside the transaction, until the parent kills the process.
+- **With held review on, a waiting reveal follows who is in front now.** `Sharing::seen_now` cuts a waiting
+  row down to the current publication fold, so a switch that only takes somebody out no longer differs from
+  that row and joins it, at the row's time. A held or discarded switch must be cut like that; somebody who
+  left by an applied switch must not (`held_review_shows_a_leave_no_sooner`, a known fault, ignored).
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.
