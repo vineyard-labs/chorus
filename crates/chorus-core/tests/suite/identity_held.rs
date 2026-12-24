@@ -636,6 +636,29 @@ fn remap_reverse_op(n: u64, seq: i64, entity: &str, reversed: bool) -> Op {
     acked(n, seq, "pc", "remap.reverse", 1, Some(entity), json!({"reversed": reversed}))
 }
 
+/// A restored reversal whose restored `apply` lies before the turn-on is let in as it arrives. The first fold
+/// of the log must record it as ever applied, as a fold from the stored evidence does (replay seed 1124).
+#[test]
+fn a_restored_reversal_let_in_before_it_arrived_counts_as_applied() {
+    let remap = split_kit(1, 1, "phone", 0);
+    let back = remap_reverse_op(4, 4, remap.entity().unwrap(), true);
+    let apply = review(2, 2, &held::item_id(&back.id, &held::Part::Restored), "apply");
+    let unproven = unproven_set([apply.id.as_str(), back.id.as_str()]);
+    // with its remap in the log, and without (it comes later, or was purged)
+    for ops in [vec![remap, apply.clone(), holds(3, 3), back.clone()], vec![apply.clone(), holds(3, 3), back.clone()]] {
+        let first = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+        assert_eq!(first.outcomes[&back.id], held::Outcome::Applied);
+        assert!(first.evidence.applied.contains(&back.id));
+        let mut stored = first.evidence.clone();
+        stored.judged.clear();
+        stored.before.clear();
+        stored.through_seq = first.through;
+        let again = held::restore_evidence(ACCT, &ops, &stored, &unproven).unwrap();
+        assert_eq!(again.evidence.applied, first.evidence.applied);
+        assert_eq!((again.outcomes, again.never_applied), (first.outcomes, first.never_applied));
+    }
+}
+
 fn pub_members(account: &str, ops: &[Op], ledger: &held::Ledger) -> Vec<String> {
     held::publication_fold(account, ops, ledger)
         .fronts

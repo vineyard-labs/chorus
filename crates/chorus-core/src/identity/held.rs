@@ -1436,11 +1436,8 @@ fn step(st: &mut State, o: &Op, t_held_op: &mut Option<String>) {
             let idx = st.reverse_ops.len();
             st.reverse_ops.push(ReverseOp { op_id: o.id.clone(), entity: entity.into(), hlc: o.hlc, reversed: value });
             st.reverse_at.insert(o.id.clone(), idx);
-            st.recompute_reversed(entity);
-            if let Some(i) = st.remaps.iter().position(|r| r.remap.id == entity) {
-                let op = st.remaps[i].op_id.clone();
-                st.settle(&op, &o.id, o.seq);
-            }
+            // its own outcome first (a decision may have let it in before it came), then its remap's
+            st.settle(&o.id, &o.id, o.seq);
         }
         "front.review_resolve" if o.v == 2 => resolve(st, o),
         k if k.starts_with("front.") => front_op(st, o),

@@ -872,6 +872,10 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **A decision, an amendment or a retraction can arrive before the op it names.** The fold may not ask
   whether the target is in the log *now*: live it is not yet, in a replay it is, and the two then
   disagree about `identity_ledger_win`. What depends on the prefix is read back from `ever_won`.
+- **Whatever gets an item must settle itself as it arrives** (`State::settle` on its own id). A decision
+  that came first may let it in at once; the first fold must then write it to `applied`, because a fold
+  from the stored items meets the decision with the item already there and does (replay seed 1124: a
+  restored `remap.reverse` settled only its remap).
 - **The ledger folds its frontier, not the log** (I2a2a S1). `held::load_frontier` reads what can
   still change an answer (core's `fold_frontier` lists the rules) through the indexes of 0049; core
   stops with `NeedsWhole` where a step would read every switch (a fresh `remap.create`, a held remap
