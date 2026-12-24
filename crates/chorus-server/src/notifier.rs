@@ -144,8 +144,8 @@ struct Queued {
     /// the correction that joined it last ([`Queued::corrected`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     carries: Vec<Carried>,
-    /// D-550, with an extra delay: who came by this change, and who went, as it was made. (An undo of an earlier
-    /// one changes `before`, not what the delay was asked for.)
+    /// D-550, with an extra delay: who came by this change, and who went, as it was made; and by an earlier one
+    /// undone since ([`undo`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     came: Vec<Seen>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1319,8 +1319,13 @@ struct Told<'a> {
     cause: Option<String>,
     #[serde(default)]
     also: Vec<String>,
+    notify: Notify,
     #[serde(borrow)]
     view: &'a RawValue,
+    #[serde(default)]
+    came: Vec<Seen>,
+    #[serde(default)]
+    went: Vec<Seen>,
     #[serde(borrow, default)]
     lost: BTreeMap<String, &'a RawValue>,
     #[serde(default)]
@@ -1354,8 +1359,20 @@ struct Link {
     stands: bool,
     /// `Queued::lost` as JSON, with those taken back now, if it stands and there are any
     lost: Option<String>,
-    /// `Queued::carries` as JSON without what is taken back, if any of it is
-    carries: Option<String>,
+    /// with an extra delay
+    extra: Option<Extra>,
+    /// `Queued::carries` without what is taken back, and whether it has to be written
+    carries: Vec<Carried>,
+    carries_new: bool,
+}
+
+/// What [`undo`] needs of a change sent with an extra delay (D-550): its name, its view as JSON, and who came by it
+/// and who went.
+struct Extra {
+    cause: Option<String>,
+    view: String,
+    came: Vec<Seen>,
+    went: Vec<Seen>,
 }
 
 /// Ops taken back together, by each name a row can have for one: hashed once, whatever the number of
@@ -1378,7 +1395,8 @@ impl TakenBack {
 /// before it and the others taken back with it, and the place in line after which they belong. The order
 /// of `ops` changes nothing. A row that also tells of an op that isn't one of them (a held switch placed as
 /// several) stays where it is, and only gives back who the follower knew before it. One that carries a change
-/// taken back (D-549) has its own time and alert again.
+/// taken back (D-549) has its own time and alert again. Who came or went by an op that is taken back did so by the
+/// next one, if that says the same: an extra delay that one was sent with is for them too (D-550).
 ///
 /// The chain is read once, whatever the number of ops: a remap can take back thousands (D-548).
 fn undo(
@@ -1408,8 +1426,14 @@ fn undo(
         let op = |name: &String| ops.by_name.get(name).copied().filter(|_| !q.undone);
         let tells: Vec<usize> = q.cause.iter().chain(&q.also).chain(&source).filter_map(op).collect();
         let gone = |c: &&Carried| c.cause.as_ref().is_some_and(|name| ops.by_name.contains_key(name));
-        let left =
-            q.carries.iter().any(|c| gone(&c)).then(|| q.carries.iter().filter(|c| !gone(c)).collect::<Vec<_>>());
+        let carries_new = q.carries.iter().any(|c| gone(&c));
+        let carries: Vec<Carried> = q.carries.iter().filter(|c| !gone(c)).cloned().collect();
+        let extra = (q.notify == Notify::ExtraDelay && !q.undone).then(|| Extra {
+            cause: q.cause.clone(),
+            view: q.view.get().into(),
+            came: q.came,
+            went: q.went,
+        });
         let names = q.also.iter().chain(&q.cause);
         let stands = names.clone().any(|name| !ops.by_name.contains_key(name) && !q.lost.contains_key(name));
         let mut lost = q.lost;
@@ -1433,7 +1457,9 @@ fn undo(
             taken: false,
             stands,
             lost: (lost.len() > had).then(|| serde_json::to_string(&lost)).transpose()?,
-            carries: left.and_then(|left| serde_json::to_string(&left).ok()),
+            extra,
+            carries,
+            carries_new,
         };
         read.push((r.get(7)?, tells, link));
     }
@@ -1511,6 +1537,28 @@ fn undo(
         (before, place)
     });
     let known = known.collect();
+    let mut turned = HashMap::new();
+    for r in chain.iter_mut().filter(|r| r.linked) {
+        let Some(extra) = &mut r.extra else { continue };
+        let read = |json: &str| read_row::<Vec<Seen>>(&r.id, json).unwrap_or_default();
+        let (came, went) = turns(&read(&r.before), &read(&extra.view));
+        for (all, more) in [(&mut extra.came, came), (&mut extra.went, went)] {
+            all.extend(more);
+            all.sort();
+            all.dedup();
+        }
+        if let Some(cause) = &extra.cause {
+            turned.insert(cause.clone(), (extra.came.clone(), extra.went.clone()));
+        }
+    }
+    for r in chain.iter_mut().filter(|_| !turned.is_empty()) {
+        for c in &mut r.carries {
+            if let Some((came, went)) = c.cause.as_ref().and_then(|cause| turned.get(cause)) {
+                (c.came, c.went) = (came.clone(), went.clone());
+                r.carries_new = true;
+            }
+        }
+    }
     let mut place =
         conn.prepare_cached("UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1")?;
     let mut link = conn.prepare_cached(
@@ -1521,11 +1569,17 @@ fn undo(
     )?;
     let mut lighten = conn
         .prepare_cached("UPDATE notification SET payload = json_set(payload, '$.carries', json(?2)) WHERE id = ?1")?;
+    let mut turn = conn.prepare_cached(
+        "UPDATE notification SET payload = json_set(payload, '$.came', json(?2), '$.went', json(?3)) WHERE id = ?1",
+    )?;
     let mut lose =
         conn.prepare_cached("UPDATE notification SET payload = json_set(payload, '$.lost', json(?2)) WHERE id = ?1")?;
     for r in &chain {
-        if let Some(carries) = &r.carries {
-            lighten.execute([&r.id, carries])?;
+        if r.carries_new {
+            lighten.execute([&r.id, &serde_json::to_string(&r.carries)?])?;
+        }
+        if let Some(e) = r.extra.as_ref().filter(|_| r.linked) {
+            turn.execute([&r.id, &serde_json::to_string(&e.came)?, &serde_json::to_string(&e.went)?])?;
         }
         if let Some(lost) = &r.lost {
             lose.execute([&r.id, lost])?;

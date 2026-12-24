@@ -42,7 +42,7 @@ struct Turn {
 #[derive(Default)]
 struct Person {
     turns: Vec<Turn>,
-    /// when the switches since the last turn, which left them as they were, may be told
+    /// when the switches and corrections since the last turn, which left them as they were, may be told
     since_then: Vec<i64>,
     /// what the friend sees, since when, and the turn that told it (`sequence`)
     shown: bool,
@@ -171,6 +171,10 @@ impl History {
                     was.due = was.due.min(due(*happened, notify, at));
                     (was.unsaid, was.said_by) = (false, op.into());
                 }
+            } else if let Kind::Redo(notify) = kind {
+                p.since_then.push(if *notify == "now" { at + SETTLE } else { whole });
+            } else if let Kind::Amend = kind {
+                p.since_then.push(whole);
             } else if let (Kind::Undo(target), Some((was, before))) = (kind, p.turns.split_last_mut()) {
                 let seen = p.shown && p.since >= was.told_at;
                 was.unsaid |= here && !seen && was.said_by == *target;
@@ -183,6 +187,8 @@ impl History {
                     if let Some(t) = before.filter(|t| p.shown != here && p.since < t.told_at) {
                         was.due = was.due.min(t.due);
                     }
+                } else {
+                    p.since_then.push(whole);
                 }
             }
         }

@@ -16,8 +16,8 @@ struct Waits {
     space_due: i64,
 }
 
-/// Rin and Lee are in front and known. At [`CAME`], `action` about `who` is sent with an extra hour.
-fn waits(named: bool, action: &str, who: &str) -> Waits {
+/// Rin and Lee are in front and known.
+fn known(named: bool) -> Waits {
     let (mut w, kai, june) = slow_world(named);
     let [rin, lee] = ["Rin", "Lee"].map(|name| w.member(name, json!({"announce": "everyone"})));
     let hour = json!({"min_s": 3600, "max_s": 3600});
@@ -28,7 +28,12 @@ fn waits(named: bool, action: &str, who: &str) -> Waits {
     w.shares_with_a_space();
     w.put(named, &[&rin, &lee], NOW);
     notifier::process_due(&w.c, NOW + HOUR).unwrap();
-    let mut it = Waits { w, named, ids: [kai, june, rin, lee], extra: String::new(), space_due: 0 };
+    Waits { w, named, ids: [kai, june, rin, lee], extra: String::new(), space_due: 0 }
+}
+
+/// … and at [`CAME`], `action` about `who` is sent with an extra hour.
+fn waits(named: bool, action: &str, who: &str) -> Waits {
+    let mut it = known(named);
     it.extra = it.send(action, &[who], "extra_delay", CAME);
     it.space_due = it.space().1.unwrap();
     assert_eq!(it.due(), [CAME + LONG], "precondition");
@@ -193,6 +198,26 @@ fn an_undo_beside_an_extra_delay() {
         assert_eq!((h.due(), h.space().1), (vec![CAME + LONG], Some(h.space_due)), "named {named}: the first undone");
         h.told(&format!("named {named}: the first undone"), CAME + LONG, h.space_due, &["June", "Lee", "Rin"]);
         assert_eq!((h.w.since(), h.w.inbox()[0].as_str()), (CAME + MINUTE, "June is fronting"), "named {named}");
+    }
+}
+
+/// Lee had gone a minute before the switch with the extra delay, which doesn't have him either. That first switch
+/// undone, he went by the second, and its extra delay is for him too: also when something else carries it by then.
+#[test]
+fn an_undo_leaves_who_went_to_the_next_change() {
+    for (named, carried) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut h = known(named);
+        let first = h.send("switch", &["Rin"], "default", CAME - MINUTE);
+        h.send("switch", &["Rin", "Kai"], "extra_delay", CAME);
+        if carried {
+            h.send("add", &["June"], "default", CAME + MINUTE);
+        }
+        h.undo(&first, CAME + 2 * MINUTE);
+        h.send("remove", &["Kai"], "default", CAME + 3 * MINUTE);
+        let at = format!("named {named}, carried {carried}");
+        assert_eq!(h.due(), [CAME + LONG], "{at}");
+        let then: &[&str] = if carried { &["June", "Rin"] } else { &["Rin"] };
+        h.told(&at, CAME + LONG, h.space().1.unwrap(), then);
     }
 }
 
