@@ -255,6 +255,30 @@ fn an_undone_mistake_keeps_what_now_told() {
     }
 }
 
+/// The switch with the extra delay undone and redone has it again, from the redo on. One sent with `now` tells
+/// nothing at once when it is redone, as a space sees it.
+#[test]
+fn a_redo_asks_for_the_extra_delay_again() {
+    for named in [false, true] {
+        let mut h = waits(named, "add", "Kai");
+        let extra = h.extra.clone();
+        h.undo(&extra, CAME + MINUTE);
+        assert_eq!((h.due(), h.space().1), (vec![], None), "named {named}: undone");
+        let at = CAME + 2 * MINUTE;
+        h.w.body(named, "unretract", json!({"target_op_id": extra}), at);
+        assert_eq!(h.due(), [at + LONG], "named {named}");
+        let space_due = h.space().1.unwrap();
+        assert!(space_due >= at + SETTLE + 75 * MINUTE, "named {named}: {}", (space_due - at) / MINUTE);
+        h.told(&format!("named {named}"), at + LONG, space_due, &["Kai", "Lee", "Rin"]);
+
+        let mut h = waits(named, "add", "Kai");
+        let newer = h.send("add", &["June"], "now", CAME + MINUTE);
+        h.undo(&newer, CAME + MINUTE + 5_000);
+        h.w.body(named, "unretract", json!({"target_op_id": newer}), CAME + 2 * MINUTE);
+        assert!(h.space().1.unwrap() >= CAME + 2 * MINUTE + SETTLE + 15 * MINUTE, "named {named}: now");
+    }
+}
+
 /// Lee had gone a minute before the switch with the extra delay, which doesn't have him either. That first switch
 /// undone, he went by the second, and its extra delay is for him too: also when something else carries it by then.
 #[test]

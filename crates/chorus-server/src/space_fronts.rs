@@ -104,9 +104,19 @@ fn parse(s: Option<String>) -> Option<Vec<Shown>> {
 /// A switch as it was sent: its `notify`, and when it happened.
 pub type Sent = (Notify, i64);
 
-/// What a front op says of itself; `None`: it is no switch.
-pub fn sent(account: &str, op: &chorus_core::op::Op) -> Option<Sent> {
-    let event = Event::from_op(account, op).ok().flatten()?;
+/// What a front op says of itself; `None`: it is no switch. The redo of one sent with an extra delay asks for that
+/// again, as it does for friends; the redo of a `now` pulls nothing forward.
+pub fn sent(conn: &Connection, account: &str, op: &chorus_core::op::Op) -> anyhow::Result<Option<Sent>> {
+    let Some(event) = Event::from_op(account, op).ok().flatten() else { return Ok(None) };
+    if let Action::Change(Change::Unretract { target_op_id }) = &event.action {
+        let Some(target) = crate::oplog::by_id(conn, target_op_id)? else { return Ok(None) };
+        let target = Event::from_op(account, &target).ok().flatten();
+        return Ok(target.as_ref().and_then(switched).filter(|(how, _)| *how == Notify::ExtraDelay));
+    }
+    Ok(switched(&event))
+}
+
+fn switched(event: &Event) -> Option<Sent> {
     match event.action {
         Action::Change(Change::Switch { notify, .. } | Change::Add { notify, .. } | Change::Remove { notify, .. }) => {
             Some((notify, event.occurred_at))

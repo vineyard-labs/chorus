@@ -864,7 +864,7 @@ fn store(
         && o.kind.starts_with("front.")
         && let Some(account) = acct_opt
     {
-        crate::space_fronts::on_change(conn, account, crate::space_fronts::sent(account, o), now)?;
+        crate::space_fronts::on_change(conn, account, crate::space_fronts::sent(conn, account, o)?, now)?;
     } else if !preserved && let Some(account) = crate::space_fronts::affected(o) {
         crate::space_fronts::on_change(conn, &account, None, now)?;
     }
