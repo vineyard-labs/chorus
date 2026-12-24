@@ -5,7 +5,8 @@ use std::path::Path;
 
 use windows_permissions::constants::{AceType, SeObjectType, SecurityInformation};
 use windows_permissions::wrappers::{
-    ConvertSecurityDescriptorToStringSecurityDescriptor, GetSecurityInfo, SetSecurityInfo,
+    ConvertSecurityDescriptorToStringSecurityDescriptor, GetNamedSecurityInfo, GetSecurityInfo, SetNamedSecurityInfo,
+    SetSecurityInfo,
 };
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 use winsafe::{HACCESSTOKEN, HFILE, SECURITY_ATTRIBUTES, TokenInfo, co};
@@ -106,6 +107,41 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     )
 }
 
+/// Let the current user into every directory of a tree that is about to be deleted and that another
+/// trusted account made private: Chorus Home's service runs as SYSTEM, so its backups are closed to
+/// the administrator who uninstalls it. Only directories that cannot be listed are changed, and
+/// SYSTEM keeps its access. It works for the owner, which is Administrators for what a service makes.
+///
+/// By name, not by handle: `CreateFile` always asks for SYNCHRONIZE, which an owner without an entry
+/// does not have. So the walk stays in directories a trusted account owns, where nobody else can put
+/// a link in the place of a directory; it does not follow links and leaves other people's alone.
+pub(crate) fn open_tree_for_delete(dir: &Path) -> io::Result<()> {
+    if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+        return Ok(());
+    }
+    let user = user_sid()?;
+    let owner = GetNamedSecurityInfo(dir.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Owner)?;
+    if !is_trusted_sid(&trusted_sids(&user)?, owner.owner()) {
+        return Ok(());
+    }
+    if std::fs::read_dir(dir).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        let open: LocalBox<SecurityDescriptor> = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})").parse()?;
+        SetNamedSecurityInfo(
+            dir.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            open.dacl(),
+            None,
+        )?;
+    }
+    for entry in std::fs::read_dir(dir)? {
+        open_tree_for_delete(&entry?.path())?;
+    }
+    Ok(())
+}
+
 fn trusted_sids(current_sid: &str) -> io::Result<[LocalBox<Sid>; 3]> {
     Ok([current_sid.parse()?, "SY".parse()?, "BA".parse()?])
 }
@@ -195,7 +231,6 @@ pub(crate) mod tests {
     use super::*;
     use windows_permissions::Trustee;
     use windows_permissions::constants::AccessRights;
-    use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
 
     pub(crate) fn set_dacl(path: &Path, sddl: &str) {
         let acl = sddl.parse::<LocalBox<SecurityDescriptor>>().unwrap();

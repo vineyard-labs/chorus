@@ -282,15 +282,21 @@ mod windows_impl {
     }
 
     /// Delete the data folder, trying again until `wait` has passed: the service says it has stopped a
-    /// moment before its process ends and lets go of the database and the log. Data the person asked to
-    /// delete is never left behind without a word.
+    /// moment before its process ends and lets go of the database and the log. The service's backups are
+    /// private to it, so they are opened first. Data the person asked to delete is never left behind
+    /// without a word.
     pub(super) fn remove_data(dir: &Path, wait: Duration) -> std::io::Result<()> {
         let started = std::time::Instant::now();
         loop {
             match std::fs::remove_dir_all(dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.exists() => return Ok(()),
                 Err(e) if started.elapsed() >= wait => return Err(e),
-                Err(_) => std::thread::sleep(Duration::from_millis(250)),
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        let _ = crate::private_fs::windows::open_tree_for_delete(dir);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
                 Ok(()) => return Ok(()),
             }
         }
@@ -373,6 +379,25 @@ mod tests {
         assert!(!data.exists());
         stopping.join().unwrap();
         windows_impl::remove_data(&data, Duration::ZERO).unwrap(); // nothing there is fine
+    }
+
+    /// The service runs as SYSTEM and makes its backups private to itself. Uninstall runs as the
+    /// administrator, who owns them (as this test does) but may not look inside.
+    #[cfg(windows)]
+    #[test]
+    fn backups_only_the_service_may_read_are_deleted_too() {
+        use crate::private_fs::windows::tests::set_dacl;
+        use std::time::Duration;
+        let data = std::env::temp_dir().join(format!("chorus-home-backups-{}", rand::random::<u64>()));
+        let snapshot = data.join("backups/snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("db"), b"x").unwrap();
+        for private in [snapshot.join("db"), snapshot.clone(), data.join("backups")] {
+            set_dacl(&private, "D:P(A;;FA;;;SY)");
+        }
+        assert!(std::fs::read_dir(data.join("backups")).is_err(), "closed to the person who uninstalls");
+        windows_impl::remove_data(&data, Duration::from_secs(5)).unwrap();
+        assert!(!data.exists());
     }
 
     #[test]
