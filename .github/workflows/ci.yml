@@ -73,18 +73,24 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
+      # Playwright 1.56 never finishes unpacking its browser on Node 26 (microsoft/playwright#40724,
+      # said to be fixed in 1.60): install it on Node 22, then test on the version in use here
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      # the unit tests need it too: mounted Search runs real Svelte client state in Chromium
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+        timeout-minutes: 8
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
       - run: node web/build-core.mjs
       - run: npm run check
-        working-directory: web
-      # Mounted Search regressions exercise real Svelte client state in Chromium.
-      - run: npx playwright install --with-deps chromium
         working-directory: web
       - run: npm test
         working-directory: web
@@ -109,15 +115,22 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
+      # Playwright 1.56 never finishes unpacking its browser on Node 26 (microsoft/playwright#40724,
+      # said to be fixed in 1.60): install it on Node 22, then test on the version in use here
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      # the unit tests need it too: mounted Search runs real Svelte client state in Chromium
       - run: npx playwright install --with-deps chromium
         working-directory: web
+        timeout-minutes: 8
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
       - run: bash scripts/e2e-web.sh
       - uses: actions/upload-artifact@v4
         if: failure()
