@@ -390,9 +390,10 @@ fn without_the_switches(seed: u64, fronts: Fronts, steps: u64, trash: &[String])
 /// day later. The order in which the plan names the switches changes nothing.
 ///
 /// One by one, a step in between can take somebody away for good who is in front again once all is done.
-/// The one pass has no such steps, so it may show bob more. Either way he is never shown anybody whom he
-/// was not shown before and would not have been had the switches never been made, which is what an undo is
-/// for (NOTIFICATIONS §3).
+/// The one pass has no such steps, so it may show bob more. Either way he is shown nobody whom he was not
+/// shown before and would not have been had the switches never been made, which is what an undo is for
+/// (NOTIFICATIONS §3). That holds because these histories have no layer change between two switches, and
+/// everything is undone in one push; otherwise somebody the rules of that moment allow may come in (D-548).
 #[test]
 fn unpack_one_pass_equals_n_passes() {
     let _g = held::enable_ident3_for_test();
@@ -948,7 +949,8 @@ fn announce(w: &World, n: u64, member: &str, who: &str, at: i64) {
 /// Kit has been in front since before bob was allowed to see them, and bob has never been shown Kit: only
 /// a real switch would (D-531). Two later switches go to Trash. The later one was told after the earlier
 /// one had been planned, with Kit in it; taking both back gives bob what he had before both, which is
-/// nobody, in whichever order the plan names them.
+/// nobody, in whichever order the plan names them. It is a run of switches with nothing between them, undone
+/// in one push: a layer change between them, or a push for each, can bring Kit in after the delay (D-548).
 #[test]
 fn taking_back_two_switches_brings_in_nobody_who_was_never_shown() {
     let _g = held::enable_ident3_for_test();
