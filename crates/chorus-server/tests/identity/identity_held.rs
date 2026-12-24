@@ -804,7 +804,8 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     let earlier = now - 3_600_000;
     {
         let conn = chorus_server::db::open(&db_path).unwrap();
-        let pre_count = chorus_server::db::MIGRATIONS.len() - 1;
+        let held = |(name, _): &(&str, &str)| *name == "0049_identity_held";
+        let pre_count = chorus_server::db::MIGRATIONS.iter().position(held).unwrap();
         for (name, sql) in &chorus_server::db::MIGRATIONS[..pre_count] {
             chorus_server::db::apply_bare(&conn, name, sql).unwrap();
         }
@@ -1154,7 +1155,7 @@ fn section_8_4_follower_surfaces_table_matrix() {
     let _restored_sw = push(&conn, &s2, switch_op(&s2, 33, &rin, now + 4000), now + 4000, true);
 
     chorus_server::notifier::on_policy_change(&conn, &acct, now + 5000).unwrap();
-    chorus_server::space_fronts::on_change(&conn, &acct, None, now + 5000).unwrap();
+    chorus_server::space_fronts::on_change(&conn, &acct, &Default::default(), now + 5000).unwrap();
     chorus_server::notifier::process_due(&conn, now + 200_000).unwrap();
     chorus_server::space_fronts::process_due(&conn, now + 200_000).unwrap();
 

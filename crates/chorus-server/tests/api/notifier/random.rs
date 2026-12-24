@@ -33,23 +33,34 @@ struct Turn {
     unsaid: bool,
     /// the switch that did, after which an undo of it leaves them unsaid again
     said_by: String,
+    /// the op that they are here or gone by: one before it, if a correction gave that back
+    by: String,
     /// by the op itself, not by a correction of it
     itself: bool,
     /// …which has been undone since
     undone: bool,
+    /// when the friend and the space may be told of the switches and corrections since that left them as they were.
+    /// `None`: that switch had nothing to tell the friend, who has the usual delay should it count one day, from then on
+    also: Vec<(Option<i64>, i64)>,
+}
+
+/// A switch sent with `now`: it tells all that waited before it (D-550), as long as it stands.
+struct Now {
+    op: String,
+    told_at: i64,
+    happened: i64,
 }
 
 #[derive(Default)]
 struct Person {
     turns: Vec<Turn>,
-    /// when the switches and corrections since the last turn, which left them as they were, may be told
-    since_then: Vec<i64>,
     /// what the friend sees, since when, and the turn that told it (`sequence`)
     shown: bool,
     since: i64,
     told: usize,
-    /// what the space sees
+    /// what the space sees, and since when
     in_space: bool,
+    space_since: i64,
 }
 
 /// What an op is, as the friend is promised.
@@ -86,9 +97,14 @@ struct History {
     people: BTreeMap<String, Person>,
     /// who was in front after each switch that told the friend something
     told_of: BTreeMap<String, Vec<String>>,
+    nows: Vec<Now>,
+    /// whom a held switch that is let in or placed now names: it tells of nobody else (D-531)
+    names: Option<Vec<String>>,
     log: Log,
     /// how often the friend saw somebody come or go
     seen: usize,
+    /// how many alerts they got
+    alerts: usize,
 }
 
 impl History {
@@ -109,6 +125,15 @@ impl History {
         if matches!(kind, Kind::Real(..)) && self.people.iter().any(news) {
             self.told_of.insert(op.into(), front.clone());
         }
+        match kind {
+            Kind::Real(happened, "now") => {
+                self.nows.push(Now { op: op.into(), told_at: at, happened: *happened });
+            }
+            Kind::Undo(target) => self.nows.retain(|n| n.op != *target),
+            _ => {}
+        }
+        let nows = &self.nows;
+        let overridden = |t: &Turn| nows.iter().any(|n| n.told_at >= t.told_at && n.happened > t.happened);
         for (id, p) in &mut self.people {
             let here = front.contains(id);
             for t in p.turns.iter_mut().filter(|t| t.itself && t.op == op) {
@@ -116,7 +141,7 @@ impl History {
             }
             let was = p.turns.last();
             if was.map_or(here, |t| t.here != here) {
-                let (op, said_by) = (op.to_string(), op.to_string());
+                let (op, said_by, by) = (op.to_string(), op.to_string(), op.to_string());
                 let itself = matches!(kind, Kind::Real(..) | Kind::Redo(_));
                 let (happened, space) = (at, at + SPACE);
                 let mut turn = Turn {
@@ -128,8 +153,10 @@ impl History {
                     due: whole,
                     unsaid: false,
                     said_by,
+                    by,
                     itself,
                     undone: false,
+                    also: Vec::new(),
                 };
                 match kind {
                     Kind::Real(happened, notify) => {
@@ -141,54 +168,79 @@ impl History {
                     Kind::Undo(_) | Kind::Amend => {
                         let by = |t: &Turn| matches!(kind, Kind::Undo(target) if t.itself && t.op == *target);
                         let until = p.turns.iter().rposition(by).unwrap_or(p.turns.len());
-                        let before = p.turns[..until].iter().rev().find(|t| t.here == here);
+                        let like = || p.turns[..until].iter().rev().filter(|t| t.here == here);
+                        let before = like().next();
                         // (given back by an undo is only whom that op itself took away)
                         let gives = was.is_some_and(by);
-                        turn.unsaid = here && (!gives || before.is_none_or(|t| t.unsaid || t.undone));
-                        if let Some(t) = before.filter(|t| p.shown != here && p.since < t.told_at) {
-                            turn.due = t.due.min(whole);
+                        // (who the friend sees stays, and is no news)
+                        let said = gives && before.is_some_and(|t| !t.unsaid && !t.undone);
+                        turn.unsaid = here && !p.shown && !said;
+                        // the one that stands, if it was not told yet
+                        let one = |since: i64| like().find(|t| !t.undone && since < t.told_at).or(before);
+                        let own = |t: &Turn, ours: i64| if t.undone || overridden(t) { ours.min(t.due) } else { t.due };
+                        if let Some(t) = one(p.since).filter(|t| p.shown != here && p.since < t.told_at) {
+                            turn.due = t.also.iter().map(|(due, _)| due.unwrap_or(whole)).fold(own(t, whole), i64::min);
                             turn.happened = t.happened;
+                            turn.by.clone_from(&t.by);
+                        }
+                        let waits = |t: &&Turn| gives && !t.undone && p.in_space != here && p.space_since < t.told_at;
+                        if let Some(t) = one(p.space_since).filter(waits).filter(|t| !overridden(t)) {
+                            turn.space = t.also.iter().map(|(_, due)| *due).fold(t.space, i64::min).max(space);
                         }
                     }
                     // (it gives back only whom it told of itself)
                     Kind::Redo(notify) => {
-                        turn.unsaid = here && !self.told_of.get(&turn.op).is_some_and(|front| front.contains(id));
-                        turn.due = if *notify == "now" { at + SETTLE } else { whole };
+                        turn.unsaid =
+                            here && !p.shown && !self.told_of.get(&turn.op).is_some_and(|front| front.contains(id));
+                        // (it asks again for what it had asked for, if nobody was told of it)
+                        let same = |t: &&Turn| t.itself && t.op == turn.op && t.here == here;
+                        let first = p.turns.iter().rev().find(same);
+                        let waited = first.is_some_and(|t| p.shown != here && p.since < t.told_at);
+                        turn.due = match *notify {
+                            "now" => at + SETTLE,
+                            "extra_delay" if waited => whole + EXTRA,
+                            _ => whole,
+                        };
+                        turn.space += if *notify == "extra_delay" { EXTRA } else { 0 };
                     }
                 }
                 p.turns.push(turn);
-                p.since_then.clear();
             } else if let (Kind::Real(happened, notify), Some(was)) = (kind, p.turns.last_mut()) {
-                p.since_then.push(due(*happened, notify, at));
+                let extra = if *notify == "extra_delay" { EXTRA } else { 0 };
+                let told = self.told_of.contains_key(op);
+                was.also.push((told.then(|| due(*happened, notify, at)), at + SPACE + extra));
                 // `now` tells all that waited before it too (D-550), and in a space drops an extra delay
                 if *notify == "now" && was.happened < *happened {
                     was.space = was.space.min(at + SPACE);
                 }
-                if was.unsaid {
+                let says = was.unsaid && self.names.as_ref().is_none_or(|names| names.contains(id));
+                if says {
                     was.happened = *happened;
                 }
-                if was.unsaid || (*notify == "now" && was.happened < *happened) {
+                if says || (*notify == "now" && was.happened < *happened) {
                     was.due = was.due.min(due(*happened, notify, at));
                     (was.unsaid, was.said_by) = (false, op.into());
                 }
-            } else if let Kind::Redo(notify) = kind {
-                p.since_then.push(if *notify == "now" { at + SETTLE } else { whole });
-            } else if let Kind::Amend = kind {
-                p.since_then.push(whole);
+            } else if let (Kind::Redo(notify), Some(was)) = (kind, p.turns.last_mut()) {
+                was.also.push((Some(if *notify == "now" { at + SETTLE } else { whole }), at + SPACE));
+            } else if let (Kind::Amend, Some(was)) = (kind, p.turns.last_mut()) {
+                was.also.push((Some(whole), at + SPACE));
             } else if let (Kind::Undo(target), Some((was, before))) = (kind, p.turns.split_last_mut()) {
                 let seen = p.shown && p.since >= was.told_at;
                 was.unsaid |= here && !seen && was.said_by == *target;
-                if was.itself && was.op == *target {
+                if was.by == *target {
                     // another change did it too, with its own delay, and nobody knows here when that one happened
                     was.happened = i64::MIN;
-                    was.due = p.since_then.iter().copied().fold(was.due, i64::min);
+                    was.due = was.also.iter().map(|(due, _)| due.unwrap_or(whole)).fold(was.due, i64::min);
+                    was.space = was.also.iter().map(|(_, due)| *due).fold(was.space, i64::min);
                     // what that one was to tell waits again
                     let before = before.iter().rev().find(|t| t.here == here && !t.undone);
                     if let Some(t) = before.filter(|t| p.shown != here && p.since < t.told_at) {
                         was.due = was.due.min(t.due);
+                        was.space = was.space.min(t.space);
                     }
                 } else {
-                    p.since_then.push(whole);
+                    was.also.push((Some(whole), at + SPACE));
                 }
             }
         }
@@ -213,6 +265,7 @@ impl History {
         let space: Option<String> =
             self.w.c.query_row("SELECT entries FROM space_front_view", [], |r| r.get(0)).unwrap_or_default();
         let view = self.w.view();
+        self.alerted(&view, at);
         for (id, p) in &mut self.people {
             let name = NAMES.iter().find(|n| self.w.id_of(n) == *id).unwrap();
             let shown = view.iter().any(|n| n == name);
@@ -244,8 +297,45 @@ impl History {
                 let log = self.log.said();
                 assert_eq!(last.here, there, "the space, {name}, at {}\n{log}", minutes(at));
                 assert!(last.space <= at, "the space sees {name} too soon at {}\n{log}", minutes(at));
-                p.in_space = there;
+                (p.in_space, p.space_since) = (there, at);
             }
+        }
+    }
+
+    /// An alert says what the friend sees now that they didn't: who is in front, and who left. (Whether there should
+    /// have been one is not asked.)
+    fn alerted(&mut self, view: &[String], at: i64) {
+        let list = notifier::list(&self.w.c, &self.w.friend, 1_000).unwrap();
+        let texts: Vec<&str> = list["items"].as_array().unwrap().iter().filter_map(|i| i["text"].as_str()).collect();
+        let new = texts.len() - std::mem::replace(&mut self.alerts, texts.len());
+        // (of several at once, the friend sees only what is left of them)
+        if new != 1 {
+            return;
+        }
+        let log = format!("{}, at {}, seeing {view:?}\n{}", texts[0], minutes(at), self.log.said());
+        let before = |name: &str| self.people[&self.w.id_of(name)].shown;
+        let turned = NAMES.iter().any(|n| before(n) != view.iter().any(|v| v == n));
+        // (a held switch can bring in others)
+        assert!(turned || ["Old", "Heir"].iter().any(|n| texts[0].contains(n)), "an alert of nothing: {log}");
+        for part in texts[0].split(" · ") {
+            for name in NAMES.iter().filter(|n| part.contains(*n)) {
+                let here = view.iter().any(|v| v == name);
+                let right = if part.ends_with("left") { !here && before(name) } else { here && !before(name) };
+                assert!(right, "an alert that is wrong about {name}: {log}");
+            }
+        }
+    }
+
+    /// Everything is told: the space sees who is in front, and the friend too, but for who was not to be told (D-531).
+    fn ends(&self) {
+        let front = self.front();
+        for (id, p) in &self.people {
+            let name = NAMES.iter().find(|n| self.w.id_of(n) == *id).unwrap();
+            let here = front.contains(id);
+            let (last, log) = (p.turns.last(), self.log.said());
+            assert_eq!(p.in_space, here, "the space and {name} in the end\n{log}");
+            let unsaid = here && last.is_some_and(|t| t.unsaid);
+            assert!(p.shown == here || unsaid, "the friend sees {name}: {}, in the end\n{log}\n{last:?}", p.shown);
         }
     }
 }
@@ -274,12 +364,15 @@ struct Item {
     id: String,
     op: String,
     at: i64,
-    in_front: Vec<String>,
+    who: Vec<String>,
 }
 
 const LIVE: usize = 0;
 const FIX: usize = 1;
 const LATE: usize = 2;
+const EXTRA_DELAY: usize = 3;
+const MISTAKE: usize = 4;
+const UNDO: usize = 5;
 
 fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> History {
     let _g = held.then(held::enable_ident3_for_test);
@@ -302,7 +395,17 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
     }
     let who = [kai, june, rin, lee];
     let people = who.iter().map(|id| (id.clone(), Person::default())).collect();
-    let mut h = History { w, collapse, people, told_of: BTreeMap::new(), log: Log::default(), seen: 0 };
+    let mut h = History {
+        w,
+        collapse,
+        people,
+        told_of: BTreeMap::new(),
+        nows: Vec::new(),
+        names: None,
+        log: Log::default(),
+        seen: 0,
+        alerts: 0,
+    };
     h.log.names = who.iter().zip(NAMES).map(|(id, name)| (id.clone(), name.to_string())).collect();
     let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = move |n: u64| {
@@ -314,32 +417,49 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
     let entry = |m: &str| json!({"subject_type": "member", "subject_id": m, "level": "front"});
     let (mut told, mut items): (Vec<Told>, Vec<Item>) = (Vec::new(), Vec::new());
     let (mut t, mut live, mut scene) = (NOW, NOW, Vec::new());
+    // who was in front before a switch with an extra delay, and the switch that brought them back by mistake
+    let (mut prior, mut mistake) = (Vec::new(), 0);
     for step in 0..steps {
         // mostly while something waits; now and then all of it is told first, and then often what a late change
-        // may not cut short: a switch, a correction beside it, and a tablet's from between the two
+        // may not cut short: a switch, a correction beside it, and a tablet's from between the two. Or an extra delay
+        // that a mistake takes away and its undo gives back, with or without another switch in between
         let from = t;
         let gap = next(5) == 0 && scene.is_empty();
         t += if gap { 3 * HOUR } else { (1 + next(9) as i64) * MINUTE };
         if gap && next(3) > 0 {
-            scene = vec![LATE, FIX, LIVE];
+            scene = match next(4) {
+                0 | 1 => vec![LATE, FIX, LIVE],
+                2 => vec![UNDO, MISTAKE, EXTRA_DELAY],
+                _ => vec![UNDO, LIVE, MISTAKE, EXTRA_DELAY],
+            };
         }
         h.runs(from, t);
         let one = &who[next(4)];
         let some: Vec<&str> = who.iter().filter(|_| next(2) == 0).map(String::as_str).collect();
         let notify = ["default", "default", "default", "silent", "now", "extra_delay"][next(6)];
         let part = scene.pop();
+        let notify = if part == Some(EXTRA_DELAY) { "extra_delay" } else { notify };
         let roll = match part {
-            Some(LIVE) => 0,
+            Some(LIVE | EXTRA_DELAY | MISTAKE) => 0,
             Some(LATE) => 5,
+            Some(UNDO) => 9,
             Some(_) => 9 + next(5),
             None if step == 0 => 0,
             None => next(if held { 20 } else { 14 }),
         };
-        let recent = told.len().checked_sub(1 + next(5));
+        let recent = if part == Some(UNDO) { Some(mistake) } else { told.len().checked_sub(1 + next(5)) };
+        match part {
+            Some(EXTRA_DELAY) => prior = h.front(),
+            Some(MISTAKE) => mistake = told.len(),
+            _ => {}
+        }
         let (op, kind, what) = match roll {
             // a switch, live or from a tablet that was offline (no two of them at the very same time)
             0..=8 => {
                 let (action, mut payload) = match next(4) {
+                    _ if part == Some(MISTAKE) => {
+                        ("switch", json!({"entries": prior.iter().map(|m| entry(m)).collect::<Vec<_>>()}))
+                    }
                     0 | 1 => ("add", json!({"entry": entry(one)})),
                     2 => ("remove", json!({"subject_type": "member", "subject_id": one})),
                     _ => ("switch", json!({"entries": some.iter().map(|m| entry(m)).collect::<Vec<_>>()})),
@@ -390,7 +510,7 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
                     h.w.accept_from("tablet", o.clone(), t);
                 }
                 let what = format!("held, restored: {restored}, {} from {}", o.id, minutes(at));
-                items.push(Item { id, op: o.id.clone(), at, in_front: Vec::new() });
+                items.push(Item { id, op: o.id.clone(), at, who: some.iter().map(|m| m.to_string()).collect() });
                 (o.id, Kind::Amend, what)
             }
             // …let in as it was, placed as somebody else, or set aside again
@@ -409,13 +529,14 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
                         let place = h.w.accept(place, t).id;
                         let by = json!({"review_id": it.id, "resolution": "replaced", "by": [place]});
                         h.w.push_v("phone", ("front.review_resolve", 2), None, by, t + 1);
-                        it.in_front.push(place.clone());
+                        h.names = Some(some.iter().map(|m| m.to_string()).collect());
                         (place, Kind::Real(it.at, "default"), format!("place {} as {some:?}", it.op))
                     }
                     decision => {
                         let how = ["apply", "apply", "hold", "discard"][decision];
                         let payload = json!({"review_id": it.id, "resolution": how});
                         h.w.push_v("phone", ("front.review_resolve", 2), None, payload, t);
+                        h.names = Some(it.who.clone());
                         let kind =
                             if how == "apply" { Kind::Real(it.at, "default") } else { Kind::Undo(it.op.clone()) };
                         (it.op.clone(), kind, format!("{how} {}", it.op))
@@ -424,11 +545,13 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
             }
         };
         h.told(&op, &kind, t);
+        h.names = None;
         h.log.names.push((op, format!("#{step}")));
         let front = h.front();
         h.log.lines.push(format!("{} #{step}: {what}; in front: {front:?}", minutes(t)));
     }
     h.runs(t, t + 30 * HOUR);
+    h.ends();
     h
 }
 

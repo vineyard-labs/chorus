@@ -1813,6 +1813,47 @@ fn undos_never_tell_that_somebody_left_who_is_in_front() {
     }
 }
 
+/// So with a corrected switch: Rin is shown, and a switch to June only turns out to have been before Rin came, or to
+/// have had Rin in it. Rin never left, and nobody is told so, also once it is undone and redone.
+#[test]
+fn a_corrected_switch_never_tells_that_somebody_left_who_is_in_front() {
+    for (named, stacking) in [(false, "collapse"), (false, "sequence"), (true, "collapse"), (true, "sequence")] {
+        for (how, then) in [("time", &["Rin"][..]), ("list", &["Rin"]), ("redo", &["Rin"]), ("newer", &["June", "Rin"])]
+        {
+            let at = format!("named {named}, {stacking}, {how}");
+            let (mut w, _, june) = slow_world(named);
+            w.rules(json!({"stacking": stacking}), NOW - 1_500);
+            let [rin, lee] = ["Rin", "Lee"].map(|name| w.member(name, json!({"announce": "everyone"})));
+            let entry = |id: &str| json!({"subject_type": "member", "subject_id": id, "level": "front"});
+            w.put(named, &[&rin], NOW);
+            let t = NOW + 2 * HOUR;
+            notifier::process_due(&w.c, t).unwrap();
+            assert_eq!((w.view(), w.inbox().len()), (vec!["Rin".to_string()], 1), "{at}: precondition");
+            let mut op = w.put(named, &[&june], t);
+            if how == "newer" {
+                op = w.put(named, &[&june, &lee], t + MINUTE);
+            }
+            let entries: Vec<Value> = if how == "newer" { vec![entry(&june), entry(&rin)] } else { vec![entry(&rin)] };
+            let change = if how == "time" { json!({"occurred_at": NOW - HOUR}) } else { json!({"entries": entries}) };
+            let mut amend = json!({"target_op_id": op});
+            amend.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            w.body(named, "amend", amend, t + 5 * MINUTE);
+            if how == "redo" {
+                w.body(named, "retract", json!({"target_op_id": op}), t + 6 * MINUTE);
+                w.body(named, "unretract", json!({"target_op_id": op}), t + 7 * MINUTE);
+            }
+            for minutes in 5..75 {
+                notifier::process_due(&w.c, t + minutes * MINUTE).unwrap();
+                let view = w.sorted_view();
+                assert!(view.contains(&"Rin".to_string()), "{at}, {minutes} min: {view:?}");
+            }
+            assert_eq!(w.sorted_view(), then, "{at}");
+            assert!(w.inbox().iter().all(|text| !text.contains("left")), "{at}: {:?}", w.inbox());
+            assert_eq!(w.inbox().len(), then.len(), "{at}: {:?}", w.inbox());
+        }
+    }
+}
+
 /// Review finding 1: June was in front, hidden, since 12:25 and is allowed at 14:00. Nothing but a
 /// real switch may show her, and an undo leaves exactly what there was before the mistake.
 #[test]

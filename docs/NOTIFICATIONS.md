@@ -81,7 +81,8 @@ S ─▶ settle ─▶ per-switch ─▶ visible diff for F ─▶ per-member �
      the survivor describes the latest visible state ("Kai & June are fronting"). One that tells of an
      older change than an item it cancels takes that item's `due_at` if it is later (§3, D-549). So does one
      that cancels an item sent with `extra_delay`, as long as somebody who came or went by that item is
-     still news to F; a newer one sent with `now` doesn't (D-550).
+     still news to F; a newer one sent with `now` doesn't (D-550). An undo of what cancelled it brings that
+     `due_at` back.
    - `sequence`: every switch is delivered, in order; `due_at` is bumped so order is preserved.
 9. **Fuzz displayed time** (§3 `time`). The notification shows `displayed_time`, never the raw
    time. Guarantee: `displayed_time ≤ delivered_at` and non-decreasing per (F, A).
@@ -132,13 +133,16 @@ correction that joined what waited, and moved it, counts as a change from when i
 at the later time, with the time and alert of the newest. Is nobody left who came or went by the switch it was
 asked for (they left again, or came back), the newer switch has its own delay. A newer switch sent with `now` tells
 everything that waits, after the settle time. Where the friend's ceiling doesn't allow `now`, it still ends the
-extra delay, and the usual one is left.
+extra delay, and the usual one is left. Undoing the switch that ended it, by `now` or by taking somebody back,
+brings the extra delay back for whoever is news again, also when more was switched since or the mistake was told by
+then. Not if a `now` that stands ended it. Redoing the switch it was asked for asks for it again, if the friend
+was not told of it yet.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
 it had replaced waits again as it was, with its time, delay and alert. If the mistake was already
 shown, the friend goes back to who they knew, after the usual delay and without an alert. Whoever they see and
-who is in front once it is undone, by whatever switch, stays: nobody is told that they left. That holds
-for someone archived or deleted too, whether that was before the undo or after it; archiving someone who is
+who is in front once it is undone, by whatever switch, stays: nobody is told that they left. So with a
+corrected switch, whether its time or its list, and with a redo. That holds for someone archived or deleted too, whether that was before the undo or after it; archiving someone who is
 still in front tells the friend nothing. Undoing a change whose place an older one took leaves the older
 one's reveal, with its own time and alert, when it was due. Taking away
 access to a front, or deleting it, ends this for good: an undo never brings back something from before.
@@ -338,8 +342,9 @@ Rules:
    switch time and never shortened by `notify: now`; a newer change replaces the pending one with
    its own due time, but no sooner than the pending one's as long as anybody who came or went by it is still
    news to the space (D-550). A switch sent with `now`, with nothing newer known, drops that and has the space's
-   whole delay from then. What held review takes back leaves what waits without moving it, unless somebody
-   the space already sees goes: that is moved to a whole delay from then. Names are snapshotted when
+   whole delay from then. The extra delays that wait are kept in `waits`: undoing that `now`, or a mistaken
+   switch, brings them back as for a friend (§3), and so does redoing the switch they were asked for. What
+   held review takes back leaves what waits without moving it, unless somebody the space already sees goes: that is moved to a whole delay from then. Names are snapshotted when
    queued; no avatars, states, times, history, stats,
    inbox items or pings. Switching it off, leaving or being removed deletes the view at once (and
    switching it on again starts with a fresh delayed reveal); a viewer who leaves gets 404. The
