@@ -1335,6 +1335,14 @@ fn is_simple_live_front_op(o: &Op) -> bool {
             && !matches!(o.payload.get("action").and_then(|v| v.as_str()), Some("amend" | "retract" | "unretract")))
 }
 
+/// Whether a device may push `o` only where held review runs ([`is_enabled`]): a turn-on, which would
+/// be stored without its checkpoint (Opus M4), and a remap with a plan (D-548), which would be
+/// projected while nothing unpacks it, so that its archives would come long after, when held review
+/// is turned on.
+pub fn needs_held_review(o: &Op) -> bool {
+    turns_holds_on(o) || (o.kind == "remap.create" && o.v >= 2)
+}
+
 /// What an op did to its account's held ledger ([`after_op`]).
 #[derive(Default)]
 pub struct AfterOp {

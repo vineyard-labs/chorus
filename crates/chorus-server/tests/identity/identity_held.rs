@@ -2223,6 +2223,41 @@ fn holds_on_refused_while_cap_off() {
     assert!(ack.error.is_some(), "expected refusal error for holds_on while cap off");
 }
 
+/// Step 1 review L1: while held review is off nothing would unpack a remap's plan, so the header is
+/// refused where the turn-on is, with the code a device keeps the op for; a plain remap is as before,
+/// and a restore puts back what was accepted once.
+#[test]
+fn remap_with_a_plan_refused_while_cap_off() {
+    let env = Env::new("plan-refused-cap-off");
+    let (_l, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, _) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    let header = |n: u64| {
+        let mut o = split_op(&s1, n, &uid(n + 100), &kit, &kb, &kc, 0);
+        o.v = 2;
+        o.payload["plan"] = json!({"edits": [], "trash": []});
+        o
+    };
+    let rows = || conn.query_row("SELECT count(*) FROM remap", [], |r| r.get::<_, i64>(0)).unwrap();
+    let (ack, accepted) = ingest::accept(&conn, &s1, header(31), now, false).unwrap();
+    let error = ack.error.expect("refused");
+    assert_eq!((error.code.as_str(), error.retry), (chorus_core::sync::UPGRADE_REQUIRED, false));
+    assert!(accepted.is_none());
+    assert_eq!(rows(), 0, "nothing is projected from it");
+    push(&conn, &s1, split_op(&s1, 32, &uid(132), &kit, &kb, &kc, 0), now, false);
+    chorus_server::reconcile::start(&conn, now).unwrap();
+    push(&conn, &s1, header(33), now, true);
+    assert_eq!(rows(), 2, "a plain remap, and one a restore put back");
+    drop(conn);
+    // and where held review runs it is taken
+    let _g = held::enable_ident3_for_test();
+    let conn = Connection::open(env.cfg.db_path()).unwrap();
+    push(&conn, &s1, header(34), now, false);
+}
+
 #[test]
 fn opaque_future_version_reversal_cannot_win_over_proven_reversal() {
     let _g = held::enable_ident3_for_test();
