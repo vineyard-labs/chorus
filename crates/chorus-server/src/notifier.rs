@@ -919,7 +919,7 @@ fn how(
     let notify = match &event.action {
         Action::Change(Change::Retract { target_op_id }) => {
             return Ok(How::Undo(Rc::new(TakenBack::new(std::slice::from_ref(target_op_id)))));
-        },
+        }
         Action::Change(Change::Unretract { target_op_id }) => return Ok(How::Redo(target_op_id.clone())),
         Action::Change(Change::Amend { .. }) => None,
         Action::Change(_) if event.history_only => None,
