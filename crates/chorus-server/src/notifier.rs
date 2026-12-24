@@ -995,7 +995,8 @@ const OF_FRONT_SQL: &str = "recipient_account_id = ?1 AND kind = 'switch'
 fn read_row<'a, T: Deserialize<'a>>(id: &str, payload: &'a str) -> Option<T> {
     let read = serde_json::from_str(payload);
     if let Err(e) = &read {
-        tracing::warn!(id, error = %e, "a reveal can't be read; passed over");
+        // never the error's own text: it can quote what the row holds, a name for one
+        tracing::warn!(id, why = ?e.classify(), at = e.column(), "a reveal can't be read; passed over");
     }
     read.ok()
 }
