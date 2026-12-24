@@ -1337,12 +1337,19 @@ fn is_simple_live_front_op(o: &Op) -> bool {
             && !matches!(o.payload.get("action").and_then(|v| v.as_str()), Some("amend" | "retract" | "unretract")))
 }
 
-/// Whether a device may push `o` only where held review runs ([`is_enabled`]): a turn-on, which would
-/// be stored without its checkpoint (Opus M4), and a remap with a plan (D-548), which would be
-/// projected while nothing unpacks it, so that its archives would come long after, when held review
-/// is turned on.
-pub fn needs_held_review(o: &Op) -> bool {
-    turns_holds_on(o) || (o.kind == "remap.create" && o.v >= 2)
+/// Why `account`'s device may not push `o` yet: it means something only where held review runs. A turn-on
+/// waits for the server ([`is_enabled`]), or it would be stored without its checkpoint (Opus M4); a remap
+/// with a plan (D-548) waits for the account's turn-on ([`has_checkpoint`]), or it would be projected
+/// while nothing unpacks it, and its archives would come long after, with the turn-on.
+pub fn waits_for_held_review(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<Option<&'static str>> {
+    let plan = o.kind == "remap.create" && o.v >= 2;
+    Ok(if !is_enabled() && (plan || turns_holds_on(o)) {
+        Some("held review is not enabled on this server yet")
+    } else if plan && !has_checkpoint(conn, account)? {
+        Some("held review is not turned on for this account yet")
+    } else {
+        None
+    })
 }
 
 /// What an op did to its account's held ledger ([`after_op`]).

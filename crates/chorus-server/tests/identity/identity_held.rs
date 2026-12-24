@@ -2223,11 +2223,11 @@ fn holds_on_refused_while_cap_off() {
     assert!(ack.error.is_some(), "expected refusal error for holds_on while cap off");
 }
 
-/// Step 1 review L1: while held review is off nothing would unpack a remap's plan, so the header is
-/// refused where the turn-on is, with the code a device keeps the op for; a plain remap is as before,
-/// and a restore puts back what was accepted once.
+/// Step 1 review L1: while held review is off, on the server or for the account (step 2 review L1),
+/// nothing would unpack a remap's plan, so the header is refused where the turn-on is, with the code a
+/// device keeps the op for; a plain remap is as before, and a restore puts back what was accepted once.
 #[test]
-fn remap_with_a_plan_refused_while_cap_off() {
+fn remap_with_a_plan_refused_until_held_review_is_on() {
     let env = Env::new("plan-refused-cap-off");
     let (_l, conn) = env.open_server();
     let acct = uid(1);
@@ -2252,10 +2252,21 @@ fn remap_with_a_plan_refused_while_cap_off() {
     push(&conn, &s1, header(33), now, true);
     assert_eq!(rows(), 2, "a plain remap, and one a restore put back");
     drop(conn);
-    // and where held review runs it is taken
+    // where held review runs, the account's own turn-on comes first
     let _g = held::enable_ident3_for_test();
     let conn = Connection::open(env.cfg.db_path()).unwrap();
-    push(&conn, &s1, header(34), now, false);
+    let (ack, accepted) = ingest::accept(&conn, &s1, header(34), now, false).unwrap();
+    let error = ack.error.expect("refused before the turn-on");
+    assert_eq!((error.code.as_str(), error.retry), (chorus_core::sync::UPGRADE_REQUIRED, false));
+    assert!(accepted.is_none());
+    push(&conn, &s1, split_op(&s1, 35, &uid(135), &kit, &kb, &kc, 0), now, false);
+    let batch = conn.unchecked_transaction().unwrap();
+    push(&batch, &s1, holds_on_op(&s1, 36), now, false);
+    let h = push(&batch, &s1, header(34), now, false);
+    batch.commit().unwrap();
+    let records = "SELECT count(*) FROM op WHERE kind = 'remap.unpacked' AND payload ->> 'remap_op_id' = ?1";
+    let n: i64 = conn.query_row(records, [&h.id], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2, "behind the turn-on in one batch it is taken, and unpacked");
 }
 
 #[test]

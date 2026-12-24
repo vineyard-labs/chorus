@@ -743,8 +743,9 @@ not reversed:
   move writes two ops, the second at `"<p>:<i>:to"`). Every id
   is a valid id, no edit or target appears twice, and no op moved to Trash is also in
   `companion_ids` (`identity::plan::plan_problem`, on every device and at ingest). An edit names
-  members and groups, not ops, so it may name an heir. While held review is off, a device's v2
-  header is refused `upgrade_required`, as the turn-on is: nothing would unpack it.
+  members and groups, not ops, so it may name an heir. While held review is off, on the
+  server or for the account, a device's v2 header is refused `upgrade_required`, as the turn-on is on a
+  server without it: nothing would unpack it. The device keeps it and sends it again at a later Welcome.
 - Each unpacked part ends with a server-only `remap.unpacked {remap_op_id, part, outcomes}` listing
   the entries not made (`superseded`, or `refused` with a code), codes only. Devices may not push it.
 

@@ -283,12 +283,13 @@ fn accept_op(
         // record an activation without its checkpoint before I2a2c backfills them; and no remap whose
         // plan nothing would unpack (D-548). The device keeps the op and sends it again when a later
         // Welcome lets it write (`relist_upgraded`).
-        Gate::Level | Gate::Met if !preserved && !crate::held::is_enabled() && crate::held::needs_held_review(&o) => {
-            let site = crate::perms::LiveSite::LevelGate;
-            let text = "held review is not enabled on this server yet";
-            Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
+        Gate::Level | Gate::Met => {
+            if !preserved && let Some(text) = crate::held::waits_for_held_review(conn, &s.account_id, &o)? {
+                let site = crate::perms::LiveSite::LevelGate;
+                return Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)));
+            }
+            judge(conn, s, o, now, mode, id_taken)
         }
-        Gate::Level | Gate::Met => judge(conn, s, o, now, mode, id_taken),
     }
 }
 
