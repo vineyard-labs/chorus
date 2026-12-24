@@ -1153,7 +1153,7 @@ pub fn restore_frontier_refs(
 
 /// The ops `evidence` names (rule 1 of [`fold_frontier`]): a log without one of them cannot fold it
 /// ([`restore_evidence`] refuses).
-fn evidence_names(evidence: &Evidence) -> BTreeSet<&str> {
+pub fn evidence_names(evidence: &Evidence) -> BTreeSet<&str> {
     let mut named: BTreeSet<&str> = BTreeSet::new();
     named.extend(evidence.t_held_op.iter().map(String::as_str));
     for p in evidence.items.values() {
@@ -1163,11 +1163,6 @@ fn evidence_names(evidence: &Evidence) -> BTreeSet<&str> {
     named.extend(evidence.applied.iter().map(String::as_str));
     named.extend(evidence.ever_won.iter().map(String::as_str));
     named
-}
-
-/// Whether a log that `holds` these ops has every op `evidence` names.
-pub fn is_bound(evidence: &Evidence, holds: impl Fn(&str) -> bool) -> bool {
-    evidence_names(evidence).iter().all(|id| holds(id))
 }
 
 /// The frontier of [`fold_frontier`] chosen from an account's whole log, as the server's

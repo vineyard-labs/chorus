@@ -215,7 +215,7 @@ impl Replica {
     /// device reverses it there.
     pub(super) fn withdraw_undone(&mut self) {
         let store = &self.store;
-        let mut undone = Vec::new();
+        let (mut headers, mut undone) = (Vec::new(), Vec::new());
         for id in &store.planned {
             let Some(header) = store.ops.get(id).filter(|o| self.is_unsent(o)) else { continue };
             let (mut unit, mut last) = (vec![id.clone()], None);
@@ -229,14 +229,15 @@ impl Replica {
                 }
             }
             if last.is_some_and(|(_, reversed)| reversed) {
-                undone.push(unit);
+                headers.push(id.clone());
+                undone.append(&mut unit);
             }
         }
-        for unit in undone {
-            self.store.cancelled.insert(unit[0].clone());
-            for id in &unit {
-                self.drop_local_op(id);
-            }
+        for id in headers {
+            self.store.cancelled.insert(id);
+        }
+        for id in undone {
+            self.drop_local_op(&id);
         }
     }
 

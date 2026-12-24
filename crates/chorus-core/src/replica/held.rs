@@ -172,8 +172,12 @@ pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
         // the scan is for the pusher (its own op moves no cursor), only while the cursor is short
         if held_to < covered && !engine.is_pulling(&scope) {
             let top = store.visible().filter(|o| o.scope == scope).filter_map(|o| o.seq).max().unwrap_or(0);
-            let acked = |id: &str| store.shown(id).is_some_and(|o| o.seq.is_some());
-            if top >= covered && hs.staged.as_ref().is_some_and(|s| held::is_bound(&s.evidence, acked)) {
+            if top >= covered
+                && hs.staged.as_ref().is_some_and(|s| {
+                    let named = held::evidence_names(&s.evidence);
+                    named.iter().all(|id| store.shown(id).is_some_and(|o| o.seq.is_some()))
+                })
+            {
                 held_to = top;
             }
         }

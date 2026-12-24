@@ -827,6 +827,7 @@ impl Replica {
         let mut v: Vec<SyncIssue> = self
             .store
             .issues()
+            .filter(|(o, _)| !beside.contains(&o.id))
             .map(|(o, e)| SyncIssue {
                 id: o.id.clone(),
                 kind: o.kind.clone(),
@@ -839,7 +840,6 @@ impl Replica {
                 message: e.message.clone(),
             })
             .collect();
-        v.retain(|i| !beside.contains(&i.id));
         self.store.outcome_issues(&mut v);
         crate::sort::by(&mut v, |a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
         v
