@@ -776,8 +776,11 @@ discarded, reversed), not by every switch.
 - The Trash part is made on a fold only, never by a release, after the edits. Each switch is moved as by
   hand: `gone` when the account has no such switch, `superseded` when the person moved it to Trash, took
   it out or amended it later (the amendment by the orchestrator's default of 2026-12-24, which the owner
-  can change). Nobody is pinged about them, and what a follower was still waiting for is withdrawn; a
-  handover that waited for the next switch rings if, without them, that switch has been made.
+  can change). An amendment saves a switch only if it reaches the server before the unpack: one from an
+  offline device that syncs after it leaves the switch in Trash with its correction and is not counted in
+  the outcomes, while an `unretract` brings it back in either order. Nobody is pinged about them, and what
+  a follower was still waiting for is withdrawn; a handover that waited for the next switch rings if,
+  without them, that switch has been made.
 - The rows of an entry are written at once, so the next is judged on them. What a part changes as a
   whole (the ledger, the fronts, the releases of relations, what followers and spaces see) is worked
   out once, when its record is stored (`ingest::close_unpacked`).
