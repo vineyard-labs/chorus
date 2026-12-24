@@ -1221,6 +1221,8 @@ fn undo(
     let mut told: Vec<Option<usize>> = vec![None; ops.ops];
     let mut after: HashMap<String, Vec<usize>> = HashMap::new();
     let mut replaced: HashMap<String, Vec<usize>> = HashMap::new();
+    // several rows can be shown in one pass, at one time: what names that time follows the last of them
+    let mut last_shown_at: HashMap<String, usize> = HashMap::new();
     let mut st = conn.prepare_cached(&format!(
         "SELECT id, due_at, cancelled_at, collapsed_into, delivered_at IS NOT NULL, source_op_id, payload, rowid
          FROM notification WHERE {OF_FRONT_SQL}"
@@ -1262,6 +1264,9 @@ fn undo(
         if let Some(into) = &link.into {
             replaced.entry(into.clone()).or_default().push(n);
         }
+        if let Some(at) = link.revealed_at.as_ref().filter(|_| !link.undone) {
+            last_shown_at.insert(at.clone(), n);
+        }
         chain.push(link);
     }
     let mut back = Vec::new();
@@ -1279,7 +1284,8 @@ fn undo(
             (r.cancelled_at, r.moved) = (Some(now), true);
         }
         let (id, due, base, into) = (r.id.clone(), r.due, r.base.clone(), r.into.clone());
-        let (was_pending, revealed_at) = (r.pending, r.revealed_at.clone());
+        let was_pending = r.pending;
+        let revealed_at = r.revealed_at.clone().filter(|at| last_shown_at.get(at) == Some(&n));
         let next: Vec<usize> = [Some(id.clone()), revealed_at]
             .iter()
             .flatten()

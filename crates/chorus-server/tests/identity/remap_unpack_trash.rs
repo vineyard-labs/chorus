@@ -251,11 +251,15 @@ fn change(w: &World, n: u64, at: i64, fronts: Fronts, d: &mut Dice) -> Op {
 
 /// A history of `steps` changes, shown to bob and the space now and then, in which Alice now and then
 /// changes whom bob may see; then a remap that moves some of them to Trash, the oldest first (as a device
-/// writes them by hand). The same `seed` makes the same world; `never` are changes that it leaves out.
+/// writes them by hand). The same `seed` makes the same world; `never` are changes that it leaves out. From
+/// [`SEQUENCE`] on, bob is told of one switch after another, not only of the latest.
 fn history(tag: &str, seed: u64, fronts: Fronts, steps: u64, never: &[String]) -> (World, Op, i64) {
     let mut d = Dice(seed);
     let delay = [0, 5_400, 7_200][d.roll(3) as usize];
     let w = shared(tag, delay);
+    if seed >= SEQUENCE {
+        w.conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'sequence')", []).unwrap();
+    }
     let mut ops = Vec::new();
     let mut now = T;
     for i in 0..steps {
@@ -284,6 +288,8 @@ fn history(tag: &str, seed: u64, fronts: Fronts, steps: u64, never: &[String]) -
     let h = header(&w.s1, 200, &w.kit, &[&w.kb], edits, &trash);
     (w, h, now + 60_000)
 }
+
+const SEQUENCE: u64 = 12;
 
 /// Runs `f` with every unpacked op stored as a pushed op is, all its hooks included.
 fn op_by_op<R>(f: impl FnOnce() -> R) -> R {
@@ -392,7 +398,7 @@ fn unpack_one_pass_equals_n_passes() {
     let _g = held::enable_ident3_for_test();
     let (mut worlds, mut stayed) = (0, 0);
     for fronts in [Fronts::Legacy, Fronts::Named, Fronts::Both] {
-        for seed in 0..12u64 {
+        for seed in 0..SEQUENCE + 8 {
             let [one, reversed, many] =
                 [How::Together, How::TogetherReversed, How::Singly].map(|how| unpack(seed, fronts, 8, how));
             let at = format!("{fronts:?} {seed}");
@@ -972,6 +978,43 @@ fn taking_back_two_switches_brings_in_nobody_who_was_never_shown() {
         assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.kit), "Kit is in front");
         w.deliver(T + 24 * HOUR);
         assert_eq!(members("", &w.shown("")), [], "newest first: {newest_first}");
+    }
+}
+
+/// With `sequence` two switches can be shown in one pass of the worker, at one time. The first of them and a
+/// later one go to Trash: whom the second brought in, which stays, is in front again and bob sees them.
+#[test]
+fn taking_back_the_first_of_two_shown_at_once_keeps_the_second() {
+    let _g = held::enable_ident3_for_test();
+    for by_hand in [false, true] {
+        for newest_first in [false, true] {
+            let at = format!("by_hand={by_hand} newest_first={newest_first}");
+            let w = shared(&format!("tr-at-once-{by_hand}-{newest_first}"), 1800);
+            w.conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'sequence')", []).unwrap();
+            let kit = push(&w.conn, &w.s1, switch_op(&w.s1, 40, &w.kit, T + 1), T + 1, false);
+            push(&w.conn, &w.s1, switch_op(&w.s1, 41, &w.rin, T + 60_000), T + 60_000, false);
+            w.deliver(T + HOUR);
+            let shown = "SELECT count(*), count(DISTINCT json_extract(payload, '$.revealed_at')) FROM notification";
+            assert_eq!(rows(&w.conn, shown), ["2 | 1"], "{at}: precondition: both in one pass");
+            let kb = push(&w.conn, &w.s1, switch_op(&w.s1, 42, &w.kb, T + 2 * HOUR), T + 2 * HOUR, false);
+            w.deliver(T + 3 * HOUR);
+            assert_eq!(members("", &w.shown("")), [(String::new(), w.kb.clone())], "{at}: precondition");
+            let mut trash = [kit.id.as_str(), kb.id.as_str()];
+            if newest_first {
+                trash.reverse();
+            }
+            let now = T + 4 * HOUR;
+            if by_hand {
+                correct(&w, 50, "retract", trash[0], now);
+                correct(&w, 51, "retract", trash[1], now);
+            } else {
+                push(&w.conn, &w.s1, header(&w.s1, 50, &w.kit, &[&w.kc], vec![], &trash), now, false);
+            }
+            assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin), "{at}");
+            w.deliver(now + HOUR);
+            assert_eq!(members("", &w.shown("")), [(String::new(), w.rin.clone())], "{at}");
+            w.backup_ok();
+        }
     }
 }
 
