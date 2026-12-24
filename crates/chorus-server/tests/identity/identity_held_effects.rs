@@ -40,7 +40,7 @@ pub(crate) struct World {
     pub(crate) lock: chorus_server::server_lock::ServerLock,
     pub(crate) conn: Connection,
     pub(crate) acct: String,
-    bob: String,
+    pub(crate) bob: String,
     space: String,
     pub(crate) s1: Session,
     pub(crate) s2: Session,
@@ -66,6 +66,14 @@ pub(crate) fn world(tag: &str, fronts: &[&str]) -> World {
 }
 
 impl World {
+    /// The server stopped and started again on the same data.
+    pub(crate) fn restarted(self) -> World {
+        let World { env, lock, conn, .. } = self;
+        drop((conn, lock));
+        let (lock, conn) = env.open_server();
+        World { env, lock, conn, ..self }
+    }
+
     pub(crate) fn deliver(&self, at: i64) {
         notifier::process_due(&self.conn, at).unwrap();
         space_fronts::process_due(&self.conn, at).unwrap();

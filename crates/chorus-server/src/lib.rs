@@ -91,7 +91,13 @@ pub fn serve_until_stopped(config: &std::path::Path) -> anyhow::Result<()> {
 /// Open the database on server startup while holding `.server.lock` (M1), running any pending
 /// schema migrations and automatically rebuilding projections if `projection_version` is behind.
 pub fn open_for_server(cfg: &config::Config, lock: &server_lock::ServerLock) -> anyhow::Result<Connection> {
-    open_and_migrate(cfg, Some(lock), true, true, None)
+    let conn = open_and_migrate(cfg, Some(lock), true, true, None)?;
+    // Last: over final checkpoints and projections, and only where a server is about to serve (D-548).
+    // A failure is logged, and the plans wait: it never stops the server from starting.
+    if let Err(e) = remap::plan::catch_up(&conn, now_ms(), remap::plan::Budget::default()) {
+        tracing::error!(error = %format!("{e:#}"), "remaps' plans were not looked at");
+    }
+    Ok(conn)
 }
 
 /// Open the database for `chorus-server rebuild` while holding `.server.lock`. When `in_place` is

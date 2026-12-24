@@ -424,7 +424,8 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
 
 - Structured logs (JSON lines) in `logs/`, rolled daily, 14 days.
 - `GET /admin/health`: DB/WAL size, op count (maintained on every insert, not counted per request),
-  connected devices, pending notifications, suspended accounts, ntfy reachability, last backup,
+  connected devices, pending notifications, suspended accounts, remaps whose plan the last start had no
+  time to unpack (`remaps_waiting_to_unpack`; the next start goes on), ntfy reachability, last backup,
   last error, and the disk alarm (§7 below).
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so

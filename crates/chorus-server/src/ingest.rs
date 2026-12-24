@@ -646,6 +646,8 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
     Ok(None)
 }
 
+/// Store and project an op a device pushed or the server wrote, then what follows from it: the plans
+/// of remaps it makes apply (D-548) and poll totals. Returns the ops the server derived.
 fn store_and_project(
     conn: &Connection,
     o: &mut Op,
@@ -654,6 +656,40 @@ fn store_and_project(
     unproven: bool,
     now: i64,
 ) -> anyhow::Result<Vec<Op>> {
+    let (mut derived, ledger) = store(conn, o, suspect, preserved, unproven, now)?;
+    // After the op's own hooks, with the ledger it made, whatever its kind. A restore push never
+    // unpacks: what it restores waits for a proven decision (D-544), and a live write asks again.
+    if !unproven
+        && let Some(ledger) = &ledger
+        && let Some(account) = o.scope.strip_prefix("account:")
+    {
+        derived.extend(crate::remap::plan::after_ledger(conn, account, ledger, now)?);
+    }
+    if !preserved {
+        derived.extend(crate::polls::after_op(conn, o, now)?);
+    }
+    Ok(derived)
+}
+
+/// Store an op the server unpacked from a remap's plan (`remap::plan`, which judged and stamped it):
+/// the ordinary live path, without asking for plans again. Returns it with what it derived.
+pub(crate) fn store_unpacked(conn: &Connection, mut o: Op, now: i64) -> anyhow::Result<Vec<Op>> {
+    let (derived, _) = store(conn, &mut o, false, false, false, now)?;
+    let mut all = vec![o];
+    all.extend(derived);
+    Ok(all)
+}
+
+/// The op into the log, the held ledger, the projections and every hook of its kind. Returns the ops
+/// derived on the way and the account's ledger, if the op moved one.
+fn store(
+    conn: &Connection,
+    o: &mut Op,
+    suspect: bool,
+    preserved: bool,
+    unproven: bool,
+    now: i64,
+) -> anyhow::Result<(Vec<Op>, Option<chorus_core::identity::held::Ledger>)> {
     // Opus M2 / Astra M6: while `CAP_IDENT3` is off (or this account has no active held checkpoint),
     // post-window `restore: true` keeps exact pre-I2a2a hook behavior (`preserved` only), while still
     // recording `op.unproven = 1`. When held review IS active, unproven pushes suppress reveal/ping/
@@ -819,17 +855,15 @@ fn store_and_project(
     if !preserved {
         crate::identity_release::on_op(conn, o, now)?;
     }
-    if !preserved {
-        if !(unproven && held_active && o.kind.starts_with("front."))
-            && !is_held_resolution
-            && !is_replacement
-            && !held_or_unselected
-        {
-            crate::activity::on_op(conn, o, now)?;
-        }
-        derived.extend(crate::polls::after_op(conn, o, now)?);
+    if !preserved
+        && !(unproven && held_active && o.kind.starts_with("front."))
+        && !is_held_resolution
+        && !is_replacement
+        && !held_or_unselected
+    {
+        crate::activity::on_op(conn, o, now)?;
     }
-    Ok(derived)
+    Ok((derived, after_ledger))
 }
 
 /// A message or attachment belongs to the account that created it: another account can't
@@ -1214,7 +1248,7 @@ pub(crate) fn foreign_speaker(conn: &Connection, author: &str, o: &Op) -> anyhow
 
 /// A database failure that says nothing about the op (a full disk, I/O, a lock): the batch fails
 /// and the device retries it later, rather than the op being refused for good.
-fn is_transient(e: &anyhow::Error) -> bool {
+pub(crate) fn is_transient(e: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode::*;
     e.chain().any(|c| {
         matches!(

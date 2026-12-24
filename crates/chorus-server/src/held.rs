@@ -123,7 +123,7 @@ pub fn advance_erase_fence(conn: &Connection, max_seq: i64) -> anyhow::Result<i6
 
 /// Whether the account's checkpoint carries the quarantine mark: then nothing about its fronts may
 /// leave it, whatever its log says (D-544), and [`publication::published`] reads no op.
-fn marked_quarantined(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+pub(crate) fn marked_quarantined(conn: &Connection, account: &str) -> anyhow::Result<bool> {
     if !is_enabled() || is_suppressed_for_import() {
         return Ok(false);
     }

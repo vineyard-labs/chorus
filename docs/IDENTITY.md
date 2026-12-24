@@ -713,7 +713,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced/erase, by?: [op ids]}` (`erase`: D-262, §8.7) | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
 | `remap.create` (new; entity: the remap; v2 with a `plan`, D-548) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, visibility?, note?, companion_ids?, plan?}` (v2: `plan`, below) | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended, and `past` is `keep` for those three (they have no separate heir, so an earlier record never reads as nobody); `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows; v2: the plan's rules below | plain, visibility default Private; `note` sealed (Private). Step 1 (D-520): `visibility` is always Private and `note` is not offered (§4.8, §4.11) |
 | `remap.reverse` (new; entity: the remap) | `{reversed: bool}` | LWW by canonical (HLC, id) | the remap is this account's | plain |
-| `remap.unpacked` (D-548; server-only) | `{remap_op_id, part: edits/trash, outcomes: [{result: superseded/refused, why?, indexes: [entry]}]}` (one outcome per result and why, so 5,000 refusals fit one op); `why` (refused only) `taken`, `deleted`, `gone`, `id_taken` or `unprocessable` | APP: one per unpacked part, its id derived from the header (`UUIDv5(header id, part, "marker")`); never projected | refused from a device (`ServerOnlyMarker`) unless a preserved restore copy of the server's own; codes only (`identity::plan::unpacked_problem`) | plain |
+| `remap.unpacked` (D-548; server-only) | `{remap_op_id, part: edits/trash, outcomes: [{result: superseded/refused, why?, indexes: [entry]}]}` (one outcome per result and why, so 5,000 refusals fit one op); `why` (refused only) `taken`, `deleted`, `gone`, `id_taken` or `unprocessable` | APP: one per unpacked part, its id derived from the header (`UUIDv5(header id, "<part>:marker")`); never projected | refused from a device (`ServerOnlyMarker`) unless a preserved restore copy of the server's own; codes only (`identity::plan::unpacked_problem`) | plain |
 | `card.set` (E4's kind, next version; heir selectors, §4.8; never written before E4, D-520) | E4's fields plus `variant` (an opaque id), `read_from`, `read_until?`, `written_from?`, `written_until?`, `as_ids` (≤ 32, in order), `source` (`[{remap, entry}]`, the mappings the selector composes); `card` null evicts | LWW-F per field on the row keyed `(space, of_type, of_id, variant)`, length-prefixed (§4.8); a variant absent keeps E4's three-field key | `of_type: member`; `of_id`, `as_ids` and every `source` remap are the author's; half-open intervals with `from < until`; at release the server checks the rectangle against **every** applicable remap of the account, not only those in `source`, and withholds a selector that disagrees (§4.8) | `card` sealed (Card, as E4); the rest plain, `source` read only by the server and never forwarded |
 | `view.rule` (new; entity: the rule; an upsert like `feed.set`) and `view.delete`, `view.restore` | `target`, `enabled`, `name`, `condition`, `result`, `mode`, `on_unknown`, `sort_key` | LWW-F per field; delete is a tombstone (SYNC §5.4a) | shape only on the server (the rest is sealed): `target` in the set, `enabled` a bool; devices check the grammar (§9.2) | `target`, `enabled` plain; the rest sealed (Private): the server never reads them |
 | `pref.set` `chat_exclude:<channel>` (new key) | `[member ids]` or null | LWW (pref) | own members (D-119, like `member_status:`) | plain (the server reads it; add it to ENCRYPTION §2.2's list of server-read keys) |
@@ -739,7 +739,8 @@ not reversed:
   server finds).
 - `trash` (≤ 5,000): op ids of switches to move to Trash (`front.change {action: retract}` when the
   target has a front entity, else `front.retract`, chosen by the server).
-- No ids in the plan: entry *i* of part *p* gets `UUIDv5(header id, p, i)` on the server. Every id
+- No ids in the plan: entry *i* of part *p* gets `UUIDv5(header id, "<p>:<i>")` on the server (a handle
+  move writes two ops, the second at `"<p>:<i>:to"`). Every id
   is a valid id, no edit or target appears twice, and no op moved to Trash is also in
   `companion_ids` (`identity::plan::plan_problem`, on every device and at ingest). An edit names
   members and groups, not ops, so it may name an heir. While held review is off, a device's v2
@@ -747,8 +748,27 @@ not reversed:
 - Each unpacked part ends with a server-only `remap.unpacked {remap_op_id, part, outcomes}` listing
   the entries not made (`superseded`, or `refused` with a code), codes only. Devices may not push it.
 
-The unpack's triggers, stamps, savepoints, catch-up and its interaction with restore, rebuild and
-import are D-548's (`i2a2bc-build-plan-v3.md` §1 until its steps land here). The earlier design
+**The unpack** (`remap/plan.rs`, the only module that turns entries into ops). Every live ledger write
+ends by asking which of the account's plans are due: the header folds applied and is not reversed, or it
+was discarded with `companion_action: "release"` (edits only, reversed or not). A plan that is due and
+has no record is made there, in the same transaction, and its ops go out with the op that caused it. A
+restore push, an import, a rebuild and a quarantined account make nothing; a server that starts looks
+once more (32 headers or 2 s, the rest in `/admin/health`) for what a repair or a crash left.
+
+- Each op has device `server`, the header's times and offset, and a stamp just after the header's, in the
+  plan's order (the counter carries into the next millisecond), so anything the person changed after
+  confirming wins and is recorded `superseded`.
+- `handle.move` reads both members' lists as they are now, takes the handle off one and puts it on the
+  other, both or neither, stamped just after the last handle edit of either. It is superseded only when
+  `from` no longer has the handle.
+- An entry stands alone: judged as a pushed op (`ingest::refusal_of`) and stored in a savepoint of its
+  own before the next is judged. What can't be made is recorded by code: `gone` (no such member or group
+  in this account, or a deleted group), `deleted` (a deleted member archived or added to a group),
+  `taken`, `id_taken` (another op has the derived id), else `unprocessable`. Only a lock or a full disk
+  fails the push, which is sent again.
+- After a restore, the server's own ops that a device pushed back are passed over, and only what is
+  missing is made, with the ids and stamps it had.
+- The Trash part is not unpacked yet (I2a2b step 3). The earlier design
 that staged companions in `identity_companion_stage` is replaced; that table (0048) stays, unused.
 Existing ordinary edits outside a manifest retain today's rules.
 

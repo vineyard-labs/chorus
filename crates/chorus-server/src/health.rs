@@ -68,6 +68,7 @@ pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Resul
         "connected_devices": connected_devices,
         "pending_notifications": pending_notifications,
         "suspended_accounts": crate::accounts::suspended_count(conn)?,
+        "remaps_waiting_to_unpack": crate::remap::plan::waiting(conn)?,
         "purge": crate::purge::state(conn)?,
         "last_error": last_error,
         "restore_window": restore_window(conn, crate::now_ms())?,

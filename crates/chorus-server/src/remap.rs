@@ -1,6 +1,6 @@
 //! Remap records on the server (IDENTITY §3.2, §3.3; step 1 slice I3a, D-520).
 //!
-//! Three things, each the one place it happens:
+//! What a remap's plan becomes is [`plan`]'s (D-548). Here, three things, each the one place it happens:
 //! - [`project`]: `remap.create` and `remap.reverse` into `remap`, `remap_entry` and `remap_member`
 //!   (migration 0042), and the account's needs grow through `accounts::sync_needs` (§11.1, D-536);
 //! - [`load`]: those rows for one account, handed to `chorus_core::identity::lineage::from_rows`, the
@@ -14,6 +14,8 @@ use chorus_core::identity::lineage::{self, EntryRow, Lineage, MemberRow, Remap, 
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+
+pub mod plan;
 
 /// The refusal of a second `remap.create` for an id (§3.2: immutable once made, like a message).
 pub const ALREADY_EXISTS: &str = "that remap already exists";

@@ -905,6 +905,18 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   "named" by the header in core's erase rule (`identity/held.rs` `names`, §8.7), so it is never
   offered for Delete forever while the header stands (D-548). That is the safe answer: the header's
   unpack still looks the switch up by its id.
+- **A plan is unpacked after the op, not by it** (I2a2b step 2). `ingest::store_and_project` is `store`
+  (the op, its ledger, projections and hooks) and then `remap::plan::after_ledger` with the ledger
+  `store` returned; the unpacked ops go through `store` themselves, so they never ask again. Nothing
+  names the kinds that can make a remap apply; a new path that writes the ledger live must end in
+  `store_and_project`, or its plans wait for the next start (`remap_unpack_choke_point.rs` lists the
+  sites). `held::after_op` returns no ledger for a quarantined account, and a repair is no ledger write:
+  what applies since then is found by `catch_up` in `open_for_server`, which runs there and not in
+  `finish_startup` because the automatic rebuild may come after that.
+- **A transient failure in a savepoint can be tested** with a second attached database: a TEMP trigger
+  on the row writes to it while another connection holds its write lock, and the test opens a plain
+  `BEGIN` first, since `BEGIN IMMEDIATE` locks every attached database at once
+  (`transient_error_fails_the_push`).
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.
