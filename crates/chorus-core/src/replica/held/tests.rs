@@ -5,22 +5,22 @@ use super::*;
 use crate::hlc::Hlc;
 use crate::id::new_id;
 use crate::identity::held::HOLDS_ON;
-use crate::replica::Replica;
+use crate::replica::{DeviceNow, NewOp, Replica};
 use serde_json::{Value, json};
 
-fn account() -> String {
+pub(in crate::replica) fn account() -> String {
     new_id(1, [0xac; 10])
 }
 
-fn scope() -> String {
+pub(in crate::replica) fn scope() -> String {
     format!("account:{}", account())
 }
 
-fn kit() -> String {
+pub(in crate::replica) fn kit() -> String {
     new_id(2, [0x11; 10])
 }
 
-fn acked(n: u64, seq: i64, kind: &str, entity: Option<&str>, payload: Value) -> Op {
+pub(in crate::replica) fn acked(n: u64, seq: i64, kind: &str, entity: Option<&str>, payload: Value) -> Op {
     serde_json::from_value(json!({
         "id": new_id(1_790_000_000_000 + n, [n as u8; 10]), "kind": kind, "v": 1, "scope": scope(),
         "entity_id": entity, "hlc": Hlc::new(n * 1000, 0, 1), "device_at": n * 1000, "seq": seq,
@@ -32,7 +32,7 @@ fn acked(n: u64, seq: i64, kind: &str, entity: Option<&str>, payload: Value) -> 
 
 /// A switch before the turn-on, the turn-on, a switch after it, and a split of kit that arrives
 /// late: held (`late`), waiting, so the split's remap is out of the account's lineage.
-fn history() -> Vec<Op> {
+pub(in crate::replica) fn history() -> Vec<Op> {
     let a = account();
     let switch = |n, seq, at: i64| {
         let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
@@ -50,7 +50,7 @@ fn history() -> Vec<Op> {
 }
 
 /// The evidence as the server stores and sends it: pinned items and watermarks, no `judged`.
-fn snapshot(epoch: &str, ops: &[Op]) -> Snapshot {
+pub(in crate::replica) fn snapshot(epoch: &str, ops: &[Op]) -> Snapshot {
     let mut evidence = held::fold(&account(), ops, &Evidence::default()).evidence;
     evidence.judged.clear();
     evidence.before.clear();
@@ -59,7 +59,7 @@ fn snapshot(epoch: &str, ops: &[Op]) -> Snapshot {
     Snapshot { account_id: account(), epoch: epoch.into(), covered, evidence }
 }
 
-fn welcome(epoch: &str, reconcile: bool, server_caps: bool) -> Frame {
+pub(in crate::replica) fn welcome(epoch: &str, reconcile: bool, server_caps: bool) -> Frame {
     Frame::Welcome {
         server_time: 0,
         epoch: epoch.into(),
@@ -74,7 +74,7 @@ fn welcome(epoch: &str, reconcile: bool, server_caps: bool) -> Frame {
     }
 }
 
-fn device(device_caps: bool) -> Replica {
+pub(in crate::replica) fn device(device_caps: bool) -> Replica {
     let mut r = Replica::new("tab", 3);
     if device_caps {
         r.set_caps(vec![CAP_IDENT3.into()]);
@@ -82,11 +82,11 @@ fn device(device_caps: bool) -> Replica {
     r
 }
 
-fn ops_frame(ops: &[Op]) -> Frame {
+pub(in crate::replica) fn ops_frame(ops: &[Op]) -> Frame {
     Frame::Ops { scope: scope(), ops: ops.to_vec(), to: ops.last().and_then(|o| o.seq).unwrap() }
 }
 
-fn evidence(r: &mut Replica, s: &Snapshot) {
+pub(in crate::replica) fn evidence(r: &mut Replica, s: &Snapshot) {
     for f in held_wire::to_frames(s, 512) {
         r.on_frame(f, 0);
     }
@@ -302,7 +302,7 @@ fn erasable(r: &mut Replica, item: &str) -> bool {
     can_erase(view.as_ref(), item, pulling)
 }
 
-fn caught(r: &mut Replica, ops: &[Op]) {
+pub(in crate::replica) fn caught(r: &mut Replica, ops: &[Op]) {
     let ids: Vec<&str> = ops.iter().map(|o| o.id.as_str()).collect();
     let to = ops.iter().filter_map(|o| o.seq).max().unwrap_or(0);
     r.on_frame(Frame::Caught { scope: scope(), to, digest: crate::sync::Digest::of(ids) }, 0);
@@ -422,6 +422,39 @@ fn a_first_catch_up_keeps_out_what_no_snapshot_covers_yet() {
     assert_eq!(remaps(&mut r), 1, "no held review: the split shows");
 }
 
+/// The device's own turn-on, not yet acked, gets a seq above everything the evidence was read from: what
+/// arrives from below that was made with held review off, and shows. What lies above is unsure, so kept out.
+#[test]
+fn an_own_turn_on_on_its_way_keeps_out_nothing_the_evidence_covers() {
+    let mut off: Vec<Op> = history().into_iter().filter(|o| o.kind != "pref.set").collect();
+    off.push(acked(5, 5, "member.set", Some(&kit()), json!({"name": "Kit"})));
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    let on = NewOp {
+        kind: "pref.set".into(),
+        scope: scope(),
+        entity_id: None,
+        payload: json!({"device": "", "key": held::HOLDS_ON, "value": true}),
+        member_id: None,
+        user_time: None,
+    };
+    r.create(on, &DeviceNow { now: 0, tz_offset_min: 0, mono: None, boot_id: None }, [77; 10]).unwrap();
+    evidence(&mut r, &snapshot("E", &off));
+    r.on_frame(ops_frame(&off[..3]), 0);
+    assert!(r.store.held_sync.as_ref().unwrap().adopted.is_none(), "still catching up");
+    assert!(r.held_view().is_none_or(|v| v.overlay.hidden.is_empty()));
+    assert_eq!(remaps(&mut r), 1);
+    let later = acked(
+        60,
+        60,
+        "front.change",
+        Some(&account()),
+        json!({"action": "switch", "entries": [], "effective_at": 2600}),
+    );
+    r.on_frame(ops_frame(std::slice::from_ref(&later)), 0);
+    assert!(hidden(&mut r, &later.id), "it may lie after the turn-on");
+}
+
 /// M3: while a newer snapshot is staged, the account scope is being pulled, or the device is offline,
 /// it does not know the server's answer yet: nothing may be erased. Both end, and the answer comes back.
 #[test]
@@ -463,7 +496,7 @@ fn nothing_is_erasable_while_a_snapshot_is_staged_or_the_scope_is_pulled() {
     assert!(!erasable(&mut r, &item), "a newer snapshot is staged");
 }
 
-fn local_switch(r: &mut Replica, at: i64, random: u8) -> Op {
+pub(in crate::replica) fn local_switch(r: &mut Replica, at: i64, random: u8) -> Op {
     let entries = json!([{"subject_type": "member", "subject_id": kit(), "layer_id": "front"}]);
     let switch = crate::replica::NewOp {
         kind: "front.change".into(),

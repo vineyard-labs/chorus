@@ -94,7 +94,7 @@ pub fn wanted(engine: &ClientEngine, enabled_caps: &[String]) -> bool {
 }
 
 /// The account scope this device syncs as.
-fn own_scope(store: &MemStore) -> Option<String> {
+pub(super) fn own_scope(store: &MemStore) -> Option<String> {
     store.account.as_ref().map(|a| format!("account:{a}"))
 }
 
@@ -260,7 +260,10 @@ fn kept_out(store: &MemStore, hs: &HeldSync, device: &str, turn_on: Option<Optio
         None => true,
         Some(s) if s.evidence.quarantined => true,
         Some(s) if s.evidence.t_held_op.is_some() => o.seq.is_none_or(|seq| s.evidence.t_held.is_none_or(|t| seq > t)),
-        // held review was off when the evidence was read: only a later turn-on, below this op, counts
+        // held review was off when the evidence was read, so nothing up to there is held: a turn-on still on its
+        // way gets a later seq
+        Some(s) if o.seq.is_some_and(|seq| seq <= s.covered) => false,
+        // only a later turn-on, below this op, counts
         Some(_) => match turn_on {
             None => false,
             Some(None) => true,
@@ -420,4 +423,4 @@ pub fn can_erase(view: Option<&View>, item_id: &str, pulling: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
