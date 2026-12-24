@@ -2596,6 +2596,11 @@ pub struct MemStore {
     /// where this device and the server both said `ident3`, so absent (and not saved) otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_sync: Option<Box<crate::replica::held::HeldSync>>,
+    /// The ids in `ops` of the remaps with a plan and the server's records of unpacking them (D-548), so that
+    /// *Sync issues*, read after every change, never walks the log. Kept by [`MemStore::put_row`]; an id whose
+    /// row left is passed over.
+    #[serde(skip)]
+    pub(crate) planned: BTreeSet<String>,
 }
 
 /// Whether `op` carries a stamp of the server's: an op this device made and never had accepted has
@@ -2849,7 +2854,24 @@ impl MemStore {
         self.local_order.push(op.id.clone());
         self.dirty.insert(op.id.clone());
         self.meta_dirty = true;
-        self.ops.insert(op.id.clone(), Record::Unsigned(op));
+        self.put_row(Record::Unsigned(op));
+    }
+
+    /// The one place a row enters `ops`.
+    pub(crate) fn put_row(&mut self, record: Record) {
+        if record.kind == "remap.unpacked" || (record.kind == "remap.create" && record.v > 1) {
+            self.planned.insert(record.id.clone());
+        }
+        self.ops.insert(record.id.clone(), record);
+    }
+
+    /// Whether `o` is a new op of this device that is still to go, now or once an upgrade lets it
+    /// ([`ClientStore::relist_upgraded`]).
+    pub(crate) fn may_still_go(&self, o: &Op) -> bool {
+        o.seq.is_none()
+            && !self.dropped.contains(&o.id)
+            && !self.is_restoring(&o.id)
+            && self.rejected.get(&o.id).is_none_or(|e| e.code == UPGRADE_REQUIRED)
     }
 
     /// Replace the whole server record under its ID: the authoritative delivery, the one way an
@@ -2865,7 +2887,7 @@ impl MemStore {
         }
         self.dirty.insert(id.clone());
         self.touched.insert(id.clone());
-        self.ops.insert(id.clone(), record);
+        self.put_row(record);
     }
 
     /// Drop confirmed ids from the local order queue.

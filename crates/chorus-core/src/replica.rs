@@ -19,6 +19,7 @@ use crate::sync::{
 use crate::time::TimeSource;
 
 pub mod held;
+mod remap_batch;
 mod turn_on;
 
 /// An op the server asked for again later (slow mode, D-076): it goes out at `until` (device ms).
@@ -196,6 +197,15 @@ impl Replica {
             self.store.add_local(o);
         }
         self.engine.now = now;
+        self.pump(egress)
+    }
+
+    /// Send what may go, but for a remap that was undone before it ever left
+    /// ([`Replica::withdraw_undone`]).
+    fn pump(&mut self, egress: Egress) -> Vec<Outgoing> {
+        if self.engine.state == ClientState::Live {
+            self.withdraw_undone();
+        }
         self.engine.pump_with(&self.store, egress)
     }
 
@@ -247,7 +257,7 @@ impl Replica {
             // a restore copy this tab did not hold yet: the engine indexes it again
             self.store.restore_version += 1;
         }
-        self.store.ops.insert(o.id.clone(), o);
+        self.store.put_row(o);
     }
 
     /// Open from a snapshot (CLIENTS.md §4.3): start with the persisted metadata only, feed the
@@ -293,7 +303,7 @@ impl Replica {
             if self.store.restoring.contains(&o.id) {
                 self.store.restore_version += 1;
             }
-            self.store.ops.insert(o.id.clone(), o);
+            self.store.put_row(o);
         }
     }
 
@@ -382,7 +392,7 @@ impl Replica {
         let id = crate::id::new_id(d.now.max(0) as u64, random);
         let o = self.local_op(id, n, d)?;
         self.engine.now = d.now;
-        let out = self.engine.pump_with(&self.store, egress);
+        let out = self.pump(egress);
         Ok((o, out))
     }
 
@@ -408,7 +418,7 @@ impl Replica {
             self.local_op(p.id, p.op, d)?;
             added += 1;
         }
-        Ok((added, self.engine.pump_with(&self.store, egress)))
+        Ok((added, self.pump(egress)))
     }
 
     /// Several ops that stand or fall together, with ids the host made (a remap names its
@@ -468,7 +478,7 @@ impl Replica {
             self.store.add_local(o);
         }
         self.engine.now = d.now;
-        Ok((ids, self.engine.pump_with(&self.store, egress)))
+        Ok((ids, self.pump(egress)))
     }
 
     fn local_op(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
@@ -572,9 +582,14 @@ impl Replica {
                 let view = self.held_view.as_ref().filter(|_| same);
                 // another account's evidence is never this one's
                 let dropped = !same && self.store.held_sync.take().is_some();
+                let first = wanted && self.store.held_sync.is_none();
                 if held::on_welcome(&mut self.store, wanted, epoch, *reconcile, view) || dropped {
                     self.held_changed();
                 }
+                if first {
+                    self.keep_back_step1();
+                }
+                self.withdraw_undone();
                 self.ask_turn_on(wanted);
             }
             Frame::HeldEvidence { .. } => {
@@ -584,8 +599,7 @@ impl Replica {
                         self.held_changed();
                     }
                 }
-                let go = self.settle_turn_on(now);
-                return if go { self.engine.pump_with(&self.store, egress) } else { Vec::new() };
+                return if self.settle_turn_on(now) { self.pump(egress) } else { Vec::new() };
             }
             _ => {}
         }
@@ -643,8 +657,9 @@ impl Replica {
     fn finish_frame(&mut self, mut out: Vec<Outgoing>, now: i64, egress: Egress) -> Vec<Outgoing> {
         // only the syncing tab hears frames: it alone turns a raced cancel into a delete (D-482)
         let deleted = self.delete_cancelled_sends(now);
-        if self.settle_turn_on(now) || deleted {
-            out.extend(self.engine.pump_with(&self.store, egress));
+        let let_go = self.store.let_go_of_arrived();
+        if self.settle_turn_on(now) || deleted || let_go {
+            out.extend(self.pump(egress));
         }
         out
     }
@@ -662,7 +677,7 @@ impl Replica {
 
     pub(crate) fn tick_with(&mut self, now: i64, egress: Egress) -> Vec<Outgoing> {
         self.engine.now = now;
-        let mut out = self.engine.pump_with(&self.store, egress);
+        let mut out = self.pump(egress);
         // a restore window that closed between frames (a held copy given up) is acted on here
         out.extend(self.engine.after_restore(&mut self.store).into_iter().map(Outgoing::from));
         self.after_engine();
@@ -761,7 +776,7 @@ impl Replica {
             .iter()
             .filter_map(|id| store.ops.get(id))
             .map(Record::op)
-            .filter(|o| o.seq.is_some() && o.kind == "message.send" && o.entity_id.is_some())
+            .filter(|o| o.seq.is_some() && o.entity_id.is_some())
             .cloned()
             .collect();
         for id in gone {
@@ -773,14 +788,16 @@ impl Replica {
             self.store.cancelled.remove(&sent.id);
             self.store.meta_dirty = true;
             let id = cancel_delete_id(&sent.id, now);
-            if self.store.ops.contains_key(&id) {
+            // a withdrawn remap (D-551) is reversed, unless the reversal had arrived with it
+            let remap = sent.kind == "remap.create";
+            if self.store.ops.contains_key(&id) || (remap && self.store.is_reversed_remap(&sent)) {
                 continue;
             }
             let n = NewOp {
-                kind: "message.delete".into(),
+                kind: if remap { "remap.reverse" } else { "message.delete" }.into(),
                 scope: sent.scope.clone(),
                 entity_id: sent.entity_id.clone(),
-                payload: Value::Object(Default::default()),
+                payload: if remap { serde_json::json!({"reversed": true}) } else { Value::Object(Default::default()) },
                 member_id: sent.member_id.clone(),
                 user_time: None,
             };
@@ -803,8 +820,10 @@ impl Replica {
     }
 
     /// Ops the server refused, with why (SYNC §7 "Sync issues": shown with the reason, the text of
-    /// a refused message can be copied), oldest first.
+    /// a refused message can be copied), oldest first. A remap made before the update is one issue
+    /// ([`Replica::keep_back_step1`]).
     pub fn sync_issues(&self) -> Vec<SyncIssue> {
+        let beside = self.store.kept_beside_remaps();
         let mut v: Vec<SyncIssue> = self
             .store
             .issues()
@@ -820,6 +839,7 @@ impl Replica {
                 message: e.message.clone(),
             })
             .collect();
+        v.retain(|i| !beside.contains(&i.id));
         crate::sort::by(&mut v, |a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
         v
     }
@@ -849,8 +869,11 @@ impl Replica {
 
     /// Let go of a refused op once the person has seen it (it's deleted from storage too).
     pub fn dismiss_issue(&mut self, id: &str) -> bool {
-        if self.store.rejected.remove(id).is_none() {
+        if !self.store.rejected.contains_key(id) {
             return false;
+        }
+        for other in self.store.kept_with(id) {
+            self.drop_local_op(&other);
         }
         self.drop_local_op(id);
         true
@@ -1028,6 +1051,7 @@ impl MemStore {
             awaiting_canonical: self.awaiting_canonical.clone(),
             authored: Default::default(),
             held_sync: self.held_sync.clone(),
+            planned: Default::default(),
         }
     }
 }

@@ -58,6 +58,9 @@ const ENGINE: &[&str] = &[
     "dismiss_issue",
     // the turn-on of the account in any state, a refused one too (D-551): it shows nothing
     "holds_turn_on",
+    // unsent remaps kept back at the update, or taken back undone (D-551): they show nothing
+    "keep_back_step1",
+    "withdraw_undone",
 ];
 
 /// `replica.rs` or one of its modules (their tests may do what they like).

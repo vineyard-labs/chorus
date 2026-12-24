@@ -1,6 +1,6 @@
 //! I2a2b step 5 (D-551): the devices of an account around the update that brings held review, with the servers
 //! and devices of [`crate::held_e2e`]: what they had queued comes after the turn-on, a remap with a plan is
-//! never refused for want of it.
+//! never refused for want of it, and one undone before it was sent never happened.
 use chorus_core::identity::held::is_turn_on;
 use chorus_core::op::Op;
 use chorus_server::{auth, held, oplog};
@@ -97,4 +97,35 @@ async fn e2e_the_turn_on_comes_before_what_was_queued() {
     tablet.drain().await;
     assert_eq!(turn_ons(&s).len(), on.len(), "it is on already");
     agree(&s, &mut tablet, "a new device");
+}
+
+/// Owner, 2026-12-24: a remap confirmed and undone offline makes no edits. The server never hears of it; the
+/// new member is there. The same remap made again is an ordinary one.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_a_remap_undone_offline_makes_no_edits() {
+    let dir = common::TestDir::new("undone-e2e");
+    let s = serve(config(dir.join("data"), &dir.join("backups")), true).await;
+    let sys = enrol(&s, auth::InviteKind::System, 84, "stars").await;
+    let mut phone = Dev::new("phone", &sys, 1);
+    phone.connect(&s).await;
+    phone.drain().await;
+    let kit = member(&mut phone, "Kit").await;
+    phone.drain().await;
+    phone.drop_socket();
+    let kb = member(&mut phone, "Kb").await;
+    let (header, remap) = replace(&mut phone, &kit, &kb).await;
+    let scope = phone.own_scope();
+    let undo = phone.write("remap.reverse", &scope, Some(&remap), json!({"reversed": true})).await;
+    phone.reload();
+    phone.connect(&s).await;
+    phone.drain().await;
+    assert!(op(&s, &header).is_none() && op(&s, &undo).is_none(), "neither was sent");
+    assert!(!archived(&s, &kit) && !archived(&s, &kb), "no edit was made, and the new member is there");
+    assert!(phone.replica.sync_issues().is_empty() && phone.replica.pending_count() == 0);
+    agree(&s, &mut phone, "undone");
+
+    let (again, _) = replace(&mut phone, &kit, &kb).await;
+    phone.drain().await;
+    assert!(op(&s, &again).is_some() && archived(&s, &kit));
+    agree(&s, &mut phone, "made again");
 }
