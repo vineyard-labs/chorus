@@ -768,7 +768,14 @@ once more (32 headers or 2 s, the rest in `/admin/health`) for what a repair or 
   fails the push, which is sent again.
 - After a restore, the server's own ops that a device pushed back are passed over, and only what is
   missing is made, with the ids and stamps it had.
-- The Trash part is not unpacked yet (I2a2b step 3). The earlier design
+- The Trash part is made on a fold only, never by a release, after the edits. Each switch is moved as by
+  hand: `gone` when the account has no such switch, `superseded` when the person moved it to Trash or
+  out of it later. Nobody is pinged, and what a follower was still waiting for is withdrawn.
+- The rows of an entry are written at once, so the next is judged on them. What a part changes as a
+  whole (the ledger, the fronts, the releases of relations, what followers and spaces see) is worked
+  out once, when its record is stored (`ingest::close_unpacked`).
+
+The earlier design
 that staged companions in `identity_companion_stage` is replaced; that table (0048) stays, unused.
 Existing ordinary edits outside a manifest retain today's rules.
 

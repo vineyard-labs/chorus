@@ -17,11 +17,11 @@ use uuid::Uuid;
 use crate::identity_held::{Env, is_quarantined, make_account, mk_op, push, resolve_op, seed_members, switch_op, uid};
 use crate::identity_held_effects::{T, World, reverse, world};
 
-const HOUR: i64 = 3_600_000;
+pub(crate) const HOUR: i64 = 3_600_000;
 
 /// [`world`] for a system (a person can't archive their own profile, D-003) where Kit claims @wren and
 /// there is a group.
-fn system(tag: &str) -> World {
+pub(crate) fn system(tag: &str) -> World {
     let w = world(tag, &[]);
     w.conn.execute("UPDATE account SET kind = 'system'", []).unwrap();
     push(&w.conn, &w.s1, set_handles(&w.s1, 31, &w.kit, &["wren"]), T, false);
@@ -29,32 +29,32 @@ fn system(tag: &str) -> World {
     w
 }
 
-fn group() -> String {
+pub(crate) fn group() -> String {
     uid(15)
 }
 
-fn remap_id() -> String {
+pub(crate) fn remap_id() -> String {
     uid(50)
 }
 
-fn set_handles(s: &Session, n: u64, member: &str, handles: &[&str]) -> Op {
+pub(crate) fn set_handles(s: &Session, n: u64, member: &str, handles: &[&str]) -> Op {
     mk_op(s, n, "member.set", 1, Some(member), 0, json!({"handles": handles}))
 }
 
-fn archive(member: &str) -> Value {
+pub(crate) fn archive(member: &str) -> Value {
     json!({"kind": "member.archive", "entity_id": member, "payload": {}})
 }
 
-fn move_handle(handle: &str, from: &str, to: &str) -> Value {
+pub(crate) fn move_handle(handle: &str, from: &str, to: &str) -> Value {
     json!({"kind": "handle.move", "payload": {"handle": handle, "from": from, "to": to}})
 }
 
-fn add_to(group: &str, member: &str) -> Value {
+pub(crate) fn add_to(group: &str, member: &str) -> Value {
     json!({"kind": "group.add_member", "entity_id": group, "payload": {"member_id": member}})
 }
 
 /// `from` replaced by `to`, with a plan, by a device that has seen the log up to `seen_seq`.
-fn header(s: &Session, n: u64, from: &str, to: &[&str], edits: Vec<Value>, trash: &[&str]) -> Op {
+pub(crate) fn header(s: &Session, n: u64, from: &str, to: &[&str], edits: Vec<Value>, trash: &[&str]) -> Op {
     let entry = json!({"id": "e1", "from": [from], "to": to, "mode": "recreated", "past": "heirs"});
     let payload = json!({
         "effective_at": 1_795_000_000_000i64, "scope": "partial", "entries": [entry],
@@ -64,12 +64,12 @@ fn header(s: &Session, n: u64, from: &str, to: &[&str], edits: Vec<Value>, trash
 }
 
 /// The plan most tests use: Kit archived, @wren to Kb, Kb into the group.
-fn usual(w: &World) -> Vec<Value> {
+pub(crate) fn usual(w: &World) -> Vec<Value> {
     vec![archive(&w.kit), move_handle("wren", &w.kit, &w.kb), add_to(&group(), &w.kb)]
 }
 
 /// Kit switched in on one device while another, which had not seen it, replaced Kit: the remap is held.
-fn held_header(w: &World, n: u64, edits: Vec<Value>, trash: &[&str]) -> Op {
+pub(crate) fn held_header(w: &World, n: u64, edits: Vec<Value>, trash: &[&str]) -> Op {
     push(&w.conn, &w.s1, switch_op(&w.s1, n, &w.kit, T), T, false);
     let h = push(&w.conn, &w.s2, header(&w.s2, n + 1, &w.kit, &[&w.kb], edits, trash), T + 1, false);
     let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
@@ -78,27 +78,27 @@ fn held_header(w: &World, n: u64, edits: Vec<Value>, trash: &[&str]) -> Op {
     h
 }
 
-fn whole(h: &Op) -> String {
+pub(crate) fn whole(h: &Op) -> String {
     core_held::item_id(&h.id, &Part::Whole)
 }
 
 /// Resolve the held `op` at the end of the log.
-fn resolve(w: &World, n: u64, op: &Op, resolution: &str) {
+pub(crate) fn resolve(w: &World, n: u64, op: &Op, resolution: &str) {
     push(&w.conn, &w.s1, resolve_op(&w.s1, n, &whole(op), resolution), T + HOUR, false);
 }
 
-fn derived(h: &Op, name: &str) -> String {
+pub(crate) fn derived(h: &Op, name: &str) -> String {
     Uuid::new_v5(&Uuid::parse_str(&h.id).unwrap(), name.as_bytes()).to_string()
 }
 
 /// Every op the server wrote, its records included, in log order.
-fn made(conn: &Connection) -> Vec<Op> {
+pub(crate) fn made(conn: &Connection) -> Vec<Op> {
     let mut st = conn.prepare("SELECT id FROM op WHERE device_id = 'server' ORDER BY seq").unwrap();
     let ids: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     ids.iter().map(|id| oplog::by_id(conn, id).unwrap().unwrap()).collect()
 }
 
-fn kinds(conn: &Connection) -> Vec<String> {
+pub(crate) fn kinds(conn: &Connection) -> Vec<String> {
     made(conn).into_iter().map(|o| o.kind).collect()
 }
 
@@ -110,24 +110,24 @@ fn outcomes(conn: &Connection, h: &Op) -> Option<Value> {
     Some(o.payload["outcomes"].clone())
 }
 
-fn refused(why: &str, indexes: &[usize]) -> Value {
+pub(crate) fn refused(why: &str, indexes: &[usize]) -> Value {
     json!({"result": "refused", "why": why, "indexes": indexes})
 }
 
-fn superseded(indexes: &[usize]) -> Value {
+pub(crate) fn superseded(indexes: &[usize]) -> Value {
     json!({"result": "superseded", "indexes": indexes})
 }
 
-fn archived(conn: &Connection, member: &str) -> bool {
+pub(crate) fn archived(conn: &Connection, member: &str) -> bool {
     conn.query_row("SELECT archived_at IS NOT NULL FROM member WHERE id = ?1", [member], |r| r.get(0)).unwrap()
 }
 
-fn handles(conn: &Connection, member: &str) -> Vec<String> {
+pub(crate) fn handles(conn: &Connection, member: &str) -> Vec<String> {
     let text: String = conn.query_row("SELECT handles FROM member WHERE id = ?1", [member], |r| r.get(0)).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
-fn in_group(conn: &Connection, member: &str) -> bool {
+pub(crate) fn in_group(conn: &Connection, member: &str) -> bool {
     conn.query_row(
         "SELECT is_present FROM group_membership WHERE group_id = ?1 AND member_id = ?2",
         params![group(), member],
@@ -139,7 +139,7 @@ fn in_group(conn: &Connection, member: &str) -> bool {
 }
 
 /// The usual plan was made, whole.
-fn assert_usual_made(w: &World, h: &Op) {
+pub(crate) fn assert_usual_made(w: &World, h: &Op) {
     assert_eq!(outcomes(&w.conn, h), Some(json!([])));
     assert!(archived(&w.conn, &w.kit));
     assert_eq!((handles(&w.conn, &w.kit), handles(&w.conn, &w.kb)), (vec![], vec!["wren".to_string()]));
@@ -148,7 +148,7 @@ fn assert_usual_made(w: &World, h: &Op) {
 
 /// A device folds the same rows from the log as the server projected (the clocks the unpack's stamps
 /// must beat are the same on both).
-fn devices_agree(w: &World) {
+pub(crate) fn devices_agree(w: &World) {
     let ops = oplog::scope_after(&w.conn, &format!("account:{}", w.acct), 0, 10_000).unwrap();
     let rows = chorus_core::model::project(ops.iter()).rows;
     for m in [&w.kit, &w.kb, &w.kc, &w.rin] {
@@ -172,7 +172,7 @@ fn unheld_header_unpacks_in_its_own_transaction() {
     let before = count();
     w.conn.execute_batch("BEGIN").unwrap();
     ingest::accept(&w.conn, &w.s1, op.clone(), T + 5, false).unwrap().1.unwrap();
-    assert_eq!(count(), before + 6);
+    assert_eq!(count(), before + 7);
     w.conn.execute_batch("ROLLBACK").unwrap();
     assert_eq!(count(), before, "a push that is rolled back leaves none of them");
 
@@ -184,14 +184,16 @@ fn unheld_header_unpacks_in_its_own_transaction() {
     let stored = made(&w.conn);
     assert_eq!(accepted.derived, stored, "every op reaches the account's devices");
     let ids: Vec<_> = stored.iter().map(|o| o.id.clone()).collect();
-    let names = ["edits:0", "edits:1", "edits:1:to", "edits:2", "edits:marker"];
+    let names = ["edits:0", "edits:1", "edits:1:to", "edits:2", "edits:marker", "trash:marker"];
     assert_eq!(ids, names.map(|n| derived(&h, n)));
     for (n, o) in stored.iter().enumerate() {
         assert_eq!(o.device_id.as_deref(), Some(SERVER_DEVICE));
         assert_eq!((&o.account_id, &o.scope), (&h.account_id, &h.scope));
         assert_eq!((o.device_at, o.tz_offset_min, o.time_source), (h.device_at, 90, h.time_source));
         assert_eq!((o.occurred_at, o.received_at), (h.occurred_at, Some(T + 5)));
-        assert_eq!((o.seen_seq, o.seq), (h.seq.unwrap(), Some(h.seq.unwrap() + 1 + n as i64)));
+        // each part has seen the log up to its start
+        let seen = h.seq.unwrap() + if o.id == derived(&h, "trash:marker") { 5 } else { 0 };
+        assert_eq!((o.seen_seq, o.seq), (seen, Some(h.seq.unwrap() + 1 + n as i64)));
         assert_eq!((o.mono, &o.boot_id, &o.member_id, o.unit.len()), (None, &None, &None, 0));
         assert!(o.hlc > h.hlc && o.hlc.node == SERVER_NODE, "{}", o.hlc);
     }
@@ -236,7 +238,11 @@ fn late_apply_keeps_edits_made_while_held() {
     resolve(&w, 60, &h, "apply");
     assert_eq!(outcomes(&w.conn, &h), Some(json!([superseded(&[0, 1])])));
     assert_eq!((archived(&w.conn, &w.kit), in_group(&w.conn, &w.kb), archived(&w.conn, &w.rin)), (false, false, true));
-    assert_eq!(kinds(&w.conn), ["member.archive", "remap.unpacked"], "what is superseded is not written");
+    assert_eq!(
+        kinds(&w.conn),
+        ["member.archive", "remap.unpacked", "remap.unpacked"],
+        "what is superseded is not written"
+    );
     devices_agree(&w);
 }
 
@@ -315,13 +321,17 @@ fn handle_move_all_or_nothing() {
         let why = if case == "gone" { "gone" } else { "unprocessable" };
         assert_eq!(outcomes(&w.conn, &h), Some(json!([refused(why, &[0])])), "{case}");
         assert_eq!(handles(&w.conn, &w.kit), ["wren"], "{case}: Kit keeps it");
-        assert_eq!(kinds(&w.conn), ["group.add_member", "remap.unpacked"], "{case}: neither half is in the log");
+        assert_eq!(
+            kinds(&w.conn),
+            ["group.add_member", "remap.unpacked", "remap.unpacked"],
+            "{case}: neither half is in the log"
+        );
         assert!(in_group(&w.conn, &w.kc), "{case}: the entry after it is made");
     }
 }
 
 /// Every update of `table` that matches fails, as a projection that can't apply an op does.
-fn fail_on(conn: &Connection, table: &str, when: &str) {
+pub(crate) fn fail_on(conn: &Connection, table: &str, when: &str) {
     conn.execute_batch(&format!(
         "CREATE TEMP TRIGGER broken BEFORE UPDATE ON main.{table} WHEN {when} BEGIN SELECT RAISE(ABORT, 'planted'); END"
     ))
@@ -370,7 +380,7 @@ fn member_deleted_meanwhile() {
     resolve(&w, 60, &h, "apply");
     let want = json!([refused("deleted", &[0, 1]), refused("gone", &[2, 3])]);
     assert_eq!(outcomes(&w.conn, &h), Some(want));
-    assert_eq!(kinds(&w.conn), ["group.add_member", "remap.unpacked"]);
+    assert_eq!(kinds(&w.conn), ["group.add_member", "remap.unpacked", "remap.unpacked"]);
     assert_eq!(handles(&w.conn, &w.kit), ["wren"]);
 }
 
@@ -402,7 +412,7 @@ fn foreign_ids_answer_as_unknown_ones() {
         let h = push(&w.conn, &w.s1, header(&w.s1, 90, &w.kit, &[&w.kb], plan, &[]), T + 1, false);
         assert_eq!(handles(&w.conn, &robin), ["robin"]);
         assert!(!archived(&w.conn, &robin));
-        assert_eq!(kinds(&w.conn), ["remap.unpacked"], "nothing is written about it");
+        assert_eq!(kinds(&w.conn), ["remap.unpacked", "remap.unpacked"], "nothing is written about it");
         outcomes(&w.conn, &h).unwrap()
     };
     let unknown = answer(false);
@@ -492,7 +502,10 @@ fn unpack_stamps_carry_past_u16() {
     let h = push(&w.conn, &w.s1, op, T + 1, false);
     let stamps: Vec<Hlc> = made(&w.conn).iter().map(|o| o.hlc).collect();
     let at = |pt: u64, c: u16| Hlc { pt, c, node: SERVER_NODE };
-    assert_eq!(stamps, [at(h.hlc.pt, u16::MAX), at(h.hlc.pt + 1, 0), at(h.hlc.pt + 1, 1), at(h.hlc.pt + 1, 2)]);
+    assert_eq!(
+        stamps,
+        [at(h.hlc.pt, u16::MAX), at(h.hlc.pt + 1, 0), at(h.hlc.pt + 1, 1), at(h.hlc.pt + 1, 2), at(h.hlc.pt + 1, 3)]
+    );
     assert!(stamps.iter().all(|s| *s > h.hlc));
     assert_eq!(outcomes(&w.conn, &h), Some(json!([])));
 }
@@ -549,7 +562,7 @@ fn discard_after_apply_undoes_nothing() {
     assert_usual_made(&w, &h);
 }
 
-fn release(w: &World, n: u64, h: &Op) -> Op {
+pub(crate) fn release(w: &World, n: u64, h: &Op) -> Op {
     let mut o = resolve_op(&w.s1, n, &whole(h), "discard");
     o.payload["companion_action"] = json!("release");
     o
@@ -691,9 +704,8 @@ fn catch_up_stops_at_budget_and_finishes_next_start() {
     assert!(headers.iter().all(|h| outcomes(&w.conn, h) == Some(json!([]))));
 }
 
-/// Kit's switch waits to be shown when the remap that takes it apart is applied: the followers are told
-/// neither of the switch nor of anything the plan does. (Its move to Trash comes with the Trash part,
-/// step 3; until then two heirs are what takes it back.)
+/// Kit's switch waits to be shown when the remap that moves it to Trash is applied: the reveal is taken
+/// back at once, and the followers are told neither of the switch nor of anything the plan does.
 #[test]
 fn apply_with_plan_retracting_pending_reveal_pings_nobody() {
     let _g = held::enable_ident3_for_test();
@@ -706,13 +718,17 @@ fn apply_with_plan_retracting_pending_reveal_pings_nobody() {
         let told = |sql: &str| -> i64 {
             w.conn.query_row(&format!("SELECT count(*) FROM notification WHERE {sql}"), [], |r| r.get(0)).unwrap()
         };
-        assert!(told("delivered_at IS NULL AND cancelled_at IS NULL") > 0, "precondition: a reveal is pending");
-        let split = header(&w.s2, 41, &w.kit, &[&w.kb, &w.kc], usual(&w), &[&sw.id]);
-        let h = push(&w.conn, &w.s2, split, T + 1, false);
+        let pending = format!("delivered_at IS NULL AND cancelled_at IS NULL AND payload LIKE '%{}%'", w.kit);
+        assert_eq!(told(&pending), 1, "precondition: a reveal is pending");
+        let planned = header(&w.s2, 41, &w.kit, &[&w.kb], usual(&w), &[&sw.id]);
+        let h = push(&w.conn, &w.s2, planned, T + 1, false);
+        let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
+        assert_eq!(ledger.outcomes.get(&h.id), Some(&core_held::Outcome::Waiting), "precondition: held");
         if applied {
             resolve(&w, 60, &h, "apply");
             assert_usual_made(&w, &h);
         }
+        assert_eq!(told(&pending), i64::from(!applied), "applied={applied}: the reveal");
         w.deliver(T + 24 * HOUR);
         // while the remap waits, the switch is shown as any other
         assert_eq!(told("delivered_at IS NOT NULL") > 0, !applied, "applied={applied}");
@@ -752,10 +768,11 @@ fn restore_repush_then_reapply_writes_only_missing() {
     let h = held_header(&w, 40, usual(&w), &[]);
     resolve(&w, 60, &h, "apply");
     let first = made(&w.conn);
-    assert_eq!(first.len(), 5);
+    assert_eq!(first.len(), 6, "four edits and the records of both parts");
     // what the order of the log gives a copy: everything else about it must be the same
     let same = |o: &Op| Op { seq: None, seen_seq: 0, received_at: None, ..o.clone() };
-    for kept in [vec![], vec![0], vec![1], vec![1, 2], vec![3], vec![0, 1, 2, 3], vec![4], vec![0, 1, 2, 3, 4]] {
+    for kept in [vec![], vec![0], vec![1], vec![1, 2], vec![3], vec![0, 1, 2, 3], vec![4], vec![5], vec![0, 1, 2, 3, 4]]
+    {
         let w = system(&format!("up-after-{kept:?}").replace([' ', ',', '[', ']'], ""));
         let again = held_header(&w, 40, usual(&w), &[]);
         assert_eq!(again.id, h.id);
@@ -769,7 +786,7 @@ fn restore_repush_then_reapply_writes_only_missing() {
         let mut now: Vec<Op> = made(&w.conn).iter().map(same).collect();
         // the record says the part is done, so with it nothing else is made
         let mut want: Vec<Op> =
-            (0..5).filter(|i| kept.contains(i) || !kept.contains(&4)).map(|i| same(&first[i])).collect();
+            (0..6).filter(|i| kept.contains(i) || *i == 5 || !kept.contains(&4)).map(|i| same(&first[i])).collect();
         now.sort_by(|a, b| a.id.cmp(&b.id));
         want.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(now, want, "{kept:?}");
@@ -878,7 +895,7 @@ fn unpack_edits_250_10k_switches() {
         let ops = remap::plan::after_ledger(conn, &w.acct, &ledger, T + HOUR).unwrap();
         took.push(start.elapsed());
         conn.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(ops.len(), 125 + 2 * 60 + 65 + 1);
+        assert_eq!(ops.len(), 125 + 2 * 60 + 65 + 2);
 
         let timed = |n: u64, resolution: &str| {
             let start = std::time::Instant::now();

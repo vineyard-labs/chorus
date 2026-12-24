@@ -671,13 +671,57 @@ fn store_and_project(
     Ok(derived)
 }
 
-/// Store an op the server unpacked from a remap's plan (`remap::plan`, which judged and stamped it):
-/// the ordinary live path, without asking for plans again. Returns it with what it derived.
-pub(crate) fn store_unpacked(conn: &Connection, mut o: Op, now: i64) -> anyhow::Result<Vec<Op>> {
-    let (derived, _) = store(conn, &mut o, false, false, false, now)?;
-    let mut all = vec![o];
-    all.extend(derived);
-    Ok(all)
+/// Store one op the server unpacked from a remap's plan (`remap::plan`, which judged and stamped it) and
+/// project its own rows, so that the next entry is judged after it. What a part changes as a whole (the
+/// held ledger, the account's fronts, what followers and spaces see) is worked out once, by
+/// [`close_unpacked`], which must follow in the same savepoint.
+pub(crate) fn store_unpacked(conn: &Connection, o: &mut Op, now: i64) -> anyhow::Result<()> {
+    if N_PASSES.with(std::cell::Cell::get) {
+        return store(conn, o, false, false, false, now).map(drop);
+    }
+    o.seq = Some(oplog::insert(conn, o, false, false)?);
+    project::after_insert_fronts_later(conn, o)
+}
+
+/// Store the record that closes an unpacked part, and do once what its ops ([`store_unpacked`]) left:
+/// the ledger, folded over all of them by the record's own write; the account's fronts and what is
+/// derived from them; the releases of relations; and what followers and spaces see. The answer is the
+/// one [`store`] gives op by op (`unpack_one_pass_equals_n_passes`), at the cost of one history fold
+/// instead of one for each switch.
+///
+/// Nobody is pinged: `activity::on_op` has nothing to say about these kinds, and is not asked.
+pub(crate) fn close_unpacked(conn: &Connection, ops: &[Op], record: &mut Op, now: i64) -> anyhow::Result<()> {
+    if N_PASSES.with(std::cell::Cell::get) {
+        return store(conn, record, false, false, false, now).map(drop);
+    }
+    let undone = ops.iter().filter(|o| o.kind.starts_with("front."));
+    let undone: Vec<String> = undone.filter_map(|o| o.payload["target_op_id"].as_str()).map(str::to_string).collect();
+    let fronts = !undone.is_empty();
+    record.seq = Some(oplog::insert(conn, record, false, false)?);
+    let shifted = crate::held::after_op(conn, record, false, fronts)?.shifted || fronts;
+    project::after_insert_shifted(conn, record, shifted)?;
+    crate::identity_release::on_ops(conn, ops.iter().chain([&*record]), now)?;
+    let Some(account) = record.scope.strip_prefix("account:") else { return Ok(()) };
+    if fronts {
+        // Not a narrowing: with the switch that is current gone, who was there before is in front again.
+        crate::notifier::on_undone(conn, account, undone, now)?;
+        crate::space_fronts::on_change(conn, account, false, now)?;
+    } else if shifted {
+        crate::notifier::narrow_pending_and_shown(conn, account, now)?;
+        crate::space_fronts::narrow_pending_and_shown(conn, account, now)?;
+    }
+    Ok(())
+}
+
+thread_local! {
+    static N_PASSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: store what this thread unpacks op by op through [`store`], as a pushed op is, to compare
+/// the one pass with.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn unpack_op_by_op_for_test(on: bool) {
+    N_PASSES.with(|c| c.set(on));
 }
 
 /// The op into the log, the held ledger, the projections and every hook of its kind. Returns the ops
@@ -720,7 +764,7 @@ fn store(
     };
     let seq = oplog::insert_with_unproven(conn, o, suspect, preserved, unproven)?;
     o.seq = Some(seq);
-    let crate::held::AfterOp { ledger: after_ledger, shifted } = crate::held::after_op(conn, o, unproven)?;
+    let crate::held::AfterOp { ledger: after_ledger, shifted } = crate::held::after_op(conn, o, unproven, false)?;
     project::take_emoji_renames();
     if !preserved {
         crate::identity_release::before_membership_change(conn, o)?;

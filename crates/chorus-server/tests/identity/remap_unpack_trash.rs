@@ -1,0 +1,800 @@
+//! I2a2b step 3 (D-548): the switches a remap's plan moves to Trash, and the one pass that stores what
+//! an unpack makes (`ingest::store_unpacked` and `close_unpacked`). The edits part is `remap_unpack`'s.
+
+use std::collections::BTreeSet;
+
+use chorus_core::op::Op;
+use chorus_server::{held, ingest, notifier, oplog, remap};
+use rusqlite::{Connection, params, types::ValueRef};
+use serde_json::{Value, json};
+
+use crate::identity_held::{make_account, mk_op, own_body_ids, published_body_ids, push, resolve_op, switch_op, uid};
+use crate::identity_held_effects::{T, World, legacy_switch, reverse};
+use crate::remap_unpack::{
+    HOUR, archived, derived, devices_agree, header, held_header, made, refused, release, remap_id, resolve, superseded,
+    system, usual, whole,
+};
+
+/// The outcomes of the header's Trash record; `None` while the part is open.
+fn trash_outcomes(conn: &Connection, h: &Op) -> Option<Value> {
+    let o = oplog::by_id(conn, &derived(h, "trash:marker")).unwrap()?;
+    assert_eq!((o.kind.as_str(), &o.payload["part"]), ("remap.unpacked", &json!("trash")));
+    Some(o.payload["outcomes"].clone())
+}
+
+/// The corrections the server wrote: `(kind, entity, payload)`.
+fn retracts(conn: &Connection) -> Vec<(String, Option<String>, Value)> {
+    let ops = made(conn).into_iter().filter(|o| o.kind.starts_with("front."));
+    ops.map(|o| (o.kind, o.entity_id, o.payload)).collect()
+}
+
+/// Every row of `sql`, as text.
+fn rows(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut st = conn.prepare(sql).unwrap();
+    let n = st.column_count();
+    let rows = st.query_map([], |r| {
+        let cell = |i| match r.get_ref_unwrap(i) {
+            ValueRef::Null => "-".to_string(),
+            ValueRef::Integer(i) => i.to_string(),
+            ValueRef::Real(x) => x.to_string(),
+            ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+            ValueRef::Blob(b) => format!("{b:?}"),
+        };
+        Ok((0..n).map(cell).collect::<Vec<_>>().join(" | "))
+    });
+    rows.unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// Everything derived from the log that an unpack can change, but for what is drawn at random (ids and
+/// delays; every delay here is fixed) and `front_daily`, which counts up to the wall clock.
+fn projected(w: &World) -> Vec<(&'static str, Vec<String>)> {
+    let c = &w.conn;
+    let mut out = Vec::new();
+    for (table, sql) in [
+        ("op", "SELECT id, kind, hlc, payload, seq FROM op ORDER BY seq"),
+        ("member", "SELECT id, archived_at, handles, clocks FROM member ORDER BY id"),
+        ("group", "SELECT * FROM group_membership ORDER BY group_id, member_id"),
+        ("switch", "SELECT * FROM switch ORDER BY id"),
+        ("front_interval", "SELECT * FROM front_interval ORDER BY id"),
+        ("front_review", "SELECT * FROM front_review ORDER BY id"),
+        ("front_system_cache", "SELECT * FROM front_system_cache"),
+        ("named_front", "SELECT * FROM named_front ORDER BY id"),
+        ("front_publication_cache", "SELECT * FROM front_publication_cache"),
+        ("front_held", "SELECT * FROM front_held ORDER BY item_id"),
+        ("identity_ledger_checkpoint", "SELECT * FROM identity_ledger_checkpoint"),
+        ("identity_ledger_win", "SELECT * FROM identity_ledger_win ORDER BY op_id"),
+        ("follower_front_view", "SELECT * FROM follower_front_view ORDER BY front_id"),
+        ("follower_front_log", "SELECT * FROM follower_front_log ORDER BY rowid"),
+        ("space_front_view", "SELECT entries, revealed_at, pending FROM space_front_view ORDER BY space_id"),
+        (
+            "relation_release",
+            "SELECT audience_id, due_at, released, json_remove(staged, '$.proof', '$.input.facts[0].draws')
+               FROM identity_release_viewer ORDER BY audience_id",
+        ),
+        // what each reveal that was undone or replaced became
+        (
+            "told",
+            "SELECT json_extract(payload, '$.cause'), json_extract(payload, '$.undone'),
+                    coalesce(json_extract(payload, '$.before'), '[]'), delivered_at, cancelled_at IS NULL, source_op_id
+               FROM notification WHERE json_extract(payload, '$.cause') IS NOT NULL ORDER BY created_at, rowid",
+        ),
+    ] {
+        out.push((table, rows(c, sql)));
+    }
+    out.push(("waiting", waiting(w).into_iter().map(|(row, _)| row).collect()));
+    out
+}
+
+/// What waits to be shown to bob and to the space, and when it is due. Undoing one by one leaves traces of the steps in between that he
+/// never sees: their names, and a silent reveal of what he is shown already. Those are left out.
+fn waiting(w: &World) -> Vec<(String, i64)> {
+    let mut st = w
+        .conn
+        .prepare(
+            "SELECT json_remove(payload, '$.draws', '$.base', '$.names'), created_at, due_at FROM notification
+              WHERE delivered_at IS NULL AND cancelled_at IS NULL ORDER BY 1, 2",
+        )
+        .unwrap();
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).unwrap();
+    let who = |entries: &Value| -> Vec<(Value, Value)> {
+        entries.as_array().into_iter().flatten().map(|e| (e["subject_id"].clone(), e["level"].clone())).collect()
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let (text, made, due) = row.unwrap();
+        let mut q: Value = serde_json::from_str(&text).unwrap();
+        let shown = serde_json::from_str(&w.shown(q["front_id"].as_str().unwrap())).unwrap_or_default();
+        if q.get("cause").is_none() {
+            if who(&q["view"]) == who(&shown) {
+                continue;
+            }
+            q["before"] = json!([]); // what undoing it gives back: it has no op to undo
+        }
+        if q.get("before").is_none() {
+            q["before"] = json!([]);
+        }
+        out.push((format!("{q} | {made}"), due));
+    }
+    let mut st = w.conn.prepare("SELECT pending, due_at FROM space_front_view WHERE pending IS NOT NULL").unwrap();
+    let space = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).unwrap();
+    out.extend(space.map(Result::unwrap));
+    out
+}
+
+/// What bob and the space are shown, his notifications included, once everything due has gone out.
+fn observed(w: &World, at: i64) -> Vec<(&'static str, String)> {
+    let without_ids = |mut v: Value| {
+        for item in v["items"].as_array_mut().into_iter().flatten() {
+            item.as_object_mut().map(|o| o.remove("id"));
+        }
+        v.to_string()
+    };
+    vec![
+        ("view", notifier::follower_view_at(&w.conn, &w.bob, &w.acct, at).unwrap().unwrap_or_default().to_string()),
+        ("body", w.shown("")),
+        ("work", w.shown(&work())),
+        ("notifications", without_ids(notifier::list(&w.conn, &w.bob, 100).unwrap())),
+        ("space", w.space_view()),
+        ("relations", relations(w)),
+    ]
+}
+
+/// The relations bob is shown on Kit's and Kb's profiles.
+fn relations(w: &World) -> String {
+    let of = |member: &String| {
+        let seen = chorus_server::identity_release::visible_relations(&w.conn, &w.bob, &w.acct, member).unwrap();
+        seen.len()
+    };
+    format!("Kit {}, Kb {}", of(&w.kit), of(&w.kb))
+}
+
+/// [`observed`] without the times at which each thing was revealed.
+fn timeless(seen: &[(&'static str, String)]) -> Vec<(&'static str, Vec<String>)> {
+    let texts = |list: &str| {
+        let v: Value = serde_json::from_str(list).unwrap();
+        let mut texts: Vec<_> = v["items"].as_array().unwrap().iter().map(|i| i["text"].to_string()).collect();
+        texts.sort();
+        texts
+    };
+    let seen = seen.iter().filter(|(what, _)| *what != "view");
+    seen.map(|(what, v)| (*what, if *what == "notifications" { texts(v) } else { vec![v.clone()] })).collect()
+}
+
+/// A second front, which bob is granted.
+fn work() -> String {
+    uid(5)
+}
+
+/// [`system`] with the second front, a relation of Kit's and one of Kb's that bob may see, and `delay_s` before bob is
+/// shown a switch.
+fn shared(tag: &str, delay_s: i64) -> World {
+    let w = system(tag);
+    let set = "UPDATE follow SET ceiling = json_set(ceiling, '$.fronts', json(?1), '$.delay', json(?2))";
+    let delay = json!({"min_s": delay_s, "max_s": delay_s});
+    w.conn.execute(set, params![json!([work()]).to_string(), delay.to_string()]).unwrap();
+    let define = json!({"name": "Work", "notification_layers": ["front", "cocon"]});
+    push(&w.conn, &w.s1, w.define(33, &work(), define), T, false);
+    push(&w.conn, &w.s1, mk_op(&w.s1, 34, "reltype.set", 1, Some(&uid(60)), 0, json!({"name": "partner"})), T, false);
+    for (n, member) in [&w.kit, &w.kb, &w.rin].into_iter().enumerate() {
+        let open = json!({"visibility": {"mode": "followers"}});
+        push(&w.conn, &w.s1, mk_op(&w.s1, 960 + n as u64, "member.set", 1, Some(member), 0, open), T, false);
+    }
+    for (n, from) in [(61, &w.kit), (62, &w.kb)] {
+        let relation = json!({"from_member_id": from, "to_kind": "member", "to_id": w.rin, "type_id": uid(60),
+                              "note": "n", "visibility": {"mode": "followers"}});
+        push(&w.conn, &w.s1, mk_op(&w.s1, n, "relationship.set", 1, Some(&uid(n)), 0, relation), T, false);
+    }
+    assert!(!rows(&w.conn, "SELECT 1 FROM identity_release_viewer WHERE staged IS NOT NULL").is_empty());
+    w
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, n: u64) -> u64 {
+        // splitmix64
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fronts {
+    Legacy,
+    Named,
+    Both,
+}
+
+/// One change of a front, an hour after the last: mostly a switch, on Body or on Work.
+fn change(w: &World, n: u64, at: i64, fronts: Fronts, d: &mut Dice) -> Op {
+    let who = [&w.kit, &w.kb, &w.kc, &w.rin][d.roll(4) as usize];
+    let legacy = fronts == Fronts::Legacy || (fronts == Fronts::Both && d.roll(2) == 0);
+    let action = ["switch", "switch", "switch", "add", "remove"][d.roll(5) as usize];
+    let quiet = d.roll(5) == 0;
+    let mut o = if legacy {
+        let entry = json!({"subject_type": "member", "subject_id": who, "level": "front"});
+        let payload = match action {
+            "switch" => json!({"entries": [entry]}),
+            "add" => json!({"entry": entry}),
+            _ => json!({"subject_type": "member", "subject_id": who}),
+        };
+        let mut o = mk_op(&w.s1, n, &format!("front.{action}"), 1, Some(&w.acct), 0, payload);
+        o.device_at = at;
+        o
+    } else {
+        let entry = json!({"subject_type": "member", "subject_id": who, "layer_id": "front"});
+        let mut payload = match action {
+            "switch" => json!({"entries": [entry]}),
+            "add" => json!({"entry": entry}),
+            _ => json!({"subject_type": "member", "subject_id": who}),
+        };
+        payload["action"] = json!(action);
+        payload["effective_at"] = json!(at);
+        let front = if d.roll(3) == 0 { work() } else { w.acct.clone() };
+        mk_op(&w.s1, n, "front.change", 1, Some(&front), 0, payload)
+    };
+    if quiet {
+        o.payload["notify"] = json!("silent");
+    }
+    o
+}
+
+/// A history of `steps` changes, shown to bob and the space now and then; then a remap that moves some
+/// of them to Trash. The same `seed` makes the same world; `never` are changes that it leaves out.
+fn history(tag: &str, seed: u64, fronts: Fronts, steps: u64, never: &[String]) -> (World, Op, i64) {
+    let mut d = Dice(seed);
+    let delay = [0, 5_400, 7_200][d.roll(3) as usize];
+    let w = shared(tag, delay);
+    let mut ops = Vec::new();
+    let mut now = T;
+    for i in 0..steps {
+        now += HOUR;
+        let o = change(&w, 100 + i, now, fronts, &mut d);
+        ops.push(o.id.clone());
+        if !never.contains(&o.id) {
+            push(&w.conn, &w.s1, o, now, false);
+        }
+        if d.roll(2) == 0 {
+            w.deliver(now + HOUR / 2);
+        }
+    }
+    let share = 1 + d.roll(3);
+    let mut trash: Vec<&str> = ops.iter().filter(|_| d.roll(4) < share).map(String::as_str).collect();
+    if trash.is_empty() || d.roll(3) == 0 {
+        trash.retain(|t| *t != ops[ops.len() - 1]);
+        trash.push(&ops[ops.len() - 1]); // whoever is in front now, in most cases
+    }
+    trash.reverse(); // one by one, the last switch is undone first
+    let edits = if d.roll(2) == 0 { usual(&w) } else { Vec::new() };
+    let h = header(&w.s1, 200, &w.kit, &[&w.kb], edits, &trash);
+    (w, h, now + 60_000)
+}
+
+/// Runs `f` with every unpacked op stored as a pushed op is, all its hooks included.
+fn op_by_op<R>(f: impl FnOnce() -> R) -> R {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            ingest::unpack_op_by_op_for_test(false);
+        }
+    }
+    let _off = Off;
+    ingest::unpack_op_by_op_for_test(true);
+    f()
+}
+
+/// The members in a stored or planned view, by front.
+fn members(front: &str, entries: &str) -> Vec<(String, String)> {
+    let v: Value = serde_json::from_str(entries).unwrap_or_default();
+    let ids = v.as_array().into_iter().flatten().filter_map(|e| e["subject_id"].as_str());
+    ids.map(|id| (front.to_string(), id.to_string())).collect()
+}
+
+/// Whom bob is shown, by front.
+fn shown_to_bob(w: &World) -> BTreeSet<(String, String)> {
+    ["".to_string(), work()].iter().flat_map(|f| members(f, &w.shown(f))).collect()
+}
+
+/// One world of the differential test, unpacked.
+struct Unpacked {
+    projected: Vec<(&'static str, Vec<String>)>,
+    /// every time a reveal had before the unpack, and what waits after it
+    times: Vec<String>,
+    waits: Vec<(String, i64)>,
+    /// what bob and the space see soon, and a day later
+    soon: Vec<(&'static str, String)>,
+    later: Vec<(&'static str, String)>,
+    shown: BTreeSet<(String, String)>,
+    log: String,
+}
+
+fn unpack(seed: u64, fronts: Fronts, steps: u64, one_by_one: bool) -> Unpacked {
+    let (w, h, now) = history(&format!("tr-{fronts:?}-{seed}-{one_by_one}"), seed, fronts, steps, &[]);
+    let times = "SELECT due_at FROM notification UNION SELECT due_at FROM space_front_view";
+    let times = rows(&w.conn, times);
+    let accept = || push(&w.conn, &w.s1, h.clone(), now, false);
+    let h = if one_by_one { op_by_op(accept) } else { accept() };
+    assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])));
+    let (projected, waits) = (projected(&w), waiting(&w));
+    w.deliver(now + 1000);
+    let soon = observed(&w, now + 1000);
+    w.deliver(now + 24 * HOUR);
+    Unpacked {
+        projected,
+        times,
+        waits,
+        soon,
+        later: observed(&w, now + 24 * HOUR),
+        shown: shown_to_bob(&w),
+        log: rows(&w.conn, "SELECT payload FROM op ORDER BY seq").join("\n"),
+    }
+}
+
+/// Whom bob is shown a day later if the switches that go to Trash had never been made.
+fn without_the_switches(seed: u64, fronts: Fronts, steps: u64) -> BTreeSet<(String, String)> {
+    let (_, h, _) = history(&format!("tr-{fronts:?}-{seed}-with"), seed, fronts, steps, &[]);
+    let trash: Vec<String> = serde_json::from_value(h.payload["plan"]["trash"].clone()).unwrap();
+    let (w, mut h, now) = history(&format!("tr-{fronts:?}-{seed}-without"), seed, fronts, steps, &trash);
+    h.payload["plan"]["trash"] = json!([]);
+    push(&w.conn, &w.s1, h, now, false);
+    w.deliver(now + 24 * HOUR);
+    shown_to_bob(&w)
+}
+
+/// The one pass that closes a part gives the answer of storing its ops one by one, the last switch
+/// first, each with its own fold and hooks: the same rows for the fronts, the ledger, relations, what
+/// waits for followers and what they were told, and the same for bob and the space to see, then and a
+/// day later.
+///
+/// One by one, a step in between can take somebody away for good who is in front again once all is done.
+/// The one pass has no such steps. Then it may show bob more, but nobody he would not have been shown
+/// had the switches never been made, which is what an undo is for (NOTIFICATIONS §3).
+#[test]
+fn unpack_one_pass_equals_n_passes() {
+    let _g = held::enable_ident3_for_test();
+    let (mut worlds, mut stayed) = (0, 0);
+    for fronts in [Fronts::Legacy, Fronts::Named, Fronts::Both] {
+        for seed in 0..16u64 {
+            let (one, many) = (unpack(seed, fronts, 8, false), unpack(seed, fronts, 8, true));
+            let at = format!("{fronts:?} {seed}");
+            worlds += 1;
+            let more: Vec<_> = one.shown.difference(&many.shown).collect();
+            if !more.is_empty() {
+                stayed += 1;
+                let without = without_the_switches(seed, fronts, 8);
+                assert!(one.shown.is_superset(&many.shown), "{at}\n{}", one.log);
+                assert!(without.is_superset(&one.shown), "{at}: shown {more:?}, not {without:?}\n{}", one.log);
+            }
+            for ((table, a), (_, b)) in one.projected.iter().zip(&many.projected) {
+                if !more.is_empty() && ["waiting", "told"].contains(table) {
+                    continue;
+                }
+                let diff =
+                    |x: &[String], y: &[String]| x.iter().filter(|r| !y.contains(r)).cloned().collect::<Vec<_>>();
+                let (here, there) = (diff(a, b), diff(b, a));
+                assert!(a == b, "{at}: {table}\none pass: {here:#?}\nop by op: {there:#?}\n{}", one.log);
+            }
+            if !more.is_empty() {
+                continue;
+            }
+            // a reveal that only a step in between would have changed keeps the time it was given
+            for ((row, due), (_, later)) in one.waits.iter().zip(&many.waits) {
+                let kept = due < later && one.times.contains(&due.to_string());
+                assert!(due == later || kept, "{at}: due {due}, op by op {later}: {row}\n{}", one.log);
+            }
+            if one.waits == many.waits {
+                assert_eq!(one.soon, many.soon, "{at}: at once (left: one pass)\n{}", one.log);
+                assert_eq!(one.later, many.later, "{at}: a day later (left: one pass)\n{}", one.log);
+            } else {
+                let (a, b) = (timeless(&one.later), timeless(&many.later));
+                assert_eq!(a, b, "{at}: a day later, but for when (left: one pass)\n{}", one.log);
+            }
+        }
+    }
+    assert!(stayed * 20 <= worlds, "{stayed} of {worlds}");
+}
+
+/// A switch on a named front is taken back there; one from before named fronts by the older kind, as a
+/// device would.
+#[test]
+fn trash_retract_kind_follows_target() {
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-kind", 0);
+    let mut on_work = switch_op(&w.s1, 41, &w.rin, T + 2);
+    on_work.entity_id = Some(work());
+    let (old, body) = (legacy_switch(&w.s1, 40, &w.kc, T + 1), switch_op(&w.s1, 42, &w.kit, T + 3));
+    let ids = [&old, &on_work, &body].map(|o| o.id.clone());
+    for o in [old, on_work, body] {
+        push(&w.conn, &w.s1, o, T + 4, false);
+    }
+    let targets: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let h = push(&w.conn, &w.s1, header(&w.s1, 50, &w.kit, &[&w.kb], vec![], &targets), T + HOUR, false);
+    assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])));
+    let by = derived(&h, "trash:0");
+    let retract = |id: &str| json!({"action": "retract", "target_op_id": id});
+    let want = [
+        ("front.retract".to_string(), Some(by), json!({"target_op_id": ids[0]})),
+        ("front.change".to_string(), Some(work()), retract(&ids[1])),
+        ("front.change".to_string(), Some(w.acct.clone()), retract(&ids[2])),
+    ];
+    assert_eq!(retracts(&w.conn), want);
+    let made: Vec<String> = made(&w.conn).into_iter().map(|o| o.id).collect();
+    assert_eq!(
+        made,
+        ["edits:marker", "trash:0", "trash:1", "trash:2", "trash:marker"].map(|n| derived(&h, n)),
+        "the edits first, and the record last: its fold sees them all"
+    );
+    assert!(own_body_ids(&w.conn, &w.acct).is_empty());
+    w.backup_ok();
+}
+
+/// What is no switch of the account answers with one code, whatever it is instead: another account's
+/// switch as one that does not exist. The rest is moved.
+#[test]
+fn trash_target_gone_refused_gone() {
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-gone", 0);
+    let (carol, _) = make_account(&w.conn, &uid(82), "carol");
+    let robin = uid(80);
+    push(&w.conn, &carol, mk_op(&carol, 83, "member.create", 1, Some(&robin), 0, json!({"name": "R"})), T, false);
+    let theirs = push(&w.conn, &carol, switch_op(&carol, 84, &robin, T), T, false);
+    let first = push(&w.conn, &w.s1, switch_op(&w.s1, 40, &w.rin, T), T, false);
+    let undone = json!({"action": "retract", "target_op_id": first.id});
+    let undo = push(&w.conn, &w.s1, mk_op(&w.s1, 41, "front.change", 1, Some(&w.acct), 0, undone), T, false);
+    let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 42, &w.kit, T + 2), T + 2, false);
+    let targets = [uid(99), theirs.id, undo.id, uid(34), sw.id];
+    let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let h = push(&w.conn, &w.s1, header(&w.s1, 50, &w.kit, &[&w.kb], vec![], &targets), T + HOUR, false);
+    assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([refused("gone", &[0, 1, 2, 3])])));
+    assert_eq!(retracts(&w.conn).len(), 1, "nothing is written about the others");
+    assert_eq!(own_body_ids(&w.conn, &carol.account_id), [robin], "carol's front is her own");
+    assert!(own_body_ids(&w.conn, &w.acct).is_empty());
+}
+
+/// Taken out of Trash after the remap was confirmed: the person's later choice stands. One they moved
+/// to Trash before is moved again, which changes nothing.
+#[test]
+fn trash_leaves_a_switch_restored_since() {
+    let _g = held::enable_ident3_for_test();
+    for legacy in [false, true] {
+        let w = shared(&format!("tr-restored-{legacy}"), 0);
+        let correct = |n: u64, what: &str, target: &str| {
+            if legacy {
+                mk_op(&w.s1, n, &format!("front.{what}"), 1, Some(&uid(n)), 0, json!({"target_op_id": target}))
+            } else {
+                let p = json!({"action": what, "target_op_id": target});
+                mk_op(&w.s1, n, "front.change", 1, Some(&w.acct), 0, p)
+            }
+        };
+        let sw = |n: u64, m: &str| {
+            let o =
+                if legacy { legacy_switch(&w.s1, n, m, T + n as i64) } else { switch_op(&w.s1, n, m, T + n as i64) };
+            push(&w.conn, &w.s1, o, T + n as i64, false).id
+        };
+        let (a, b) = (sw(36, &w.rin), sw(37, &w.kc));
+        let h = held_header(&w, 40, vec![], &[&a, &b]);
+        for (n, what) in [(50, "retract"), (51, "unretract")] {
+            push(&w.conn, &w.s1, correct(n, what, &b), T + HOUR, false);
+        }
+        resolve(&w, 60, &h, "apply");
+        assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([superseded(&[1])])), "legacy={legacy}");
+        let targets: Vec<Value> = retracts(&w.conn).into_iter().map(|(.., p)| p["target_op_id"].clone()).collect();
+        assert_eq!(targets, [json!(a)], "legacy={legacy}");
+    }
+}
+
+/// The moves to Trash are the remap's own: they are made when it folds and participates, once, and never
+/// by "discard, but keep the other edits".
+#[test]
+fn trash_only_on_fold_never_on_release() {
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-fold", 0);
+    let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+    let h = held_header(&w, 40, usual(&w), &[&sw.id]);
+    push(&w.conn, &w.s1, release(&w, 80, &h), T + HOUR, false);
+    assert!(archived(&w.conn, &w.kit), "precondition: the edits are made");
+    assert_eq!((retracts(&w.conn), trash_outcomes(&w.conn, &h)), (vec![], None), "a release");
+    push(&w.conn, &w.s1, resolve_op(&w.s1, 81, &whole(&h), "hold"), T + HOUR, false);
+    push(&w.conn, &w.s1, reverse(&w.s1, 82, &remap_id(), true), T + HOUR, false);
+    resolve(&w, 83, &h, "apply");
+    assert_eq!((retracts(&w.conn), trash_outcomes(&w.conn, &h)), (vec![], None), "applied, but reversed");
+    push(&w.conn, &w.s1, reverse(&w.s1, 84, &remap_id(), false), T + HOUR, false);
+    assert_eq!((retracts(&w.conn).len(), trash_outcomes(&w.conn, &h)), (1, Some(json!([]))), "it folds");
+    let first = made(&w.conn);
+    for (n, r) in [(85, "discard"), (86, "apply"), (87, "hold"), (88, "apply")] {
+        resolve(&w, n, &h, r);
+    }
+    assert_eq!(made(&w.conn), first, "once");
+    devices_agree(&w);
+    w.backup_ok();
+}
+
+/// The switch that put someone in front goes to Trash: whoever was there before is in front again, on
+/// every surface, at once for the account and by the usual rules for bob and the space.
+#[test]
+fn unpacked_retract_of_current_switch_refreshes_current_front() {
+    let _g = held::enable_ident3_for_test();
+    for legacy in [false, true] {
+        let w = shared(&format!("tr-current-{legacy}"), 0);
+        let make = |n: u64, m: &str, at: i64| {
+            if legacy { legacy_switch(&w.s1, n, m, at) } else { switch_op(&w.s1, n, m, at) }
+        };
+        push(&w.conn, &w.s1, make(40, &w.rin, T), T, false);
+        w.deliver(T + HOUR);
+        let sw = push(&w.conn, &w.s1, make(41, &w.kit, T + 2 * HOUR), T + 2 * HOUR, false);
+        w.deliver(T + 3 * HOUR);
+        assert!(w.shown("").contains(&w.kit), "precondition: Kit is shown");
+        let open = || rows(&w.conn, "SELECT subject_id FROM front_interval WHERE end_at IS NULL");
+        assert_eq!(open(), if legacy { vec![w.kit.clone()] } else { vec![] });
+        let pool = |at: i64| -> Vec<String> {
+            let pool = chorus_server::access::identity::present_pool_current(&w.conn, &w.acct, "", "mentions", at);
+            pool.unwrap().into_iter().map(|e| e.member).collect()
+        };
+        let now = T + 4 * HOUR;
+        assert_eq!(pool(now), std::slice::from_ref(&w.kit), "the pool is cached");
+        let h = push(&w.conn, &w.s1, header(&w.s1, 50, &w.kit, &[&w.kb], usual(&w), &[&sw.id]), now, false);
+        assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])));
+        assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin), "legacy={legacy}");
+        assert_eq!(published_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin), "legacy={legacy}");
+        assert_eq!(open(), if legacy { vec![w.rin.clone()] } else { vec![] });
+        assert_eq!(pool(now), std::slice::from_ref(&w.rin), "legacy={legacy}");
+        w.deliver(now + HOUR);
+        for view in [w.shown(""), w.space_view()] {
+            assert!(view.contains(&w.rin) && !view.contains(&w.kit), "legacy={legacy}: {view}");
+        }
+        w.backup_ok();
+    }
+}
+
+/// Two remaps that move the same switch become due at once: both plans are made and say so, and the
+/// switch is in Trash.
+#[test]
+fn two_due_remaps_can_name_the_same_switch() {
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-two", 0);
+    let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+    w.conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'x'", []).unwrap();
+    let hs: Vec<Op> = (0..2)
+        .map(|i| {
+            let mut o = header(&w.s1, 40 + i, &w.kit, &[&w.kb], vec![], &[&sw.id]);
+            o.entity_id = Some(uid(150 + i));
+            push(&w.conn, &w.s1, o, T + 1, false)
+        })
+        .collect();
+    assert!(held::repair_account(&w.conn, &w.acct).unwrap().repaired);
+    let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
+    let ops = remap::plan::after_ledger(&w.conn, &w.acct, &ledger, T + HOUR).unwrap();
+    assert_eq!(ops.len(), 2 * (1 + 2));
+    assert!(hs.iter().all(|h| trash_outcomes(&w.conn, h) == Some(json!([]))));
+    assert!(own_body_ids(&w.conn, &w.acct).is_empty());
+    w.backup_ok();
+}
+
+/// The plan archives Kit. Bob was shown a relation of Kit's, and one of another account's member with Kit:
+/// he no longer is. What the edits do to relations is worked out once, when the part is closed.
+#[test]
+fn an_unpacked_archive_takes_the_members_relations_away() {
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-relations", 0);
+    let (dora, moss) = (uid(320), uid(321));
+    make_account(&w.conn, &dora, "dora");
+    crate::identity_held::add_follow(&w.conn, &uid(322), &w.bob, &dora);
+    let open = r#"{"mode":"followers"}"#;
+    for (sql, args) in [
+        (
+            "INSERT INTO member(id, account_id, name, visibility, created_at) VALUES (?1, ?2, 'Moss', ?3, 0)",
+            [&moss, &dora, open],
+        ),
+        ("INSERT INTO relationship_type(id, account_id, name) VALUES (?1, ?2, ?3)", [&uid(323), &dora, "friend"]),
+    ] {
+        w.conn.execute(sql, args).unwrap();
+    }
+    let relation = "INSERT INTO relationship(id, account_id, from_member_id, to_kind, to_id, type_id, note, visibility, created_at)
+                    VALUES (?1, ?2, ?3, 'member', ?4, ?5, 'n', ?6, 0)";
+    w.conn.execute(relation, [&uid(324), &dora, &moss, &w.kit, &uid(323), open]).unwrap();
+    chorus_server::identity_release::stage_relations(&w.conn, &dora, T).unwrap();
+    let of_moss = || chorus_server::identity_release::visible_relations(&w.conn, &w.bob, &dora, &moss).unwrap().len();
+    w.deliver(T + HOUR);
+    assert_eq!((relations(&w).as_str(), of_moss()), ("Kit 1, Kb 1", 1));
+    push(&w.conn, &w.s1, header(&w.s1, 70, &w.kit, &[&w.kb], usual(&w), &[]), T + 2 * HOUR, false);
+    let released = rows(&w.conn, "SELECT released FROM identity_release_viewer").join("\n");
+    assert!(released.contains(&uid(62)));
+    assert!(!released.contains(&uid(61)) && !released.contains(&uid(324)), "taken back, not only hidden: {released}");
+    w.deliver(T + 3 * HOUR);
+    assert_eq!((relations(&w).as_str(), of_moss()), ("Kit 0, Kb 1", 0));
+}
+
+/// The plan archives Kit and moves the switch that put Kit in front to Trash, and nobody was there
+/// before: bob and the space are shown nobody, without a word.
+#[test]
+fn trash_of_an_archived_members_switch_withdraws_them() {
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-archived", 0);
+    let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 40, &w.kit, T), T, false);
+    w.deliver(T + HOUR);
+    assert!(w.shown("").contains(&w.kit) && w.space_view().contains(&w.kit), "precondition: Kit is shown");
+    let told = || notifier::list(&w.conn, &w.bob, 100).unwrap()["items"].as_array().unwrap().len();
+    let before = told();
+    let h = header(&w.s1, 50, &w.kit, &[&w.kb], usual(&w), &[&sw.id]);
+    push(&w.conn, &w.s1, h, T + 2 * HOUR, false);
+    w.deliver(T + 3 * HOUR);
+    assert!(archived(&w.conn, &w.kit));
+    assert!(!w.shown("").contains(&w.kit) && !w.space_view().contains(&w.kit), "{}", w.shown(""));
+    assert_eq!(told(), before);
+}
+
+/// 10,000 switches, one a second, between Kc and Rin, straight into the log: their ids.
+pub(crate) fn long_history(w: &World, legacy: bool) -> Vec<String> {
+    const FROM: i64 = 1_795_000_000_000;
+    let tx = w.conn.unchecked_transaction().unwrap();
+    let mut ids = Vec::new();
+    for i in 0..10_000u64 {
+        let (at, who) = (FROM + (i as i64) * 1000, if i % 2 == 0 { &w.kc } else { &w.rin });
+        let n = 100_000 + i;
+        let mut o = if legacy { legacy_switch(&w.s1, n, who, at) } else { switch_op(&w.s1, n, who, at) };
+        o.account_id = Some(w.acct.clone());
+        (o.occurred_at, o.received_at) = (Some(at), Some(at));
+        oplog::insert_with_unproven(&tx, &o, false, false, false).unwrap();
+        ids.push(o.id);
+    }
+    tx.commit().unwrap();
+    chorus_server::fronts::rebuild_account(&w.conn, &w.acct).unwrap();
+    chorus_server::project::account_front(&w.conn, &format!("account:{}", w.acct)).unwrap();
+    ids
+}
+
+/// Three followers more, each of the four told every one of `switches`, and 100 relations they may see
+/// among `members`: what an unpack has to work out for others.
+pub(crate) fn audience(w: &World, members: &[String], switches: &[String]) {
+    use sha2::{Digest, Sha256};
+    let tx = w.conn.unchecked_transaction().unwrap();
+    let mut follows = vec![(uid(4), w.bob.clone())];
+    for n in 0..3u64 {
+        let (follow, follower) = (uid(300 + n), uid(310 + n));
+        make_account(&tx, &follower, &format!("follower{n}"));
+        crate::identity_held::add_follow(&tx, &follow, &follower, &w.acct);
+        follows.push((follow, follower));
+    }
+    tx.execute(
+        "INSERT INTO relationship_type(id, account_id, name) VALUES (?1, ?2, 'partner')",
+        params![uid(60), w.acct],
+    )
+    .unwrap();
+    for n in 0..100usize {
+        tx.execute(
+            "INSERT INTO relationship(id, account_id, from_member_id, to_kind, to_id, type_id, note, visibility, created_at)
+             VALUES (?1, ?2, ?3, 'member', ?4, ?5, 'n', '{\"mode\":\"followers\"}', 0)",
+            params![uid(400 + n as u64), w.acct, members[n % members.len()], members[(n + 1) % members.len()], uid(60)],
+        )
+        .unwrap();
+    }
+    tx.execute("UPDATE member SET visibility = '{\"mode\":\"followers\"}' WHERE account_id = ?1", [&w.acct]).unwrap();
+    for (follow, follower) in &follows {
+        for (n, op) in switches.iter().enumerate() {
+            let at = 1_795_000_000_000i64 + n as i64 * 1000;
+            let who = |n: usize| {
+                let id = if n.is_multiple_of(2) { &w.kc } else { &w.rin };
+                json!([{"t": "subject", "subject_type": "member", "subject_id": id, "level": "front", "is_primary": false}])
+            };
+            let payload = json!({
+                "target_account_id": w.acct, "follow_id": follow, "view": who(n), "names": {}, "diff_arrived": who(n),
+                "diff_left": [], "occurred_at": at, "tz_offset_min": 0, "notify": "default",
+                "draws": {"delay": 1, "extra": 2, "late": 3, "jitter": 4}, "state": "delivered",
+                "text": "Kc is fronting", "displayed": null, "cause": format!("{:x}", Sha256::digest(op)),
+                "before": who(n + 1), "base": n.checked_sub(1).map(|n| (1_795_000_000_000i64 + n as i64 * 1000).to_string()),
+                "revealed_at": at,
+            });
+            tx.execute(
+                "INSERT INTO notification(id, recipient_account_id, kind, payload, created_at, due_at, delivered_at)
+                 VALUES (?1, ?2, 'switch', ?3, ?4, ?4, ?4)",
+                params![format!("{follow}-{n}"), follower, payload.to_string(), at],
+            )
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    chorus_server::identity_release::stage_relations(&w.conn, &w.acct, T).unwrap();
+    assert_eq!(rows(&w.conn, "SELECT 1 FROM identity_release_viewer WHERE staged IS NOT NULL").len(), 4);
+}
+
+/// Moves are timed on one world again and again: each round is rolled back.
+pub(crate) fn rolled_back<R>(conn: &Connection, f: impl FnOnce() -> R) -> (std::time::Duration, R) {
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = std::time::Instant::now();
+    let out = f();
+    let took = start.elapsed();
+    conn.execute_batch("ROLLBACK").unwrap();
+    (took, out)
+}
+
+/// The budget for the Trash part (D-548): moving 5,000 switches of an account with 10,000 to Trash, with
+/// four followers who were told every one of them. The limit is on one number: p50 at most 2 s for the
+/// unpack alone, on named fronts. Printed without a limit: the same on switches from before named fronts,
+/// and without followers; the whole push of the Apply that causes it; the same Apply without a plan; and
+/// how long another account's push waits for the writer meanwhile (as long as the whole push takes).
+/// It means something on a quiet machine only.
+///
+/// Run with: `cargo test -p chorus-server --profile gate --test identity
+/// remap_unpack_trash::unpack_trash_5000_of_10k_switches -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "release-mode unpack budget (D-548)"]
+fn unpack_trash_5000_of_10k_switches() {
+    let _g = held::enable_ident3_for_test();
+    const ROUNDS: usize = 9;
+    let mut limited = std::time::Duration::ZERO;
+    for (legacy, followed) in [(true, true), (false, true), (false, false)] {
+        let w = system(&format!("tr-bench-{legacy}-{followed}"));
+        let conn = &w.conn;
+        // as the server's writer has it
+        conn.pragma_update(None, "cache_size", -chorus_server::db::WRITER_CACHE_KIB).unwrap();
+        let ids = long_history(&w, legacy);
+        if followed {
+            audience(&w, &[w.kit.clone(), w.kb.clone(), w.kc.clone(), w.rin.clone()], &ids);
+        }
+        let trash: Vec<&str> = ids.iter().skip(1).step_by(2).map(String::as_str).collect();
+        assert_eq!(trash.len(), chorus_core::identity::plan::MAX_TRASH);
+        let h = held_header(&w, 200_000, vec![], &trash);
+        let mut due = held::load_ledger(conn, &w.acct).unwrap().unwrap();
+        due.outcomes.remove(&h.id);
+        let apply = || {
+            let (ack, accepted) =
+                ingest::accept(conn, &w.s1, resolve_op(&w.s1, 200_010, &whole(&h), "apply"), T + HOUR, false).unwrap();
+            assert!(ack.error.is_none());
+            accepted.unwrap().derived.len()
+        };
+        let (mut alone, mut push_took, mut waited) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..ROUNDS {
+            let (took, ops) =
+                rolled_back(conn, || remap::plan::after_ledger(conn, &w.acct, &due, T + HOUR).unwrap().len());
+            assert_eq!(ops, trash.len() + 2);
+            alone.push(took);
+        }
+        let (bob, _) = make_account(conn, &uid(320), "dora");
+        for n in 0..3u64 {
+            let (took, wait) = std::thread::scope(|s| {
+                let (go, ready) = std::sync::mpsc::channel();
+                let (path, bob) = (w.env.cfg.db_path(), &bob);
+                let other = s.spawn(move || {
+                    let c = chorus_server::db::open(&path).unwrap();
+                    c.busy_timeout(std::time::Duration::from_secs(120)).unwrap();
+                    ready.recv().unwrap();
+                    let start = std::time::Instant::now();
+                    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    let pref = json!({"device": "", "key": "theme", "value": n});
+                    push(&c, bob, mk_op(bob, 330 + n, "pref.set", 1, None, 0, pref), T + HOUR, false);
+                    c.execute_batch("COMMIT").unwrap();
+                    start.elapsed()
+                });
+                let (took, ops) = rolled_back(conn, || {
+                    go.send(()).unwrap();
+                    apply()
+                });
+                assert_eq!(ops, trash.len() + 2);
+                (took, other.join().unwrap())
+            });
+            push_took.push(took);
+            waited.push(wait);
+        }
+        apply();
+        assert_eq!(trash_outcomes(conn, &h), Some(json!([])));
+        resolve(&w, 200_011, &h, "hold");
+        let (without, ()) = rolled_back(conn, || resolve(&w, 200_012, &h, "apply"));
+        [&mut alone, &mut push_took, &mut waited].iter_mut().for_each(|v| v.sort());
+        println!(
+            "legacy {legacy} followed {followed}: unpack alone p50 {:?} max {:?}; whole push p50 {:?}, another push \
+             waited p50 {:?} max {:?}; the Apply without a plan {without:?}",
+            alone[ROUNDS / 2],
+            alone[ROUNDS - 1],
+            push_took[1],
+            waited[1],
+            waited[2]
+        );
+        if followed && !legacy {
+            limited = alone[ROUNDS / 2];
+        }
+    }
+    assert!(limited <= std::time::Duration::from_secs(2), "p50 {limited:?}");
+}

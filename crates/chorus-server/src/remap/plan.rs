@@ -1,14 +1,14 @@
 //! The server unpacks a remap's plan, once, when the remap first applies (D-548, IDENTITY §3.2).
 //!
-//! A v2 `remap.create` (the **header**) carries its archives, handle moves and group additions as a
-//! plan (`chorus_core::identity::plan` owns the shape). This module is the one place that turns plan
-//! entries into ops (D-443; `tests/guards/remap_unpack_choke_point.rs`):
+//! A v2 `remap.create` (the **header**) carries its archives, handle moves and group additions, and the
+//! switches it moves to Trash, as a plan (`chorus_core::identity::plan` owns the shape). This module is
+//! the one place that turns plan entries into ops (D-443; `tests/guards/remap_unpack_choke_point.rs`):
 //!
-//! - **When** ([`edits_due`]): the held ledger says the header folds applied and it is not reversed, or
-//!   it was discarded with `companion_action: "release"`. [`after_ledger`] asks after every live ledger
-//!   write, so an `apply`, a reversal undone or discarded and the turn-on all count without naming their
-//!   kinds; [`catch_up`] asks at start-up for what no live write saw (a repair, a crash). A restore push,
-//!   an import and a rebuild never unpack.
+//! - **When** ([`parts_due`]): the held ledger says the header folds applied and it is not reversed, or,
+//!   for the edits only, it was discarded with `companion_action: "release"`. [`after_ledger`] asks after
+//!   every live ledger write, so an `apply`, a reversal undone or discarded and the turn-on all count
+//!   without naming their kinds; [`catch_up`] asks at start-up for what no live write saw (a repair, a
+//!   crash). A restore push, an import and a rebuild never unpack.
 //! - **Once**: each part ends with the server's `remap.unpacked`, whose id is derived from the header. It
 //!   is in the log, so a rebuild, a backup and every device have it, and it is the only state.
 //! - **What**: ids `UUIDv5(header id, "<part>:<index>")` (a handle move's second op adds `:to`, a part's
@@ -18,6 +18,9 @@
 //!   (`ingest::refusal_of`) and stored in its own savepoint, one after the other. An entry that can't be
 //!   made is recorded by code and nothing else is lost; only a failure that says nothing about the entry
 //!   (a full disk, a lock) fails the push, which is then sent again.
+//! - **One pass**: what a part changes as a whole (the ledger, the fronts, what followers see) is worked
+//!   out once, when its record is stored (`ingest::close_unpacked`): 5,000 corrections of a long history
+//!   can't each fold it again.
 //!
 //! Every row an entry is about is read with the header's account: an id of another account answers as an
 //! id that does not exist.
@@ -25,6 +28,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use chorus_core::front_history::{Action, Event};
 use chorus_core::hlc::{Hlc, HlcClock};
 use chorus_core::identity::held::{self as core_held, Ledger, Outcome, Part, Resolution};
 use chorus_core::identity::plan::plan_problem;
@@ -38,9 +42,12 @@ use uuid::Uuid;
 use crate::ingest::{self, Replay, SERVER_DEVICE, SERVER_NODE, Session};
 use crate::{db, held, oplog};
 
+/// The two parts of a plan, by the names their entries, records and ids go by.
 const EDITS: &str = "edits";
+const TRASH: &str = "trash";
 
-/// `server_meta` key: the headers the last [`catch_up`] left, for [`waiting`].
+/// `server_meta` key: what the last [`catch_up`] left, as one missing record of each header, for
+/// [`waiting`].
 const LEFT_KEY: &str = "remap_catch_up_left";
 
 /// An account's remaps with a plan, oldest first.
@@ -51,6 +58,8 @@ struct Header {
     remap: String,
     op_id: String,
     reversed: bool,
+    /// The records of the parts not unpacked yet: (part, the id its record will have).
+    open: Vec<(&'static str, String)>,
 }
 
 /// The id of what the server derives from `header`: `name` is an entry's or a record's.
@@ -62,77 +71,91 @@ fn marker_id(header: &Uuid, part: &str) -> String {
     derived_id(header, &format!("{part}:marker"))
 }
 
-/// Whether the edits part of `header` was closed by its record. An op of another kind under that id
-/// closes it too: the record could never be stored.
-fn edits_closed(conn: &Connection, header: &str) -> anyhow::Result<bool> {
-    let Ok(id) = Uuid::parse_str(header) else { return Ok(true) };
-    Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)")?
-        .query_row([marker_id(&id, EDITS)], |r| r.get(0))?)
+/// Whether a part was closed by its record. An op of another kind under that id closes it too: the record
+/// could never be stored.
+fn closed(conn: &Connection, record: &str) -> anyhow::Result<bool> {
+    Ok(conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)")?.query_row([record], |r| r.get(0))?)
 }
 
-/// The account's headers whose edits are not unpacked, whatever the reason.
+/// The account's headers with a part that is not unpacked, whatever the reason.
 fn open_headers(conn: &Connection, account: &str) -> anyhow::Result<Vec<Header>> {
     let mut st = conn.prepare_cached(HEADERS)?;
-    let rows = st.query_map([account], |r| Ok(Header { remap: r.get(0)?, op_id: r.get(1)?, reversed: r.get(2)? }))?;
+    let rows = st.query_map([account], |r| {
+        Ok(Header { remap: r.get(0)?, op_id: r.get(1)?, reversed: r.get(2)?, open: Vec::new() })
+    })?;
     let mut open = Vec::new();
     for h in rows {
-        let h = h?;
-        if !edits_closed(conn, &h.op_id)? {
+        let mut h = h?;
+        let Ok(id) = Uuid::parse_str(&h.op_id) else { continue };
+        for part in [EDITS, TRASH] {
+            let record = marker_id(&id, part);
+            if !closed(conn, &record)? {
+                h.open.push((part, record));
+            }
+        }
+        if !h.open.is_empty() {
             open.push(h);
         }
     }
     Ok(open)
 }
 
-/// Whether the edits of `h` are to be made now (D-548): the header folds applied and participates, or
-/// the discard that won asks for them, which stands whether or not the remap was reversed. Asked of the
-/// ledger alone, so a restored remap that still waits is not due, and an unproven resolution counts for
-/// nothing (D-544).
-fn edits_due(conn: &Connection, ledger: &Ledger, h: &Header) -> anyhow::Result<bool> {
-    match ledger.outcomes.get(&h.op_id) {
-        None | Some(Outcome::Applied) => Ok(!ledger.reversed_overrides.get(&h.remap).copied().unwrap_or(h.reversed)),
-        Some(Outcome::Trash) => {
-            let whole = core_held::item_id(&h.op_id, &Part::Whole);
-            let discard = ledger.items.iter().find(|i| i.item_id == whole && i.resolution == Some(Resolution::Discard));
-            let Some(by) = discard.and_then(|i| i.resolution_op.as_deref()) else { return Ok(false) };
-            Ok(oplog::by_id(conn, by)?.is_some_and(|o| o.payload["companion_action"] == "release"))
+/// The open parts of `h` that are to be made now (D-548): all of them once the header folds applied and
+/// participates; only the edits when the discard that won asks for them, which stands whether or not the
+/// remap was reversed. Asked of the ledger alone, so a restored remap that still waits is not due, and an
+/// unproven resolution counts for nothing (D-544).
+fn parts_due<'h>(conn: &Connection, ledger: &Ledger, h: &'h Header) -> anyhow::Result<Vec<&'h (&'static str, String)>> {
+    let folds = match ledger.outcomes.get(&h.op_id) {
+        None | Some(Outcome::Applied) => !ledger.reversed_overrides.get(&h.remap).copied().unwrap_or(h.reversed),
+        _ => false,
+    };
+    let released = || -> anyhow::Result<bool> {
+        if ledger.outcomes.get(&h.op_id) != Some(&Outcome::Trash) {
+            return Ok(false);
         }
-        Some(_) => Ok(false),
-    }
+        let whole = core_held::item_id(&h.op_id, &Part::Whole);
+        let discard = ledger.items.iter().find(|i| i.item_id == whole && i.resolution == Some(Resolution::Discard));
+        let Some(by) = discard.and_then(|i| i.resolution_op.as_deref()) else { return Ok(false) };
+        Ok(oplog::by_id(conn, by)?.is_some_and(|o| o.payload["companion_action"] == "release"))
+    };
+    let edits = folds || released()?;
+    Ok(h.open.iter().filter(|(part, _)| if *part == EDITS { edits } else { folds }).collect())
 }
 
 /// Unpack what `ledger` makes due for `account`, in the caller's transaction, and return the ops made,
 /// for the fan-out. Called at the end of `ingest::store_and_project` with the ledger the op made (and,
 /// with I2a2c, by the activation that writes an account's first checkpoint).
 pub fn after_ledger(conn: &Connection, account: &str, ledger: &Ledger, now: i64) -> anyhow::Result<Vec<Op>> {
-    let mut made = Vec::new();
+    let mut made: Vec<Op> = Vec::new();
     if ledger.quarantined {
         return Ok(made);
     }
+    // `ledger` answers for every header, also after one was unpacked: whether a remap applies is decided
+    // by resolutions and reversals, and no plan makes either
     for h in open_headers(conn, account)? {
-        if edits_due(conn, ledger, &h)? {
-            made.extend(unpack_apart(conn, &h, now)?.unwrap_or_default());
+        for (part, _) in parts_due(conn, ledger, &h)? {
+            made.extend(unpack_apart(conn, &h, part, now)?.unwrap_or_default());
         }
     }
     Ok(made)
 }
 
-/// [`unpack_edits`] in a savepoint of its own. What fails outside an entry (its record can't be stored)
+/// [`unpack`] in a savepoint of its own. What fails outside an entry (its record can't be stored)
 /// is logged and leaves the part open for the next write or start: it says nothing about the op that
 /// made the remap apply, which must not be refused for it.
-fn unpack_apart(conn: &Connection, h: &Header, now: i64) -> anyhow::Result<Option<Vec<Op>>> {
-    match db::savepoint(conn, "unpack_part", || unpack_edits(conn, h, now)) {
+fn unpack_apart(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result<Option<Vec<Op>>> {
+    match db::savepoint(conn, "unpack_part", || unpack(conn, h, part, now)) {
         Err(e) if !ingest::is_transient(&e) => {
-            tracing::error!(header = %h.op_id, error = %format!("{e:#}"), "a remap's plan could not be unpacked");
+            tracing::error!(header = %h.op_id, part, error = %format!("{e:#}"), "a remap's plan could not be unpacked");
             Ok(None)
         }
         other => other,
     }
 }
 
-/// Make every edit of one header and close the part. `None`: there is no plan to read (a purged header).
-fn unpack_edits(conn: &Connection, h: &Header, now: i64) -> anyhow::Result<Option<Vec<Op>>> {
+/// Make every entry of one part of a header's plan and close the part. `None`: there is no plan to read (a
+/// purged header).
+fn unpack(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result<Option<Vec<Op>>> {
     let Some(header) = oplog::by_id(conn, &h.op_id)? else { return Ok(None) };
     let companions: Vec<&str> =
         header.payload["companion_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -156,17 +179,26 @@ fn unpack_edits(conn: &Connection, h: &Header, now: i64) -> anyhow::Result<Optio
         seen_seq: oplog::max_seq(conn, &header.scope)?,
         now,
     };
+    let entries = |part: &str| plan[part].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut clock = HlcClock::resume(SERVER_NODE, header.hlc);
+    if part == TRASH {
+        // the plan's order: after the edits and their record, whether or not they were made
+        for _ in entries(EDITS) {
+            clock.tick(0);
+        }
+        clock.tick(0);
+    }
     let mut made = Vec::new();
     let mut not_made: BTreeMap<NotMade, Vec<usize>> = BTreeMap::new();
-    for (index, entry) in plan["edits"].as_array().into_iter().flatten().enumerate() {
+    for (index, entry) in entries(part).iter().enumerate() {
         let at = clock.tick(0);
-        match db::savepoint(conn, "unpack_entry", || u.entry(index, entry, at)) {
+        let make = || if part == EDITS { u.edit(index, entry, at) } else { u.trash(index, entry, at) };
+        match db::savepoint(conn, "unpack_entry", make) {
             Ok(ops) => made.extend(ops),
             Err(e) if ingest::is_transient(&e) => return Err(e),
             Err(e) => {
                 let why = e.downcast_ref::<NotMade>().copied().unwrap_or_else(|| {
-                    tracing::warn!(header = %header.id, index, error = %format!("{e:#}"), "a remap's planned edit can't be applied");
+                    tracing::warn!(header = %header.id, index, error = %format!("{e:#}"), "a remap's planned change can't be applied");
                     NotMade::UNPROCESSABLE
                 });
                 not_made.entry(why).or_default().push(index);
@@ -174,8 +206,10 @@ fn unpack_edits(conn: &Connection, h: &Header, now: i64) -> anyhow::Result<Optio
         }
     }
     let outcomes: Vec<Value> = not_made.iter().map(|(why, indexes)| why.outcome(indexes)).collect();
-    let record = json!({"remap_op_id": header.id, "part": EDITS, "outcomes": outcomes});
-    made.extend(u.write(marker_id(&id, EDITS), "remap.unpacked", None, record, clock.tick(0))?);
+    let record = json!({"remap_op_id": header.id, "part": part, "outcomes": outcomes});
+    let mut record = u.judged(marker_id(&id, part), "remap.unpacked", None, record, clock.tick(0))?;
+    ingest::close_unpacked(conn, &made, &mut record, now)?;
+    made.push(record);
     Ok(Some(made))
 }
 
@@ -190,7 +224,7 @@ enum NotMade {
 }
 
 impl NotMade {
-    /// The member or group is unknown to the account.
+    /// The member, group or switch is unknown to the account.
     const GONE: NotMade = NotMade::Refused("gone");
     const DELETED: NotMade = NotMade::Refused("deleted");
     /// Another member or account has the handle.
@@ -231,9 +265,9 @@ struct Unpack<'a> {
 }
 
 impl Unpack<'_> {
-    /// Make one entry, stamped `at`: the ops stored, or [`NotMade`]. What an earlier, interrupted or
+    /// Make one edit, stamped `at`: the ops stored, or [`NotMade`]. What an earlier, interrupted or
     /// restored unpack already made is left as it is.
-    fn entry(&self, index: usize, entry: &Value, at: Hlc) -> anyhow::Result<Vec<Op>> {
+    fn edit(&self, index: usize, entry: &Value, at: Hlc) -> anyhow::Result<Vec<Op>> {
         let id = derived_id(&self.id, &format!("{EDITS}:{index}"));
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let (entity, payload) = (text(&entry["entity_id"]), &entry["payload"]);
@@ -244,7 +278,7 @@ impl Unpack<'_> {
                 }
                 let member = self.live_member(&entity)?;
                 self.not_superseded(member.clock("archived_at"), at)?;
-                self.write(id, kind, Some(&entity), json!({}), at)
+                Ok(vec![self.write(id, kind, Some(&entity), json!({}), at)?])
             }
             kind @ "group.add_member" => {
                 if self.made_before(&id, kind, &entity)? {
@@ -254,7 +288,7 @@ impl Unpack<'_> {
                 self.live_group(&entity)?;
                 self.live_member(&member)?;
                 self.not_superseded(self.membership_clock(&entity, &member)?, at)?;
-                self.write(id, kind, Some(&entity), json!({"member_id": member}), at)
+                Ok(vec![self.write(id, kind, Some(&entity), json!({"member_id": member}), at)?])
             }
             "handle.move" => self.move_handle(
                 index,
@@ -295,16 +329,63 @@ impl Unpack<'_> {
         let mut made = Vec::new();
         if let Some(m) = giver.filter(|_| !off && holds) {
             let left: Vec<_> = m.handles.into_iter().filter(|h| h != handle).collect();
-            made.extend(self.write(id, SET, Some(from), json!({"handles": left}), clock.tick(0))?);
+            made.push(self.write(id, SET, Some(from), json!({"handles": left}), clock.tick(0))?);
         }
         if !on {
             let mut handles = heir.filter(|m| !m.deleted).ok_or(NotMade::GONE)?.handles;
             if !handles.iter().any(|h| h == handle) {
                 handles.push(handle.into());
             }
-            made.extend(self.write(to_id, SET, Some(to), json!({"handles": handles}), clock.tick(0))?);
+            made.push(self.write(to_id, SET, Some(to), json!({"handles": handles}), clock.tick(0))?);
         }
         Ok(made)
+    }
+
+    /// Move one switch to Trash, as undoing it by hand would: `front.change` on the front it was made on,
+    /// or `front.retract` for a switch from before named fronts.
+    fn trash(&self, index: usize, target: &Value, at: Hlc) -> anyhow::Result<Vec<Op>> {
+        const CHANGE: &str = "front.change";
+        const RETRACT: &str = "front.retract";
+        let (id, target) = (derived_id(&self.id, &format!("{TRASH}:{index}")), target.as_str().unwrap_or_default());
+        if let Some(o) = oplog::by_id(self.conn, &id)? {
+            let ours = self.is_ours(&o) && [CHANGE, RETRACT].contains(&o.kind.as_str());
+            return if ours && o.payload["target_op_id"] == target {
+                Ok(Vec::new())
+            } else {
+                Err(NotMade::ID_TAKEN.into())
+            };
+        }
+        // purged, of another account, or nothing that puts somebody in front: no switch to move
+        let switch = oplog::by_id(self.conn, target)?;
+        let event = switch.as_ref().and_then(|o| Event::from_op(self.account, o).ok().flatten());
+        let Some((o, Action::Change(change))) = switch.as_ref().zip(event.map(|e| e.action)) else {
+            return Err(NotMade::GONE.into());
+        };
+        if !change.is_presence() {
+            return Err(NotMade::GONE.into());
+        }
+        self.not_superseded(self.trashed_or_restored(target)?, at)?;
+        let op = if o.kind == CHANGE {
+            self.write(id, CHANGE, o.entity(), json!({"action": "retract", "target_op_id": target}), at)?
+        } else {
+            self.write(id.clone(), RETRACT, Some(&id), json!({"target_op_id": target}), at)?
+        };
+        Ok(vec![op])
+    }
+
+    /// When the person last moved the switch to Trash or took it out. What a restore brought back
+    /// unconfirmed doesn't count: the switch is moved rather than left for followers to see.
+    fn trashed_or_restored(&self, target: &str) -> anyhow::Result<Option<Hlc>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT hlc FROM op WHERE json_extract(payload, '$.target_op_id') = ?1 AND status = 'applied'
+               AND kind GLOB 'front.*' AND json_extract(payload, '$.target_op_id') IS NOT NULL
+               AND scope = ?2 AND restored = 0 AND unproven = 0
+               AND (kind IN ('front.retract', 'front.unretract')
+                    OR json_extract(payload, '$.action') IN ('retract', 'unretract'))",
+        )?;
+        let stamps = st.query_map([target, &self.header.scope], |r| r.get::<_, String>(0))?;
+        let stamps = stamps.collect::<Result<Vec<_>, _>>()?;
+        Ok(stamps.iter().filter_map(|h| h.parse().ok()).max())
     }
 
     /// Whether the op this unpack would write is in the log already, as the server's own. Any other op
@@ -312,15 +393,16 @@ impl Unpack<'_> {
     fn made_before(&self, id: &str, kind: &str, entity: &str) -> anyhow::Result<bool> {
         match oplog::by_id(self.conn, id)? {
             None => Ok(false),
-            Some(o)
-                if o.device_id.as_deref() == Some(SERVER_DEVICE)
-                    && o.account_id.as_deref() == Some(self.account)
-                    && (o.scope.as_str(), o.kind.as_str(), o.entity()) == (&self.header.scope, kind, Some(entity)) =>
-            {
-                Ok(true)
-            }
+            Some(o) if self.is_ours(&o) && (o.kind.as_str(), o.entity()) == (kind, Some(entity)) => Ok(true),
             Some(_) => Err(NotMade::ID_TAKEN.into()),
         }
+    }
+
+    /// An op the server wrote for this account.
+    fn is_ours(&self, o: &Op) -> bool {
+        o.device_id.as_deref() == Some(SERVER_DEVICE)
+            && o.account_id.as_deref() == Some(self.account)
+            && o.scope == self.header.scope
     }
 
     fn not_superseded(&self, edited: Option<Hlc>, at: Hlc) -> anyhow::Result<()> {
@@ -374,9 +456,16 @@ impl Unpack<'_> {
         Ok([added, removed].into_iter().flatten().filter_map(|h| h.parse().ok()).max())
     }
 
-    /// Judge one op as a pushed one is and store it through the ordinary path, before the next is judged
-    /// (a handle is free for the heir only once it is off the member who had it).
-    fn write(&self, id: String, kind: &str, entity: Option<&str>, payload: Value, hlc: Hlc) -> anyhow::Result<Vec<Op>> {
+    /// Judge one op as a pushed one is and store it, before the next is judged (a handle is free for the
+    /// heir only once it is off the member who had it).
+    fn write(&self, id: String, kind: &str, entity: Option<&str>, payload: Value, hlc: Hlc) -> anyhow::Result<Op> {
+        let mut o = self.judged(id, kind, entity, payload, hlc)?;
+        ingest::store_unpacked(self.conn, &mut o, self.now)?;
+        Ok(o)
+    }
+
+    /// The op an entry or a record becomes, if the server would take it from a device.
+    fn judged(&self, id: String, kind: &str, entity: Option<&str>, payload: Value, hlc: Hlc) -> anyhow::Result<Op> {
         let h = self.header;
         let o = Op {
             id,
@@ -406,13 +495,13 @@ impl Unpack<'_> {
             return Err(match code.as_str() {
                 "conflict" => NotMade::TAKEN,
                 _ => {
-                    tracing::warn!(header = %h.id, kind, code, "a remap's planned edit is refused");
+                    tracing::warn!(header = %h.id, kind, code, "a remap's planned change is refused");
                     NotMade::UNPROCESSABLE
                 }
             }
             .into());
         }
-        ingest::store_unpacked(self.conn, o, self.now)
+        Ok(o)
     }
 }
 
@@ -427,6 +516,11 @@ impl Default for Budget {
     fn default() -> Self {
         Budget { headers: 32, time: Duration::from_secs(2) }
     }
+}
+
+/// The record a header is still waiting for, whatever part is due.
+fn first_record(h: Header) -> Option<String> {
+    h.open.into_iter().next().map(|(_, record)| record)
 }
 
 /// Unpack what is due and no live write saw: a remap that folds applied since a repair, or one a stop
@@ -449,7 +543,7 @@ pub fn catch_up(conn: &Connection, now: i64, budget: Budget) -> anyhow::Result<u
         // the first account is always asked, or a slow one would keep every start from getting anywhere
         let spent = |done: usize, begun: bool| done >= budget.headers || (begun && started.elapsed() >= budget.time);
         if spent(done, folds > 0) {
-            left.extend(open.into_iter().map(|h| h.op_id));
+            left.extend(open.into_iter().filter_map(first_record));
             continue;
         }
         folds += 1;
@@ -458,23 +552,26 @@ pub fn catch_up(conn: &Connection, now: i64, budget: Budget) -> anyhow::Result<u
             Ok(_) => continue,
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "a held ledger could not be read: its remaps wait");
-                left.extend(open.into_iter().map(|h| h.op_id));
+                left.extend(open.into_iter().filter_map(first_record));
                 continue;
             }
         };
         for h in open {
-            if !edits_due(conn, &ledger, &h)? {
-                continue;
-            }
+            let due = parts_due(conn, &ledger, &h)?;
+            // both parts are made or left together, so the last one's record speaks for the header
+            let Some((_, last)) = due.last() else { continue };
             if spent(done, done > 0) {
-                left.push(h.op_id);
+                left.push(last.clone());
                 continue;
             }
-            match unpack_apart(conn, &h, now) {
-                Ok(made) => done += usize::from(made.is_some()),
+            let made = db::savepoint(conn, "unpack_header", || {
+                due.iter().try_fold(false, |any, (part, _)| Ok(unpack_apart(conn, &h, part, now)?.is_some() || any))
+            });
+            match made {
+                Ok(made) => done += usize::from(made),
                 Err(e) => {
                     tracing::error!(header = %h.op_id, error = %format!("{e:#}"), "a remap's plan waits for the next start");
-                    left.push(h.op_id);
+                    left.push(last.clone());
                 }
             }
         }
@@ -499,8 +596,8 @@ pub fn waiting(conn: &Connection) -> anyhow::Result<usize> {
     let left: Vec<String> =
         db::meta(conn, LEFT_KEY)?.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default();
     let mut n = 0;
-    for header in left {
-        n += usize::from(!edits_closed(conn, &header)?);
+    for record in left {
+        n += usize::from(!closed(conn, &record)?);
     }
     Ok(n)
 }

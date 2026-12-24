@@ -75,9 +75,11 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
             out.push(format!("{rel} names `{w}` outside {HOME}"));
         }
     }
-    for at in words(&code, "store_unpacked") {
-        if !(rel == "chorus-server/src/ingest.rs" && function(&code, at) == "store_unpacked") {
-            out.push(format!("{rel} stores an unpacked op outside {HOME}"));
+    for name in ["store_unpacked", "close_unpacked"] {
+        for at in words(&code, name) {
+            if !(rel == "chorus-server/src/ingest.rs" && function(&code, at) == name) {
+                out.push(format!("{rel} stores an unpacked op (`{name}`) outside {HOME}"));
+            }
         }
     }
     for name in ["after_ledger", "catch_up"] {
@@ -138,6 +140,7 @@ fn planted_bypass() {
         "use chorus_core::identity::plan::{MAX_EDITS, plan_problem};",
         "fn f() { Uuid::new_v5(&id, b\"edits:0\"); }",
         "fn f() { crate::ingest::store_unpacked(conn, o, now)?; }",
+        "fn f() { crate::ingest::close_unpacked(conn, &ops, &mut record, now)?; }",
         "fn f() { crate::remap::plan::after_ledger(conn, a, &l, now)?; }",
         "use crate::remap::plan::after_ledger as quiet;",
         "use crate::{db, remap::plan::{after_ledger}};",

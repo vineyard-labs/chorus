@@ -126,6 +126,18 @@ pub fn after_insert_shifted(conn: &Connection, o: &Op, shifted: bool) -> anyhow:
     Ok(())
 }
 
+/// [`after_insert`] for one of many ops the server stores together (`ingest::store_unpacked`): what a
+/// front op changes in the account's switch log and fronts waits, and the op that closes them derives it
+/// once for all (`after_insert_shifted` with `shifted`). Each correction would refold the whole history.
+pub(crate) fn after_insert_fronts_later(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    if !o.kind.starts_with("front.") {
+        return after_insert(conn, o);
+    }
+    crate::digests::before_project(conn, o)?;
+    crate::access::identity::after_project(conn, o)?;
+    crate::digests::after_project(conn, o)
+}
+
 /// ACCESS-1b (ACCESS.md §4.6): the recorded root, after the op's rows land. A channel op re-places
 /// its channel, a message some thread waits on places that thread's whole subtree. It runs for
 /// every stored op, projected or not: a restore replay can deliver a waited-on parent as a purged

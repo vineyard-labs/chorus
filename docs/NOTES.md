@@ -907,12 +907,19 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   unpack still looks the switch up by its id.
 - **A plan is unpacked after the op, not by it** (I2a2b step 2). `ingest::store_and_project` is `store`
   (the op, its ledger, projections and hooks) and then `remap::plan::after_ledger` with the ledger
-  `store` returned; the unpacked ops go through `store` themselves, so they never ask again. Nothing
+  `store` returned; the unpacked ops go through `store_unpacked`, so they never ask again. Nothing
   names the kinds that can make a remap apply; a new path that writes the ledger live must end in
   `store_and_project`, or its plans wait for the next start (`remap_unpack_choke_point.rs` lists the
   sites). `held::after_op` returns no ledger for a quarantined account, and a repair is no ledger write:
   what applies since then is found by `catch_up` in `open_for_server`, which runs there and not in
   `finish_startup` because the automatic rebuild may come after that.
+- **An unpacked part is closed once** (I2a2b step 3). `ingest::store_unpacked` writes an entry's own rows
+  and leaves the account's fronts, ledger and followers stale; `close_unpacked`, with the part's record,
+  brings them up to date in the same savepoint. Read none of them between the two. Taking back many
+  switches is not a narrowing: with the current one gone, who was there before is in front again, so it
+  goes through `notifier::on_undone`, which reads each follower's chain of reveals once and undoes the
+  last one told first. `unpack_op_by_op_for_test` stores op by op instead, for
+  `unpack_one_pass_equals_n_passes`; a new hook in `store` must be answered in `close_unpacked` too.
 - **A transient failure in a savepoint can be tested** with a second attached database: a TEMP trigger
   on the row writes to it while another connection holds its write lock, and the test opens a plain
   `BEGIN` first, since `BEGIN IMMEDIATE` locks every attached database at once

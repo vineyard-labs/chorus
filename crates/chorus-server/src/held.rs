@@ -1358,7 +1358,10 @@ pub struct AfterOp {
 
 /// Update one account's held ledger inside the live-write transaction (before hooks/projections).
 /// Validates existing stored evidence first (never re-signs corrupt evidence; never raises `rules`).
-pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Result<AfterOp> {
+///
+/// `shifted`: an op stored before `o`, that nothing was derived from yet, changed how earlier ones are
+/// treated, so the caller refreshes what is derived whatever `o` does (`ingest::close_unpacked`).
+pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool, shifted: bool) -> anyhow::Result<AfterOp> {
     if !is_enabled() {
         return Ok(AfterOp::default());
     }
@@ -1410,10 +1413,11 @@ pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Resu
             };
             // Preserve `rules` (never raise on later appends, L2).
             write_rows(conn, account, &ledger, &frontier, rules, &stored.provenance, Some(&stored))?;
-            let shifted = relevant
-                && !is_simple_live_front_op(o)
-                && fold_stored(conn, account, &evidence, (&frontier, &unproven), Some(&o.id))?
-                    .map_or(true, |before| ledger.shifts(&before, o));
+            let shifted = shifted
+                || relevant
+                    && !is_simple_live_front_op(o)
+                    && fold_stored(conn, account, &evidence, (&frontier, &unproven), Some(&o.id))?
+                        .map_or(true, |before| ledger.shifts(&before, o));
             publication::after_op(conn, account, o, &ledger, shifted)?;
             Ok(AfterOp { ledger: Some(ledger), shifted })
         }

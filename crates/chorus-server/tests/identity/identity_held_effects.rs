@@ -41,7 +41,7 @@ pub(crate) struct World {
     pub(crate) conn: Connection,
     pub(crate) acct: String,
     pub(crate) bob: String,
-    space: String,
+    pub(crate) space: String,
     pub(crate) s1: Session,
     pub(crate) s2: Session,
     pub(crate) kit: String,
@@ -77,6 +77,7 @@ impl World {
     pub(crate) fn deliver(&self, at: i64) {
         notifier::process_due(&self.conn, at).unwrap();
         space_fronts::process_due(&self.conn, at).unwrap();
+        chorus_server::identity_release::process_due(&self.conn, at).unwrap();
     }
 
     /// What bob is shown of alice's front `id` ('' is Body), as stored.
@@ -92,7 +93,7 @@ impl World {
             .unwrap_or_default()
     }
 
-    fn space_view(&self) -> String {
+    pub(crate) fn space_view(&self) -> String {
         space_fronts::list(&self.conn, &self.bob, &self.space).unwrap().to_string()
     }
 
@@ -105,7 +106,7 @@ impl World {
         backup::check_restorable(&snap, &self.env.root).unwrap();
     }
 
-    fn define(&self, n: u64, id: &str, payload: Value) -> Op {
+    pub(crate) fn define(&self, n: u64, id: &str, payload: Value) -> Op {
         mk_op(&self.s1, n, "front.define", 1, Some(id), 0, payload)
     }
 }
@@ -114,7 +115,7 @@ pub(crate) fn reverse(s: &Session, n: u64, remap: &str, reversed: bool) -> Op {
     mk_op(s, n, "remap.reverse", 1, Some(remap), 0, json!({"reversed": reversed}))
 }
 
-fn legacy_switch(s: &Session, n: u64, member: &str, at: i64) -> Op {
+pub(crate) fn legacy_switch(s: &Session, n: u64, member: &str, at: i64) -> Op {
     let mut o = mk_op(
         s,
         n,

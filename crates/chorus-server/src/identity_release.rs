@@ -818,18 +818,25 @@ pub(crate) fn before_membership_change(c: &Connection, o: &chorus_core::op::Op) 
 /// account it changes, in the same transaction. A member op also changes every other account
 /// with a relation ending at that member (or at its account): their baselines and views judge it.
 pub fn on_op(c: &Connection, o: &chorus_core::op::Op, now: i64) -> Result<()> {
-    if !touches_relations(&o.kind) {
-        return Ok(());
-    }
+    on_ops(c, [o], now)
+}
+
+/// [`on_op`] for ops stored together, once every one is projected: each account they change is staged once.
+pub fn on_ops<'a>(c: &Connection, ops: impl IntoIterator<Item = &'a chorus_core::op::Op>, now: i64) -> Result<()> {
     let mut sources = BTreeSet::new();
-    if let Some(account) = o.scope.strip_prefix("account:") {
-        sources.insert(account.to_string());
-    }
-    rejudge_membership(c, o, &mut sources)?;
-    if o.kind.starts_with("member.")
-        && let (Some(account), Some(member)) = (o.scope.strip_prefix("account:"), o.entity())
-    {
-        sources.extend(relations_ending_at(c, account, Some(member))?);
+    for o in ops {
+        if !touches_relations(&o.kind) {
+            continue;
+        }
+        if let Some(account) = o.scope.strip_prefix("account:") {
+            sources.insert(account.to_string());
+        }
+        rejudge_membership(c, o, &mut sources)?;
+        if o.kind.starts_with("member.")
+            && let (Some(account), Some(member)) = (o.scope.strip_prefix("account:"), o.entity())
+        {
+            sources.extend(relations_ending_at(c, account, Some(member))?);
+        }
     }
     for source in sources {
         stage_relations(c, &source, now)?;
