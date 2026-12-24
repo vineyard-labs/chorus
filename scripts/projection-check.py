@@ -55,6 +55,10 @@ HANDLED = {
     ('remap', 'entries'): 'remap_entry / remap_member (remap::project, IDENTITY §3.3)',
     ('remap', 'note'): 'refused in step 1 (IDENTITY §4.11); E3 seals it',
     ('remap', 'reversed'): 'reversed_at / reversed_hlc / reversed_op (remap::project)',
+    ('remap', 'plan'): 'read from the log by the unpack (remap::plan), never a row (D-548)',
+    ('remap', 'remap_op_id'): 'remap.unpacked: log only, never projected (D-548)',
+    ('remap', 'part'): 'remap.unpacked: log only',
+    ('remap', 'outcomes'): 'remap.unpacked: log only',
 }
 
 
@@ -94,7 +98,7 @@ def main() -> int:
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     doc = open(os.path.join(ROOT, 'docs', 'DATA_MODEL.md'), encoding='utf-8').read()
     problems = []
-    for m in re.finditer(r'^\| `([a-z_]+)\.([a-z_]+)` \| `\{([^`]*)\}`', doc, re.M):
+    for m in re.finditer(r'^\| `([a-z_]+)\.([a-z_]+)`(?: v\d+)? \| `\{([^`]*)\}`', doc, re.M):
         table, action, body = m.groups()
         if table == 'reltype':
             table = 'relationship_type'
