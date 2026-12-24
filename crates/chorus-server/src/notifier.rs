@@ -17,9 +17,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use chorus_core::front::{Notify, SubjectType};
+use chorus_core::front_effective;
+use chorus_core::front_history::{Interval, Mask};
 use chorus_core::front_projection::Current;
 use chorus_core::front_system::Presence;
-use chorus_core::identity::held::Publication;
+use chorus_core::identity::held::{Ledger, Publication};
 use chorus_core::member_state::{self, Shared};
 use chorus_core::notify::{
     self, Audience, Ceiling, Draws, MemberPolicy, Pending, Precision, Prefs, Route, RouteIn, ScheduleIn, Seen,
@@ -186,7 +188,7 @@ fn front_presence_from_current(
 
 /// What of `account`'s fronts may leave it while held review is on, and the ledger that says so.
 struct Published {
-    ledger: chorus_core::identity::held::Ledger,
+    ledger: Ledger,
     view: Publication,
 }
 
@@ -198,6 +200,70 @@ fn published_snapshot(conn: &Connection, account: &str) -> anyhow::Result<Option
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn published_for_test(conn: &Connection, account: &str) -> anyhow::Result<Option<Publication>> {
     Ok(published_snapshot(conn, account)?.map(|p| p.view))
+}
+
+/// The publication's readings of the past: two folds, or one while both leave out the same.
+fn readings(l: &Ledger) -> Vec<&Mask> {
+    let (without, with) = (&l.pub_without_unproven, &l.pub_with_unproven);
+    if without == with { vec![with] } else { vec![without, with] }
+}
+
+/// An account's fronts over time as the publication has them, for the waiting reveals of one pass. Its
+/// front ops are read once and each front is folded once, and only if a reveal asks ([`Sharing::seen_now`]).
+#[derive(Default)]
+struct PastFronts {
+    ops: Option<Vec<chorus_core::op::Op>>,
+    /// front → who was in it and when, in each reading
+    fronts: BTreeMap<String, Vec<Vec<Interval>>>,
+}
+
+impl PastFronts {
+    /// Who stood in the front of `q` at what `q` tells of, in each reading: at the op it names, whenever that
+    /// was by now, or for a row that names none (a correction, an older build's) at its own time. Nobody at an op
+    /// that the reading doesn't take.
+    fn at_event(
+        &mut self,
+        conn: &Connection,
+        account: &str,
+        ledger: &Ledger,
+        q: &Queued,
+    ) -> anyhow::Result<Vec<Vec<Presence>>> {
+        let ops: &[chorus_core::op::Op] = match &mut self.ops {
+            Some(ops) => ops,
+            none => none.insert(crate::fronts::account_ops(conn, account)?),
+        };
+        let front = if q.front_id.is_empty() { account } else { &q.front_id };
+        let masks = readings(ledger);
+        if !self.fronts.contains_key(front) {
+            let read = |mask: &&Mask| front_effective::fold_masked(account, front, ops, mask).intervals;
+            self.fronts.insert(front.to_string(), masks.iter().map(read).collect());
+        }
+        // the last ones first: what waits was told a short time ago
+        let named = |cause: &String| ops.iter().rev().find(|o| cause_of(&o.id) == *cause).map(|o| o.id.as_str());
+        let causes: Vec<&str> = q.cause.iter().chain(&q.also).filter_map(named).collect();
+        let mut out = Vec::new();
+        for (mask, stays) in masks.iter().zip(&self.fronts[front]) {
+            let moments: Vec<i64> = if causes.is_empty() {
+                vec![q.occurred_at]
+            } else {
+                causes.iter().flat_map(|id| front_effective::moments(account, ops, mask, id)).collect()
+            };
+            let then =
+                |i: &&Interval| moments.iter().any(|at| i.start_at <= *at && i.end_at.is_none_or(|end| end > *at));
+            let there: Vec<Presence> = stays.iter().filter(then).map(presence_of).collect();
+            out.push(crate::fronts::owned_presence(conn, account, &there)?);
+        }
+        Ok(out)
+    }
+}
+
+fn presence_of(i: &Interval) -> Presence {
+    Presence {
+        subject_type: i.subject_type,
+        subject_id: i.subject_id.clone(),
+        layer_id: i.layer_id.clone(),
+        is_primary: i.is_primary,
+    }
 }
 
 /// What one follower view starts from: the front's resolved notification pool (own subjects
@@ -452,7 +518,6 @@ fn front_stays(
     front: &str,
     wanted: &BTreeMap<&str, i64>,
 ) -> anyhow::Result<Vec<Stays>> {
-    use chorus_core::front_history::Mask;
     let account = &s.account;
     let add = |out: &mut Stays, member: String, stay: Stay| {
         if wanted.get(member.as_str()).is_some_and(|at| stay.2.is_none_or(|end| end > *at)) {
@@ -464,18 +529,14 @@ fn front_stays(
         return Ok(vec![Stays::new()]);
     }
     let own = Mask::default();
-    let masks = match ledger {
-        Some(l) if l.pub_without_unproven == l.pub_with_unproven => vec![&l.pub_with_unproven],
-        Some(l) => vec![&l.pub_without_unproven, &l.pub_with_unproven],
-        None => vec![&own],
-    };
+    let masks = ledger.map_or_else(|| vec![&own], readings);
     // the legacy table is the own fold of the account's switches
     let from_table = s.current.is_none() && ledger.is_none_or(|l| masks == [&l.mask]);
     if !from_table {
         let ops = crate::fronts::account_ops(conn, account)?;
         let read = |mask: &&Mask| {
             let mut out = Stays::new();
-            for i in chorus_core::front_effective::fold_masked(account, front, &ops, mask).intervals {
+            for i in front_effective::fold_masked(account, front, &ops, mask).intervals {
                 if i.subject_type == SubjectType::Member {
                     add(&mut out, i.subject_id, (i.layer_id, i.start_at, i.end_at));
                 }
@@ -680,42 +741,13 @@ impl Before {
     }
 }
 
-fn intersect_seen_with_safe(view: &[Seen], safe: &[Seen]) -> Vec<Seen> {
-    let mut someone_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for e in safe {
-        if let Seen::Someone { level } = e {
-            *someone_counts.entry(level.as_str()).or_default() += 1;
-        }
-    }
-    let mut out = Vec::with_capacity(view.len());
-    for e in view {
-        match e {
-            Seen::Subject { .. } => {
-                if safe.iter().any(|s| s.same_place(e)) {
-                    out.push(e.clone());
-                }
-            }
-            Seen::Someone { level } => {
-                if let Some(c) = someone_counts.get_mut(level.as_str())
-                    && *c > 0
-                {
-                    *c -= 1;
-                    out.push(e.clone());
-                }
-            }
-        }
-    }
-    out
-}
-
 /// What an account shares with its followers, whoever they are.
 struct Sharing {
     account: String,
     current: Option<Current>,
     /// Dual publication-safe snapshot when held review is active (D-443, D-544, Astra H1/H2).
     published: Option<Published>,
-    /// Pre-filtered owned & non-absent published presence per front (`""` for Body) for O(1)
-    /// delivery-time safety re-checks in `seen_now` (Astra H1).
+    /// Who is in each front (`""` for Body) in the publication now: own subjects, not deleted or archived.
     pub_presence: BTreeMap<String, Vec<Presence>>,
     policies: BTreeMap<String, MemberPolicy>,
     /// deleted or archived subjects: in no reveal, whatever else allows them
@@ -832,21 +864,54 @@ impl Sharing {
         out
     }
 
-    /// **What of a waiting row this follower may see now** (D-531), the one answer: the sharing
-    /// rules, the front's own layer selection, deleted and archived members, the current held
-    /// publication-safe fold when active (Astra H1), and each state's audience (`live`, see
-    /// [`StateCtx::visible`]) as they are at this moment. It only takes away from what was planned.
-    /// A state the follower already sees (`shown`) says nothing new: it goes when its own change
-    /// is due, not sooner.
-    fn seen_now(&self, q: &Queued, a: &Audience, live: &States, shown: &States) -> (Vec<Seen>, States) {
-        let mut view = self.narrow(&q.front_id, &q.view, a);
-        if self.published.is_some() {
-            let safe_presence = self.pub_presence.get(&q.front_id).map(Vec::as_slice).unwrap_or(&[]);
-            let safe_view = notify::view_layers(safe_presence, a);
-            view = intersect_seen_with_safe(&view, &safe_view);
-        }
+    /// What the rules leave this follower of a waiting row now: the sharing rules, the front's own layer
+    /// selection, deleted and archived members, and each state's audience (`live`, see
+    /// [`StateCtx::visible`]). A state the follower already sees (`shown`) says nothing new: it goes when its
+    /// own change is due, not sooner.
+    ///
+    /// What a change is planned against. It doesn't ask who is in front: whoever has left since goes with the
+    /// change that took them out, at that one's time.
+    fn by_rules(&self, q: &Queued, a: &Audience, live: &States, shown: &States) -> (Vec<Seen>, States) {
+        let view = self.narrow(&q.front_id, &q.view, a);
         let states = notify::narrow_states(&q.states, live, shown, &view);
         (view, states)
+    }
+
+    /// **What of a waiting row this follower may see now that it is due** (D-531), the one answer:
+    /// [`Sharing::by_rules`], and with held review on nobody whom the row has only from a change that was held
+    /// or taken out since. It only takes away from what was planned.
+    ///
+    /// Somebody in front now stays, and so does whoever the follower is `shown` there already: they are no news,
+    /// and the change that takes them away has its own time. Anybody else has left again; they were there, and
+    /// their leaving is told later, if the publication has them there at what the row tells of
+    /// ([`PastFronts::at_event`]).
+    fn seen_now(
+        &self,
+        conn: &Connection,
+        q: &Queued,
+        a: &Audience,
+        live: &States,
+        shown: &Revealed,
+        past: &mut PastFronts,
+    ) -> anyhow::Result<(Vec<Seen>, States)> {
+        let (mut view, _) = self.by_rules(q, a, live, &shown.states);
+        // (with nothing left out and nothing placed there is nobody whom only a held change put there)
+        if let Some(Published { ledger, .. }) = &self.published
+            && (ledger.quarantined || readings(ledger).iter().any(|mask| **mask != Mask::default()))
+        {
+            let now = self.pub_presence.get(&q.front_id).map(Vec::as_slice).unwrap_or_default();
+            let now = notify::view_layers(now, a);
+            let stays = |e: &Seen| has(&now, e) || has(&shown.view, e);
+            if ledger.quarantined {
+                view.retain(stays);
+            } else if !view.iter().all(stays) {
+                let then = past.at_event(conn, &self.account, ledger, q)?;
+                let then: Vec<Vec<Seen>> = then.iter().map(|there| notify::view_layers(there, a)).collect();
+                view.retain(|e| stays(e) || then.iter().all(|there| has(there, e)));
+            }
+        }
+        let states = notify::narrow_states(&q.states, live, &shown.states, &view);
+        Ok((view, states))
     }
 }
 
@@ -1503,13 +1568,13 @@ fn queue_for_front(
     if ctx.set {
         // what was cleared or changed is gone from what waits, even if the same is set again
         for r in &mut queued {
-            r.q.states = s.seen_now(&r.q, audience, &ctx.states, &shown.states).1;
+            r.q.states = s.by_rules(&r.q, audience, &ctx.states, &shown.states).1;
         }
     }
     // who and what the follower will have last, as planned, and as they may see it now
     let known = queued.last().map_or(&shown.view, |r| &r.q.view).clone();
     let (base, mut held) = match queued.last() {
-        Some(r) => s.seen_now(&r.q, audience, &ctx.states, &shown.states),
+        Some(r) => s.by_rules(&r.q, audience, &ctx.states, &shown.states),
         None if matches!(ctx.how, How::Switch(_)) => (shown.view.clone(), shown.states.clone()),
         // a layer taken out just now is news
         None => (s.standing(conn, &ctx.id, &known, audience)?, shown.states.clone()),
@@ -1800,8 +1865,8 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
     let rows: Vec<(String, String, String, i64)> =
         st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let n = rows.len();
-    // each account's rules, states and stays are read once per tick, whoever follows it
-    let mut sharing: BTreeMap<String, (Sharing, StateCtx)> = BTreeMap::new();
+    // each account's rules, states and past are read once per tick, whoever follows it
+    let mut sharing: BTreeMap<String, (Sharing, StateCtx, PastFronts)> = BTreeMap::new();
     let mut digests: BTreeMap<(String, String), Vec<(String, Queued)>> = BTreeMap::new();
     for (id, follower, payload, due_at) in rows {
         // how late the tick is picking this one up (metrics.rs)
@@ -1824,9 +1889,10 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             // §5: the follower view changes here and only here
             let target = q.target_account_id.clone();
             if !sharing.contains_key(&target) {
-                sharing.insert(target.clone(), (Sharing::load(conn, &target)?, StateCtx::load(conn, &target)?));
+                let loaded = (Sharing::load(conn, &target)?, StateCtx::load(conn, &target)?, PastFronts::default());
+                sharing.insert(target.clone(), loaded);
             }
-            let (s, member_states) = sharing.get_mut(&target).expect("loaded above");
+            let (s, member_states, past) = sharing.get_mut(&target).expect("loaded above");
             let audience = s.audience(&ceiling, &buckets);
             let live = if q.states.is_empty() {
                 States::new()
@@ -1835,7 +1901,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
                 member_states.visible(conn, s, &q.front_id, &viewer, &ceiling)?
             };
             let before = revealed(conn, &follower, &target, &q.front_id)?;
-            (q.view, q.states) = s.seen_now(&q, &audience, &live, &before.states);
+            (q.view, q.states) = s.seen_now(conn, &q, &audience, &live, &before, past)?;
             if s.published.is_some() && !q.front_id.is_empty() {
                 // Astra H2 / Opus L1: always re-source the front name from the current safe
                 // publication fold at delivery so a restored rename cannot leak via queued text.

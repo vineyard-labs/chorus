@@ -776,6 +776,32 @@ fn a_released_switch_is_taken_back_as_any_other() {
     }
 }
 
+/// With `sequence` two reveals wait: of a switch that Alice let in, and of the next one. She sets the first
+/// aside again, which changes nobody who is in front now. Its reveal comes due all the same, and doesn't show
+/// whom only that switch put there.
+#[test]
+fn a_switch_set_aside_again_is_in_no_reveal_that_waits() {
+    use chorus_core::identity::held::{Part, item_id};
+    let _g = held::enable_ident3_for_test();
+    for placed in [false, true] {
+        let w = shared(&format!("tr-set-aside-{placed}"), 1800);
+        w.conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'sequence')", []).unwrap();
+        let at = T + 2 * HOUR;
+        let (_, who) = let_in(&w, placed, at);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 75, &w.kc, at + HOUR / 6), at + HOUR / 6, false);
+        let item = item_id(&uid(38), &if placed { Part::Lineage } else { Part::Restored });
+        push(&w.conn, &w.s1, resolve_op(&w.s1, 76, &item, "discard"), at + HOUR / 5, false);
+        let waits = waiting(&w);
+        assert!(waits.len() == 2 && waits.iter().any(|(row, _)| row.contains(&who)), "precondition: {waits:?}");
+        for minutes in 12..120 {
+            w.deliver(at + minutes * 60_000);
+            assert!(!w.shown("").contains(&who), "placed={placed}: shown after {minutes} minutes");
+        }
+        assert_eq!(members("", &w.shown("")), [(String::new(), w.kc.clone())], "placed={placed}");
+        w.backup_ok();
+    }
+}
+
 /// A held switch placed as two: taking back one of them leaves the other told, and gives bob back whom he
 /// knew; taking back both leaves nothing of it.
 #[test]
@@ -1253,4 +1279,65 @@ fn unpack_trash_5000_of_10k_switches() {
         }
     }
     assert!(limited <= std::time::Duration::from_secs(2), "p50 {limited:?}");
+}
+
+/// What a due reveal costs the writer when it has to ask the past (`Sharing::seen_now`): somebody it names
+/// has left again and something is held, so the 10,000 front ops of the account are read and folded, once
+/// for the tick, whoever follows. Next to it the same with nothing held, which doesn't ask.
+/// It means something on a quiet machine only.
+///
+/// Run with: `cargo test -p chorus-server --profile gate --test identity
+/// remap_unpack_trash::a_due_reveal_that_asks_the_past_of_10k_switches -- --exact --ignored --nocapture`
+#[test]
+#[ignore = "release-mode reveal timing (I2a2b)"]
+fn a_due_reveal_that_asks_the_past_of_10k_switches() {
+    use chorus_core::identity::held::{Part, item_id};
+    let _g = held::enable_ident3_for_test();
+    const ROUNDS: usize = 9;
+    for (legacy, holds, followers) in
+        [(false, false, 1), (false, true, 1), (false, true, 20), (true, false, 1), (true, true, 1)]
+    {
+        let w = shared(&format!("tr-past-{legacy}-{holds}-{followers}"), 1800);
+        let conn = &w.conn;
+        conn.pragma_update(None, "cache_size", -chorus_server::db::WRITER_CACHE_KIB).unwrap();
+        conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'sequence')", []).unwrap();
+        for n in 0..followers as u64 - 1 {
+            make_account(conn, &uid(370 + n), &format!("follower{n}"));
+            conn.execute(
+                "INSERT INTO follow(id, follower_account_id, target_account_id, status, ceiling, prefs, created_at)
+                 SELECT ?1, ?2, target_account_id, status, ceiling, prefs, created_at FROM follow WHERE id = ?3",
+                params![uid(340 + n), uid(370 + n), uid(4)],
+            )
+            .unwrap();
+        }
+        long_history(&w, legacy);
+        let at = T + 3 * HOUR;
+        let switch = |n: u64, member: &str, at: i64| {
+            if legacy { legacy_switch(&w.s1, n, member, at) } else { switch_op(&w.s1, n, member, at) }
+        };
+        if holds {
+            let sw = push(conn, &w.s2, switch(200_001, &w.kit, at), at, true);
+            let hold = resolve_op(&w.s2, 200_002, &item_id(&sw.id, &Part::Restored), "hold");
+            push(conn, &w.s2, hold, at, true);
+            assert!(held::load_ledger(conn, &w.acct).unwrap().unwrap().mask.out.contains(&sw.id));
+        }
+        push(conn, &w.s1, switch(200_003, &w.kb, at + 1), at + 1, false);
+        push(conn, &w.s1, switch(200_004, &w.kc, at + 60_000), at + 60_000, false);
+        let due = at + 1 + 1_800_000 + chorus_core::notify::DEFAULT_SETTLE_MS;
+        let mut took: Vec<_> = (0..ROUNDS)
+            .map(|_| {
+                let (took, handled) = rolled_back(conn, || notifier::process_due(conn, due).unwrap().handled);
+                assert_eq!(handled, followers);
+                took
+            })
+            .collect();
+        took.sort();
+        println!(
+            "legacy {legacy} something held {holds} followers {followers}: p50 {:?} max {:?}",
+            took[ROUNDS / 2],
+            took[ROUNDS - 1]
+        );
+        notifier::process_due(conn, due).unwrap();
+        assert_eq!(members("", &w.shown("")), [(String::new(), w.kb.clone())], "who came and went");
+    }
 }

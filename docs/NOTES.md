@@ -938,10 +938,14 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   (`remap_unpack_e2e.rs`). The test starts itself again as a child process that serves the data
   directory; a trigger refuses one op, the refusal is logged, and the child's log writer parks the thread
   there, inside the transaction, until the parent kills the process.
-- **With held review on, a waiting reveal follows who is in front now.** `Sharing::seen_now` cuts a waiting
-  row down to the current publication fold, so a switch that only takes somebody out no longer differs from
-  that row and joins it, at the row's time. A held or discarded switch must be cut like that; somebody who
-  left by an applied switch must not (`held_review_shows_a_leave_no_sooner`, a known fault, ignored).
+- **Who is in front now says nothing about a waiting reveal.** Cutting a waiting row down to the current
+  publication fold takes out whom a held or discarded switch put there, but also whoever left since, and the
+  follower then sees them go at that row's time instead of a whole delay after they left. So a change is
+  planned against what the rules leave of the row (`Sharing::by_rules`), never the fold, and when the row is
+  due `Sharing::seen_now` cuts only somebody who is not in front, not shown already, and not there at the op
+  the row names either (`PastFronts::at_event`). The op is found by the row's `cause`, not by the time the
+  row has: a correction can have moved it. This read of the past happens only if something is held and a row
+  names such a person.
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.

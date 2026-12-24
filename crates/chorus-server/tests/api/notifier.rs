@@ -48,9 +48,15 @@ impl World {
         self.push_v(device, (kind, 1), Some(entity), payload, at)
     }
 
-    fn push_v(&mut self, device: &str, (kind, v): (&str, u32), entity: Option<&str>, payload: Value, at: i64) -> Op {
+    fn push_v(&mut self, device: &str, kind: (&str, u32), entity: Option<&str>, payload: Value, at: i64) -> Op {
+        let o = self.op(kind, entity, payload, at);
+        self.accept_from(device, o, at)
+    }
+
+    /// An op made at `at`, not sent yet.
+    fn op(&mut self, (kind, v): (&str, u32), entity: Option<&str>, payload: Value, at: i64) -> Op {
         self.n += 1;
-        let o = Op {
+        Op {
             id: new_id(at as u64, [self.n; 10]),
             kind: kind.into(),
             v,
@@ -71,8 +77,7 @@ impl World {
             occurred_at: None,
             received_at: None,
             unit: Vec::new(),
-        };
-        self.accept_from(device, o, at)
+        }
     }
 
     fn accept(&mut self, o: Op, at: i64) -> Op {
@@ -736,7 +741,6 @@ fn follower_surfaces_only_change_at_reveal_times() {
             states: vec![(NOW - 60_000, Vec::new(), String::new())],
             trashed: Default::default(),
             undone_at: Vec::new(),
-            held_review: remaps.is_some(),
         };
         // what the follower was shown when a switch went to Trash, until that changes
         let mut still: Option<Vec<String>> = None;
@@ -842,7 +846,6 @@ struct Past {
     trashed: std::collections::BTreeSet<String>,
     /// What was in front after each move to Trash.
     undone_at: Vec<usize>,
-    held_review: bool,
 }
 
 impl Past {
@@ -855,24 +858,17 @@ impl Past {
         (0..=i).rev().find(|&i| self.stands(i)).unwrap()
     }
 
-    /// Whether `shown` is what a follower may be shown of state `i`: everybody in it. Two exceptions:
-    ///
-    /// - somebody a move to Trash found in front may be missing. It brings back who the follower knew and
-    ///   nobody else (D-531), so one they were never shown stays unsaid for as long as they are in front;
-    /// - with held review on, somebody who has left since may be missing: a known fault
-    ///   ([`held_review_shows_a_leave_no_sooner`]; drop this line with it).
+    /// Whether `shown` is what a follower may be shown of state `i`: everybody in it. Only somebody a move to
+    /// Trash found in front may be missing: it brings back who the follower knew and nobody else (D-531), so
+    /// one they were never shown stays unsaid for as long as they are in front.
     fn is_shown_as(&self, i: usize, shown: &[String]) -> bool {
-        let newest = self.last(self.states.len() - 1);
         let since_undo = |n: &String, undone: usize| {
             (i.min(undone)..=i.max(undone)).filter(|&i| self.stands(i)).all(|i| self.states[i].1.contains(n))
         };
-        let left_since = |n: &String| self.held_review && !self.states[newest].1.contains(n);
         let names = &self.states[i].1;
         self.stands(i)
             && shown.iter().all(|n| names.contains(n))
-            && names
-                .iter()
-                .all(|n| shown.contains(n) || left_since(n) || self.undone_at.iter().any(|&u| since_undo(n, u)))
+            && names.iter().all(|n| shown.contains(n) || self.undone_at.iter().any(|&u| since_undo(n, u)))
     }
 }
 
@@ -1733,7 +1729,13 @@ impl World {
     }
 
     /// A front op on Body in the words of either kind of account; the op's id.
-    fn body(&mut self, named: bool, action: &str, mut payload: Value, at: i64) -> String {
+    fn body(&mut self, named: bool, action: &str, payload: Value, at: i64) -> String {
+        let o = self.body_op(named, action, payload, at);
+        self.accept(o, at).id
+    }
+
+    /// [`World::body`], not sent yet.
+    fn body_op(&mut self, named: bool, action: &str, mut payload: Value, at: i64) -> Op {
         if named {
             payload["action"] = json!(action);
             let mut rename = |e: &mut Value| {
@@ -1745,10 +1747,10 @@ impl World {
             rename(&mut payload["entry"]);
             payload.as_object_mut().unwrap().retain(|_, v| !v.is_null());
             let body = self.sys.clone();
-            self.push("front.change", &body, payload, at).id
+            self.op(("front.change", 1), Some(&body), payload, at)
         } else {
             let id = new_id(at as u64, [self.n.wrapping_add(80); 10]);
-            self.push(&format!("front.{action}"), &id, payload, at).id
+            self.op((format!("front.{action}").as_str(), 1), Some(&id), payload, at)
         }
     }
 
@@ -2476,39 +2478,239 @@ fn an_undo_elsewhere_leaves_someone_archived_who_is_still_in_front() {
     }
 }
 
-/// A FAULT, not fixed (I2a2b step 4 report): with held review on, somebody who was shown and leaves while
-/// a reveal waits is gone from the view when that reveal is due, not when their leaving is. A waiting row is
-/// narrowed to who is in front now (`Sharing::seen_now`), and the switch that took them out joins the row
-/// it no longer differs from, at that row's time. Without held review they stay for the whole delay.
-#[test]
-#[ignore = "a known fault of held review: a follower sees a leave before its delay is over"]
-fn held_review_shows_a_leave_no_sooner() {
-    let _g = chorus_server::held::enable_ident3_for_test();
-    for stacking in ["collapse", "sequence"] {
-        for held_review in [false, true] {
-            let (mut w, kai, june, secret) = world();
-            if held_review {
-                Remaps::new(&mut w, &secret);
-            }
-            let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
-            let ceiling = json!({"delay": {"min_s": 600, "max_s": 600}, "time": {"mode": "exact"},
-                                 "levels": ["front"], "stacking": stacking});
-            w.push("follow.set_ceiling", &follow, json!({"ceiling": ceiling}), NOW - 1_000);
-            w.switch(&[&june], NOW);
-            notifier::process_due(&w.c, NOW + 700_000).unwrap();
-            assert_eq!(w.view(), ["June"]);
-            // Kai comes in beside her; just before that is shown, June leaves
-            let came = NOW + 1_000_000;
-            w.switch(&[&june, &kai], came);
-            let left = came + 600_000;
-            w.switch(&[&kai], left);
-            for t in (left..left + SETTLE + 600_000).step_by(5_000) {
-                notifier::process_due(&w.c, t).unwrap();
-                let view = w.view();
-                assert!(view.contains(&"June".into()), "{stacking} {held_review}: gone after {} s", (t - left) / 1000);
-            }
-            notifier::process_due(&w.c, left + SETTLE + 600_000).unwrap();
-            assert_eq!(w.view(), ["Kai"]);
+impl World {
+    /// Held review on, from before what the test does next. `waiting`: one older switch is held and stays so,
+    /// and what followers may see leaves it out from then on.
+    fn held_review(&mut self, named: bool, waiting: bool) {
+        use chorus_core::sync::{CAP_IDENT2, CAP_IDENT3, CAP_IDENT4};
+        self.caps = [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4].map(String::from).to_vec();
+        let on = json!({"device": "", "key": chorus_core::identity::held::HOLDS_ON, "value": true});
+        self.push_v("phone", ("pref.set", 1), None, on, NOW - 1_400);
+        if waiting {
+            let [old, a, b] = ["Old", "Ash", "Bee"].map(|name| self.member(name, json!({"announce": "everyone"})));
+            let payload = json!({
+                "effective_at": NOW - 9_000, "scope": "partial",
+                "entries": [{"id": "e1", "from": [old], "to": [a, b], "mode": "recreated", "past": "heirs"}],
+            });
+            self.push_v("phone", ("remap.create", 1), Some(&new_id(4, [250; 10])), payload, NOW - 1_300);
+            let held = self.put(named, &[&old], NOW - 1_200);
+            let ledger = chorus_server::held::load_ledger(&self.c, &self.sys).unwrap().unwrap();
+            assert!(ledger.pub_with_unproven.out.contains(&held), "precondition: it is held");
         }
     }
+
+    /// Lets the worker run every half a minute until `to`; what the friend sees each time it changes.
+    fn runs(&self, from: i64, to: i64, seen: &mut Vec<(i64, String)>) {
+        for t in (from..to).step_by(30_000) {
+            notifier::process_due(&self.c, t).unwrap();
+            let now = self.all_for_friend_shown();
+            if seen.last().is_none_or(|(_, was)| *was != now) {
+                seen.push((t, now));
+            }
+        }
+    }
+}
+
+/// Somebody who was shown and leaves while another reveal waits stays in view for the whole delay of their
+/// leaving, however they left, with held review on as without it, and whether or not it holds something.
+#[test]
+fn held_review_shows_a_leave_no_sooner() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leaves {
+        Switch,
+        Undo,
+        PlanTrash,
+        Amend,
+        Late,
+    }
+    use Leaves::*;
+    const DELAYED: i64 = SETTLE + 1_800_000;
+    for how in [Switch, Undo, PlanTrash, Amend, Late] {
+        for (stacking, named) in [("collapse", false), ("collapse", true), ("sequence", false), ("sequence", true)] {
+            // `None`: held review is off; otherwise whether something else is held
+            for held in [None, Some(false), Some(true)] {
+                if (how, held) == (PlanTrash, None) {
+                    continue;
+                }
+                let at = format!("{how:?} {stacking} named={named} {held:?}");
+                let _g = held.map(|_| chorus_server::held::enable_ident3_for_test());
+                let (mut w, kai, june) = slow_world(named);
+                w.rules(json!({"stacking": stacking}), NOW - 1_500);
+                if let Some(waiting) = held {
+                    w.held_review(named, waiting);
+                }
+                let first = w.put(named, &[&june], NOW);
+                notifier::process_due(&w.c, NOW + HOUR).unwrap();
+                assert_eq!(w.view(), ["June"], "{at}");
+                // Kai comes in beside her; while that waits, June leaves
+                let came = NOW + 2 * HOUR;
+                let entry = json!({"subject_type": "member", "subject_id": kai, "level": "front"});
+                let both = match how {
+                    Amend => w.put(named, &[&june, &kai], came),
+                    _ => w.body(named, "add", json!({"entry": entry}), came),
+                };
+                let left = came + 29 * MINUTE;
+                let mut due = left + DELAYED;
+                match how {
+                    Switch => drop(w.put(named, &[&kai], left)),
+                    Undo => drop(w.body(named, "retract", json!({"target_op_id": first}), left)),
+                    Amend => {
+                        drop(w.body(named, "amend", json!({"target_op_id": both, "entries": [entry]}), left));
+                    }
+                    PlanTrash => {
+                        let heir = w.member("Heir", json!({"announce": "everyone"}));
+                        let gone = w.member("Gone", json!({"announce": "everyone"}));
+                        let payload = json!({
+                            "effective_at": left, "scope": "partial", "plan": {"edits": [], "trash": [first]},
+                            "entries": [{"id": "e1", "from": [gone], "to": [heir], "mode": "recreated", "past": "heirs"}],
+                        });
+                        w.push_v("phone", ("remap.create", 2), Some(&new_id(4, [1; 10])), payload, left);
+                    }
+                    Late => {
+                        // she left before Kai came, on a tablet that was offline: from then on, as ever
+                        let then = came - 10 * MINUTE;
+                        due = if stacking == "sequence" { came + DELAYED + 1000 } else { then + DELAYED };
+                        let gone = json!({"subject_type": "member", "subject_id": june});
+                        let o = w.body_op(named, "remove", gone, then);
+                        w.accept_from("tablet", o, came + MINUTE);
+                    }
+                }
+                for t in (came + MINUTE..due).step_by(15_000) {
+                    notifier::process_due(&w.c, t).unwrap();
+                    assert!(w.view().contains(&"June".into()), "{at}: gone {} s early", (due - t) / 1000);
+                }
+                notifier::process_due(&w.c, due).unwrap();
+                assert!(!w.view().contains(&"June".into()), "{at}: {:?}", w.view());
+                assert!(how == Late || w.view() == ["Kai"], "{at}: {:?}", w.view());
+            }
+        }
+    }
+}
+
+/// With `sequence`, somebody who came and went again before either was told is shown with the switch that
+/// brought them in, and leaves with the one that took them out; also while something else is held.
+#[test]
+fn held_review_shows_who_came_and_went_in_order() {
+    for named in [false, true] {
+        for waiting in [false, true] {
+            let _g = chorus_server::held::enable_ident3_for_test();
+            let (mut w, kai, june) = slow_world(named);
+            w.rules(json!({"stacking": "sequence"}), NOW - 1_500);
+            w.held_review(named, waiting);
+            let came = w.put(named, &[&june, &kai], NOW);
+            w.put(named, &[&kai], NOW + 5 * MINUTE);
+            // its time is corrected: it is still the switch that she came with
+            let later = json!({"target_op_id": came, "occurred_at": NOW + MINUTE});
+            w.body(named, "amend", later, NOW + 6 * MINUTE);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            assert_eq!(w.view(), ["June", "Kai"], "named {named} waiting {waiting}");
+            notifier::process_due(&w.c, FIRST + 5 * MINUTE).unwrap();
+            assert_eq!(w.view(), ["Kai"], "named {named} waiting {waiting}");
+        }
+    }
+}
+
+/// Held review that holds nothing changes nothing for a follower: the same random history gives the same
+/// rows, the same times and the same views with it and without it. Nor does a switch that is held from
+/// before all of it, as long as the past isn't corrected while several reveals wait (then a person whom the
+/// correction took out of a reveal is no longer in it, which without held review they still are).
+#[test]
+fn held_review_that_holds_nothing_changes_nothing() {
+    let run = |seed: u64, stacking: &str, named: bool, held: Option<bool>, corrections: bool| {
+        let _g = held.map(|_| chorus_server::held::enable_ident3_for_test());
+        let (mut w, kai, june) = slow_world(named);
+        w.rules(json!({"stacking": stacking}), NOW - 1_500);
+        let rin = w.member("Rin", json!({"announce": "everyone"}));
+        // the ops of both runs get the same ids
+        let n = w.n + 6;
+        if let Some(waiting) = held {
+            w.held_review(named, waiting);
+        }
+        assert!(w.n <= n);
+        w.n = n;
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % n) as usize
+        };
+        let (who, mut told, mut seen) = ([&kai, &june, &rin], Vec::new(), Vec::new());
+        let mut t = NOW;
+        for _ in 0..16 {
+            let from = t;
+            t += (1 + next(11) as i64) * MINUTE;
+            w.runs(from, t, &mut seen);
+            let one = who[next(3)];
+            let entry = |m: &str| json!({"subject_type": "member", "subject_id": m, "level": "front"});
+            let some: Vec<&str> = who.iter().filter(|_| next(2) == 0).map(|m| m.as_str()).collect();
+            match next(if corrections { 12 } else { 8 }) {
+                0..=3 => told.push(w.put(named, &some, t)),
+                4 | 5 => told.push(w.body(named, "add", json!({"entry": entry(one)}), t)),
+                6 => told.push(w.body(named, "remove", json!({"subject_type": "member", "subject_id": one}), t)),
+                7 => {
+                    let to = ["nobody", "everyone", "everyone"][next(3)];
+                    w.announce(one, json!(to), t);
+                }
+                8 if !told.is_empty() => {
+                    let target = told[told.len().saturating_sub(1 + next(4))].clone();
+                    let action = ["retract", "retract", "unretract"][next(3)];
+                    w.body(named, action, json!({"target_op_id": target}), t);
+                }
+                9 if !told.is_empty() => {
+                    let target = told[told.len().saturating_sub(1 + next(4))].clone();
+                    let entries: Vec<Value> = some.iter().map(|m| entry(m)).collect();
+                    w.body(named, "amend", json!({"target_op_id": target, "entries": entries}), t);
+                }
+                _ => {
+                    let (action, payload) = [
+                        ("add", json!({"entry": entry(one)})),
+                        ("remove", json!({"subject_type": "member", "subject_id": one})),
+                    ][next(2)]
+                    .clone();
+                    // from a tablet that was offline for a while, but not so long that it is told at once
+                    let o = w.body_op(named, action, payload, t - 9 * MINUTE);
+                    told.push(w.accept_from("tablet", o, t).id);
+                }
+            }
+        }
+        w.runs(t, t + 3 * HOUR, &mut seen);
+        let mut st =
+            w.c.prepare(
+                "SELECT json_remove(payload, '$.draws', '$.base', '$.follow_id'), created_at, due_at, delivered_at,
+                        cancelled_at, collapsed_into IS NOT NULL
+                   FROM notification WHERE kind = 'switch' ORDER BY created_at, rowid",
+            )
+            .unwrap();
+        let rows = st.query_map([], |r| {
+            let times = [1, 2, 3, 4].map(|i| r.get::<_, Option<i64>>(i).unwrap());
+            Ok(format!("{times:?} {} {}", r.get::<_, bool>(5)?, r.get::<_, String>(0)?))
+        });
+        (rows.unwrap().collect::<Result<Vec<_>, _>>().unwrap(), seen)
+    };
+    let mut reveals = 0;
+    for seed in 1..=8 {
+        for (stacking, named) in [("collapse", false), ("collapse", true), ("sequence", false), ("sequence", true)] {
+            for corrections in [true, false] {
+                let (rows, seen) = run(seed, stacking, named, None, corrections);
+                reveals += seen.len();
+                for waiting in [false, true] {
+                    if waiting && corrections && stacking == "sequence" {
+                        continue;
+                    }
+                    let at = format!("{seed} {stacking} named={named} corrections={corrections} waiting={waiting}");
+                    let (with, then) = run(seed, stacking, named, Some(waiting), corrections);
+                    for (n, (a, b)) in seen.iter().zip(&then).enumerate() {
+                        assert_eq!(a, b, "{at}: view {n} (left: without held review)");
+                    }
+                    assert_eq!(seen.len(), then.len(), "{at}");
+                    for (n, (a, b)) in rows.iter().zip(&with).enumerate() {
+                        assert_eq!(a, b, "{at}: row {n} (left: without held review)");
+                    }
+                    assert_eq!(rows.len(), with.len(), "{at}");
+                }
+            }
+        }
+    }
+    assert!(reveals > 200, "{reveals}");
 }

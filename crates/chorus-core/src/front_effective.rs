@@ -197,6 +197,33 @@ pub fn fold_masked<'a>(
     fold_events(account, selected, &front_history::parse_events_masked(account, ops, mask))
 }
 
+/// The moments at which the op `id` changed who is where, as [`fold_masked`] orders them: a switch at its
+/// corrected time and when it was recorded, anything else when it was recorded. None: the fold doesn't take it
+/// (held out, not selected, taken back, or no change of a front at all).
+///
+/// Reads only the op itself and its corrections, so it is cheap for one op of a long log.
+pub fn moments<'a>(
+    account: &str,
+    ops: impl IntoIterator<Item = &'a Op>,
+    mask: &front_history::Mask,
+    id: &str,
+) -> Vec<i64> {
+    let about = |o: &&Op| o.id == id || o.payload["target_op_id"].as_str() == Some(id);
+    let events = front_history::parse_events_masked(account, ops.into_iter().filter(about), mask);
+    let Some(e) = events.iter().find(|e| e.id == id) else { return Vec::new() };
+    if !matches!(&e.action, Action::Change(c) if c.is_presence()) {
+        return vec![e.recorded_at];
+    }
+    let on_its_front: Vec<&Event> = events.iter().filter(|x| x.front_id == e.front_id).collect();
+    let mut at = Vec::new();
+    front_history::own_steps(&on_its_front, &mut |step, _| {
+        if step.event.id == id && !step.retracted {
+            at = vec![step.at, step.at.max(e.recorded_at)];
+        }
+    });
+    at
+}
+
 // not generic, like `leaves_of`, so the web core carries one copy (NOTES.md, R25)
 fn fold_events(account: &str, selected: &str, events: &[Event]) -> History {
     let mut points = points(events);
@@ -459,6 +486,41 @@ mod tests {
         let kept = fold(BODY, CHORUS, &missed);
         assert_eq!(kept.changes.len(), 3);
         assert_eq!(kept.current.unwrap().state, Following);
+    }
+
+    /// A switch is found at the time it has now, and where a live one typed for earlier took over the front;
+    /// one that was taken back, held out or never selected is nowhere.
+    #[test]
+    fn the_moments_of_an_op_follow_its_corrections_and_the_mask() {
+        let mut typed = switch(6, CHORUS, "past");
+        typed.payload["effective_at"] = json!(500);
+        let correct = |i: u64, payload: Value| op(i, "front.change", CHORUS, payload);
+        let (typed_id, define) = (typed.id.clone(), define(7, CHORUS, Some(BODY)));
+        let mut placed = switch(8, CHORUS, "placed");
+        placed.v = 2;
+        placed.payload["history_only"] = json!(true);
+        placed.payload["replaces"] = json!([format!("held:{typed_id}")]);
+        let mut ops = vec![switch(1, CHORUS, "own"), typed, define.clone(), placed.clone()];
+        let mask = front_history::Mask::default();
+        let at = |ops: &[Op], mask: &front_history::Mask, id: &str| moments(BODY, ops, mask, id);
+        assert_eq!(at(&ops, &mask, &ops[0].id), [1000, 1000]);
+        assert_eq!(at(&ops, &mask, &typed_id), [500, 6000]);
+        assert_eq!(at(&ops, &mask, &define.id), [7000]);
+        assert_eq!(at(&ops, &mask, &placed.id), [0i64; 0], "never selected");
+        assert_eq!(at(&ops, &mask, "nothing"), [0i64; 0]);
+        let held = front_history::Mask {
+            out: [typed_id.clone()].into_iter().collect(),
+            selected: [placed.id.clone()].into_iter().collect(),
+        };
+        assert_eq!(at(&ops, &held, &typed_id), [0i64; 0], "held out");
+        assert_eq!(at(&ops, &held, &placed.id), [8000, 8000], "placed");
+
+        ops.push(correct(9, json!({"action": "amend", "target_op_id": typed_id, "occurred_at": 6500})));
+        assert_eq!(at(&ops, &mask, &typed_id), [6500, 6500]);
+        ops.push(correct(10, json!({"action": "retract", "target_op_id": typed_id})));
+        assert_eq!(at(&ops, &mask, &typed_id), [0i64; 0], "taken back");
+        ops.push(correct(11, json!({"action": "unretract", "target_op_id": typed_id})));
+        assert_eq!(at(&ops, &mask, &typed_id), [6500, 6500]);
     }
 
     #[test]

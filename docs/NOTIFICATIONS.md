@@ -332,10 +332,9 @@ changes between reveal times.
 Implemented as `follower_surfaces_only_change_at_reveal_times` in
 `crates/chorus-server/tests/api/notifier.rs`. It covers the follower view and the inbox; add any new
 follower surface to its `surfaces` closure. A mutation that reveals one minute early fails it. Half its
-worlds have held review on and remaps with plans (D-548). **Known fault, not fixed:** with held review
-on, somebody who leaves while another reveal waits is gone when that one is due, sooner than their own
-delay allows; `held_review_shows_a_leave_no_sooner` (ignored) shows it and must pass before `ident3` is
-released.
+worlds have held review on and remaps with plans (D-548). Held review itself changes none of these times:
+`held_review_that_holds_nothing_changes_nothing` compares random histories with it and without it, and
+`held_review_shows_a_leave_no_sooner` has each way in which somebody can leave while another reveal waits.
 
 ## 6. Late arrivals and server downtime
 
