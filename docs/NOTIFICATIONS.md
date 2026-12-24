@@ -345,6 +345,9 @@ follower surface to its `surfaces` closure. A mutation that reveals one minute e
 worlds have held review on and remaps with plans (D-548). Held review itself changes none of these times:
 `held_review_that_holds_nothing_changes_nothing` compares random histories with it and without it, and
 `held_review_shows_a_leave_no_sooner` has each way in which somebody can leave while another reveal waits.
+`nobody_comes_or_goes_before_their_changes_own_delay` (`notifier/random.rs`) checks the promise itself over random
+histories, with held review on and off, for a friend and a space: whoever comes or goes is seen to no sooner than
+the delay of the change that did it.
 
 ## 6. Late arrivals and server downtime
 

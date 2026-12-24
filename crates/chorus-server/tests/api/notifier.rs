@@ -10,6 +10,8 @@ use chorus_server::{db, follows, ingest, notifier, project};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+mod random;
+
 const NOW: i64 = 1_790_000_000_000;
 const SETTLE: i64 = 15_000;
 const DELAY: i64 = 60_000;
