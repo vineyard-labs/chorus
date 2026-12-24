@@ -88,6 +88,7 @@ pub use windows_impl::*;
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use anyhow::Context;
     use std::ffi::OsString;
     use std::process::Command;
     use std::time::Duration;
@@ -269,15 +270,30 @@ mod windows_impl {
         netsh(&["advfirewall", "firewall", "delete", "rule", "name=Chorus Home"]);
         let _ = std::fs::remove_file(shortcut(layout));
         reg(&["delete", UNINSTALL_KEY, "/f"]);
-        if delete_data {
-            let _ = std::fs::remove_dir_all(&layout.data_root);
-        }
+        let data = if delete_data { remove_data(&layout.data_root, Duration::from_secs(20)) } else { Ok(()) };
         // the running program can't delete itself: a helper removes the folder once it's gone
         // raw: cmd.exe doesn't understand the \" quoting Rust would give a path with spaces
         use std::os::windows::process::CommandExt;
         let script = format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", layout.program_dir.display());
         let _ = Command::new("cmd.exe").raw_arg(script).spawn();
-        Ok(())
+        data.with_context(|| {
+            format!("Chorus Home is uninstalled, but its data in {} could not be deleted", layout.data_root.display())
+        })
+    }
+
+    /// Delete the data folder, trying again until `wait` has passed: the service says it has stopped a
+    /// moment before its process ends and lets go of the database and the log. Data the person asked to
+    /// delete is never left behind without a word.
+    pub(super) fn remove_data(dir: &Path, wait: Duration) -> std::io::Result<()> {
+        let started = std::time::Instant::now();
+        loop {
+            match std::fs::remove_dir_all(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.exists() => return Ok(()),
+                Err(e) if started.elapsed() >= wait => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(250)),
+                Ok(()) => return Ok(()),
+            }
+        }
     }
 
     // ── the service itself ───────────────────────────────────────────────────
@@ -333,6 +349,31 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn data_still_open_is_deleted_once_it_is_let_go_or_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let data = std::env::temp_dir().join(format!("chorus-home-data-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(data.join("data")).unwrap();
+        // no sharing: Windows refuses to delete it while it is open, like the service's own files
+        let open = || {
+            let mut how = std::fs::OpenOptions::new();
+            how.write(true).create(true).truncate(true).share_mode(0).open(data.join("data/chorus.db")).unwrap()
+        };
+        let held = open();
+        assert!(windows_impl::remove_data(&data, Duration::ZERO).is_err(), "a folder that stays is reported");
+        assert!(data.exists());
+        let stopping = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(held);
+        });
+        windows_impl::remove_data(&data, Duration::from_secs(20)).unwrap();
+        assert!(!data.exists());
+        stopping.join().unwrap();
+        windows_impl::remove_data(&data, Duration::ZERO).unwrap(); // nothing there is fine
+    }
 
     #[test]
     fn the_first_config_is_a_home_install_on_two_ports() {
