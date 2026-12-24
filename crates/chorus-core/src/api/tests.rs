@@ -399,6 +399,32 @@ fn raw_ops_record_ack_awaits_the_canonical_record_across_a_restart() {
     expected.seq = Some(101);
     assert_eq!(stored.op(), &expected, "only the epoch-local seq changed");
 
+    // a snapshot of the screen is shown before any op is read, by what the saved metadata says; one that can't be
+    // read shows nothing, and none at all is that of a new device
+    let (kept, key) = (serde_json::to_string(&meta).unwrap(), replica.shown_key());
+    let new = crate::sync::MemStore::default().shown_key();
+    assert!(!key.is_empty() && key != new);
+    for (json, key, shows) in [
+        (kept.as_str(), key.as_str(), true),
+        (&format!(" {kept}\n"), &key, true),
+        (&kept, &new, false),
+        (&kept, "", false),
+        ("", &new, true),
+        (" \n", &new, true),
+        ("{}", &new, serde_json::from_str::<crate::sync::MemStore>("{}").is_ok()),
+        (&kept[..kept.len() - 1], &key, false),
+        (&format!("{kept}x"), &key, false),
+        ("null", &new, false),
+        ("[]", &new, serde_json::from_str::<crate::sync::MemStore>("[]").is_ok()),
+        ("7", &new, false),
+        ("not json", &new, false),
+        (r#"{"cursors": 7}"#, &new, false),
+        (r#"{"dropped": {"a": 1}}"#, &new, false),
+        (r#"{"cursors": null}"#, &new, false),
+    ] {
+        assert_eq!(snapshot_shows(json, key), shows, "{} under {key}", &json[..json.len().min(40)]);
+    }
+
     let mut reopened = Replica::restore("dev", 1, Some(meta), rows, Some(saved.hlc_last));
     assert!(reopened.store.is_awaiting(&signed.id));
     assert!(reopened.store.readable(&signed.id, Read::Status).is_none());
