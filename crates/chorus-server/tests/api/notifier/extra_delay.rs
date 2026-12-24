@@ -1,0 +1,208 @@
+//! D-550: a switch sent with an extra delay keeps it when a newer one takes its place, for friends and for
+//! spaces, as long as something of it is still untold; a newer one sent with `now` tells all that waits.
+
+use super::*;
+
+const LONG: i64 = SETTLE + 90 * MINUTE;
+const USUAL: i64 = SETTLE + 30 * MINUTE;
+const CAME: i64 = NOW + 2 * HOUR;
+
+struct Waits {
+    w: World,
+    named: bool,
+    ids: [String; 4],
+    /// the op with the extra delay, and when the friend and the space are to be told of it
+    extra: String,
+    space_due: i64,
+}
+
+/// Rin and Lee are in front and known. At [`CAME`], `action` about `who` is sent with an extra hour.
+fn waits(named: bool, action: &str, who: &str) -> Waits {
+    let (mut w, kai, june) = slow_world(named);
+    let [rin, lee] = ["Rin", "Lee"].map(|name| w.member(name, json!({"announce": "everyone"})));
+    let hour = json!({"min_s": 3600, "max_s": 3600});
+    w.rules(json!({"stacking": "collapse", "allow_now": true, "extra_delay": hour}), NOW - 1_500);
+    // what a space sees goes by the account's own rules
+    let rules = json!({"device": "", "key": "follow_ceiling", "value": {"levels": ["front"], "extra_delay": hour}});
+    w.push_v("phone", ("pref.set", 1), None, rules, NOW - 1_400);
+    w.shares_with_a_space();
+    w.put(named, &[&rin, &lee], NOW);
+    notifier::process_due(&w.c, NOW + HOUR).unwrap();
+    let mut it = Waits { w, named, ids: [kai, june, rin, lee], extra: String::new(), space_due: 0 };
+    it.extra = it.send(action, &[who], "extra_delay", CAME);
+    it.space_due = it.space().1.unwrap();
+    assert_eq!(it.due(), [CAME + LONG], "precondition");
+    assert!(it.space_due >= CAME + SETTLE + 75 * MINUTE, "precondition");
+    it
+}
+
+impl Waits {
+    /// `action` is `add`, `remove` or `switch` (to exactly these).
+    fn payload(&self, action: &str, who: &[&str], notify: &str) -> Value {
+        let ids = who.iter().map(|n| &self.ids[["Kai", "June", "Rin", "Lee"].iter().position(|m| m == n).unwrap()]);
+        let entries: Vec<Value> =
+            ids.map(|id| json!({"subject_type": "member", "subject_id": id, "level": "front"})).collect();
+        let mut payload = match action {
+            "add" => json!({"entry": entries[0]}),
+            "remove" => json!({"subject_type": "member", "subject_id": entries[0]["subject_id"]}),
+            _ => json!({"entries": entries}),
+        };
+        payload["notify"] = json!(notify);
+        payload
+    }
+
+    fn send(&mut self, action: &str, who: &[&str], notify: &str, at: i64) -> String {
+        let payload = self.payload(action, who, notify);
+        self.w.body(self.named, action, payload, at)
+    }
+
+    fn undo(&mut self, op: &str, at: i64) {
+        self.w.body(self.named, "retract", json!({"target_op_id": op}), at);
+    }
+
+    fn due(&self) -> Vec<i64> {
+        pending_reveals(&self.w).iter().map(|(_, at)| *at).collect()
+    }
+
+    /// Whom the space sees, sorted, and when what waits is due.
+    fn space(&self) -> (Vec<String>, Option<i64>) {
+        let sql = "SELECT coalesce(entries, '[]'), due_at FROM space_front_view";
+        let (entries, due): (String, _) = self.w.c.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let entries: Vec<Value> = serde_json::from_str(&entries).unwrap();
+        let mut names: Vec<_> = entries.iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        (names, due)
+    }
+
+    /// Until `due` both see Rin and Lee; from then on `then`, with a space told by `space_due` at the latest.
+    fn told(&self, at: &str, due: i64, space_due: i64, then: &[&str]) {
+        let before = ["Lee", "Rin"].map(String::from).to_vec();
+        for (when, seen) in [(due - 1, None), (due, Some(then))] {
+            notifier::process_due(&self.w.c, when).unwrap();
+            let seen = seen.map_or(before.clone(), |s| s.iter().map(|n| n.to_string()).collect());
+            assert_eq!(self.w.sorted_view(), seen, "{at}: the friend");
+        }
+        if space_due > due {
+            notifier::process_due(&self.w.c, space_due - 1).unwrap();
+            assert_eq!(self.space().0, before, "{at}: the space, too soon");
+        }
+        notifier::process_due(&self.w.c, space_due.max(due)).unwrap();
+        assert_eq!(self.space().0, then, "{at}: the space");
+    }
+}
+
+/// Kai came with an extra delay. Whoever comes or goes a minute later is told with them, at the later time, says
+/// its own time, and alerts as it asked. The same for a leave with an extra delay, and through further switches.
+#[test]
+fn an_extra_delay_outlasts_a_newer_switch() {
+    for named in [false, true] {
+        for notify in ["default", "silent", "extra_delay"] {
+            let at = format!("named {named}, {notify}");
+            let mut h = waits(named, "add", "Kai");
+            h.send("add", &["June"], notify, CAME + MINUTE);
+            h.send("remove", &["Lee"], notify, CAME + 2 * MINUTE);
+            let due = if notify == "extra_delay" { CAME + 2 * MINUTE + LONG } else { CAME + LONG };
+            assert_eq!(h.due(), [due], "{at}");
+            let space_due = h.space().1.unwrap();
+            assert!(space_due >= h.space_due && (notify == "extra_delay" || space_due == h.space_due), "{at}");
+            h.told(&at, due, space_due, &["June", "Kai", "Rin"]);
+            assert_eq!(h.w.since(), CAME + 2 * MINUTE, "{at}");
+            let alerts = if notify == "silent" { 1 } else { 2 };
+            assert_eq!(h.w.inbox().len(), alerts, "{at}: {:?}", h.w.inbox());
+            if alerts == 2 {
+                assert_eq!(h.w.inbox()[0], "Kai & June are fronting", "{at}");
+            }
+        }
+        let mut h = waits(named, "remove", "Rin");
+        h.send("add", &["June"], "default", CAME + MINUTE);
+        assert_eq!((h.due(), h.space().1), (vec![CAME + LONG], Some(h.space_due)), "named {named}: a leave");
+        h.told(&format!("named {named}: a leave"), CAME + LONG, h.space_due, &["June", "Lee"]);
+    }
+}
+
+/// `now` tells all that waits, with it. An older one that syncs late does not.
+#[test]
+fn now_overrides_an_extra_delay_that_waits() {
+    for named in [false, true] {
+        let mut h = waits(named, "add", "Kai");
+        let at = CAME + MINUTE;
+        h.send("add", &["June"], "now", at);
+        assert_eq!(h.due(), [at + SETTLE], "named {named}");
+        let space_due = h.space().1.unwrap();
+        // (a space's own delay is never shortened)
+        assert!((at + SETTLE + 15 * MINUTE..=at + SETTLE + 23 * MINUTE).contains(&space_due), "named {named}");
+        h.told(&format!("named {named}"), at + SETTLE, space_due, &["June", "Kai", "Lee", "Rin"]);
+
+        let mut h = waits(named, "add", "Kai");
+        let payload = h.payload("add", &["June"], "now");
+        let late = h.w.body_op(named, "add", payload, CAME - MINUTE);
+        h.w.accept_from("tablet", late, at);
+        assert_eq!((h.due(), h.space().1), (vec![CAME + LONG], Some(h.space_due)), "named {named}: an older one");
+    }
+}
+
+/// Kai leaves again before anybody was told: nothing of that switch is left to tell, and the next one has its own
+/// time. So with a leave taken back by a later switch.
+#[test]
+fn an_extra_delay_ends_with_what_it_was_for() {
+    for named in [false, true] {
+        for (action, who, then) in [("add", "Kai", &["June", "Lee", "Rin"]), ("remove", "Rin", &["June", "Lee", "Rin"])]
+        {
+            let at = format!("named {named}: {action} {who}");
+            let next = CAME + MINUTE;
+            let mut h = waits(named, action, who);
+            h.send("switch", then, "default", next);
+            assert_eq!(h.due(), [next + USUAL], "{at}");
+            let space_due = h.space().1.unwrap();
+            assert!(space_due <= next + SETTLE + 23 * MINUTE, "{at}");
+            h.told(&at, next + USUAL, space_due, then);
+        }
+        // …also when somebody came in between, whom the extra delay was never for
+        let mut h = waits(named, "add", "Kai");
+        h.send("add", &["June"], "default", CAME + MINUTE);
+        h.send("remove", &["Kai"], "default", CAME + 2 * MINUTE);
+        assert_eq!(h.due(), [CAME + 2 * MINUTE + USUAL], "named {named}");
+        // …but moved to be there with somebody else, Kai still waits
+        let mut h = waits(named, "add", "Kai");
+        h.send("switch", &["Kai", "June"], "default", CAME + MINUTE);
+        assert_eq!((h.due(), h.space().1), (vec![CAME + LONG], Some(h.space_due)), "named {named}");
+    }
+}
+
+/// An undo of the newer switch gives the first one's reveal back as it was, also after `now`. An undo of the first
+/// leaves the newer one its own time and alert, and brings nothing forward.
+#[test]
+fn an_undo_beside_an_extra_delay() {
+    for named in [false, true] {
+        for notify in ["default", "now"] {
+            let mut h = waits(named, "add", "Kai");
+            let one = pending_for(&h.w, &h.w.friend);
+            let newer = h.send("add", &["June"], notify, CAME + MINUTE);
+            h.undo(&newer, CAME + MINUTE + 5_000);
+            assert_eq!(pending_for(&h.w, &h.w.friend), one, "named {named}, {notify}: the newer one undone");
+            if notify == "default" {
+                assert_eq!(h.space().1, Some(h.space_due), "named {named}: the space");
+                h.told(&format!("named {named}"), CAME + LONG, h.space_due, &["Kai", "Lee", "Rin"]);
+                assert_eq!((h.w.since(), h.w.inbox()[0].as_str()), (CAME, "Kai is fronting"), "named {named}");
+            }
+        }
+        let mut h = waits(named, "add", "Kai");
+        h.send("add", &["June"], "default", CAME + MINUTE);
+        let extra = h.extra.clone();
+        h.undo(&extra, CAME + 2 * MINUTE);
+        assert_eq!((h.due(), h.space().1), (vec![CAME + LONG], Some(h.space_due)), "named {named}: the first undone");
+        h.told(&format!("named {named}: the first undone"), CAME + LONG, h.space_due, &["June", "Lee", "Rin"]);
+        assert_eq!((h.w.since(), h.w.inbox()[0].as_str()), (CAME + MINUTE, "June is fronting"), "named {named}");
+    }
+}
+
+/// **Not solved:** a space keeps no history of what waited, so after `now` is undone the first switch has only the
+/// usual delay there, from the undo on. It would need a column.
+#[test]
+#[ignore = "known gap (D-550): a space forgets an extra delay that an undone `now` overrode"]
+fn a_space_remembers_an_extra_delay_after_now_is_undone() {
+    let mut h = waits(false, "add", "Kai");
+    let newer = h.send("add", &["June"], "now", CAME + MINUTE);
+    h.undo(&newer, CAME + MINUTE + 5_000);
+    assert_eq!(h.space().1, Some(h.space_due));
+}

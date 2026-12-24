@@ -1154,7 +1154,7 @@ fn section_8_4_follower_surfaces_table_matrix() {
     let _restored_sw = push(&conn, &s2, switch_op(&s2, 33, &rin, now + 4000), now + 4000, true);
 
     chorus_server::notifier::on_policy_change(&conn, &acct, now + 5000).unwrap();
-    chorus_server::space_fronts::on_change(&conn, &acct, false, now + 5000).unwrap();
+    chorus_server::space_fronts::on_change(&conn, &acct, None, now + 5000).unwrap();
     chorus_server::notifier::process_due(&conn, now + 200_000).unwrap();
     chorus_server::space_fronts::process_due(&conn, now + 200_000).unwrap();
 

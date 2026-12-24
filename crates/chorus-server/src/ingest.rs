@@ -708,7 +708,7 @@ pub(crate) fn close_unpacked(conn: &Connection, ops: &[Op], record: &mut Op, now
     if fronts {
         // Not a narrowing: with the switch that is current gone, who was there before is in front again.
         crate::notifier::on_undone(conn, account, undone, now)?;
-        crate::space_fronts::on_change(conn, account, false, now)?;
+        crate::space_fronts::on_change(conn, account, None, now)?;
         crate::activity::handovers_after_front(conn, account, record, now)?;
     } else if shifted {
         crate::notifier::narrow_pending_and_shown(conn, account, now)?;
@@ -796,8 +796,7 @@ fn store(
         let causes = crate::held::released_causes(conn, account, &o.id, before_ledger.as_ref(), after_ledger.as_ref())?;
         if !causes.is_empty() {
             crate::notifier::on_released_causes(conn, account, &causes, before, now)?;
-            let extra = causes.iter().any(|c| c.notify == chorus_core::front::Notify::ExtraDelay);
-            crate::space_fronts::on_change(conn, account, extra, now)?;
+            crate::space_fronts::on_change(conn, account, crate::space_fronts::released(&causes), now)?;
             for cause in &causes {
                 if (cause.front_id == account || cause.front_id.is_empty())
                     && let Some(target_op) = oplog::by_id(conn, &cause.target_op_id)?
@@ -816,7 +815,7 @@ fn store(
             // Opus H4: any other live resolution that removes an already-shown change releases
             // nothing, so withdraw what is gone without pinging (true no-ops stay silent).
             crate::notifier::on_narrowed_front(conn, account, before, now)?;
-            crate::space_fronts::on_change(conn, account, false, now)?;
+            crate::space_fronts::on_change(conn, account, None, now)?;
         }
     } else if !skip_presence_hooks
         && !is_replacement
@@ -865,10 +864,9 @@ fn store(
         && o.kind.starts_with("front.")
         && let Some(account) = acct_opt
     {
-        let extra = o.payload.get("notify").and_then(serde_json::Value::as_str) == Some("extra_delay");
-        crate::space_fronts::on_change(conn, account, extra, now)?;
+        crate::space_fronts::on_change(conn, account, crate::space_fronts::sent(account, o), now)?;
     } else if !preserved && let Some(account) = crate::space_fronts::affected(o) {
-        crate::space_fronts::on_change(conn, &account, false, now)?;
+        crate::space_fronts::on_change(conn, &account, None, now)?;
     }
     // a member's state reaches followers only through a reveal of the front (D-138)
     if !preserved
@@ -901,7 +899,7 @@ fn store(
         let subject_type = o.kind.split_once('.').map(|(kind, _)| kind).unwrap_or_default();
         if crate::fronts::has_current_reference(conn, account, subject_type, id)? {
             crate::notifier::on_late_parent(conn, account, id, now)?;
-            crate::space_fronts::on_change(conn, account, false, now)?;
+            crate::space_fronts::on_change(conn, account, None, now)?;
         }
     }
     // what other accounts are shown of the relations waits for its own release (D-197, R2f2b)

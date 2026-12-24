@@ -61,7 +61,8 @@ S ─▶ settle ─▶ per-switch ─▶ visible diff for F ─▶ per-member �
 2. **Per-switch** (`switch.notify`, chosen in the switcher; default `default`):
    `silent` (no notification, but still revealed on schedule — §5), `default`, `now` (skip random
    delay where the ceiling allows `allow_now`), `extra_delay` (adds the system's
-   `extra_delay_range`).
+   `extra_delay_range`). An extra delay lasts through the switches after it, until what it was for is told or
+   is no longer so; one sent with `now` ends it (item 8, D-550).
 3. **Visible diff.** Compute F's view of the front before and after (only subjects F may see;
    levels F may see). Hidden subjects are omitted or shown as "someone" per ceiling
    `hidden_subjects`. If the visible diff is empty → stop.
@@ -78,7 +79,9 @@ S ─▶ settle ─▶ per-switch ─▶ visible diff for F ─▶ per-member �
 8. **Supersede** (ceiling `stacking`):
    - `collapse` (default): a newer pending notification to F about A cancels older pending ones;
      the survivor describes the latest visible state ("Kai & June are fronting"). One that tells of an
-     older change than an item it cancels takes that item's `due_at` if it is later (§3, D-549).
+     older change than an item it cancels takes that item's `due_at` if it is later (§3, D-549). So does one
+     that cancels an item sent with `extra_delay`, as long as somebody who came or went by that item is
+     still news to F; a newer one sent with `now` doesn't (D-550).
    - `sequence`: every switch is delivered, in order; `due_at` is bumped so order is preserved.
 9. **Fuzz displayed time** (§3 `time`). The notification shows `displayed_time`, never the raw
    time. Guarantee: `displayed_time ≤ delivered_at` and non-decreasing per (F, A).
@@ -123,8 +126,13 @@ them: they come in alone, from then on.
 An older change that reaches us late (D-549) replaces what waits too, and brings none of it forward: its
 reveal is due no sooner than each newer change it replaced was, whatever delay the older one asked for. It
 shows who is in front now, so it says the time of the newest change in it, and alerts as that one asked. A
-correction that joined what waited, and moved it, counts as a change from when it was made; so does a redo. A
-newer switch sent with `now` is still told at once.
+correction that joined what waited, and moved it, counts as a change from when it was made; so does a redo.
+
+**An extra delay that waits (D-550)** is kept by the newer switches that take its place: all is told together,
+at the later time, with the time and alert of the newest. Is nobody left who came or went by the switch it was
+asked for (they left again, or came back), the newer switch has its own delay. A newer switch sent with `now` tells
+everything that waits, after the settle time. Where the friend's ceiling doesn't allow `now`, it still ends the
+extra delay, and the usual one is left.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
 it had replaced waits again as it was, with its time, delay and alert. If the mistake was already
@@ -253,7 +261,7 @@ Rules:
    reveal time** — the `due_at` computed in §2.7 — whether or not a notification is delivered
    (muted, silent switch, prefs-filtered, digest). Silent switches still reveal on the default
    schedule; `silent` means "don't ping", not "rewrite history". A late, older change never brings a
-   waiting reveal forward (D-549).
+   waiting reveal forward (D-549), and only `now` ends an extra delay early (D-550).
    *Exception:* `switch_notifications: false` + `share_current_front: false` → never revealed.
 2. `displayed_since` in the view is fuzzed with the same `time` rule.
 3. View-sync frames for F are emitted at reveal time only. No version bumps, counters or `ETag`s
@@ -327,7 +335,9 @@ Rules:
    default 15, drawn between it and 1.5×) + extra delays (`notify: extra_delay`, a member's
    `extra_delay_range`), counted from when the server accepted the change, never from an earlier
    switch time and never shortened by `notify: now`; a newer change replaces the pending one with
-   its own due time. What held review takes back leaves what waits without moving it, unless somebody
+   its own due time, but no sooner than the pending one's as long as anybody who came or went by it is still
+   news to the space (D-550). A switch sent with `now`, with nothing newer known, drops that and has the space's
+   whole delay from then. What held review takes back leaves what waits without moving it, unless somebody
    the space already sees goes: that is moved to a whole delay from then. Names are snapshotted when
    queued; no avatars, states, times, history, stats,
    inbox items or pings. Switching it off, leaving or being removed deletes the view at once (and

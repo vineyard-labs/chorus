@@ -135,10 +135,16 @@ struct Queued {
     /// in between, or it is a redo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     happened_at: Option<i64>,
-    /// D-549: what this older change replaced though it is newer, and carries in its view; and the correction
-    /// that joined it last ([`Queued::corrected`]).
+    /// What this change replaced and carries in its view, though it may not cut it short ([`Queued::carry`]); and
+    /// the correction that joined it last ([`Queued::corrected`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     carries: Vec<Carried>,
+    /// D-550, with an extra delay: who came by this change, and who went, as it was made. (An undo of an earlier
+    /// one changes `before`, not what the delay was asked for.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    came: Vec<Seen>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    went: Vec<Seen>,
     /// D-531: what the follower knew, or was about to, when this was planned: what undoing it
     /// gives back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -154,8 +160,8 @@ struct Queued {
     undone: bool,
 }
 
-/// A change that waited when an older one was told and took its place (D-549), or a correction that joined the
-/// reveal: its time, delay and alert are those of the reveal that carries it now.
+/// A change that waited when another took its place and that the other may not cut short: a newer one (D-549),
+/// one sent with an extra delay (D-550), or a correction that joined the reveal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Carried {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +172,45 @@ struct Carried {
     tz_offset_min: i32,
     notify: Notify,
     draws: Draws,
+    /// When it is due.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    due: i64,
+    /// [`Queued::came`] and [`Queued::went`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    came: Vec<Seen>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    went: Vec<Seen>,
+}
+
+/// The same somebody, in whatever layer? (Nothing tells one "Someone" from another but their layer.)
+fn same_one(a: &Seen, b: &Seen) -> bool {
+    match (a, b) {
+        (
+            Seen::Subject { subject_type: at, subject_id: a, .. },
+            Seen::Subject { subject_type: bt, subject_id: b, .. },
+        ) => (at, a) == (bt, b),
+        _ => a.same_place(b),
+    }
+}
+
+/// Who comes and who goes from `before` to `after`.
+fn turns(before: &[Seen], after: &[Seen]) -> (Vec<Seen>, Vec<Seen>) {
+    let came = after.iter().filter(|e| !before.contains(e));
+    let went = before.iter().filter(|e| !has(after, e));
+    (came.cloned().collect(), went.cloned().collect())
+}
+
+/// **D-550, for friends and spaces alike:** is anything of what waited, `came` and `went`, still news in `view` to
+/// somebody who is `shown` that? Somebody who came may be in another layer by now.
+fn untold((came, went): (&[Seen], &[Seen]), view: &[Seen], shown: &[Seen]) -> bool {
+    came.iter().any(|e| view.iter().any(|now| same_one(now, e) && !shown.contains(now)))
+        || went.iter().any(|e| !has(view, e) && has(shown, e))
+}
+
+/// Is anything of a view that waits still to be told once `view` takes its place ([`untold`])?
+pub(crate) fn outlasts(waiting: &[Seen], view: &[Seen], shown: &[Seen]) -> bool {
+    let (came, went) = turns(shown, waiting);
+    untold((&came, &went), view, shown)
 }
 
 impl Carried {
@@ -184,28 +229,42 @@ impl Queued {
         self.happened_at.unwrap_or(self.occurred_at)
     }
 
-    /// **D-549, and its one place:** a reveal that takes the place of `waiting` keeps what of it is newer
-    /// than itself, or counts from later (a redo of an older change). Whether there was any: then it is due no
-    /// sooner than `waiting` was.
-    fn carry(&mut self, waiting: &Queued) -> bool {
+    /// **D-549 and D-550, and their one place:** a reveal that takes the place of `waiting` keeps what of it
+    /// - is newer than itself, or counts from later (a redo of an older change);
+    /// - was sent with an extra delay and is still news, in part at least, to a follower who is `shown` that,
+    ///   unless its own change was sent with `now`.
+    ///
+    /// It is due no sooner than any of these: the latest of their times.
+    fn carry(&mut self, waiting: &Row, shown: &[Seen]) -> Option<i64> {
+        let q = &waiting.q;
         let own = Carried {
-            cause: waiting.cause.clone(),
-            occurred_at: waiting.occurred_at,
-            happened_at: waiting.happened_at,
-            tz_offset_min: waiting.tz_offset_min,
-            notify: waiting.notify,
-            draws: waiting.draws,
+            cause: q.cause.clone(),
+            occurred_at: q.occurred_at,
+            happened_at: q.happened_at,
+            tz_offset_min: q.tz_offset_min,
+            notify: q.notify,
+            draws: q.draws,
+            due: waiting.due,
+            came: q.came.clone(),
+            went: q.went.clone(),
         };
-        let (had, happened) = (self.carries.len(), self.happened());
-        let newer = waiting.carries.iter().chain([&own]).filter(|c| c.happened().max(c.occurred_at) > happened);
-        self.carries.extend(newer.cloned());
-        self.carries.len() > had
+        let kept = |c: &&Carried| {
+            c.happened().max(c.occurred_at) > self.happened()
+                || (self.notify != Notify::Now && untold((&c.came, &c.went), &self.view, shown))
+        };
+        let mut kept: Vec<Carried> = q.carries.iter().chain([&own]).filter(kept).cloned().collect();
+        for c in kept.iter_mut().filter(|c| c.due == 0) {
+            c.due = waiting.due; // a row of an older build, which didn't say
+        }
+        let due = kept.iter().map(|c| c.due).max();
+        self.carries.extend(kept);
+        due
     }
 
-    /// A correction made at `now` joined this reveal and moved it. An older change that takes its place keeps
-    /// that limit as any newer change's ([`Queued::carry`]). It has no time or alert to give, and the last one
-    /// counts.
-    fn corrected(&mut self, now: i64) {
+    /// A correction made at `now` joined this reveal and moved it to `due`. An older change that takes its place
+    /// keeps that limit as any newer change's ([`Queued::carry`]). It has no time or alert to give, and the last
+    /// one counts.
+    fn corrected(&mut self, now: i64, due: i64) {
         self.carries.retain(Carried::tells);
         self.carries.push(Carried {
             cause: None,
@@ -214,6 +273,9 @@ impl Queued {
             tz_offset_min: 0,
             notify: Notify::Silent,
             draws: self.draws,
+            due,
+            came: Vec::new(),
+            went: Vec::new(),
         });
     }
 
@@ -1761,6 +1823,9 @@ fn queue_for_front(
             let from = redo.map(|(_, origin)| origin).or_else(|| at.map(|_| origin.clone()));
             let Origin { cause, also, released } = from.unwrap_or_default();
             (q.cause, q.also, q.released) = (cause, also, released);
+            if q.notify == Notify::ExtraDelay {
+                (q.came, q.went) = turns(&q.before, &q.view);
+            }
             source = at.and_then(|at| at.id.clone());
             if let Some(last) = queued.last() {
                 (q.states_due, q.states_at) = (last.q.states_due, last.q.states_at);
@@ -1770,9 +1835,7 @@ fn queue_for_front(
             let (cancel, due) = notify::supersede(ceiling.stacking, &waiting, new.due);
             new.due = due;
             for r in queued.iter().filter(|r| cancel.contains(&r.id)) {
-                if new.q.carry(&r.q) {
-                    new.due = new.due.max(r.due);
-                }
+                new.due = new.due.max(new.q.carry(r, &shown.view).unwrap_or(new.due));
             }
             for id in &cancel {
                 conn.execute(
@@ -1808,7 +1871,7 @@ fn queue_for_front(
                     draws: last.q.draws,
                 };
                 last.due = last.due.max(notify::due_at(ceiling, &due));
-                last.q.corrected(now);
+                last.q.corrected(now, last.due);
             }
             last.q.view = view;
         }
@@ -1876,7 +1939,7 @@ fn queue_for_front(
 /// When a row is due under the rules as they are now, never sooner than it was: `(due, states_due)`.
 /// The delay is the owner's: it covers everyone `new` to the follower, whatever they chose to be
 /// alerted about.
-fn schedule<'a>(r: &Row, new: impl Iterator<Item = &'a Seen>, a: &Audience) -> (i64, i64) {
+fn schedule<'a>(r: &mut Row, new: impl Iterator<Item = &'a Seen>, a: &Audience) -> (i64, i64) {
     let extra: Vec<_> = new
         .filter_map(|e| match e {
             Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => a.member_rules(subject_id).extra,
@@ -1889,7 +1952,10 @@ fn schedule<'a>(r: &Row, new: impl Iterator<Item = &'a Seen>, a: &Audience) -> (
     };
     let states = r.q.states_at.map_or(0, |t| at(t, t, Notify::Default, &[], r.q.draws)).max(r.q.states_due);
     let own = at(r.q.occurred_at, r.accepted_at, r.q.notify, &extra, r.q.draws);
-    let carried = r.q.carries.iter().map(|c| at(c.occurred_at, r.accepted_at, c.notify, &extra, c.draws)).max();
+    for c in &mut r.q.carries {
+        c.due = c.due.max(at(c.occurred_at, r.accepted_at, c.notify, &extra, c.draws));
+    }
+    let carried = r.q.carries.iter().map(|c| c.due).max();
     (r.due.max(own).max(carried.unwrap_or(own)).max(states), states)
 }
 

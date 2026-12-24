@@ -13,13 +13,17 @@
 //!   ([`process_due`]): settle (15 s) + the space's own delay (`fronts_delay_min`, default 15;
 //!   drawn between it and 1.5 times it) + a member's extra delay, counted from when the server
 //!   accepted the change, never from an earlier (offline) switch time. A newer change replaces
-//!   what is pending and is due from its own acceptance, so nothing shows before its delay.
+//!   what is pending and is due from its own acceptance, so nothing shows before its delay. As long as
+//!   somebody who waits is still news, it is due no sooner than they were, unless it was sent with `now`
+//!   (D-550): it drops an extra delay that waits, never the space's own.
 //! - **Who:** `GET /spaces/{id}/fronts` shows a sharing account to present members of the space
 //!   only, while the sharer is still in it and still sharing. Switching it off, leaving or being
 //!   removed deletes the view at once; switching it on again starts from a fresh reveal.
 
 use std::collections::BTreeSet;
 
+use chorus_core::front::Notify;
+use chorus_core::front_history::{Action, Change, Event};
 use chorus_core::notify::{self, Audience, DelayRange, Draws, ScheduleIn, Seen};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -72,13 +76,7 @@ fn shown(conn: &Connection, account: &str, view: &[Seen]) -> anyhow::Result<Vec<
 }
 
 /// When a change that the server took in at `now` may show: the space's whole delay later.
-fn reveal_at(
-    ceiling: &notify::Ceiling,
-    delay_min: i64,
-    how: chorus_core::front::Notify,
-    member_extra: &[DelayRange],
-    now: i64,
-) -> i64 {
+fn reveal_at(ceiling: &notify::Ceiling, delay_min: i64, how: Notify, member_extra: &[DelayRange], now: i64) -> i64 {
     let mut c = ceiling.clone();
     c.delay = DelayRange { min_s: delay_min * 60, max_s: delay_min * 90 };
     c.allow_now = false;
@@ -103,11 +101,43 @@ fn parse(s: Option<String>) -> Option<Vec<Shown>> {
     s.and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// A switch as it was sent: its `notify`, and when it happened.
+pub type Sent = (Notify, i64);
+
+/// What a front op says of itself; `None`: it is no switch.
+pub fn sent(account: &str, op: &chorus_core::op::Op) -> Option<Sent> {
+    let event = Event::from_op(account, op).ok().flatten()?;
+    match event.action {
+        Action::Change(Change::Switch { notify, .. } | Change::Add { notify, .. } | Change::Remove { notify, .. }) => {
+            Some((notify, event.occurred_at))
+        }
+        _ => None,
+    }
+}
+
+/// Of held switches let in together: the extra delay of any, else the newest one's word.
+pub fn released(causes: &[crate::held::ReleasedCause]) -> Option<Sent> {
+    causes.iter().map(|c| (c.notify, c.occurred_at)).max_by_key(|(how, at)| (*how == Notify::ExtraDelay, *at))
+}
+
+/// Does this switch override what waits (D-550)? One sent with `now` does, unless something newer happened: an
+/// older one that syncs late pulls nothing forward (D-549).
+fn overrides(conn: &Connection, account: &str, sent: Option<Sent>) -> anyhow::Result<bool> {
+    let Some((Notify::Now, at)) = sent else { return Ok(false) };
+    Ok(conn
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
+               AND kind GLOB 'front.*' AND coalesce(occurred_at, device_at) > ?2
+               AND coalesce(json_extract(payload, '$.effective_at'), occurred_at) > ?2)",
+        )?
+        .query_row(params![account, at], |r| r.get(0))?)
+}
+
 /// Something about `account`'s front, its sharing policy or its spaces changed (inside the ingest
 /// transaction, live ingest only): views of spaces it no longer shares with are withdrawn at once,
-/// and each space it shares with gets a pending reveal if what it may see changed. `extra` is a
-/// switch sent with `notify: extra_delay`.
-pub fn on_change(conn: &Connection, account: &str, extra: bool, now: i64) -> anyhow::Result<()> {
+/// and each space it shares with gets a pending reveal if what it may see changed. `sent`: the switch
+/// that did it, if one did.
+pub fn on_change(conn: &Connection, account: &str, sent: Option<Sent>, now: i64) -> anyhow::Result<()> {
     let spaces = sharing_spaces(conn, account)?;
     let keep = serde_json::to_string(&spaces.iter().map(|(s, _)| s).collect::<Vec<_>>())?;
     conn.execute(
@@ -120,11 +150,14 @@ pub fn on_change(conn: &Connection, account: &str, extra: bool, now: i64) -> any
     let (view, ceiling) = view_now(conn, account)?;
     let policies = crate::notifier::policies(conn, account)?;
     for (space, delay_min) in spaces {
-        let row: Option<(Option<String>, Option<String>)> = conn
-            .prepare_cached("SELECT entries, pending FROM space_front_view WHERE space_id = ?1 AND account_id = ?2")?
-            .query_row(params![space, account], |r| Ok((r.get(0)?, r.get(1)?)))
+        let row: Option<(Option<String>, Option<String>, Option<i64>)> = conn
+            .prepare_cached(
+                "SELECT entries, pending, due_at FROM space_front_view WHERE space_id = ?1 AND account_id = ?2",
+            )?
+            .query_row(params![space, account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-        let (entries, pending) = row.map(|(e, p)| (parse(e), parse(p))).unwrap_or((None, None));
+        let (entries, pending, was_due) =
+            row.map(|(e, p, due)| (parse(e), parse(p), due)).unwrap_or((None, None, None));
         let (shown_seen, pending_seen) = (entries.as_deref().map(seen_in), pending.as_deref().map(seen_in));
         if pending_seen.as_ref().or(shown_seen.as_ref()) == Some(&view) {
             continue; // nothing new to tell
@@ -148,8 +181,14 @@ pub fn on_change(conn: &Connection, account: &str, extra: bool, now: i64) -> any
                 _ => None,
             })
             .collect();
-        let how = if extra { chorus_core::front::Notify::ExtraDelay } else { chorus_core::front::Notify::Default };
-        let due = reveal_at(&ceiling, delay_min, how, &member_extra, now);
+        let how = if matches!(sent, Some((Notify::ExtraDelay, _))) { Notify::ExtraDelay } else { Notify::Default };
+        let mut due = reveal_at(&ceiling, delay_min, how, &member_extra, now);
+        if let (Some(waiting), Some(was)) = (&pending_seen, was_due.filter(|was| *was > due))
+            && crate::notifier::outlasts(waiting, &view, shown_seen.as_deref().unwrap_or_default())
+            && !overrides(conn, account, sent)?
+        {
+            due = was; // D-550
+        }
         let pending = serde_json::to_string(&shown(conn, account, &view)?)?;
         conn.execute(
             "INSERT INTO space_front_view(space_id, account_id, pending, due_at) VALUES (?1, ?2, ?3, ?4)
@@ -226,7 +265,7 @@ pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> a
                 let stay = |view: &[Seen]| intersect_shown_with_safe(&shown, view).len();
                 let mut due = due_at;
                 if stay(&narrowed_seen) < stay(&seen_in(&pend)) {
-                    let whole = reveal_at(&ceiling, delay_min, chorus_core::front::Notify::Default, &[], now);
+                    let whole = reveal_at(&ceiling, delay_min, Notify::Default, &[], now);
                     due = due.max(Some(whole));
                 }
                 conn.execute(
@@ -237,7 +276,7 @@ pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> a
         } else if let Some(ent) = entries {
             let narrowed = intersect_shown_with_safe(&ent, &safe_view);
             if narrowed.len() < ent.len() {
-                let due = reveal_at(&ceiling, delay_min, chorus_core::front::Notify::Default, &[], now);
+                let due = reveal_at(&ceiling, delay_min, Notify::Default, &[], now);
                 conn.execute(
                     "UPDATE space_front_view SET pending = ?3, due_at = ?4 WHERE space_id = ?1 AND account_id = ?2",
                     params![space, account, serde_json::to_string(&narrowed)?, due],
