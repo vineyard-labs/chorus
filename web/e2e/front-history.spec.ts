@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { STATED_CAPS } from '../src/lib/sync/caps';
 import { enrol, go, invite } from './helpers';
 
 test('named history separates inherited changes from offline editable saved entries', async ({ browser }, info) => {
@@ -13,7 +14,7 @@ test('named history separates inherited changes from offline editable saved entr
   });
   try {
     await enrol(page, invite('system'), 'History check');
-    const seeded = await page.evaluate(async () => {
+    const seeded = await page.evaluate(async (caps) => {
       const dev = await new Promise<{ device_id: string; short_id: string; account_id: string; session: string }>((resolve, reject) => {
         const open = indexedDB.open('chorus');
         open.onerror = () => reject(open.error);
@@ -39,7 +40,8 @@ test('named history separates inherited changes from offline editable saved entr
       await new Promise<void>((resolve, reject) => {
         const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/v1/sync`);
         const timeout = setTimeout(() => { socket.close(); reject(Error('History fixture did not sync')); }, 10_000);
-        socket.onopen = () => socket.send(JSON.stringify({ t: 'hello', token: dev.session, device_id: dev.device_id, cursors: {}, clock: { wall: now }, outbox: 0 }));
+        // the app's own capabilities: without them the server takes this socket for an older app
+        socket.onopen = () => socket.send(JSON.stringify({ t: 'hello', token: dev.session, device_id: dev.device_id, caps, cursors: {}, clock: { wall: now }, outbox: 0 }));
         socket.onerror = () => { clearTimeout(timeout); reject(Error('History fixture socket failed')); };
         socket.onmessage = (event) => {
           const f = JSON.parse(event.data);
@@ -55,7 +57,7 @@ test('named history separates inherited changes from offline editable saved entr
         };
       });
       return { body: dev.account_id, chorus };
-    });
+    }, [...STATED_CAPS]);
     // The fixture used this device's separate socket; its own writes are not fanned back to
     // another socket with the same device ID. Reconnect the app to read those accepted ops.
     await page.reload();
