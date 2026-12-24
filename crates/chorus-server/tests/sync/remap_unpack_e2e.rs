@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use chorus_core::identity::held::{self as core_held, Part};
+use chorus_core::sync::Frame;
 use chorus_server::{auth, db, held, notifier, oplog};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -136,7 +137,8 @@ fn follower_sees(s: &Srv, w: &Watch) -> String {
 /// The laptop, offline, replaces Kit and plans Kit's switch and a held one for Trash, while the phone
 /// writes switches the laptop never saw: the remap is held. The server restarts before the Apply. Then the
 /// phone applies it: every device ends as the server, the follower keeps seeing Kit until their going is
-/// revealed, and never sees the held switch.
+/// revealed, and never sees the held switch. The follower's own app, connected all the while, is sent
+/// nothing: not of the held remap, not of the Apply, not of what the server makes of the plan.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_held_remap_with_a_plan_across_a_restart() {
     let dir = common::TestDir::new("unpack-e2e-restart");
@@ -150,6 +152,7 @@ async fn e2e_held_remap_with_a_plan_across_a_restart() {
     let lap = link(&s, &sys, 93).await;
     let mut phone = Dev::new("phone", &sys, 1);
     let mut laptop = Dev::new("laptop", &lap, 2);
+    let mut other = Dev::new("the follower's", &friend, 3);
     phone.connect(&s).await;
     phone.drain().await;
     follow(&s, &friend, &mut phone, "stars").await;
@@ -161,6 +164,9 @@ async fn e2e_held_remap_with_a_plan_across_a_restart() {
     let held = [p.zed.as_str(), p.kb.as_str(), "Zed", "Kb"];
     follower_never_sees(&s, &watch, &held, Some(&p.kit), "set up");
     agree(&s, &mut laptop, "set up");
+    other.connect(&s).await;
+    other.drain().await;
+    let nothing = Vec::<Frame>::new();
 
     laptop.drop_socket();
     let header = p.replace(&mut laptop, &[&p.switched, &held_switch]).await;
@@ -180,12 +186,13 @@ async fn e2e_held_remap_with_a_plan_across_a_restart() {
         }
     };
     all_agree(&s, &mut phone, &mut laptop, BEFORE(), "held");
+    assert_eq!(other.frames().await, nothing, "held");
     follower_never_sees(&s, &watch, &held, Some(&p.kit), "held");
 
     let cfg = s.stop().await;
     s = serve(cfg, true).await;
     assert_eq!(made(&s.conn()), Vec::<String>::new(), "a start unpacks nothing that waits");
-    for d in [&mut phone, &mut laptop] {
+    for d in [&mut phone, &mut laptop, &mut other] {
         d.reload();
         d.connect(&s).await;
         d.drain().await;
@@ -205,6 +212,11 @@ async fn e2e_held_remap_with_a_plan_across_a_restart() {
         caught_up(&s, d, &unpacked(&header, 2)).await;
     }
     all_agree(&s, &mut phone, &mut laptop, AFTER(), "applied");
+    assert_eq!(other.frames().await, nothing, "applied");
+    let scope = other.own_scope();
+    let own = other.write("pref.set", &scope, None, json!({"device": "", "key": "notify_chat", "value": {}})).await;
+    committed_by(&s, &mut other, &own).await;
+    assert!(!other.rows.contains_key(&header), "and what it is sent for itself has nothing of it");
     follower_never_sees(&s, &watch, &held, Some(&p.rin), "applied");
     assert!(!follower_sees(&s, &watch).contains(&p.kit), "who was there before Kit's switch is in front again");
 

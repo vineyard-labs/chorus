@@ -218,6 +218,16 @@ fn differences(a: &[(String, String)], b: &[(String, String)]) -> Vec<String> {
     a.iter().zip(b).filter(|(x, y)| x != y).map(|(x, y)| format!("{}: {}\n   now {}", x.0, x.1, y.1)).collect()
 }
 
+/// Without the place of an op in the server's log, which counts everybody's ops.
+fn without_seq(seen: &[(String, String)]) -> Vec<(String, String)> {
+    let bare = |text: &String| {
+        let mut parts = text.split("\"seq\":");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |out, rest| out + rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+    };
+    seen.iter().map(|(what, text)| (what.clone(), bare(text))).collect()
+}
+
 fn assert_same(before: &Outside, now: &Outside, what: &str) {
     for (who, a, b) in [("bob", &before.bob, &now.bob), ("dora", &before.dora, &now.dora)] {
         assert_eq!(differences(a, b), Vec::<String>::new(), "{what}: {who} sees something else");
@@ -373,6 +383,37 @@ fn privacy_audit_a51_a52_a53() {
     let now = outside(&w, at);
     assert!(!bob(&now, "members").contains(&w.kit), "bob no longer sees Kit, who is archived");
     assert!(bob(&now, "space fronts").contains(&w.rin), "and Rin is in front again");
+
+    // bob writes to @wren, whom his app still knows as Kit, and to whoever is in front, now the private heir:
+    // Alice hears of it, and he learns nothing of who that is
+    for (n, target) in [(820, json!(["member", w.kit])), (822, json!(["front", w.acct]))] {
+        let when = applied_at + (80 + n as i64) * HOUR;
+        for w in [&w, &by_hand] {
+            push(&w.conn, &w.s1, switch_op(&w.s1, n, &w.kc, when), when, false);
+            pushes(w, when + 30 * HOUR);
+            let from_bob = ingest::Session { account_id: w.bob.clone(), device_id: "dev1-bob".into(), ..w.s1.clone() };
+            let entity = json!({"type": "mention", "target_type": target[0], "target_id": target[1],
+                                "offset": 0, "length": 5});
+            let text = json!({"channel_id": uid(710), "authors": [], "text": "@wren hello", "entities": [entity]});
+            let mut said = in_space(mk_op(&from_bob, n + 1, "message.send", 1, Some(&uid(n + 1)), 0, text), w);
+            said.device_at = when + 30 * HOUR;
+            push(&w.conn, &from_bob, said, when + 30 * HOUR, false);
+            assert_eq!(pushes(w, when + 31 * HOUR), ["dev1-alice", "dev2-alice"], "{target}: she is told, he is not");
+            let kinds = rows(&w.conn, "SELECT kind FROM notification ORDER BY created_at DESC, rowid DESC LIMIT 1");
+            assert_eq!(kinds, ["mention"], "{target}");
+        }
+        let at = when + 40 * HOUR;
+        let (now, hand) = (outside(&w, at), outside(&by_hand, at));
+        for (who, a, b) in [("bob", &hand.bob, &now.bob), ("dora", &hand.dora, &now.dora)] {
+            let (a, b) = (without_seq(a), without_seq(b));
+            assert_eq!(differences(&a, &b), Vec::<String>::new(), "{who}: by hand, and by the plan, {target}");
+        }
+        assert!(bob(&now, "messages").contains("@wren hello"), "precondition: bob reads what he wrote");
+        // ("name" asks with the id in hand, which is what may not reach him)
+        for (what, seen) in now.bob.iter().chain(&now.dora).filter(|(what, _)| what != "name") {
+            assert!(!seen.contains(&w.kc) && !seen.contains("\"Kc\""), "{target}: {what} names the heir: {seen}");
+        }
+    }
 }
 
 /// The remap of the audit without its plan, held as well.
@@ -386,7 +427,8 @@ fn held_without_a_plan(w: &World) -> Op {
     h
 }
 
-/// a52 alone: a remap by itself, applied, changes nothing for anybody else, then or later.
+/// a52 alone: a remap by itself, applied, changes nothing for anybody else, then or later. (It has been seen
+/// to fail when the Apply makes a follower's row anew, and when a remap archives whom it replaces.)
 #[test]
 fn a_remap_without_a_plan_changes_nothing_for_others() {
     let _g = held::enable_ident3_for_test();

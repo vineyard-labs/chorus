@@ -243,6 +243,17 @@ impl Dev {
         while self.step(Q).await.is_some() {}
     }
 
+    /// What the server sends until the socket is quiet, but for its pings.
+    pub(crate) async fn frames(&mut self) -> Vec<Frame> {
+        let mut out = Vec::new();
+        while let Some(f) = self.step(Q).await {
+            if !matches!(f, Frame::Pong { .. }) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
     /// Save what changed, as a host does after each call.
     fn save(&mut self) {
         let c = self.replica.take_record_changes();
