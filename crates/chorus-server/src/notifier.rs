@@ -1940,14 +1940,15 @@ fn queue_for_front(
         How::Placed(placed, at) => (&placed[..], Some(at)),
         _ => (&[][..], again.as_ref()),
     };
+    let corrects = matches!(ctx.how, How::Undo(_) | How::Redo(_) | How::Narrow);
     let mut source = None;
     if !matches!(ctx.how, How::Same) {
         let mut from = known.clone();
         let back: BTreeSet<&Seen> = undone.iter().flat_map(|(back, _)| back).collect();
         from.extend(back.into_iter().cloned());
         from.extend(redo.iter().flat_map(|(q, _)| q.view.clone()));
-        if matches!(ctx.how, How::Undo(_)) {
-            // somebody who is shown and in front again, by whatever op, never left
+        if corrects {
+            // somebody who is shown and in front after all, by whatever op, never left
             from.extend(shown.view.iter().cloned());
         }
         let view = notify::plan(&from, placed, ctx.here, audience);
@@ -1985,7 +1986,7 @@ fn queue_for_front(
             // What the follower sees now may not change sooner than this op allows: that is the
             // last row's, from now. Who is shown and never left after all (above) goes in none of the last rows.
             let stay = shown.view.iter().filter(|e| has(&view, e) && !has(&known, e));
-            for e in stay.filter(|_| matches!(ctx.how, How::Undo(_))) {
+            for e in stay.filter(|_| corrects) {
                 for r in earlier.iter_mut().rev().take_while(|r| !has(&r.q.view, e)) {
                     r.q.view.push(e.clone());
                     r.q.view.sort();
