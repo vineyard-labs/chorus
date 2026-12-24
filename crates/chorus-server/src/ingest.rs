@@ -807,9 +807,14 @@ fn store(
                 }
             }
         } else {
-            // Opus H4: a live resolution (e.g. discard or hold) that removes an already-shown
-            // change releases nothing, so withdraw what is gone without pinging (true no-ops stay
-            // silent).
+            // Setting aside what had been let in takes it back as an undo does: who was there before is in
+            // front again.
+            let gone = crate::held::taken_back(conn, account, before_ledger.as_ref(), after_ledger.as_ref())?;
+            if !gone.is_empty() {
+                crate::notifier::on_undone(conn, account, gone, now)?;
+            }
+            // Opus H4: any other live resolution that removes an already-shown change releases
+            // nothing, so withdraw what is gone without pinging (true no-ops stay silent).
             crate::notifier::on_narrowed_front(conn, account, before, now)?;
             crate::space_fronts::on_change(conn, account, false, now)?;
         }

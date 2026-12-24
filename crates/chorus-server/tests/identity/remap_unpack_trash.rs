@@ -786,28 +786,86 @@ fn a_released_switch_is_taken_back_as_any_other() {
 }
 
 /// With `sequence` two reveals wait: of a switch that Alice let in, and of the next one. She sets the first
-/// aside again, which changes nobody who is in front now. Its reveal comes due all the same, and doesn't show
-/// whom only that switch put there.
+/// aside again, which changes nobody who is in front now, and takes its reveal back all the same. Or a restored
+/// device brings back an undo of it: that only withdraws, so its reveal waits on. When it comes due it doesn't
+/// show whom only that switch put there.
 #[test]
 fn a_switch_set_aside_again_is_in_no_reveal_that_waits() {
     use chorus_core::identity::held::{Part, item_id};
     let _g = held::enable_ident3_for_test();
-    for placed in [false, true] {
-        let w = shared(&format!("tr-set-aside-{placed}"), 1800);
+    for (placed, restored) in [(false, false), (true, false), (false, true), (true, true)] {
+        let w = shared(&format!("tr-set-aside-{placed}-{restored}"), 1800);
         w.conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'sequence')", []).unwrap();
         let at = T + 2 * HOUR;
-        let (_, who) = let_in(&w, placed, at);
-        push(&w.conn, &w.s1, switch_op(&w.s1, 75, &w.kc, at + HOUR / 6), at + HOUR / 6, false);
-        let item = item_id(&uid(38), &if placed { Part::Lineage } else { Part::Restored });
-        push(&w.conn, &w.s1, resolve_op(&w.s1, 76, &item, "discard"), at + HOUR / 5, false);
-        let mut waits = waiting(&w);
-        waits.retain(|(row, _)| row.starts_with('{')); // bob's, not the space's
-        assert!(waits.len() == 2 && waits.iter().any(|(row, _)| row.contains(&who)), "precondition: {waits:?}");
-        for minutes in 12..120 {
-            w.deliver(at + minutes * 60_000);
-            assert!(!w.shown("").contains(&who), "placed={placed}: shown after {minutes} minutes");
+        let (switch, who) = let_in(&w, placed, at);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 75, &w.kc, at + 1000), at + 1000, false);
+        let waits = |n: usize| {
+            let mut waits = waiting(&w);
+            waits.retain(|(row, _)| row.starts_with('{')); // bob's, not the space's
+            assert!(waits.len() == n && waits.iter().any(|(row, _)| row.contains(&who)) == (n == 2), "{n}: {waits:?}");
+        };
+        waits(2);
+        if restored {
+            let payload = json!({"action": "retract", "target_op_id": switch});
+            let undo = mk_op(&w.s2, 76, "front.change", 1, Some(&w.acct), 0, payload);
+            push(&w.conn, &w.s2, undo, at + 2000, true);
+            waits(2);
+        } else {
+            let item = item_id(&uid(38), &if placed { Part::Lineage } else { Part::Restored });
+            push(&w.conn, &w.s1, resolve_op(&w.s1, 76, &item, "discard"), at + 2000, false);
+            waits(1);
         }
-        assert_eq!(members("", &w.shown("")), [(String::new(), w.kc.clone())], "placed={placed}");
+        for minutes in 1..120 {
+            w.deliver(at + minutes * 60_000);
+            assert!(!w.shown("").contains(&who), "placed={placed} {restored}: shown after {minutes} minutes");
+        }
+        assert_eq!(members("", &w.shown("")), [(String::new(), w.kc.clone())], "placed={placed} {restored}");
+        w.backup_ok();
+    }
+}
+
+/// Alice let a switch in, and sets it aside again: that takes it back as an undo does. Whoever was there before
+/// is in front again, and bob goes on seeing them, or sees them again, and is told nothing.
+#[test]
+fn a_switch_set_aside_again_gives_back_who_was_there() {
+    use chorus_core::identity::held::{Part, item_id};
+    let _g = held::enable_ident3_for_test();
+    for i in 0..16 {
+        let (placed, was_shown, on_hold, in_order) = (i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0);
+        let at = format!("placed={placed} was_shown={was_shown} on_hold={on_hold} in_order={in_order}");
+        let w = shared(&format!("tr-aside-{i}"), 1800);
+        if in_order {
+            w.conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'sequence')", []).unwrap();
+        }
+        let let_in_at = T + 2 * HOUR;
+        let_in(&w, placed, let_in_at);
+        let item = item_id(&uid(38), &if placed { Part::Lineage } else { Part::Restored });
+        let mut now = let_in_at + HOUR / 6;
+        if placed {
+            // placed again, as somebody else: both placements are taken back
+            place(&w, 72, &item, &w.kc, now);
+            now += HOUR / 6;
+        }
+        if was_shown {
+            now += 2 * HOUR;
+            w.deliver(now);
+            assert!(!w.shown("").contains(&w.rin), "{at}: precondition");
+        }
+        let told = || rows(&w.conn, "SELECT id FROM notification WHERE delivered_at IS NOT NULL ORDER BY id");
+        let before = told();
+        push(&w.conn, &w.s1, resolve_op(&w.s1, 76, &item, if on_hold { "hold" } else { "discard" }), now, false);
+        assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin), "{at}");
+        for hours in [1, 24] {
+            w.deliver(now + hours * HOUR);
+            assert_eq!(members("", &w.shown("")), [(String::new(), w.rin.clone())], "{at}: {hours} h later");
+            assert!(w.space_view().contains(&w.rin), "{at}: the space, {hours} h later");
+        }
+        let quiet = "SELECT count(*) FROM notification WHERE delivered_at IS NOT NULL
+                      AND json_extract(payload, '$.notify') <> 'silent' ORDER BY id";
+        if !was_shown {
+            assert_eq!(told(), before, "{at}: nothing happened that bob knew of");
+        }
+        assert_eq!(rows(&w.conn, quiet), [(1 + usize::from(was_shown)).to_string()], "{at}: nobody is told of it");
         w.backup_ok();
     }
 }

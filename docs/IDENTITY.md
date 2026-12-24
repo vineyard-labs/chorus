@@ -2426,6 +2426,10 @@ compares every surface of two other accounts before, while a remap with a plan w
   no-op tests compare with what was last revealed. A replacement whose resolution never arrives,
   or whose item is discarded, stays out of the fold and unrevealed, as an unresolved held item
   does; the writing device shows it only provisionally.
+- **Setting an applied or placed change aside again** (`discard` or `hold`, live) takes it back as an undo
+  does (NOTIFICATIONS §3): whoever was there before is in front again, and followers go on seeing them, or see
+  them again after the usual delay, without an alert. Every earlier placement of the item goes with it
+  (`held::taken_back`). One that a restored device brings back only withdraws.
 - **Resolution validation** is itself prefix-based: an unsettled `apply` has no effect if its
   prefix recheck fails and leaves the item waiting, with the trace. `by` ids must be same-account
   valid replacement ops, not other held/discarded items; resolution may arrive first in replica

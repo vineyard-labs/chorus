@@ -257,6 +257,34 @@ pub fn released_causes(
     Ok(out)
 }
 
+/// The ops that a live decision took out of the account's front again: a switch that had been let in and is
+/// set aside, or what it was placed as, with every earlier placement of it, so that what followers knew
+/// before all of them comes back.
+pub fn taken_back(
+    conn: &Connection,
+    account: &str,
+    before: Option<&Ledger>,
+    after: Option<&Ledger>,
+) -> anyhow::Result<Vec<String>> {
+    let (Some(before), Some(after)) = (before, after.filter(|l| !l.quarantined)) else { return Ok(Vec::new()) };
+    let mut out: Vec<String> = after.mask.out.difference(&before.mask.out).cloned().collect();
+    let placed: Vec<&String> = before.mask.selected.difference(&after.mask.selected).collect();
+    if placed.is_empty() {
+        return Ok(out);
+    }
+    let mut st = conn.prepare_cached(
+        "WITH item(id) AS (SELECT r.value FROM op, json_each(op.payload, '$.replaces') r
+                            WHERE op.id IN (SELECT value FROM json_each(?2)))
+         SELECT id FROM op WHERE scope = 'account:' || ?1 AND kind = 'front.change' AND v = 2 AND status = 'applied'
+            AND EXISTS (SELECT 1 FROM json_each(op.payload, '$.replaces') WHERE value IN (SELECT id FROM item))",
+    )?;
+    let ids = st.query_map(rusqlite::params![account, serde_json::to_string(&placed)?], |r| r.get::<_, String>(0))?;
+    for id in ids {
+        out.extend(Some(id?).filter(|id| !after.mask.selected.contains(id)));
+    }
+    Ok(out)
+}
+
 /// Whether an op kind/payload can affect an account's held ledger.
 pub fn is_held_relevant_op(o: &Op) -> bool {
     core_held::is_relevant(o)
