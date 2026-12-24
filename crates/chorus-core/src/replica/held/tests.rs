@@ -478,6 +478,25 @@ fn a_turn_on_going_back_as_a_copy_keeps_out_what_came_before_it() {
     assert!(held::fold_with_unproven(&account(), &then, &Evidence::default(), &ids).mask.out.contains(&then[0].id));
 }
 
+/// The same with a turn-on of its own still on its way beside the copy: the copy hides the most, so it counts.
+#[test]
+fn a_turn_on_going_back_as_a_copy_counts_beside_a_fresh_one() {
+    let old = history();
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    evidence(&mut r, &snapshot("E", &old[..1]));
+    let own = r.store.ops.values().map(|x| x.op()).find(|o| held::is_turn_on(o)).cloned().expect("written");
+    r.on_frame(ops_frame(&old), 0);
+    r.disconnect();
+    r.on_frame(welcome("F", true, true), 0);
+    assert!(r.store.is_restoring(&old[1].id) && !r.store.is_restoring(&own.id), "precondition: a copy and a fresh one");
+    let split = Op { id: new_id(1_790_000_000_040, [40; 10]), seq: Some(1), ..old[3].clone() };
+    let there = [split, acked(41, 2, "member.set", Some(&kit()), json!({"name": "Kit"}))];
+    evidence(&mut r, &restored_snapshot("F", &there, &[1]));
+    r.on_frame(ops_frame(&there[..1]), 0);
+    assert!(hidden(&mut r, &there[0].id));
+}
+
 /// This device turned it on, but another's turn-on came first, and the ack of its own comes before that one:
 /// evidence that names an op it lacks can't be folded, so it is not adopted, whatever seq the device holds.
 /// Taken early it let everything held show, and this device's own turn-on stood for the one named.

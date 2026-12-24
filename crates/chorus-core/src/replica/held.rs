@@ -300,7 +300,8 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
             // a new one still on its way gets a seq above all the evidence covers; one going back as a copy
             // may reach below itself (D-544)
             .map(|o| o.seq.or((!store.is_restoring(&o.id)).then_some(s.covered)))
-            .min_by_key(|seq| seq.unwrap_or(i64::MAX)),
+            // (which may be anywhere, so it hides the most)
+            .min_by_key(|seq| seq.unwrap_or(i64::MIN)),
         _ => None,
     };
     let (ops, withheld, restoring) = fold_input(store, hs, device, &scope, turn_on);
