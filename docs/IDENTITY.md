@@ -2430,6 +2430,10 @@ compares every surface of two other accounts before, while a remap with a plan w
   does (NOTIFICATIONS §3): whoever was there before is in front again, and followers go on seeing them, or see
   them again after the usual delay, without an alert. Every earlier placement of the item goes with it
   (`held::taken_back`). One that a restored device brings back only withdraws.
+- **A restored switch that is not judged yet withdraws** who was there before from followers and spaces, after
+  the usual delay. If the device's own decision that sets it aside comes before that was told, it never is.
+  Known gap: once told, or for somebody whose own reveal still waited, they come back only with the next
+  switch (the ignored test `restored_switches_set_aside_late_give_back_who_was_there`).
 - **Resolution validation** is itself prefix-based: an unsettled `apply` has no effect if its
   prefix recheck fails and leaves the item waiting, with the trace. `by` ids must be same-account
   valid replacement ops, not other held/discarded items; resolution may arrive first in replica

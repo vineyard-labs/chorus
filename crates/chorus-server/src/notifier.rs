@@ -1009,6 +1009,8 @@ enum How {
     Placed(Vec<Presence>, Latest),
     /// A correction of the past, or a removal.
     Narrow,
+    /// Only who may still be shown counts ([`narrow_pending_and_shown`]).
+    Withdraw,
     /// An undo of these ops.
     Undo(Rc<TakenBack>),
     /// That op after all.
@@ -1038,7 +1040,7 @@ fn how(
             let was = before.pool(conn, account, front)?;
             return Ok(if was == is { How::Same } else { How::Narrow });
         }
-        Trigger::Narrowed(None) => return Ok(How::Narrow),
+        Trigger::Narrowed(None) => return Ok(How::Withdraw),
         Trigger::Undone(ops) => return Ok(How::Undo(Rc::clone(ops))),
         Trigger::LateParent(id) => {
             let placed = is.iter().filter(|e| e.subject_id == *id).cloned().collect();
@@ -1471,7 +1473,8 @@ pub fn on_narrowed_front(conn: &Connection, account: &str, before: &Before, now:
 }
 
 /// Withdraw-only narrowing of pending and shown follower views against the current safe
-/// publication fold, without adding reveals, pinging, or advancing deadlines (Astra H1, Opus M1/M2).
+/// publication fold, without adding reveals, pinging, or advancing deadlines (Astra H1, Opus M1/M2). Whoever
+/// the follower sees and may be shown after all goes on being shown, whatever withdrew them from what waits.
 pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
     queue_front_change(conn, account, Trigger::Narrowed(None), now)
 }
@@ -1654,6 +1657,25 @@ fn queue_for_front(
         _ => None,
     };
     let mut queued = pending(conn, f, &ctx.id)?;
+    if matches!(ctx.how, How::Withdraw)
+        && let Some(last) = queued.last_mut()
+    {
+        let stay = s.narrow(&ctx.id, &notify::plan(&shown.view, &[], ctx.here, audience), audience);
+        let back: Vec<Seen> = stay.iter().filter(|e| !has(&last.q.view, e)).cloned().collect();
+        last.q.view.extend(back);
+        last.q.view.sort();
+        let correction = last.q.cause.is_none() && last.q.notify == Notify::Silent && !last.q.state_only;
+        if correction && last.q.view.iter().all(|e| shown.view.contains(e)) && shown.view.iter().all(|e| has(&stay, e))
+        {
+            // it changes nothing after all (states that joined it are planned anew below)
+            conn.execute(
+                "UPDATE notification SET cancelled_at = ?2, payload = json_set(payload, '$.undone', json('true'))
+                  WHERE id = ?1",
+                params![last.id, now],
+            )?;
+            queued.pop();
+        }
+    }
     if ctx.set {
         // what was cleared or changed is gone from what waits, even if the same is set again
         for r in &mut queued {

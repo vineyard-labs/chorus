@@ -191,7 +191,8 @@ fn intersect_shown_with_safe(entries: &[Shown], safe: &[Seen]) -> Vec<Shown> {
 /// Withdraw-only narrowing of pending and shown space views against the current safe publication
 /// fold (Astra H1, Opus M1/M2): never adds new reveals and never advances existing deadlines. When
 /// somebody the space already sees goes, that is news as any other: what waits is moved to a whole delay
-/// from now, if it was due sooner.
+/// from now, if it was due sooner. Whoever the space sees and may be shown after all goes on being
+/// shown, whatever withdrew them from what waits.
 pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
     let spaces = sharing_spaces(conn, account)?;
     if spaces.is_empty() {
@@ -209,7 +210,11 @@ pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> a
         let entries = parse(entries_raw);
         let pending = parse(pending_raw);
         if let Some(pend) = pending {
-            let narrowed = intersect_shown_with_safe(&pend, &safe_view);
+            let planned = |e: &&Shown| pend.iter().any(|p| p.seen.same_place(&e.seen));
+            let mut from: Vec<Shown> = entries.iter().flatten().filter(|e| !planned(e)).cloned().collect();
+            from.extend(pend.iter().cloned());
+            from.sort_by(|a, b| a.seen.cmp(&b.seen));
+            let narrowed = intersect_shown_with_safe(&from, &safe_view);
             let narrowed_seen = seen_in(&narrowed);
             if entries.as_deref().map(seen_in).as_ref() == Some(&narrowed_seen) {
                 conn.execute(

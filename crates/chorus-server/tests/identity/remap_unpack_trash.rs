@@ -870,6 +870,127 @@ fn a_switch_set_aside_again_gives_back_who_was_there() {
     }
 }
 
+/// Rin is shown to bob. A device that was restored brings back switches of its own, `n` from 38 on, all from after
+/// Rin's: while they are not judged, nobody is shown to be in front.
+fn brought_back(w: &World, n: u64, at: i64) {
+    push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+    w.deliver(T + HOUR);
+    for (i, who) in (0..n).zip([&w.kit, &w.kb]) {
+        push(&w.conn, &w.s2, switch_op(&w.s2, 38 + i, who, T + 1 + i as i64), at, true);
+    }
+    assert!(!published_body_ids(&w.conn, &w.acct).contains(&w.rin), "precondition: Rin may have left");
+    assert!(w.shown("").contains(&w.rin) && w.space_view().contains(&w.rin), "precondition: both see Rin");
+}
+
+/// Everything that waits to be told, to bob and to the space, also what [`waiting`] leaves out: who, and when.
+fn untold(w: &World) -> Vec<String> {
+    let sql = "SELECT json_extract(payload, '$.view'), due_at FROM notification
+                WHERE delivered_at IS NULL AND cancelled_at IS NULL
+               UNION ALL SELECT pending, due_at FROM space_front_view WHERE pending IS NOT NULL";
+    rows(&w.conn, sql)
+}
+
+fn restored_item(n: u64) -> String {
+    chorus_core::identity::held::item_id(&uid(n), &chorus_core::identity::held::Part::Restored)
+}
+
+/// Rin was in front when the restored switches came, and is again once the device's own decisions, that set each of
+/// them aside, have come too. What was to take her away has not been told yet, and never is. Kb, who came in
+/// beside her and waits to be told, is told in time.
+#[test]
+fn restored_switches_set_aside_in_time_take_nobody_away() {
+    let _g = held::enable_ident3_for_test();
+    for (n, how, joined) in
+        [(1, "hold", false), (1, "discard", false), (2, "hold", false), (2, "discard", false), (1, "hold", true)]
+    {
+        let at = format!("{n} switches, {how}, joined={joined}");
+        let w = shared(&format!("tr-restored-{n}-{how}-{joined}"), 1800);
+        let now = T + 2 * HOUR;
+        if joined {
+            push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+            w.deliver(T + HOUR);
+            let entry = json!({"subject_type": "member", "subject_id": w.kc, "layer_id": "front"});
+            let payload = json!({"action": "add", "effective_at": now - 1000, "entry": entry});
+            push(&w.conn, &w.s1, mk_op(&w.s1, 85, "front.change", 1, Some(&w.acct), 0, payload), now - 1000, false);
+            push(&w.conn, &w.s2, switch_op(&w.s2, 38, &w.kit, T + 1), now, true);
+        } else {
+            brought_back(&w, n, now);
+        }
+        let told = || rows(&w.conn, "SELECT id FROM notification WHERE delivered_at IS NOT NULL ORDER BY id");
+        let before = told();
+        for i in 0..n {
+            let later = now + (i as i64 + 1) * HOUR / 12;
+            push(&w.conn, &w.s2, resolve_op(&w.s2, 45 + i, &restored_item(38 + i), how), later, true);
+        }
+        let rest = published_body_ids(&w.conn, &w.acct);
+        assert!(rest.contains(&w.rin) && rest.len() == if joined { 2 } else { 1 }, "{at}: {rest:?}");
+        assert_eq!(untold(&w).is_empty(), !joined, "{at}: nothing else is left to tell");
+        for minutes in (0..60).chain([24 * 60]) {
+            w.deliver(now + minutes * 60_000);
+            assert!(w.shown("").contains(&w.rin), "{at}: gone after {minutes} minutes");
+            assert!(w.space_view().contains(&w.rin), "{at}: gone from the space after {minutes} minutes");
+        }
+        assert_eq!(members("", &w.shown("")).len(), rest.len(), "{at}");
+        assert_eq!(told().len(), before.len() + usize::from(joined), "{at}");
+        w.backup_ok();
+    }
+}
+
+/// Rin was made the primary one, by a switch or a correction, and that waits to be told, when a restored device
+/// brings back an old switch. It is told as planned, and Rin is there once.
+#[test]
+fn a_change_of_who_is_primary_waits_through_a_restore() {
+    let _g = held::enable_ident3_for_test();
+    for amended in [false, true] {
+        let w = shared(&format!("tr-primary-{amended}"), 1800);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+        w.deliver(T + HOUR);
+        let now = T + 2 * HOUR;
+        let mut primary = switch_op(&w.s1, 85, &w.rin, now);
+        primary.payload["entries"][0]["is_primary"] = json!(true);
+        if amended {
+            let entries = primary.payload["entries"].clone();
+            primary.payload = json!({"action": "amend", "target_op_id": uid(36), "entries": entries});
+        }
+        push(&w.conn, &w.s1, primary, now, false);
+        let before = untold(&w);
+        assert!(before.len() == 2 && before.iter().all(|row| row.contains("\"is_primary\":true")), "{before:?}");
+        push(&w.conn, &w.s2, switch_op(&w.s2, 38, &w.kit, T - HOUR), now + 1000, true);
+        assert_eq!(untold(&w), before, "amended={amended}");
+        w.deliver(now + 2 * HOUR);
+        for view in [w.shown(""), w.space_view()] {
+            assert_eq!(view.matches(&w.rin).count(), 1, "amended={amended}: {view}");
+        }
+    }
+}
+
+/// **Not solved** (held review, `ident3`; found in I2a2b step 4). Restored switches that aren't judged yet withdraw
+/// who was there before; the device's own decision that set them aside comes later than that was told, or Rin's
+/// own reveal still waited when they came and lost her. She is in front again, and bob is shown nobody until the
+/// next switch. The report of the step has the design.
+#[test]
+#[ignore = "known gap under ident3: a withdrawal already told, or one from a reveal still waiting, isn't taken back"]
+fn restored_switches_set_aside_late_give_back_who_was_there() {
+    let _g = held::enable_ident3_for_test();
+    let mut lost = Vec::new();
+    for waits in [false, true] {
+        let w = shared(&format!("tr-restored-late-{waits}"), 1800);
+        let now = T + if waits { HOUR / 6 } else { 2 * HOUR };
+        push(&w.conn, &w.s1, switch_op(&w.s1, 36, &w.rin, T), T, false);
+        w.deliver(now);
+        push(&w.conn, &w.s2, switch_op(&w.s2, 38, &w.kit, T + 1), now, true);
+        let later = now + if waits { 1000 } else { 2 * HOUR };
+        w.deliver(later);
+        push(&w.conn, &w.s2, resolve_op(&w.s2, 45, &restored_item(38), "hold"), later, true);
+        assert_eq!(published_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin));
+        w.deliver(later + 2 * HOUR);
+        for (who, view) in [("bob", w.shown("")), ("the space", w.space_view())] {
+            lost.extend((!view.contains(&w.rin)).then_some((waits, who)));
+        }
+    }
+    assert_eq!(lost, [], "who doesn't see Rin");
+}
+
 /// A held switch placed as two: taking back one of them leaves the other told, and gives bob back whom he
 /// knew; taking back both leaves nothing of it.
 #[test]
