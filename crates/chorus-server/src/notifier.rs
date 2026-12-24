@@ -988,6 +988,16 @@ struct Row {
 const OF_FRONT_SQL: &str = "recipient_account_id = ?1 AND kind = 'switch'
     AND json_extract(payload, '$.follow_id') = ?2 AND coalesce(json_extract(payload, '$.front_id'), '') = ?3";
 
+/// What a reveal's row says. One that can't be read (damaged, or a newer build's) is passed over: it
+/// never keeps the owner from switching or undoing.
+fn read_row<'a, T: Deserialize<'a>>(id: &str, payload: &'a str) -> Option<T> {
+    let read = serde_json::from_str(payload);
+    if let Err(e) = &read {
+        tracing::warn!(id, error = %e, "a reveal can't be read; passed over");
+    }
+    read.ok()
+}
+
 /// Pending (not yet revealed) rows of this follow on `front`, oldest first.
 fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row>> {
     let mut st = conn.prepare_cached(&format!(
@@ -1001,7 +1011,7 @@ fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row
     let mut out = Vec::new();
     for r in rows {
         let (id, due, accepted_at, payload) = r?;
-        if let Ok(q) = serde_json::from_str::<Queued>(&payload) {
+        if let Some(q) = read_row::<Queued>(&id, &payload) {
             let stored = Some(serde_json::to_string(&q)?);
             out.push(Row { id, due, accepted_at, q, stored });
         }
@@ -1011,16 +1021,16 @@ fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row
 
 /// What `op` told this follower about `front`. `undone` picks a telling that was undone, for a redo.
 fn told(conn: &Connection, f: &Follow, front: &str, op: &str, undone: bool) -> anyhow::Result<Option<Queued>> {
-    let payload: Option<String> = conn
+    let row: Option<(String, String)> = conn
         .prepare_cached(&format!(
-            "SELECT payload FROM notification WHERE {OF_FRONT_SQL}
+            "SELECT id, payload FROM notification WHERE {OF_FRONT_SQL}
                AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5)
                AND coalesce(json_extract(payload, '$.undone'), 0) = ?6
              ORDER BY rowid DESC LIMIT 1"
         ))?
-        .query_row(params![f.follower, f.id, front, cause_of(op), op, undone], |r| r.get(0))
+        .query_row(params![f.follower, f.id, front, cause_of(op), op, undone], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+    Ok(row.and_then(|(id, payload)| read_row(&id, &payload)))
 }
 
 /// Where a row stands in line: when it is due, and its id.
@@ -1091,9 +1101,10 @@ fn undo(
     ))?;
     let mut rows = st.query(params![f.follower, f.id, front])?;
     while let Some(r) = rows.next()? {
-        let q: Told = serde_json::from_str(r.get_ref(6)?.as_str()?)?;
+        let id: String = r.get(0)?;
+        let Some(q) = read_row::<Told>(&id, r.get_ref(6)?.as_str()?) else { continue };
         let link = Link {
-            id: r.get(0)?,
+            id,
             due: r.get(1)?,
             cancelled_at: r.get(2)?,
             into: r.get(3)?,
@@ -1170,8 +1181,11 @@ fn undo(
         back.push((n, live.then_some((due, id))));
     }
     // Read only now: one told after another that is taken back too gives back what came before both.
-    let known = back.into_iter().map(|(n, place)| Ok((serde_json::from_str(&chain[n].before)?, place)));
-    let known = known.collect::<anyhow::Result<_>>()?;
+    let known = back.into_iter().map(|(n, place)| {
+        let before = read_row(&chain[n].id, &chain[n].before).unwrap_or_default();
+        (before, place)
+    });
+    let known = known.collect();
     let mut place =
         conn.prepare_cached("UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1")?;
     let mut link = conn.prepare_cached(

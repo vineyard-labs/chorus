@@ -2259,6 +2259,27 @@ fn an_undo_takes_away_someone_archived_or_deleted_in_either_order() {
     }
 }
 
+/// One old reveal can't be read (damaged, or written by a newer build): an undo passes it over, as the
+/// delivery does, and works for the others.
+#[test]
+fn an_undo_passes_over_a_reveal_it_cannot_read() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        w.put(named, &[&june], NOW - 100 * MINUTE);
+        notifier::process_due(&w.c, NOW - 1).unwrap();
+        let switch = w.put(named, &[&kai], NOW);
+        notifier::process_due(&w.c, FIRST).unwrap();
+        assert_eq!(w.view(), ["Kai"], "precondition");
+        let newer = "UPDATE notification SET payload = json_set(payload, '$.state', 'of a newer build')
+                     WHERE payload LIKE ?1 AND payload NOT LIKE ?2";
+        let of = |m: &str| format!("%{m}%");
+        assert_eq!(w.c.execute(newer, [of(&june), of(&kai)]).unwrap(), 1);
+        w.body(named, "retract", json!({"target_op_id":switch}), NOW + 2 * HOUR);
+        notifier::process_due(&w.c, NOW + 9 * HOUR).unwrap();
+        assert_eq!(w.view(), ["June"], "named {named}");
+    }
+}
+
 /// Kai is archived or deleted but still in front, and a mistake from before is undone: nobody left, so
 /// the undo changes nothing for the friend. The same when Kai was hidden first, and is "someone" to them
 /// by the rules of now.
