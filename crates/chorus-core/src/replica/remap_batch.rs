@@ -2,8 +2,8 @@
 //!
 //! - **Made before the update** ([`Replica::keep_back_step1`]). A step-1 remap wrote its archives, handles and
 //!   moves to Trash as ops of their own beside the header. Under held review the header may wait for the
-//!   person while those would not, so a batch still unsent when `ident3` first comes is not sent at all: it is
-//!   refused on the device, whole, as one Sync issue.
+//!   person while those would not, so a batch still unsent when `ident3` first comes is not sent: it is refused
+//!   on the device as one Sync issue. Only its new members go, for what was written as them meanwhile does.
 //! - **Undone before it was sent** ([`Replica::withdraw_undone`]). The server judges a header before its
 //!   reversal and would make the plan's edits in between. Neither op is sent.
 //! - **What the plan became** ([`MemStore::plan_of`], [`MemStore::outcome_issues`]): read from the server's
@@ -30,13 +30,16 @@ fn record_of(o: &Op) -> Option<&str> {
 }
 
 impl MemStore {
-    /// What a step-1 sheet wrote beside `header`, still held here: the ops it names, then the moves to Trash
+    /// What a step-1 sheet wrote beside `header` that stays or goes with it, still held here: the ops it names
+    /// but for its new members (they are private, and later switches and messages may name them), then the moves to Trash
     /// right behind it in the outbox, made in the same instant, up to the next op of another kind. Two batches
     /// can share a millisecond, and a move made by hand can come next: it takes both to tell them apart.
     fn step1_batch(&self, header: &Op) -> Vec<String> {
         let mut out = Vec::new();
-        for id in header.payload["companion_ids"].as_array().into_iter().flatten() {
-            out.extend(id.as_str().map(String::from));
+        for id in header.payload["companion_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !self.ops.get(id).is_some_and(|o| o.kind == "member.create") {
+                out.push(id.to_string());
+            }
         }
         let mut behind = false;
         for id in &self.local_order {
@@ -175,7 +178,7 @@ impl MemStore {
 
 impl Replica {
     /// The first Welcome with `ident3` (owner decision 4): no remap with companions that is still unsent goes to
-    /// the server, nor what was written with it. A remap written later is a v2 one, or has only new members
+    /// the server, nor what was written with it ([`MemStore::step1_batch`]). A remap written later is a v2 one, or has only new members
     /// beside it, and goes as usual. Before the engine takes the Welcome, which sends again what an older
     /// build had refused.
     pub(super) fn keep_back_step1(&mut self) {

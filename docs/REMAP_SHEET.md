@@ -349,7 +349,8 @@ Not built in the apps yet. Core gives codes and entries; the words live here and
 - `syncIssues()` has two that are not a refused op:
   - code `made_before_update` (kind `remap.create`, its payload has the entries): title "Remap not recorded", line
     "Made before the update: make this remap again." **Without** "Members it created or archived stay that way.":
-    nothing of it was sent.
+    of what the sheet wrote only the new members were sent, as ordinary private members. They are there to pick in the
+    remap made again; its archives, handles, groups and moves to Trash are not made.
   - kind `remap.unpacked`, code `remap_unpacked`, `entity_id` the remap, payload `{unpacked}` as the list has it: name
     the entries by their `indexes` in the list row's `plan[part]` (`edits`: `{kind, entity_id?, payload}`; `trash`: op ids of
     switches), the `refused` outcomes only; `superseded` ones say nothing. One issue for a remap, on each device; Dismiss

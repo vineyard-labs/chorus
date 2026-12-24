@@ -70,8 +70,8 @@ fn reload(r: &mut Replica) -> Replica {
     r
 }
 
-/// A remap made before the update and still unsent goes nowhere, whole: its companions and its moves to Trash
-/// neither. One Sync issue has its entries; Dismiss drops all of it and nothing else.
+/// A remap made before the update and still unsent goes nowhere, nor its companions and its moves to Trash; only
+/// its new members do. One Sync issue has its entries; Dismiss drops all that was kept back and nothing else.
 #[test]
 fn step1_batch_kept_back_and_dismiss_drops_it_whole() {
     // also when an older build had it refused until the update (it would come back at this Welcome)
@@ -92,29 +92,33 @@ fn step1_batch_kept_back_and_dismiss_drops_it_whole() {
             }
         }
         let sent = sent_when_on(&mut r);
-        assert_eq!(kinds(&sent), ["member.set", "pref.set"], "{refused_before}");
+        assert_eq!(kinds(&sent), ["member.create", "member.create", "member.set", "pref.set"], "{refused_before}");
         let issues = r.sync_issues();
         let heads = [&first[2], &second[2]];
         assert_eq!(issues.iter().map(|i| &i.id).collect::<Vec<_>>(), heads, "one for each remap");
         assert_eq!((issues[0].kind.as_str(), issues[0].code.as_str()), ("remap.create", "made_before_update"));
         assert_eq!(issues[0].message, "Made before the update: make this remap again.");
         assert_eq!(issues[0].payload["entries"][0]["from"][0], json!(kit()), "it lists the remap's entries");
-        assert!(r.projection().row("member", &id(19)).is_none(), "nothing of it shows as done");
+        assert!(r.projection().row("member", &id(19)).is_some(), "the new member is there");
+        assert!(r.remaps(&account()).is_empty(), "nothing else of it shows as done");
         // kept back for good: also over a restart and the next Welcome
         let mut r = reload(&mut r);
         assert!(pushes(r.on_frame(welcome("E", false, true), 6000)).is_empty());
         assert_eq!(r.sync_issues().len(), 2);
         assert!(r.dismiss_issue(&first[2]));
         assert_eq!(r.sync_issues().iter().map(|i| &i.id).collect::<Vec<_>>(), [&second[2]]);
-        for id in &first {
+        for id in &first[1..] {
             assert_eq!(r.op_status(id), "unknown", "dropped");
         }
-        for id in &second {
+        for id in &second[1..] {
             assert_eq!(r.op_status(id), "refused", "the other one is as it was");
         }
         assert!(r.dismiss_issue(&second[2]));
         assert!(r.sync_issues().is_empty());
-        assert_eq!((r.op_status(&after.id), r.pending_count()), ("confirmed", 0));
+        for id in [&first[0], &second[0], &after.id] {
+            assert_eq!(r.op_status(id), "confirmed");
+        }
+        assert_eq!(r.pending_count(), 0);
     }
 }
 
@@ -134,8 +138,36 @@ fn step1_keep_back_ignores_same_millisecond_batch() {
     // a remap that names nothing it wrote is no batch
     let plain = write(&mut r, "remap.create", Some(&id(60)), remap_payload(&id(59), json!({})), 1000).0;
     let sent: Vec<String> = sent_when_on(&mut r).into_iter().filter(|o| o.kind != "pref.set").map(|o| o.id).collect();
-    assert_eq!(crate::sort::set(sent), crate::sort::set([before.id, other[0].clone(), other[1].clone(), plain.id]));
+    let goes = [before.id, batch[0].clone(), other[0].clone(), other[1].clone(), plain.id];
+    assert_eq!(crate::sort::set(sent), crate::sort::set(goes));
     assert_eq!(r.sync_issues().iter().map(|i| &i.id).collect::<Vec<_>>(), [&batch[2]]);
+}
+
+/// What was written as the new member meanwhile goes, so the member goes too: a switch and a message by somebody
+/// the server never hears of would stay nameless, and the remap made again has a new member of its own.
+#[test]
+fn a_new_member_of_a_batch_kept_back_goes_with_what_they_wrote() {
+    let mut r = device(true);
+    let batch = step1(&mut r, 10, 1000);
+    let entries = json!([{"subject_type": "member", "subject_id": id(19), "layer_id": "front"}]);
+    let switch = write(&mut r, "front.change", Some(&account()), json!({"action": "switch", "entries": entries}), 1001);
+    let message = NewOp {
+        scope: format!("space:{}", id(90)),
+        ..new_op(
+            "message.send",
+            Some(&id(91)),
+            json!({"channel_id": id(92), "authors": [id(19)], "text": "Hi", "entities": []}),
+        )
+    };
+    let now = DeviceNow { now: 1002, tz_offset_min: 0, mono: None, boot_id: None };
+    let message = r.create(message, &now, [93; 10]).unwrap().0;
+    let sent: Vec<String> = sent_when_on(&mut r).into_iter().map(|o| o.id).collect();
+    for id in [&batch[0], &switch.0.id, &message.id] {
+        assert!(sent.contains(id), "{sent:?}");
+    }
+    assert!(batch[1..].iter().all(|id| !sent.contains(id)));
+    assert!(r.dismiss_issue(&batch[2]));
+    assert!(r.projection().row("member", &id(19)).is_some() && r.op_status(&batch[0]) == "confirmed");
 }
 
 /// A switch moved to Trash by hand right after the remap is the person's own move, not the sheet's: it goes, and
@@ -208,7 +240,7 @@ fn a_batch_whose_remap_had_arrived_is_let_go() {
     };
     let sent: Vec<String> =
         pushes(r.on_frame(ops_frame(&[arrived]), 5000)).into_iter().flat_map(|p| p.1).map(|o| o.id).collect();
-    assert_eq!(crate::sort::set(sent), crate::sort::set([0, 1, 3, 4].map(|i| batch[i].clone())));
+    assert_eq!(crate::sort::set(sent), crate::sort::set([1, 3, 4].map(|i| batch[i].clone())));
     assert!(r.sync_issues().is_empty());
 }
 
