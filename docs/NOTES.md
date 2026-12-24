@@ -1015,7 +1015,9 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   copy. A restore copy is remembered by id in `HeldSync::restored` (saved), so it stays out after its
   ack: the server took it unproven and may hold it as `Restored`, while the device's own fold would
   judge it fresh. Which ops it concerns: the newest snapshot's turn-on (`t_held`); a turn-on newer
-  than an inactive snapshot, from where it is; no snapshot at all, everything (unsure, hidden);
+  than an inactive snapshot, from where it is (this device's own, still on its way, from above what
+  the snapshot covers; one going back as a restore copy, everything, since a restored turn-on makes
+  the remaps restored before it wait too); no snapshot at all, everything (unsure, hidden);
   held review off and no turn-on, nothing. It ends when a covering snapshot is adopted (after every
   Welcome, before each own `caught`, ahead of every live batch that moves the ledger), when the op
   leaves the store (refused, purged, a copy given up), or when held sync ends (a Welcome without

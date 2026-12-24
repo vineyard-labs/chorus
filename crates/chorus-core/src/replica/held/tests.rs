@@ -455,6 +455,29 @@ fn an_own_turn_on_on_its_way_keeps_out_nothing_the_evidence_covers() {
     assert!(hidden(&mut r, &later.id), "it may lie after the turn-on");
 }
 
+/// A turn-on that is a restore copy is no fresh one: a remap restored before it waits for the person too (D-544),
+/// so while it is on its way nothing is certain, also below what the evidence covers.
+#[test]
+fn a_turn_on_going_back_as_a_copy_keeps_out_what_came_before_it() {
+    let old = history();
+    let mut r = device(true);
+    r.on_frame(welcome("E", false, true), 0);
+    evidence(&mut r, &snapshot("E", &old));
+    r.on_frame(ops_frame(&old), 0);
+    r.on_frame(welcome("F", true, true), 0);
+    // the server lost the turn-on, and has a split another device restored
+    let split = Op { id: new_id(1_790_000_000_040, [40; 10]), seq: Some(1), ..old[3].clone() };
+    let there = [split, acked(41, 2, "member.set", Some(&kit()), json!({"name": "Kit"}))];
+    evidence(&mut r, &restored_snapshot("F", &there, &[1]));
+    r.on_frame(ops_frame(&there[..1]), 0);
+    assert!(hidden(&mut r, &there[0].id));
+    // as the server will have it once the copy is there
+    let mut then = there.to_vec();
+    then.push(Op { seq: Some(3), ..old[1].clone() });
+    let ids: BTreeSet<String> = [then[0].id.clone(), then[2].id.clone()].into_iter().collect();
+    assert!(held::fold_with_unproven(&account(), &then, &Evidence::default(), &ids).mask.out.contains(&then[0].id));
+}
+
 /// M3: while a newer snapshot is staged, the account scope is being pulled, or the device is offline,
 /// it does not know the server's answer yet: nothing may be erased. Both end, and the answer comes back.
 #[test]

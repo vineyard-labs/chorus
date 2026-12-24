@@ -240,7 +240,7 @@ pub fn concerns(store: &MemStore, o: &Op) -> bool {
 /// Rule 1, the one answer to "does the device keep this own op out until evidence covers it":
 /// a ledger-moving op of the account that no adopted snapshot covers, that is not a genuine local
 /// write of `device` (a restore copy never is), and that the newest evidence says could be held.
-/// `turn_on` is the lowest seq of a turn-on above that evidence (`Some(None)`: one not yet acked).
+/// `turn_on` is the lowest seq of a turn-on above that evidence (`Some(None)`: a copy not yet acked).
 fn kept_out(store: &MemStore, hs: &HeldSync, device: &str, turn_on: Option<Option<i64>>, o: &Op) -> bool {
     if !held::is_relevant(o) {
         return false;
@@ -260,10 +260,7 @@ fn kept_out(store: &MemStore, hs: &HeldSync, device: &str, turn_on: Option<Optio
         None => true,
         Some(s) if s.evidence.quarantined => true,
         Some(s) if s.evidence.t_held_op.is_some() => o.seq.is_none_or(|seq| s.evidence.t_held.is_none_or(|t| seq > t)),
-        // held review was off when the evidence was read, so nothing up to there is held: a turn-on still on its
-        // way gets a later seq
-        Some(s) if o.seq.is_some_and(|seq| seq <= s.covered) => false,
-        // only a later turn-on, below this op, counts
+        // held review was off when the evidence was read: only a later turn-on, below this op, counts
         Some(_) => match turn_on {
             None => false,
             Some(None) => true,
@@ -292,7 +289,9 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
             .visible()
             .filter(|o| o.scope == scope && o.kind == "pref.set" && held::is_relevant(o))
             .filter(|o| o.seq.is_none_or(|seq| seq > s.covered))
-            .map(|o| o.seq)
+            // a new one still on its way gets a seq above all the evidence covers; one going back as a copy
+            // may reach below itself (D-544)
+            .map(|o| o.seq.or((!store.is_restoring(&o.id)).then_some(s.covered)))
             .min_by_key(|seq| seq.unwrap_or(i64::MAX)),
         _ => None,
     };
