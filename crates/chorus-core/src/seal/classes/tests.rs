@@ -398,7 +398,7 @@ fn samples() -> Vec<(&'static str, Value)> {
         (
             "remap.unpacked",
             json!({"remap_op_id":"op_3","part":"edits",
-            "outcomes":[{"index":1,"result":"refused","why":"taken"},{"index":0,"result":"superseded"}]}),
+            "outcomes":[{"result":"refused","why":"taken","indexes":[1]},{"result":"superseded","indexes":[0,2]}]}),
         ),
         ("list.set", json!({"name":"Close friends","description":"People we trust.","visibility":{"mode":"private"}})),
         ("list.delete", json!({})),

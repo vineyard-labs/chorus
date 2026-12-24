@@ -8,9 +8,11 @@
 //! - `plan: {edits: [{kind, entity_id, payload}], trash: [target op ids]}`, with at most
 //!   [`MAX_EDITS`] edits and [`MAX_TRASH`] targets. **No ids in the plan**: the server derives each
 //!   entry's op id, so no device mints one. Heirs (`member.create`) stay ordinary ops listed in
-//!   `companion_ids`, and nothing in the plan may be named there too.
-//! - `remap.unpacked {remap_op_id, part, outcomes: [{index, result, why}]}`: server-only, codes only
-//!   (no handle, no name, no text), so a purge leaves no copy of anything in it.
+//!   `companion_ids`, and no op moved to Trash may be named there too.
+//! - `remap.unpacked {remap_op_id, part, outcomes: [{result, why?, indexes}]}`: server-only, codes
+//!   only (no handle, no name, no text), so a purge leaves no copy of anything in it. One outcome
+//!   per result and why, with the entries it is about, so that a record of [`MAX_TRASH`] entries
+//!   that were all refused still fits one op.
 //!
 //! Pure as the rest of core.
 
@@ -36,7 +38,7 @@ pub const WHYS: &[&str] = &["taken", "deleted", "gone", "id_taken", "unprocessab
 const PLAN_FIELDS: &[&str] = &["edits", "trash"];
 const EDIT_FIELDS: &[&str] = &["kind", "entity_id", "payload"];
 const UNPACKED_FIELDS: &[&str] = &["remap_op_id", "part", "outcomes"];
-const OUTCOME_FIELDS: &[&str] = &["index", "result", "why"];
+const OUTCOME_FIELDS: &[&str] = &["result", "why", "indexes"];
 
 fn keys_within(obj: &Map<String, Value>, allowed: &[&str], what: &str) -> Result<(), String> {
     match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -53,9 +55,9 @@ fn id_at<'a>(obj: &'a Map<String, Value>, key: &str, what: &str) -> Result<&'a s
     id_of(obj.get(key), what)
 }
 
-/// The ids one edit names, and the key that makes two edits the same edit (a member archived
-/// twice, a member added to a group twice, a handle moved twice).
-fn edit_rules(e: &Value) -> Result<(Vec<&str>, String), String> {
+/// One edit's rules, and the key that makes two edits the same edit (a member archived twice, a
+/// member added to a group twice, a handle moved twice).
+fn edit_key(e: &Value) -> Result<String, String> {
     let Some(e) = e.as_object() else { return Err("each plan edit must be a JSON object".into()) };
     keys_within(e, EDIT_FIELDS, "plan edit")?;
     let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default();
@@ -73,13 +75,13 @@ fn edit_rules(e: &Value) -> Result<(Vec<&str>, String), String> {
         "member.archive" => {
             let member = id_at(e, "entity_id", "an archive's entity_id")?;
             within(&[], "member.archive")?;
-            Ok((vec![member], format!("archive {member}")))
+            Ok(format!("archive {member}"))
         }
         "group.add_member" => {
             let group = id_at(e, "entity_id", "a group addition's entity_id")?;
             within(&["member_id"], "group.add_member")?;
             let member = id_of(field("member_id"), "a group addition's member_id")?;
-            Ok((vec![group, member], format!("group {group} {member}")))
+            Ok(format!("group {group} {member}"))
         }
         _ => {
             // `handle.move` is intent (D-548): the server rebases it on the rows it finds, so it
@@ -95,7 +97,7 @@ fn edit_rules(e: &Value) -> Result<(Vec<&str>, String), String> {
             if from == to {
                 return Err("a handle move goes from one member to another".into());
             }
-            Ok((vec![from, to], format!("handle {handle}")))
+            Ok(format!("handle {handle}"))
         }
     }
 }
@@ -116,14 +118,9 @@ fn plan_rules(plan: &Value, companions: &[&str]) -> Result<(), String> {
         return Err(format!("a remap's plan moves at most {MAX_TRASH} switches to Trash"));
     }
     let companions: BTreeSet<&str> = companions.iter().copied().collect();
-    let named_twice = |id: &str| companions.contains(id);
     let mut same = BTreeSet::new();
     for e in edits {
-        let (ids, key) = edit_rules(e)?;
-        if ids.into_iter().any(named_twice) {
-            return Err("a plan edit names an op or member listed in companion_ids".into());
-        }
-        if !same.insert(key) {
+        if !same.insert(edit_key(e)?) {
             return Err("a plan lists the same edit twice".into());
         }
     }
@@ -132,7 +129,8 @@ fn plan_rules(plan: &Value, companions: &[&str]) -> Result<(), String> {
         let Some(t) = t.as_str().filter(|t| is_valid_id(t)) else {
             return Err("a plan's trash is a list of op ids".into());
         };
-        if named_twice(t) {
+        // both are op ids; an edit names members and groups, which are no companions (L2)
+        if companions.contains(t) {
             return Err("a plan moves to Trash an op listed in companion_ids".into());
         }
         if !targets.insert(t) {
@@ -143,7 +141,7 @@ fn plan_rules(plan: &Value, companions: &[&str]) -> Result<(), String> {
 }
 
 /// Why a remap's `plan` can't be stored, or `None` (D-548). `companions` is the header's own
-/// `companion_ids`, which the plan may not overlap.
+/// `companion_ids`, which the plan's `trash` may not overlap.
 pub fn plan_problem(plan: &Value, companions: &[&str]) -> Option<String> {
     plan_rules(plan, companions).err()
 }
@@ -152,30 +150,39 @@ fn unpacked_rules(payload: &Value) -> Result<(), String> {
     let Some(p) = payload.as_object() else { return Err("remap.unpacked must be a JSON object".into()) };
     keys_within(p, UNPACKED_FIELDS, "remap.unpacked")?;
     id_at(p, "remap_op_id", "remap_op_id")?;
-    if !p.get("part").and_then(Value::as_str).is_some_and(|s| PARTS.contains(&s)) {
-        return Err(format!("part must be one of {}", PARTS.join(", ")));
-    }
+    let entries = match p.get("part").and_then(Value::as_str) {
+        Some("edits") => MAX_EDITS,
+        Some("trash") => MAX_TRASH,
+        _ => return Err(format!("part must be one of {}", PARTS.join(", "))),
+    };
     let Some(outcomes) = p.get("outcomes").and_then(Value::as_array) else {
         return Err("outcomes must be a list".into());
     };
-    if outcomes.len() > MAX_TRASH {
-        return Err(format!("a part has at most {MAX_TRASH} entries"));
-    }
-    let mut seen = BTreeSet::new();
+    let (mut groups, mut seen) = (BTreeSet::new(), BTreeSet::new());
     for o in outcomes {
         let Some(o) = o.as_object() else { return Err("each outcome must be a JSON object".into()) };
         keys_within(o, OUTCOME_FIELDS, "remap.unpacked outcome")?;
-        match o.get("index").and_then(Value::as_u64) {
-            Some(i) if i < MAX_TRASH as u64 && seen.insert(i) => {}
-            _ => return Err("each outcome names its own entry index".into()),
-        }
         // a refused entry says why; a superseded one was changed later by the person, nothing more
-        match (o.get("result").and_then(Value::as_str), o.get("why")) {
-            (Some("superseded"), None) => {}
-            (Some("refused"), Some(why)) if why.as_str().is_some_and(|s| WHYS.contains(&s)) => {}
-            (Some("refused"), _) => return Err(format!("why must be one of {}", WHYS.join(", "))),
+        let why = match (o.get("result").and_then(Value::as_str), o.get("why")) {
+            (Some("superseded"), None) => "",
+            (Some("refused"), Some(why)) => match why.as_str().filter(|s| WHYS.contains(s)) {
+                Some(why) => why,
+                None => return Err(format!("why must be one of {}", WHYS.join(", "))),
+            },
+            (Some("refused"), None) => return Err(format!("why must be one of {}", WHYS.join(", "))),
             (Some("superseded"), Some(_)) => return Err("a superseded entry has no why".into()),
             _ => return Err(format!("result must be one of {}", RESULTS.join(", "))),
+        };
+        if !groups.insert(why) {
+            return Err("each result and why is listed once".into());
+        }
+        let indexes = o.get("indexes").and_then(Value::as_array).filter(|i| !i.is_empty());
+        let Some(indexes) = indexes else { return Err("an outcome lists the indexes it is about".into()) };
+        for i in indexes {
+            match i.as_u64() {
+                Some(i) if i < entries as u64 && seen.insert(i) => {}
+                _ => return Err("each index names one entry of the part, once".into()),
+            }
         }
     }
     Ok(())

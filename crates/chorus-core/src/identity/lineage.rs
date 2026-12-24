@@ -455,7 +455,8 @@ fn create_rules(payload: &Value) -> Result<(), String> {
     if companions.len() > MAX_COMPANIONS {
         return Err(format!("a remap names at most {MAX_COMPANIONS} companion ops"));
     }
-    if let Some(plan) = obj.get("plan").filter(|v| !v.is_null())
+    // a null plan is refused, never read as none: the key alone makes the op v2 (`op::event_version`)
+    if let Some(plan) = obj.get("plan")
         && let Some(why) = super::plan::plan_problem(plan, &companions)
     {
         return Err(why);

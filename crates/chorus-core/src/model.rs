@@ -630,6 +630,8 @@ fn special(p: &mut Projection, o: &Op, payload: &Map<String, Value>, reads: &mut
             f.insert("op_id".into(), json!(o.id));
             set_fields(p, "pref", &id, o.hlc, &f).exists = true;
         }
+        // D-548: known, and nothing to project: the log holds the record
+        "remap.unpacked" => {}
         _ => p.opaque += 1,
     }
 }

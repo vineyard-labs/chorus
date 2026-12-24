@@ -145,11 +145,16 @@ fn remap_plan_v2_shape_and_limits() {
         "same edit twice",
     );
     refused(with_plan(vec![], vec![id(30), id(30)]), "same switch to Trash twice");
-    // nothing in the plan is also a companion
+    // a companion is an op, and so is a switch moved to Trash: never both. An edit names members and
+    // groups, so it is no overlap even where a client gave an heir and the op that made it one id
     refused(with_plan(vec![], vec![id(10)]), "listed in companion_ids");
-    refused(with_plan(vec![archive(&id(10))], vec![]), "listed in companion_ids");
-    refused(with_plan(vec![add_member(&id(23), &id(10))], vec![]), "listed in companion_ids");
-    refused(with_plan(vec![handle_move("wren", &id(21), &id(10))], vec![]), "listed in companion_ids");
+    let heir = vec![add_member(&id(23), &id(10)), handle_move("wren", &id(21), &id(10))];
+    assert!(matches!(check(with_plan(heir, vec![])), Ok(Known::Yes(_))), "an edit may name an heir");
+    // the key alone makes a remap v2, so a null plan is no plan and no v1 either
+    let mut p = v1();
+    p["plan"] = Value::Null;
+    refused(p.clone(), "plan must be a JSON object");
+    assert!(validate_new(&op("remap.create", 1, p)).is_err(), "a null plan on a v1 op");
 
     // the version is what the payload is: a plan on a v1 label, or a v2 label without one
     assert!(validate_new(&op("remap.create", 1, v2())).is_err(), "a v1 op carrying a plan");
@@ -172,7 +177,35 @@ fn remap_plan_v2_sets_ident3() {
 
 fn marker() -> Value {
     json!({"remap_op_id": id(50), "part": "trash",
-           "outcomes": [{"index": 0, "result": "refused", "why": "gone"}, {"index": 3, "result": "superseded"}]})
+           "outcomes": [{"result": "refused", "why": "gone", "indexes": [0, 7]}, {"result": "superseded", "indexes": [3]}]})
+}
+
+/// The largest record there can be, all 5,000 moves to Trash refused for the longest reason (and
+/// one with every reason in it), is an op like any other (step 1 review L3: one outcome per entry
+/// came to 279 KB, over the limit, and would have failed every apply).
+#[test]
+fn remap_unpacked_fits_at_its_largest() {
+    let longest = WHYS.iter().max_by_key(|w| w.len()).unwrap();
+    let all: Vec<usize> = (0..MAX_TRASH).collect();
+    let one = json!([{"result": "refused", "why": longest, "indexes": all}]);
+    let mut every: Vec<Value> = (WHYS.iter().enumerate())
+        .map(|(n, w)| json!({"result": "refused", "why": w, "indexes": all.iter().skip(n).step_by(6).collect::<Vec<_>>()}))
+        .collect();
+    every.push(json!({"result": "superseded", "indexes": all.iter().skip(5).step_by(6).collect::<Vec<_>>()}));
+    for outcomes in [one, json!(every)] {
+        let p = json!({"remap_op_id": id(50), "part": "trash", "outcomes": outcomes});
+        let bytes = p.to_string().len();
+        assert!(bytes < crate::op::MAX_PAYLOAD_BYTES / 8, "{bytes} bytes");
+        assert!(matches!(validate_new(&op("remap.unpacked", 1, p)), Ok(Known::Yes(_))));
+    }
+}
+
+/// A device knows the record and has nothing to project from it: no row, and no op counted as one
+/// it does not understand.
+#[test]
+fn remap_unpacked_is_known_and_projects_nothing() {
+    let p = crate::model::project([&op("remap.unpacked", 1, marker())]);
+    assert_eq!((p.opaque, p.rows.is_empty()), (0, true));
 }
 
 /// D-548, plan review L7: the server's unpacking record needs `ident3`, as its header does; and its
@@ -200,9 +233,15 @@ fn remap_unpacked_sets_ident3() {
     bad(&|p| p["outcomes"][0]["why"] = json!("@wren is taken"), "why must be one of");
     bad(&|p| p["outcomes"][0]["result"] = json!("made"), "result must be one of");
     bad(&|p| p["outcomes"][1]["why"] = json!("taken"), "a superseded entry has no why");
-    bad(&|p| p["outcomes"][1]["index"] = json!(0), "its own entry index");
-    bad(&|p| p["outcomes"][1]["index"] = json!(-1), "its own entry index");
-    bad(&|p| p["outcomes"][1]["index"] = json!(4_294_967_296_u64), "its own entry index");
+    // an entry is in one outcome, once, and in the part; a result and why has one outcome
+    for indexes in [json!([0]), json!([3, 3]), json!([-1]), json!([MAX_TRASH]), json!(["3"])] {
+        bad(&|p| p["outcomes"][1]["indexes"] = indexes.clone(), "each index names one entry");
+    }
+    let edits = json!([{"result": "superseded", "indexes": [MAX_EDITS]}]);
+    bad(&|p| (p["part"], p["outcomes"]) = (json!("edits"), edits.clone()), "each index names one entry");
+    bad(&|p| p["outcomes"][1]["indexes"] = json!([]), "lists the indexes");
+    bad(&|p| p["outcomes"][1]["indexes"] = json!(3), "lists the indexes");
+    bad(&|p| p["outcomes"][1] = json!({"result": "refused", "why": "gone", "indexes": [4]}), "listed once");
 }
 
 /// D-548 changes nothing for a remap without a plan: v1, valid as before, `ident2` only, and the

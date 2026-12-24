@@ -901,6 +901,10 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   `NeedsWhole`: replay seed 543 (with the generator of 4e8994f6) folds the whole log 5 to 40 times per op after its second restored
   remap. A live turn-on with a restored split, applied or not, does not (0 whole-log loads in the
   bench). Fixing it means a frontier rule for unproven remaps (S1's rules), or S3.
+- **A plan names its switches.** A held switch listed in the `plan.trash` of a `remap.create` v2 is
+  "named" by the header in core's erase rule (`identity/held.rs` `names`, §8.7), so it is never
+  offered for Delete forever while the header stands (D-548). That is the safe answer: the header's
+  unpack still looks the switch up by its id.
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.

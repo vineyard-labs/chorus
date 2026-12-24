@@ -2860,7 +2860,7 @@ fn remap_unpacked_refused_from_devices() {
     db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
     let remap_op = w.next_id(980);
     let marker = |id: String| {
-        let outcomes = json!([{"index": 0, "result": "refused", "why": "gone"}]);
+        let outcomes = json!([{"result": "refused", "why": "gone", "indexes": [0]}]);
         let payload = json!({"remap_op_id": remap_op, "part": "trash", "outcomes": outcomes});
         make_op(id, "remap.unpacked", &sc_a, None, now, 1, 1, payload)
     };

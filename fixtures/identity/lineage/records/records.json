@@ -1128,6 +1128,29 @@
       "contains": "a handle move has no entity_id"
     },
     {
+      "name": "a null plan",
+      "v": 2,
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "plan": null
+      },
+      "contains": "a remap's plan must be a JSON object"
+    },
+    {
       "name": "a plan on a v1 remap",
       "payload": {
         "effective_at": 100,
