@@ -1024,7 +1024,9 @@ fn a_change_of_who_is_primary_waits_through_a_restore() {
 /// **Not solved** (held review, `ident3`; found in I2a2b step 4). Restored switches that aren't judged yet withdraw
 /// who was there before; the device's own decision that set them aside comes later than that was told, or Rin's
 /// own reveal still waited when they came and lost her. She is in front again, and bob is shown nobody until the
-/// next switch. The report of the step has the design.
+/// next switch. It can also alert wrongly, which this test doesn't show: if Kai's arrival waited with its default
+/// alert, bob is told "Kai is fronting · Rin left" (with `announce_leaving` and `switch_outs`) while she is in
+/// front. The report of the step has the design.
 #[test]
 #[ignore = "known gap under ident3: a withdrawal already told, or one from a reveal still waiting, isn't taken back"]
 fn restored_switches_set_aside_late_give_back_who_was_there() {
@@ -1091,6 +1093,17 @@ fn a_switch_placed_as_two_can_lose_one_of_them() {
             correct(&w, 80, "retract", &uid(70), now);
             w.deliver(now + HOUR);
             assert_eq!(shown_to_bob(&w), front(&[&w.rin, &w.kc]), "{at}: Kc is still added");
+            now += 2 * HOUR;
+            // a redo of the one tells it again, like any other, and it can be undone again
+            correct(&w, 85, "unretract", &uid(70), now);
+            w.deliver(now + HOUR / 3);
+            assert_eq!(shown_to_bob(&w), front(&[&w.rin, &w.kc]), "{at}: a redo has its own delay");
+            w.deliver(now + HOUR);
+            assert_eq!(shown_to_bob(&w), front(&[&w.kb, &w.kc]), "{at}: a redo");
+            now += 2 * HOUR;
+            correct(&w, 86, "retract", &uid(70), now);
+            w.deliver(now + HOUR);
+            assert_eq!(shown_to_bob(&w), front(&[&w.rin, &w.kc]), "{at}: undone again");
             now += 2 * HOUR;
             correct(&w, 81, "retract", &uid(71), now);
         }

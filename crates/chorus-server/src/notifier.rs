@@ -28,6 +28,7 @@ use chorus_core::notify::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 /// A subject as the follower sees it: names are snapshotted when the change is queued.
@@ -127,6 +128,10 @@ struct Queued {
     /// The other ops it comes from: a held switch can be placed as several.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     also: Vec<String>,
+    /// Of all these ops, those undone while another still stood, with the view as it was then: a redo tells them
+    /// again ([`told`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lost: BTreeMap<String, Vec<Seen>>,
     /// The decision that let a held switch in (IDENTITY §8.5), hashed: it is told once
     /// ([`release_told`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1283,7 +1288,8 @@ fn told(conn: &Connection, f: &Follow, front: &str, op: &str) -> anyhow::Result<
             "SELECT id, payload FROM notification WHERE {OF_FRONT_SQL}
                AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5
                     OR EXISTS (SELECT 1 FROM json_each(payload, '$.also') WHERE value = ?4))
-               AND coalesce(json_extract(payload, '$.undone'), 0) = 1
+               AND (coalesce(json_extract(payload, '$.undone'), 0) = 1
+                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.lost') WHERE key = ?4))
              ORDER BY rowid DESC LIMIT 1"
         ))?
         .query_row(params![f.follower, f.id, front, cause_of(op), op], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1316,6 +1322,10 @@ struct Told<'a> {
     cause: Option<String>,
     #[serde(default)]
     also: Vec<String>,
+    #[serde(borrow)]
+    view: &'a RawValue,
+    #[serde(borrow, default)]
+    lost: BTreeMap<String, &'a RawValue>,
     #[serde(default)]
     carries: Vec<Carried>,
     #[serde(default)]
@@ -1323,7 +1333,7 @@ struct Told<'a> {
     #[serde(default)]
     revealed_at: Option<i64>,
     #[serde(default, borrow)]
-    before: Option<&'a serde_json::value::RawValue>,
+    before: Option<&'a RawValue>,
 }
 
 /// One reveal as it stands in the chain of what a follower was told about a front.
@@ -1345,6 +1355,8 @@ struct Link {
     taken: bool,
     /// it also tells of an op that isn't taken back with the others
     stands: bool,
+    /// `Queued::lost` as JSON, with those taken back now, if it stands and there are any
+    lost: Option<String>,
     /// `Queued::carries` as JSON without what is taken back, if any of it is
     carries: Option<String>,
 }
@@ -1401,6 +1413,13 @@ fn undo(
         let gone = |c: &&Carried| c.cause.as_ref().is_some_and(|name| ops.by_name.contains_key(name));
         let left =
             q.carries.iter().any(|c| gone(&c)).then(|| q.carries.iter().filter(|c| !gone(c)).collect::<Vec<_>>());
+        let names = q.also.iter().chain(&q.cause);
+        let stands = names.clone().any(|name| !ops.by_name.contains_key(name) && !q.lost.contains_key(name));
+        let mut lost = q.lost;
+        let had = lost.len();
+        for name in names.filter(|name| stands && !q.undone && ops.by_name.contains_key(*name)) {
+            lost.entry(name.clone()).or_insert(q.view);
+        }
         let link = Link {
             id,
             due: r.get(1)?,
@@ -1415,7 +1434,8 @@ fn undo(
             moved: false,
             linked: false,
             taken: false,
-            stands: q.also.iter().chain(&q.cause).any(|name| !ops.by_name.contains_key(name)),
+            stands,
+            lost: (lost.len() > had).then(|| serde_json::to_string(&lost)).transpose()?,
             carries: left.and_then(|left| serde_json::to_string(&left).ok()),
         };
         read.push((r.get(7)?, tells, link));
@@ -1504,9 +1524,14 @@ fn undo(
     )?;
     let mut lighten = conn
         .prepare_cached("UPDATE notification SET payload = json_set(payload, '$.carries', json(?2)) WHERE id = ?1")?;
+    let mut lose =
+        conn.prepare_cached("UPDATE notification SET payload = json_set(payload, '$.lost', json(?2)) WHERE id = ?1")?;
     for r in &chain {
         if let Some(carries) = &r.carries {
             lighten.execute([&r.id, carries])?;
+        }
+        if let Some(lost) = &r.lost {
+            lose.execute([&r.id, lost])?;
         }
         if r.moved {
             place.execute(params![r.id, r.cancelled_at, r.into])?;
@@ -1739,8 +1764,10 @@ fn queue_for_front(
     };
     let redo = match &ctx.how {
         How::Redo(op) => told(conn, f, &ctx.id, op)?.map(|q| {
-            let origin = Origin { cause: Some(cause_of(op)), released: q.released.clone(), ..Origin::default() };
-            (q, origin)
+            let cause = cause_of(op);
+            let view = q.lost.get(&cause).unwrap_or(&q.view).clone();
+            let origin = Origin { cause: Some(cause), released: q.released.clone(), ..Origin::default() };
+            (Queued { view, ..q }, origin)
         }),
         _ => None,
     };
