@@ -2442,7 +2442,9 @@ compares every surface of two other accounts before, while a remap with a plan w
 - **A restored switch that is not judged yet withdraws** who was there before from followers and spaces, after
   the usual delay. If the device's own decision that sets it aside comes before that was told, it never is.
   Known gap: once told, or for somebody whose own reveal still waited, they come back only with the next
-  switch (the ignored test `restored_switches_set_aside_late_give_back_who_was_there`).
+  switch (the ignored test `restored_switches_set_aside_late_give_back_who_was_there`). Until then too little
+  is shown; and if somebody else's arrival waited, its own alert has said that they left ("Kai is fronting ·
+  Rin left"), to followers who are told of leaving, while they were in front.
 - **Resolution validation** is itself prefix-based: an unsettled `apply` has no effect if its
   prefix recheck fails and leaves the item waiting, with the trace. `by` ids must be same-account
   valid replacement ops, not other held/discarded items; resolution may arrive first in replica
