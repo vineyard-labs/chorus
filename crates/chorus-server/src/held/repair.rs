@@ -18,8 +18,7 @@ use rusqlite::Connection;
 use super::{
     AccountState, account_has_purged_held_op, advance_erase_fence, check_rows, delete_rows, erase_fence_seq,
     insert_quarantined_shell, inspect_account, load_checkpoint, load_held_rows, load_provenance_tuples, load_win_rows,
-    mark_quarantined_existing, parse_reason, refresh_account_projections, replay_mismatch, turns_holds_on,
-    write_validated,
+    mark_quarantined_existing, parse_reason, refresh_account_projections, replay_mismatch, write_validated,
 };
 
 /// Summary returned by [`repair_account`] (D-546).
@@ -90,7 +89,7 @@ pub fn repair_account(conn: &Connection, account: &str) -> anyhow::Result<Repair
 /// The ops that may have turned held review on, in `seq` order: a live `identity.holds_on = true`, or
 /// a purged record of that key, whose value is gone (D-546).
 fn turn_ons(ops: &[Op]) -> Vec<&Op> {
-    ops.iter().filter(|o| turns_holds_on(o) || core_held::is_purged_holds_on_pref(o)).collect()
+    ops.iter().filter(|o| core_held::is_turn_on(o) || core_held::is_purged_holds_on_pref(o)).collect()
 }
 
 /// Nothing pinned but the turn-on, and that only when its record is purged: a fold finds a live one

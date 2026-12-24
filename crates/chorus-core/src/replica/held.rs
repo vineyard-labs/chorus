@@ -295,7 +295,7 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     let turn_on = match newest {
         Some(s) if !s.active() => store
             .visible()
-            .filter(|o| o.scope == scope && o.kind == "pref.set" && held::is_relevant(o))
+            .filter(|o| o.scope == scope && held::is_turn_on(o))
             .filter(|o| o.seq.is_none_or(|seq| seq > s.covered))
             // a new one still on its way gets a seq above all the evidence covers; one going back as a copy
             // may reach below itself (D-544)

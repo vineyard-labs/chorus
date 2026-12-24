@@ -411,7 +411,7 @@ impl Run {
             };
             assert_eq!(without(got), without(want), "{}: the frontier against the whole log", tag());
         }
-        let on = ops.iter().any(held::turns_holds_on);
+        let on = ops.iter().any(core_held::is_turn_on);
         // the fold every shortcut stands in for. After a purge the pinned evidence knows more than the
         // log does, so there the whole log under that evidence is the reference.
         let full: Option<Ledger> = if self.purged {

@@ -299,15 +299,6 @@ pub fn is_held_relevant_op(o: &Op) -> bool {
     core_held::is_relevant(o)
 }
 
-/// Whether `o` is an account-wide `identity.holds_on = true`, the op that can set `T_held` (§8.2).
-pub fn turns_holds_on(o: &Op) -> bool {
-    o.kind == "pref.set"
-        && o.v == 1
-        && o.payload.get("key").and_then(|v| v.as_str()) == Some(core_held::HOLDS_ON)
-        && o.payload.get("value") == Some(&serde_json::Value::Bool(true))
-        && o.payload.get("device").and_then(|v| v.as_str()) == Some("")
-}
-
 fn is_deciding_kind(kind: &str) -> bool {
     kind.starts_with("front.") || kind.starts_with("remap.")
 }
@@ -1384,7 +1375,7 @@ fn is_simple_live_front_op(o: &Op) -> bool {
 /// while nothing unpacks it, and its archives would come long after, with the turn-on.
 pub fn waits_for_held_review(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<Option<&'static str>> {
     let plan = o.kind == "remap.create" && o.v >= 2;
-    Ok(if !is_enabled() && (plan || turns_holds_on(o)) {
+    Ok(if !is_enabled() && (plan || core_held::is_turn_on(o)) {
         Some("held review is not enabled on this server yet")
     } else if plan && !has_checkpoint(conn, account)? {
         Some("held review is not turned on for this account yet")
@@ -1434,7 +1425,7 @@ pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool, shifted: bool) 
         // ops can move what it takes from the earlier ones.
         AccountState::Quarantined => Ok(AfterOp { ledger: None, shifted: relevant && !is_simple_live_front_op(o) }),
         AccountState::Inactive => {
-            if !turns_holds_on(o) {
+            if !core_held::is_turn_on(o) {
                 return Ok(AfterOp::default());
             }
             let (ops, unproven) = load_whole_log(conn, account, None)?;
