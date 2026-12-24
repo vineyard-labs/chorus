@@ -32,15 +32,15 @@ const Q: Duration = Duration::from_millis(300);
 
 /// One server process on a data directory: stopped and started again on the same directory (a crash),
 /// or on a directory a backup was restored into.
-struct Srv {
-    base: String,
+pub(crate) struct Srv {
+    pub(crate) base: String,
     state: app::AppState,
     task: Option<tokio::task::JoinHandle<()>>,
     lock: Option<ServerLock>,
     cfg: Config,
 }
 
-fn config(data: std::path::PathBuf, backups: &std::path::Path) -> Config {
+pub(crate) fn config(data: std::path::PathBuf, backups: &std::path::Path) -> Config {
     let mut cfg = Config::default();
     cfg.server.data_dir = data;
     cfg.server.db_readers = 2;
@@ -51,7 +51,7 @@ fn config(data: std::path::PathBuf, backups: &std::path::Path) -> Config {
 
 /// Start a server on `cfg`'s data directory, as `chorus-server serve` opens it; `ident3` says
 /// whether its lane threads run with held review's release gate on.
-async fn serve(cfg: Config, ident3: bool) -> Srv {
+pub(crate) async fn serve(cfg: Config, ident3: bool) -> Srv {
     std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
     let lock = ServerLock::hold(&cfg).unwrap();
     let conn = {
@@ -75,7 +75,7 @@ async fn serve(cfg: Config, ident3: bool) -> Srv {
 
 impl Srv {
     /// Stop at once: whatever a socket had queued and not written is lost, as in a crash.
-    async fn stop(mut self) -> Config {
+    pub(crate) async fn stop(mut self) -> Config {
         self.halt().await;
         self.cfg.clone()
     }
@@ -91,7 +91,7 @@ impl Srv {
         self.lock.take();
     }
 
-    fn conn(&self) -> chorus_server::db::Guard<'_> {
+    pub(crate) fn conn(&self) -> chorus_server::db::Guard<'_> {
         self.state.db.lock().unwrap()
     }
 
@@ -114,7 +114,7 @@ fn pubkey(seed: u8) -> String {
     base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes())
 }
 
-async fn enrol(s: &Srv, kind: auth::InviteKind, seed: u8, handle: &str) -> Value {
+pub(crate) async fn enrol(s: &Srv, kind: auth::InviteKind, seed: u8, handle: &str) -> Value {
     let code = {
         let c = s.conn();
         auth::create_invite(&c, kind, None, "t", auth::INVITE_TTL_MS, 1, chorus_server::now_ms()).unwrap()
@@ -131,7 +131,7 @@ async fn enrol(s: &Srv, kind: auth::InviteKind, seed: u8, handle: &str) -> Value
 }
 
 /// A second device of `e`'s account, linked as the app links one.
-async fn link(s: &Srv, e: &Value, seed: u8) -> Value {
+pub(crate) async fn link(s: &Srv, e: &Value, seed: u8) -> Value {
     let http = reqwest::Client::new();
     let inv: Value = http
         .post(format!("http://{}/api/v1/devices/invite", s.base))
@@ -151,14 +151,14 @@ async fn link(s: &Srv, e: &Value, seed: u8) -> Value {
 // ─── a device ────────────────────────────────────────────────────────────────
 
 /// One of the account's devices: a core replica that states `ident3`, saved after every frame.
-struct Dev {
+pub(crate) struct Dev {
     name: &'static str,
     token: String,
     device_id: String,
-    replica: Replica,
+    pub(crate) replica: Replica,
     ws: Option<Ws>,
     meta: Option<MemStore>,
-    rows: BTreeMap<String, Record>,
+    pub(crate) rows: BTreeMap<String, Record>,
     hlc: Option<chorus_core::hlc::Hlc>,
     /// Every op this device wrote.
     wrote: Vec<String>,
@@ -171,7 +171,7 @@ fn caps() -> Vec<String> {
 }
 
 impl Dev {
-    fn new(name: &'static str, e: &Value, node: u32) -> Dev {
+    pub(crate) fn new(name: &'static str, e: &Value, node: u32) -> Dev {
         let device_id = e["device_id"].as_str().unwrap().to_string();
         let mut replica = Replica::new(&device_id, node);
         replica.set_caps(caps());
@@ -198,8 +198,13 @@ impl Dev {
         }
     }
 
-    async fn connect(&mut self, s: &Srv) {
-        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    pub(crate) async fn connect(&mut self, s: &Srv) {
+        self.connect_to(&s.base).await;
+    }
+
+    /// Connect to a server by its address.
+    pub(crate) async fn connect_to(&mut self, base: &str) {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         self.ws = Some(ws);
         let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
         let hello = self.replica.connect(clock, &self.token);
@@ -207,7 +212,7 @@ impl Dev {
     }
 
     /// The socket goes away unread (a crash, a lost network): what the server had queued is lost.
-    fn drop_socket(&mut self) {
+    pub(crate) fn drop_socket(&mut self) {
         self.ws = None;
         self.replica.disconnect();
         self.save();
@@ -234,7 +239,7 @@ impl Dev {
         Some(f)
     }
 
-    async fn drain(&mut self) {
+    pub(crate) async fn drain(&mut self) {
         while self.step(Q).await.is_some() {}
     }
 
@@ -254,7 +259,7 @@ impl Dev {
     }
 
     /// The app is closed and opened again from what it saved.
-    fn reload(&mut self) {
+    pub(crate) fn reload(&mut self) {
         self.save();
         self.ws = None;
         let rows: Vec<Record> = self.rows.values().cloned().collect();
@@ -262,16 +267,16 @@ impl Dev {
         self.replica.set_caps(caps());
     }
 
-    fn account(&self) -> String {
+    pub(crate) fn account(&self) -> String {
         self.replica.store.account.clone().expect("welcomed")
     }
 
-    fn own_scope(&self) -> String {
+    pub(crate) fn own_scope(&self) -> String {
         format!("account:{}", self.account())
     }
 
     /// Write an op as the app does; sent at once if connected.
-    async fn write(&mut self, kind: &str, scope: &str, entity: Option<&str>, payload: Value) -> String {
+    pub(crate) async fn write(&mut self, kind: &str, scope: &str, entity: Option<&str>, payload: Value) -> String {
         let n = NewOp {
             kind: kind.into(),
             scope: scope.into(),
@@ -292,17 +297,17 @@ impl Dev {
 // ─── the account's front and held changes ────────────────────────────────────
 
 /// What a test writes for the held account: members, held review on, a split, an applied switch.
-struct Setup {
+pub(crate) struct Setup {
     members: BTreeMap<&'static str, String>,
 }
 
 impl Setup {
-    fn id(&self, name: &str) -> &str {
+    pub(crate) fn id(&self, name: &str) -> &str {
         &self.members[name]
     }
 }
 
-async fn member(d: &mut Dev, name: &str) -> String {
+pub(crate) async fn member(d: &mut Dev, name: &str) -> String {
     let id = new_id(chorus_server::now_ms() as u64, rand::random());
     let scope = d.own_scope();
     d.write("member.create", &scope, Some(&id), json!({"name": name})).await;
@@ -310,7 +315,7 @@ async fn member(d: &mut Dev, name: &str) -> String {
 }
 
 /// A switch to `who`, a second ago.
-async fn switch(d: &mut Dev, who: &str) -> String {
+pub(crate) async fn switch(d: &mut Dev, who: &str) -> String {
     let acct = d.account();
     let scope = d.own_scope();
     let at = chorus_server::now_ms() - 1000;
@@ -321,7 +326,7 @@ async fn switch(d: &mut Dev, who: &str) -> String {
 
 /// Members `names` (the first is split into the next two), held review on, the split, and a switch
 /// to `fronting`. After this, a switch naming the split member is held `lineage` (IDENTITY §8.1).
-async fn held_account(d: &mut Dev, names: [&'static str; 4]) -> Setup {
+pub(crate) async fn held_account(d: &mut Dev, names: [&'static str; 4]) -> Setup {
     let mut members = BTreeMap::new();
     for n in names {
         members.insert(n, member(d, n).await);
@@ -349,7 +354,7 @@ async fn held_account(d: &mut Dev, names: [&'static str; 4]) -> Setup {
 
 /// The device shows what the server shows: held items, own front, lineage, and the erase answer of
 /// every item.
-fn agree(s: &Srv, d: &mut Dev, tag: &str) {
+pub(crate) fn agree(s: &Srv, d: &mut Dev, tag: &str) {
     let acct = d.account();
     let _g = s.ident3().then(held::enable_ident3_for_test);
     let conn = s.conn();
@@ -432,7 +437,7 @@ fn own_view_holds(s: &Srv, d: &mut Dev, tag: &str) {
 
 /// No op a device wrote is lost: the server has every one (a purged one as its tombstone), except
 /// one the server refused (the device shows that refusal).
-fn none_lost(s: &Srv, devices: &[&Dev], tag: &str) {
+pub(crate) fn none_lost(s: &Srv, devices: &[&Dev], tag: &str) {
     let conn = s.conn();
     for d in devices {
         let refused = d.replica.refusals();
@@ -473,16 +478,16 @@ fn follower_rows(conn: &Connection, follower: &str) -> Vec<String> {
 }
 
 /// A follower of an account: who follows, and whom.
-struct Watch {
-    follower: String,
-    target: String,
+pub(crate) struct Watch {
+    pub(crate) follower: String,
+    pub(crate) target: String,
 }
 
 /// The follower sees nothing of `held` (member ids and names), at this step and at any time later:
 /// every planned reveal is delivered now (as the server's notifier loop delivers it once due), then
 /// what the follower reads (`notifier::follower_view`, its revealed history) and every row kept for
 /// it are searched. When `sees` names a member the follower must see, the check is not vacuous.
-fn follower_never_sees(s: &Srv, w: &Watch, held: &[&str], sees: Option<&str>, tag: &str) {
+pub(crate) fn follower_never_sees(s: &Srv, w: &Watch, held: &[&str], sees: Option<&str>, tag: &str) {
     let _g = s.ident3().then(held::enable_ident3_for_test);
     let conn = s.conn();
     chorus_server::notifier::process_due(&conn, chorus_server::now_ms() + 86_400_000).unwrap();
@@ -501,7 +506,7 @@ fn follower_never_sees(s: &Srv, w: &Watch, held: &[&str], sees: Option<&str>, ta
 }
 
 /// `friend` follows the account `handle`; `phone` (one of its devices) accepts.
-async fn follow(s: &Srv, friend: &Value, phone: &mut Dev, handle: &str) {
+pub(crate) async fn follow(s: &Srv, friend: &Value, phone: &mut Dev, handle: &str) {
     let http = reqwest::Client::new();
     let r = http
         .post(format!("http://{}/api/v1/follows", s.base))
@@ -529,7 +534,7 @@ async fn follow(s: &Srv, friend: &Value, phone: &mut Dev, handle: &str) {
 }
 
 /// Wait until the server has op `id` (it was committed).
-async fn committed(s: &Srv, id: &str) {
+pub(crate) async fn committed(s: &Srv, id: &str) {
     for _ in 0..200 {
         if chorus_server::oplog::by_id(&s.conn(), id).unwrap().is_some() {
             return;

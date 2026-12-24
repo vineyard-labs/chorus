@@ -17,6 +17,7 @@ mod load;
 mod metrics;
 mod op_count;
 mod push_delivery;
+mod remap_unpack_e2e;
 mod server_auth_format;
 mod sync_e2e;
 mod version_gate;
