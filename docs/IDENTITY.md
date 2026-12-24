@@ -745,9 +745,16 @@ not reversed:
   `companion_ids` (`identity::plan::plan_problem`, on every device and at ingest). An edit names
   members and groups, not ops, so it may name an heir. While held review is off, on the
   server or for the account, a device's v2 header is refused `upgrade_required`, as the turn-on is on a
-  server without it: nothing would unpack it. The device keeps it and sends it again at a later Welcome.
+  server without it: nothing would unpack it. The device keeps it and sends it again at a later Welcome;
+  one that states `ident3` sends no remap before its turn-on is acked (§8.2).
+- A remap that was undone before it was ever sent is not sent at all, nor its reversals; its heirs are
+  (D-551, `replica/remap_batch.rs`). A v1 remap with companions that is still unsent when the device
+  first meets `ident3` is kept back whole, as one Sync issue: "Made before the update: make this remap
+  again."
 - Each unpacked part ends with a server-only `remap.unpacked {remap_op_id, part, outcomes}` listing
   the entries not made (`superseded`, or `refused` with a code), codes only. Devices may not push it.
+  Each device shows the refused ones of a remap as one Sync issue (D-551; the words:
+  `docs/REMAP_SHEET.md` §10).
 
 **The unpack** (`remap/plan.rs`, the only module that turns entries into ops). Every live ledger write
 ends by asking which of the account's plans are due: the header folds applied and is not reversed, or it
@@ -2332,7 +2339,9 @@ where time(x) is x's effective time (effective_at, else occurred_at) as amended 
     erase and unconfirmed publication until reconciled. An `ident3` client writes
     `identity.holds_on = true` and waits for the server-acknowledged activation barrier before
     draining queued post-upgrade switches or its first step-2 remap (including on prior-split
-    accounts), so a queued old-id switch cannot outrun `holds_on`. When placing a `lineage`-held
+    accounts), so a queued old-id switch cannot outrun `holds_on`. It does so once, and only if the
+    server's evidence shows none (D-551, `replica/turn_on.rs`; the wait is one more dependency of
+    the send order, SYNC §6.5). When placing a `lineage`-held
     switch on a legacy Body account (no `front.define` yet), "Place this change" writes the Body
     `front.define` first in the same batch before the `history_only` `front.change` v2 `replaces`
     op.

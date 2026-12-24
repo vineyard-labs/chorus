@@ -932,6 +932,17 @@ session's own, an older build's included. Under any `read_only` value nothing is
 `chorus-core/tests/upgrade_recovery.rs` (web and Android run the same cases) and the server's
 `version_gate::what_an_outdated_device_wrote_lands_once_after_it_updates`.
 
+**Refused for now, and the turn-on first (D-551).** `upgrade_required` with `retry: true` says that the
+account is not let in to what the op needs yet. Nothing on this connection can change that, so the
+engine parks the op (`ClientEngine::parked`): it stays in the outbox, is no Sync issue, and goes again
+after the next `welcome` (with `retry_after_ms`, after that long). Whoever lets the account in closes
+its sockets, so that welcome comes at once. The account's held-review turn-on (IDENTITY §8.2) is one more
+dependency of the send order: `Creators` treats it as the op that creates what every `front.*`, `remap.*`
+and `front.review_resolve` of the account names, and it goes in a push of its own. While the device does
+not know yet whether the account has one (`TurnOn::Asking`: from the `welcome` to the evidence, at most to
+the scope's `caught`), those ops wait as well; after a refusal for now they do not. Without `ident3` on
+both sides nothing is written and nothing waits (`cap_off_outbox_unchanged`).
+
 On the web, the same writable welcome clears every upload refused for `upgrade_required` in
 one transaction for this device and account before sending files. A welcome during a flush
 waits its turn. A failed transaction retries, and a failed send leaves the other files ready.

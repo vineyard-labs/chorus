@@ -219,6 +219,10 @@ Writes `remap.reverse {reversed: true}`, then one `member.unarchive` per tick.
 **Apply again** asks: title **Apply this remap again?**, line "Members read the way it says again, from 1 Dec 2026. Nothing else changes.",
 button **Apply again** / **Cancel**. Writes `remap.reverse {reversed: false}`.
 
+**Never promise that a passed handle stays.** A remap's edits count at the moment it was confirmed
+(D-548), so a list of handles edited earlier on a device that was offline can still come in after it, and
+wins. Say what the remap does ("@wren passes from Wren to Ember."), never "Ember keeps @wren from now on".
+
 ## 6. The batch (`fixtures/remap_batch/`)
 
 Order: `member.create` (per change, then per heir, as the preview's `create`), `member.archive` (the ticked ones),
@@ -335,3 +339,21 @@ Only when a remap in force (or one that has ended) touches them. Oldest first. E
 - shared, on both sides: `Shares a lineage with Ember since 1 Dec 2026`
 - `Dormant since 1 Dec 2026` · `Unknown since 1 Dec 2026` · `Lineage ended 1 Dec 2026`
 - A remap with an end adds: `, until 1 Mar 2027`
+
+## 10. Remaps with a plan: what core gives, for the sheets of I2b and I2c (D-551)
+
+Not built in the apps yet. Core gives codes and entries; the words live here and in both apps.
+
+- `Replica.remaps(account)` adds `plan` (as written: `{edits, trash}`) and `unpacked`
+  (`[{part, outcomes: [{result, why?, indexes}]}]`, empty until the server has made the plan) to a remap that has a plan.
+- `syncIssues()` has two that are not a refused op:
+  - code `made_before_update` (kind `remap.create`, its payload has the entries): title "Remap not recorded", line
+    "Made before the update: make this remap again." **Without** "Members it created or archived stay that way.":
+    nothing of it was sent.
+  - kind `remap.unpacked`, code `remap_unpacked`, `entity_id` the remap, payload `{unpacked}` as the list has it: name
+    the entries by their `indexes` in the list row's `plan[part]` (`edits`: `{kind, entity_id?, payload}`; `trash`: op ids of
+    switches), the `refused` outcomes only; `superseded` ones say nothing. One issue for a remap, on each device; Dismiss
+    is that device's own. `message` is empty.
+- `why` is one of `taken` (somebody else has the handle), `deleted` (the member was deleted), `gone` (the member, group
+  or switch is no longer there), `id_taken` and `unprocessable` (it can't be made as things are now). Say which entry it
+  is about by name; a code this list lacks reads as `unprocessable`.
