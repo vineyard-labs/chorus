@@ -344,16 +344,26 @@ fn placing_a_switch_again_tells_followers_the_new_placement() {
 
 /// The space sees Kit; that Rin came too waits. Then Kit goes from what may be told, by a restored retract or
 /// because a remap brought back holds their switch: they stay for the space's whole delay from then, also when
-/// Rin was due sooner. Somebody the space was not shown yet goes from what waits without moving it.
+/// Rin was due sooner, and when the same op gives the space somebody else back. Somebody the space was not shown yet
+/// goes from what waits without moving it.
 #[test]
 fn a_space_sees_who_was_held_back_go_no_sooner_than_any_other_change() {
     let _g = held::enable_ident3_for_test();
     const DELAY: i64 = 20 * 60_000;
-    for why in ["retract", "remap", "nobody shown"] {
+    for why in ["retract", "remap", "swap", "nobody shown"] {
         let w = world(&format!("fx-space-goes-{}", why.replace(' ', "-")), &[]);
         w.conn.execute("UPDATE space_sharing SET fronts_delay_min = 20", []).unwrap();
         let remap = uid(50);
-        let kit = push(&w.conn, &w.s1, switch_op(&w.s1, 31, &w.kit, T + 1), T + 1, false);
+        let add = |n: u64, member: &str, at: i64| {
+            let entry = json!({"subject_type": "member", "subject_id": member, "layer_id": "front"});
+            let add = json!({"action": "add", "effective_at": at, "entry": entry});
+            push(&w.conn, &w.s1, mk_op(&w.s1, n, "front.change", 1, Some(&w.acct), 0, add), at, false)
+        };
+        let swap = why == "swap";
+        if swap {
+            push(&w.conn, &w.s1, switch_op(&w.s1, 29, &w.rin, T), T, false);
+        }
+        let kit = add(31, &w.kit, T + 1);
         w.deliver(T + HOUR);
         // a split made elsewhere without having seen the switch, let in while it was taken back
         let split = push(&w.conn, &w.s2, split_op(&w.s2, 32, &remap, &w.kit, &w.kb, &w.kc, 0), T + HOUR, false);
@@ -364,15 +374,15 @@ fn a_space_sees_who_was_held_back_go_no_sooner_than_any_other_change() {
             let seen = w.space_view();
             [&w.kit, &w.rin, &w.kb].map(|m| seen.contains(m.as_str()))
         };
-        assert_eq!(space(), [true, false, false], "{why}: precondition");
-        let add = |n: u64, member: &str| {
-            let entry = json!({"subject_type": "member", "subject_id": member, "layer_id": "front"});
-            let add = json!({"action": "add", "effective_at": T + 2 * HOUR, "entry": entry});
-            push(&w.conn, &w.s1, mk_op(&w.s1, n, "front.change", 1, Some(&w.acct), 0, add), T + 2 * HOUR, false)
+        assert_eq!(space(), [true, swap, false], "{why}: precondition");
+        let rin = if swap {
+            // Kit alone waits, and Rin is to go: that switch is held too, and gives her back
+            push(&w.conn, &w.s1, switch_op(&w.s1, 34, &w.kit, T + 2 * HOUR), T + 2 * HOUR, false)
+        } else {
+            add(34, &w.rin, T + 2 * HOUR)
         };
-        let rin = add(34, &w.rin);
         if why == "nobody shown" {
-            add(35, &w.kb);
+            add(35, &w.kb, T + 2 * HOUR);
         }
         let due = || -> i64 { w.conn.query_row("SELECT due_at FROM space_front_view", [], |r| r.get(0)).unwrap() };
         let first = due();
@@ -383,7 +393,7 @@ fn a_space_sees_who_was_held_back_go_no_sooner_than_any_other_change() {
         };
         match why {
             "retract" => retract(&kit.id),
-            "remap" => {
+            "remap" | "swap" => {
                 push(&w.conn, &w.s1, reverse(&w.s1, 40, &remap, false), at, false);
             }
             _ => retract(&rin.id),
@@ -397,7 +407,7 @@ fn a_space_sees_who_was_held_back_go_no_sooner_than_any_other_change() {
         assert_eq!(published_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.rin), "{why}: precondition");
         assert!(due() >= at + chorus_core::notify::DEFAULT_SETTLE_MS + DELAY, "{why}: due {} ms after", due() - at);
         w.deliver(due() - 1);
-        assert_eq!(space(), [true, false, false], "{why}: too soon");
+        assert_eq!(space(), [true, swap, false], "{why}: too soon");
         w.deliver(due());
         assert_eq!(space(), [false, true, false], "{why}");
     }

@@ -262,9 +262,9 @@ pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> a
                 )?;
             } else {
                 let shown = entries.unwrap_or_default();
-                let stay = |view: &[Seen]| intersect_shown_with_safe(&shown, view).len();
+                let there = |view: &[Shown], e: &Seen| view.iter().any(|s| s.seen.same_place(e));
                 let mut due = due_at;
-                if stay(&narrowed_seen) < stay(&seen_in(&pend)) {
+                if pend.iter().any(|p| there(&shown, &p.seen) && !there(&narrowed, &p.seen)) {
                     let whole = reveal_at(&ceiling, delay_min, Notify::Default, &[], now);
                     due = due.max(Some(whole));
                 }
