@@ -189,13 +189,20 @@ impl Replica {
     /// build had refused.
     pub(super) fn keep_back_step1(&mut self) {
         let store = &self.store;
-        let mut kept = Vec::new();
+        let (mut kept, mut undone) = (Vec::new(), Vec::new());
         for id in &store.local_order {
             let Some(o) = store.ops.get(id).filter(|o| o.kind == "remap.create" && o.v == 1) else { continue };
             let named = o.payload["companion_ids"].as_array().is_some_and(|c| !c.is_empty());
             if named && store.may_still_go(o) {
-                kept.push(id.clone());
-                kept.append(&mut store.step1_batch(o));
+                // one the person undid since is nothing to make again
+                let to = if store.is_undone(o) { &mut undone } else { &mut kept };
+                to.push(id.clone());
+                to.append(&mut store.step1_batch(o));
+            }
+        }
+        for id in undone {
+            if self.store.ops.get(&id).is_some_and(|o| self.store.may_still_go(o)) {
+                self.withdraw_local_op(&id);
             }
         }
         for id in kept {

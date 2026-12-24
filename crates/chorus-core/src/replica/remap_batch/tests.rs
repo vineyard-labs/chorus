@@ -287,6 +287,28 @@ fn a_remap_undone_before_its_first_sync_is_never_sent() {
     assert!(r.remaps(&account()).is_empty());
 }
 
+/// A step-1 remap that was undone before the update is not asked for again: it and what is kept back with it are
+/// dropped, in silence. Applied again since, it is kept back as any other.
+#[test]
+fn a_step1_remap_undone_before_the_update_is_no_issue() {
+    let mut r = device(true);
+    let batch = step1(&mut r, 10, 1000);
+    let back = write(&mut r, "remap.reverse", Some(&id(18)), json!({"reversed": true}), 1001).0;
+    let sent: Vec<String> = sent_when_on(&mut r).into_iter().filter(|o| o.kind != "pref.set").map(|o| o.id).collect();
+    assert_eq!(crate::sort::set(sent), crate::sort::set([batch[0].clone(), back.id]));
+    assert!(r.sync_issues().is_empty() && r.pending_count() == 0);
+    assert!(batch[1..].iter().all(|id| r.op_status(id) == "unknown"));
+    assert!(r.projection().row("member", &id(19)).is_some());
+
+    let mut r = device(true);
+    let batch = step1(&mut r, 10, 1000);
+    for (at, reversed) in [(1001, true), (1002, false)] {
+        write(&mut r, "remap.reverse", Some(&id(18)), json!({"reversed": reversed}), at);
+    }
+    sent_when_on(&mut r);
+    assert_eq!(r.sync_issues().iter().map(|i| &i.id).collect::<Vec<_>>(), [&batch[2]]);
+}
+
 /// Once a push may have carried the remap, undoing it is a reversal like any other: on its way it is not
 /// taken back, and if the server turns out to have it, or gets it late, it is reversed there by the undo itself, at
 /// the undo's own time: an earlier word of another device doesn't stand, a later one does.
