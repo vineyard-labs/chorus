@@ -920,6 +920,11 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   goes through `notifier::on_undone`, which reads each follower's chain of reveals once and undoes the
   last one told first. `unpack_op_by_op_for_test` stores op by op instead, for
   `unpack_one_pass_equals_n_passes`; a new hook in `store` must be answered in `close_unpacked` too.
+- **A handle can end on nobody** (D-548, accepted). A held remap's handle move is stamped at the header's
+  time, or just after the last handle edit the server knows, not when it is made. A tablet that set the
+  heir's handles offline while the remap waited, and syncs after it was applied, wins on the heir's
+  whole list: the handle has left `from` and is not on the heir. The same edit on `from` is refused
+  `conflict`. Whole-list last-writer-wins always had this; the wait makes the window longer.
 - **A transient failure in a savepoint can be tested** with a second attached database: a TEMP trigger
   on the row writes to it while another connection holds its write lock, and the test opens a plain
   `BEGIN` first, since `BEGIN IMMEDIATE` locks every attached database at once
