@@ -201,6 +201,60 @@ fn an_undo_beside_an_extra_delay() {
     }
 }
 
+/// Kai came, or Rin left, with an extra delay, and a switch takes that back by mistake. Whatever came since, and
+/// whether or not the mistake was due by then, once it is undone they wait as they did.
+#[test]
+fn an_undone_mistake_gives_the_extra_delay_back() {
+    for named in [false, true] {
+        for (action, who, then) in [("add", "Kai", &["Kai", "Lee", "Rin"][..]), ("remove", "Rin", &["Lee"])] {
+            for notify in ["default", "now", "silent", "extra_delay"] {
+                let at = format!("named {named}: {action} {who}, mistaken with {notify}");
+                // another switch came in between
+                let mut h = waits(named, action, who);
+                let mistake = h.send("switch", &["Rin", "Lee"], notify, CAME + MINUTE);
+                h.send("add", &["June"], "default", CAME + MINUTE + 5_000);
+                assert_eq!(h.due(), [CAME + MINUTE + 5_000 + USUAL], "{at}: nothing of it is news");
+                h.undo(&mistake, CAME + MINUTE + 10_000);
+                assert_eq!(h.due(), [CAME + LONG], "{at}");
+                let mut both = [then, &["June"]].concat();
+                both.sort();
+                h.told(&at, CAME + LONG, h.space().1.unwrap(), &both);
+
+                // the mistake was due, and changed nothing
+                let mut h = waits(named, action, who);
+                let mistake = h.send("switch", &["Rin", "Lee"], notify, CAME + MINUTE);
+                if notify != "extra_delay" {
+                    notifier::process_due(&h.w.c, CAME + 40 * MINUTE).unwrap();
+                    assert!(h.due().is_empty(), "{at}");
+                }
+                h.undo(&mistake, CAME + 41 * MINUTE);
+                assert_eq!(h.due(), [CAME + LONG], "{at}: it was due");
+                h.told(&format!("{at}: it was due"), CAME + LONG, h.space().1.unwrap(), then);
+            }
+            // …but not who has turned back for good meanwhile: nothing of it is left to wait for
+            let mut h = waits(named, action, who);
+            let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + MINUTE);
+            h.send("switch", &["Rin", "Lee", "June"], "default", CAME + 2 * MINUTE);
+            h.undo(&mistake, CAME + 3 * MINUTE);
+            assert_eq!(h.due(), [CAME + 2 * MINUTE + USUAL], "named {named}: {action} {who}, for good");
+        }
+    }
+}
+
+/// A `now` that stands told what waited: undoing a mistake before it holds nobody back.
+#[test]
+fn an_undone_mistake_keeps_what_now_told() {
+    for named in [false, true] {
+        let mut h = waits(named, "add", "Kai");
+        let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + MINUTE);
+        let at = CAME + 2 * MINUTE;
+        h.send("add", &["June"], "now", at);
+        h.undo(&mistake, at + 5_000);
+        // (Kai is news by the undo, which has the usual delay)
+        assert_eq!(h.due(), [at + 5_000 + USUAL], "named {named}");
+    }
+}
+
 /// Lee had gone a minute before the switch with the extra delay, which doesn't have him either. That first switch
 /// undone, he went by the second, and its extra delay is for him too: also when something else carries it by then.
 #[test]
