@@ -1066,7 +1066,8 @@ struct Link {
 /// Take the rows of `ops`, the last one told first, out of the chain of what this follower was told:
 /// what came after one now follows what came before it. A row it had replaced, with nothing since, waits
 /// again exactly as it was (id, due time, draws, alert). Otherwise, for each: who the follower knew
-/// before it, and the place in line after which they belong.
+/// before it and the others taken back with it, and the place in line after which they belong. The order
+/// of `ops` changes nothing.
 ///
 /// The chain is read once, whatever the number of ops: a remap can take back thousands (D-548).
 fn undo(
@@ -1168,8 +1169,11 @@ fn undo(
                 replaced.entry(into).or_default().extend(waits);
             }
         }
-        back.push((serde_json::from_str(&before)?, live.then_some((due, id))));
+        back.push((n, live.then_some((due, id))));
     }
+    // Read only now: one told after another that is taken back too gives back what came before both.
+    let known = back.into_iter().map(|(n, place)| Ok((serde_json::from_str(&chain[n].before)?, place)));
+    let known = known.collect::<anyhow::Result<_>>()?;
     let mut place =
         conn.prepare_cached("UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1")?;
     let mut link = conn.prepare_cached(
@@ -1189,7 +1193,7 @@ fn undo(
             take.execute([&r.id])?;
         }
     }
-    Ok(back)
+    Ok(known)
 }
 
 /// Queue follower notifications after a `front.*` op of `account` (inside the ingest tx).
@@ -1220,7 +1224,7 @@ pub fn on_released_causes(
 }
 
 /// [`on_front_op`] for many ops taken back at once (`ingest::close_unpacked`): the answer of
-/// undoing them one by one, the last first, without what each step in between would have shown.
+/// undoing them one by one, the oldest first, without what each step in between would have shown.
 pub fn on_undone(conn: &Connection, account: &str, ops: Vec<String>, now: i64) -> anyhow::Result<()> {
     queue_front_change(conn, account, Trigger::Undone(&ops.into()), now)
 }

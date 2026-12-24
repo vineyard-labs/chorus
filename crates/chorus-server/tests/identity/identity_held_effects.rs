@@ -74,10 +74,11 @@ impl World {
         World { env, lock, conn, ..self }
     }
 
+    /// Everything due at `at` goes out, as the server's worker does it.
     pub(crate) fn deliver(&self, at: i64) {
         notifier::process_due(&self.conn, at).unwrap();
         space_fronts::process_due(&self.conn, at).unwrap();
-        chorus_server::identity_release::process_due(&self.conn, at).unwrap();
+        chorus_server::identity_release::tick(&self.conn, at).unwrap();
     }
 
     /// What bob is shown of alice's front `id` ('' is Body), as stored.

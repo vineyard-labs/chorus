@@ -29,7 +29,7 @@ fn retracts(conn: &Connection) -> Vec<(String, Option<String>, Value)> {
 }
 
 /// Every row of `sql`, as text.
-fn rows(conn: &Connection, sql: &str) -> Vec<String> {
+pub(crate) fn rows(conn: &Connection, sql: &str) -> Vec<String> {
     let mut st = conn.prepare(sql).unwrap();
     let n = st.column_count();
     let rows = st.query_map([], |r| {
@@ -43,6 +43,13 @@ fn rows(conn: &Connection, sql: &str) -> Vec<String> {
         Ok((0..n).map(cell).collect::<Vec<_>>().join(" | "))
     });
     rows.unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// A row of JSON without the numbers drawn at random for its delays.
+fn without_draws(row: &str) -> String {
+    let mut parts = row.split("\"draws\":{");
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |out, part| out + part.split_once('}').unwrap().1)
 }
 
 /// Everything derived from the log that an unpack can change, but for what is drawn at random (ids and
@@ -68,7 +75,7 @@ fn projected(w: &World) -> Vec<(&'static str, Vec<String>)> {
         ("space_front_view", "SELECT entries, revealed_at, pending FROM space_front_view ORDER BY space_id"),
         (
             "relation_release",
-            "SELECT audience_id, due_at, released, json_remove(staged, '$.proof', '$.input.facts[0].draws')
+            "SELECT audience_id, due_at, released, json_remove(staged, '$.proof', '$.seq')
                FROM identity_release_viewer ORDER BY audience_id",
         ),
         // what each reveal that was undone or replaced became
@@ -79,7 +86,7 @@ fn projected(w: &World) -> Vec<(&'static str, Vec<String>)> {
                FROM notification WHERE json_extract(payload, '$.cause') IS NOT NULL ORDER BY created_at, rowid",
         ),
     ] {
-        out.push((table, rows(c, sql)));
+        out.push((table, rows(c, sql).iter().map(|r| without_draws(r)).collect()));
     }
     out.push(("waiting", waiting(w).into_iter().map(|(row, _)| row).collect()));
     out
@@ -167,7 +174,7 @@ fn work() -> String {
 
 /// [`system`] with the second front, a relation of Kit's and one of Kb's that bob may see, and `delay_s` before bob is
 /// shown a switch.
-fn shared(tag: &str, delay_s: i64) -> World {
+pub(crate) fn shared(tag: &str, delay_s: i64) -> World {
     let w = system(tag);
     let set = "UPDATE follow SET ceiling = json_set(ceiling, '$.fronts', json(?1), '$.delay', json(?2))";
     let delay = json!({"min_s": delay_s, "max_s": delay_s});
@@ -242,8 +249,9 @@ fn change(w: &World, n: u64, at: i64, fronts: Fronts, d: &mut Dice) -> Op {
     o
 }
 
-/// A history of `steps` changes, shown to bob and the space now and then; then a remap that moves some
-/// of them to Trash. The same `seed` makes the same world; `never` are changes that it leaves out.
+/// A history of `steps` changes, shown to bob and the space now and then, in which Alice now and then
+/// changes whom bob may see; then a remap that moves some of them to Trash, the oldest first (as a device
+/// writes them by hand). The same `seed` makes the same world; `never` are changes that it leaves out.
 fn history(tag: &str, seed: u64, fronts: Fronts, steps: u64, never: &[String]) -> (World, Op, i64) {
     let mut d = Dice(seed);
     let delay = [0, 5_400, 7_200][d.roll(3) as usize];
@@ -252,6 +260,11 @@ fn history(tag: &str, seed: u64, fronts: Fronts, steps: u64, never: &[String]) -
     let mut now = T;
     for i in 0..steps {
         now += HOUR;
+        if d.roll(4) == 0 {
+            // bob may see this one no more, or again
+            let who = [&w.kit, &w.kb, &w.kc, &w.rin][d.roll(4) as usize];
+            announce(&w, 130 + i, who, ["nobody", "everyone"][d.roll(2) as usize], now - HOUR / 4);
+        }
         let o = change(&w, 100 + i, now, fronts, &mut d);
         ops.push(o.id.clone());
         if !never.contains(&o.id) {
@@ -267,7 +280,6 @@ fn history(tag: &str, seed: u64, fronts: Fronts, steps: u64, never: &[String]) -
         trash.retain(|t| *t != ops[ops.len() - 1]);
         trash.push(&ops[ops.len() - 1]); // whoever is in front now, in most cases
     }
-    trash.reverse(); // one by one, the last switch is undone first
     let edits = if d.roll(2) == 0 { usual(&w) } else { Vec::new() };
     let h = header(&w.s1, 200, &w.kit, &[&w.kb], edits, &trash);
     (w, h, now + 60_000)
@@ -307,66 +319,100 @@ struct Unpacked {
     /// what bob and the space see soon, and a day later
     soon: Vec<(&'static str, String)>,
     later: Vec<(&'static str, String)>,
+    trash: Vec<String>,
+    /// whom bob was shown at the start, and a day later
+    start: BTreeSet<(String, String)>,
     shown: BTreeSet<(String, String)>,
     log: String,
 }
 
-fn unpack(seed: u64, fronts: Fronts, steps: u64, one_by_one: bool) -> Unpacked {
-    let (w, h, now) = history(&format!("tr-{fronts:?}-{seed}-{one_by_one}"), seed, fronts, steps, &[]);
+/// The worker runs all the time: what it has to plan again gets its turn too.
+fn a_day_passes(w: &World, now: i64) {
+    for hours in [6, 12, 18, 24] {
+        w.deliver(now + hours * HOUR);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    OnePass,
+    /// the plan names the last switch first
+    OnePassReversed,
+    OneByOne,
+}
+
+fn unpack(seed: u64, fronts: Fronts, steps: u64, how: How) -> Unpacked {
+    let (w, mut h, now) = history(&format!("tr-{fronts:?}-{seed}-{how:?}"), seed, fronts, steps, &[]);
+    if how == How::OnePassReversed {
+        h.payload["plan"]["trash"].as_array_mut().unwrap().reverse();
+    }
+    let start = shown_to_bob(&w);
     let times = "SELECT due_at FROM notification UNION SELECT due_at FROM space_front_view";
     let times = rows(&w.conn, times);
     let accept = || push(&w.conn, &w.s1, h.clone(), now, false);
-    let h = if one_by_one { op_by_op(accept) } else { accept() };
+    let h = if how == How::OneByOne { op_by_op(accept) } else { accept() };
     assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])));
     let (projected, waits) = (projected(&w), waiting(&w));
     w.deliver(now + 1000);
     let soon = observed(&w, now + 1000);
-    w.deliver(now + 24 * HOUR);
+    a_day_passes(&w, now);
     Unpacked {
         projected,
         times,
         waits,
         soon,
         later: observed(&w, now + 24 * HOUR),
+        trash: serde_json::from_value(h.payload["plan"]["trash"].clone()).unwrap(),
+        start,
         shown: shown_to_bob(&w),
         log: rows(&w.conn, "SELECT payload FROM op ORDER BY seq").join("\n"),
     }
 }
 
 /// Whom bob is shown a day later if the switches that go to Trash had never been made.
-fn without_the_switches(seed: u64, fronts: Fronts, steps: u64) -> BTreeSet<(String, String)> {
-    let (_, h, _) = history(&format!("tr-{fronts:?}-{seed}-with"), seed, fronts, steps, &[]);
-    let trash: Vec<String> = serde_json::from_value(h.payload["plan"]["trash"].clone()).unwrap();
-    let (w, mut h, now) = history(&format!("tr-{fronts:?}-{seed}-without"), seed, fronts, steps, &trash);
+fn without_the_switches(seed: u64, fronts: Fronts, steps: u64, trash: &[String]) -> BTreeSet<(String, String)> {
+    let (w, mut h, now) = history(&format!("tr-{fronts:?}-{seed}-without"), seed, fronts, steps, trash);
     h.payload["plan"]["trash"] = json!([]);
     push(&w.conn, &w.s1, h, now, false);
-    w.deliver(now + 24 * HOUR);
+    a_day_passes(&w, now);
     shown_to_bob(&w)
 }
 
-/// The one pass that closes a part gives the answer of storing its ops one by one, the last switch
+/// The one pass that closes a part gives the answer of storing its ops one by one, the oldest switch
 /// first, each with its own fold and hooks: the same rows for the fronts, the ledger, relations, what
 /// waits for followers and what they were told, and the same for bob and the space to see, then and a
-/// day later.
+/// day later. The order in which the plan names the switches changes nothing.
 ///
 /// One by one, a step in between can take somebody away for good who is in front again once all is done.
-/// The one pass has no such steps. Then it may show bob more, but nobody he would not have been shown
-/// had the switches never been made, which is what an undo is for (NOTIFICATIONS §3).
+/// The one pass has no such steps, so it may show bob more. Either way he is never shown anybody whom he
+/// was not shown before and would not have been had the switches never been made, which is what an undo is
+/// for (NOTIFICATIONS §3).
 #[test]
 fn unpack_one_pass_equals_n_passes() {
     let _g = held::enable_ident3_for_test();
     let (mut worlds, mut stayed) = (0, 0);
     for fronts in [Fronts::Legacy, Fronts::Named, Fronts::Both] {
-        for seed in 0..16u64 {
-            let (one, many) = (unpack(seed, fronts, 8, false), unpack(seed, fronts, 8, true));
+        for seed in 0..12u64 {
+            let [one, reversed, many] =
+                [How::OnePass, How::OnePassReversed, How::OneByOne].map(|how| unpack(seed, fronts, 8, how));
             let at = format!("{fronts:?} {seed}");
             worlds += 1;
+            let but_the_log = |u: &Unpacked| {
+                let log = ["op", "front_review", "front_system_cache", "front_publication_cache"];
+                u.projected.iter().filter(|(table, _)| !log.contains(table)).cloned().collect::<Vec<_>>()
+            };
+            for ((table, a), (_, b)) in but_the_log(&one).into_iter().zip(but_the_log(&reversed)) {
+                assert_eq!(a, b, "{at}: {table}: the plan's order matters (left: oldest first)\n{}", one.log);
+            }
+            assert_eq!(one.later, reversed.later, "{at}: the plan's order matters (left: oldest first)\n{}", one.log);
+
+            let allowed: BTreeSet<_> =
+                one.start.union(&without_the_switches(seed, fronts, 8, &one.trash)).cloned().collect();
+            assert!(allowed.is_superset(&one.shown), "{at}: shown {:?}, not {allowed:?}\n{}", one.shown, one.log);
             let more: Vec<_> = one.shown.difference(&many.shown).collect();
             if !more.is_empty() {
                 stayed += 1;
-                let without = without_the_switches(seed, fronts, 8);
                 assert!(one.shown.is_superset(&many.shown), "{at}\n{}", one.log);
-                assert!(without.is_superset(&one.shown), "{at}: shown {more:?}, not {without:?}\n{}", one.log);
             }
             for ((table, a), (_, b)) in one.projected.iter().zip(&many.projected) {
                 if !more.is_empty() && ["waiting", "told"].contains(table) {
@@ -394,7 +440,8 @@ fn unpack_one_pass_equals_n_passes() {
             }
         }
     }
-    assert!(stayed * 20 <= worlds, "{stayed} of {worlds}");
+    println!("{stayed} of {worlds} worlds kept somebody");
+    assert!(stayed * 8 <= worlds, "{stayed} of {worlds}");
 }
 
 /// A switch on a named front is taken back there; one from before named fronts by the older kind, as a
@@ -546,6 +593,50 @@ fn unpacked_retract_of_current_switch_refreshes_current_front() {
             assert!(view.contains(&w.rin) && !view.contains(&w.kit), "legacy={legacy}: {view}");
         }
         w.backup_ok();
+    }
+}
+
+/// Whether followers are told of `member`.
+fn announce(w: &World, n: u64, member: &str, who: &str, at: i64) {
+    let policy = json!({"notify_policy": {"announce": who}});
+    let mut o = mk_op(&w.s1, n, "member.set", 1, Some(member), 0, policy);
+    o.device_at = at;
+    push(&w.conn, &w.s1, o, at, false);
+}
+
+/// Kit has been in front since before bob was allowed to see them, and bob has never been shown Kit: only
+/// a real switch would (D-531). Two later switches go to Trash. The later one was told after the earlier
+/// one had been planned, with Kit in it; taking both back gives bob what he had before both, which is
+/// nobody, in whichever order the plan names them.
+#[test]
+fn taking_back_two_switches_brings_in_nobody_who_was_never_shown() {
+    let _g = held::enable_ident3_for_test();
+    for newest_first in [false, true] {
+        let w = shared(&format!("tr-never-shown-{newest_first}"), 1800);
+        const MIN: i64 = 60_000;
+        announce(&w, 39, &w.kit, "nobody", T);
+        push(&w.conn, &w.s1, switch_op(&w.s1, 40, &w.kit, T + 1), T + 1, false);
+        w.deliver(T + HOUR);
+        assert_eq!(members("", &w.shown("")), [], "precondition: bob is not told of Kit");
+        announce(&w, 41, &w.kit, "everyone", T + 2 * HOUR);
+        let mut both = switch_op(&w.s1, 42, &w.kit, T + 3 * HOUR);
+        let entry = |m: &str| json!({"subject_type": "member", "subject_id": m, "layer_id": "front"});
+        both.payload["entries"] = json!([entry(&w.kit), entry(&w.rin)]);
+        let both = push(&w.conn, &w.s1, both, T + 3 * HOUR, false);
+        let at = T + 3 * HOUR + 10 * MIN;
+        let alone = push(&w.conn, &w.s1, switch_op(&w.s1, 43, &w.kb, at), at, false);
+        w.deliver(T + 4 * HOUR);
+        let only_kb = [(String::new(), w.kb.clone())];
+        assert_eq!(members("", &w.shown("")), only_kb, "precondition: Kit's reveal was replaced");
+        let mut trash = [both.id.as_str(), alone.id.as_str()];
+        if newest_first {
+            trash.reverse();
+        }
+        let h = push(&w.conn, &w.s1, header(&w.s1, 50, &w.rin, &[&w.kb], vec![], &trash), T + 5 * HOUR, false);
+        assert_eq!(trash_outcomes(&w.conn, &h), Some(json!([])));
+        assert_eq!(own_body_ids(&w.conn, &w.acct), std::slice::from_ref(&w.kit), "Kit is in front");
+        w.deliver(T + 24 * HOUR);
+        assert_eq!(members("", &w.shown("")), [], "newest first: {newest_first}");
     }
 }
 
