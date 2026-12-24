@@ -3,6 +3,10 @@
 //! (`ingest::store_and_project`), and the activation that writes an account's first checkpoint
 //! (`held::activate_checkpoints`, I2a2c step 10: allowed here, not there yet). Start-up asks it once
 //! more, through `catch_up`. The caller matrix is `identity::remap_unpack`.
+//!
+//! It also binds the two steps those hooks hang on: `ingest::store`, which stores an op and leaves out
+//! the unpack, and `held::after_op`, which writes an account's ledger. A third caller of either would
+//! store ops, or move the ledger, without anyone asking which plans that makes due.
 
 use crate::common;
 
@@ -19,6 +23,13 @@ const CALLERS: &[(&str, &str, &str)] = &[
     ("after_ledger", "chorus-server/src/held.rs", "activate_checkpoints"),
     ("catch_up", "chorus-server/src/lib.rs", "open_for_server"),
 ];
+
+const INGEST: &str = "chorus-server/src/ingest.rs";
+/// Who may call `ingest::store`: the way of a live op, and an unpacked one (`close_unpacked` when a test
+/// has the entries stored one by one).
+const STORERS: &[&str] = &["store_and_project", "store_unpacked", "close_unpacked"];
+/// Who may write the ledger with an op: every stored one's way, and a part's end for all its entries.
+const LEDGER_WRITERS: &[&str] = &["store", "close_unpacked"];
 
 struct Source {
     /// Comments, string contents and inline test modules blanked.
@@ -82,6 +93,28 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
             }
         }
     }
+    for at in words(&code, "store") {
+        let before = code[..at].trim_end();
+        let own = rel == INGEST && !before.ends_with(['.', ':']);
+        let from_below = rel.starts_with("chorus-server/src/ingest/") && before.ends_with("super::");
+        if own && before.ends_with("fn") {
+            if before[..before.len() - 2].trim_end().ends_with([')', 'b']) {
+                out.push(format!("{rel} offers `store` to other modules"));
+            }
+        } else if from_below || before.ends_with("ingest::") || (own && !STORERS.contains(&function(&code, at))) {
+            out.push(format!("{rel} stores an op without its unpack in `{}`", function(&code, at)));
+        }
+    }
+    for at in words(&code, "after_op") {
+        let before = code[..at].trim_end();
+        let statement = &code[code[..at].rfind([';', '}']).map_or(0, |i| i + 1)..at];
+        let imported = statement.split_whitespace().any(|w| w == "use") && words(statement, "held").next().is_some();
+        let home = rel == "chorus-server/src/held.rs" && !before.ends_with("publication::") && !before.ends_with("fn");
+        let inside = function(&code, at);
+        if (before.ends_with("held::") || imported || home) && !(rel == INGEST && LEDGER_WRITERS.contains(&inside)) {
+            out.push(format!("{rel} writes the held ledger (`after_op`) in `{inside}`"));
+        }
+    }
     for name in ["after_ledger", "catch_up"] {
         for at in words(&code, name) {
             let called = code[at + name.len()..].trim_start().starts_with('(');
@@ -122,6 +155,12 @@ fn a_plan_becomes_ops_in_one_module() {
     let home = source(text(HOME));
     assert!(home.strings.iter().any(|s| s == "handle.move"), "the module is where the guard says");
     assert!(source(text(SHAPE)).strings.iter().any(|s| s == "handle.move"));
+    let ingest = source(text(INGEST)).code;
+    for (name, callers) in [("store", STORERS), ("after_op", LEDGER_WRITERS)] {
+        for inside in callers {
+            assert!(words(&ingest, name).any(|at| function(&ingest, at) == *inside), "`{inside}` calls `{name}`");
+        }
+    }
     // and both sites that exist today do ask it
     for (name, rel, inside) in [CALLERS[0], CALLERS[2]] {
         let code = source(text(rel)).code;
@@ -155,6 +194,38 @@ fn planted_bypass() {
     assert!(!violations("chorus-server/src/held.rs", &ask("repair_account")).is_empty());
     assert!(!violations("chorus-core/src/replica.rs", "fn f() { k == \"handle.move\"; }").is_empty());
     assert!(!violations("chorus-ffi/src/lib.rs", "fn f() { k == \"handle.move\"; }").is_empty());
+
+    // a third way to store an op, or to write the ledger
+    let ingest = |text: &str| violations(INGEST, text);
+    for planted in [
+        "fn accept_quickly() { store(conn, o, false, false, false, now)?; }",
+        "fn f() { let quick = store; }",
+        "fn f() { ops.iter().try_for_each(store) }",
+        "pub(crate) fn store(conn: &Connection) {}",
+        "pub fn store(conn: &Connection) {}",
+        "fn judge() { crate::held::after_op(conn, o, false, false)?; }",
+        "use crate::held::after_op;",
+        "use crate::{db, held::{self, after_op}};",
+    ] {
+        assert!(!ingest(planted).is_empty(), "accepted {planted}");
+    }
+    for planted in ["fn f() { crate::ingest::store(conn, o)?; }", "fn f() { held::after_op(conn, o, false, false)?; }"]
+    {
+        assert!(!violations(server, planted).is_empty(), "accepted {planted}");
+    }
+    assert!(!violations("chorus-server/src/ingest/quick.rs", "fn f() { super::store(conn, o)?; }").is_empty());
+    assert!(!violations("chorus-server/src/held.rs", "fn repair() { after_op(conn, o, false, false)?; }").is_empty());
+    for allowed in [
+        "fn store(conn: &Connection) { crate::held::after_op(conn, o, u, false)?; FLAG.store(true, Relaxed); }",
+        "fn store_unpacked() { store(conn, o, false, false, false, now)?; }",
+        "fn f() { crate::polls::after_op(conn, o, now)?; digests::store(conn)?; }",
+    ] {
+        assert_eq!(ingest(allowed), Vec::<String>::new(), "{allowed}");
+    }
+    assert_eq!(
+        violations(server, "fn f() { fronts::after_op(conn, o)?; store(conn, account)?; }"),
+        Vec::<String>::new()
+    );
 
     assert_eq!(violations("chorus-server/src/ingest.rs", &ask("store_and_project")), Vec::<String>::new());
     // I2a2c step 10's site
