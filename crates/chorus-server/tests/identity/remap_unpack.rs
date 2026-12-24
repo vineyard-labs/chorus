@@ -492,6 +492,43 @@ fn transient_error_fails_the_push() {
     assert_eq!(noted, 1, "the entry is what met the lock");
 }
 
+/// SQLite ends the whole transaction for some failures. An entry that meets one, an edit or a move to
+/// Trash, fails the push: the entries after it would otherwise each be committed alone, without the
+/// decision that asked for them.
+#[test]
+fn a_failure_that_ends_the_transaction_stops_the_unpack() {
+    let _g = held::enable_ident3_for_test();
+    for entry in ["edits:0", "trash:0"] {
+        let w = system(&format!("up-over-{}", &entry[..5]));
+        for n in [35, 36] {
+            push(&w.conn, &w.s1, switch_op(&w.s1, n, &w.rin, T), T, false);
+        }
+        let h = held_header(&w, 40, vec![archive(&w.kc), add_to(&group(), &w.kb)], &[&uid(35), &uid(36)]);
+        w.conn
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fatal BEFORE INSERT ON main.op WHEN NEW.id = '{}'
+                 BEGIN SELECT RAISE(ROLLBACK, 'planted'); END",
+                derived(&h, entry)
+            ))
+            .unwrap();
+        let before = oplog::count(&w.conn).unwrap();
+        let apply = resolve_op(&w.s1, 60, &whole(&h), "apply");
+        w.conn.execute_batch("BEGIN").unwrap();
+        let answer = ingest::accept(&w.conn, &w.s1, apply.clone(), T + HOUR, false);
+        assert!(w.conn.is_autocommit(), "{entry}: precondition: SQLite ended the transaction");
+        assert_eq!(kinds(&w.conn), Vec::<String>::new(), "{entry}: nothing is committed alone");
+        assert_eq!(oplog::count(&w.conn).unwrap(), before, "{entry}");
+        let error = answer.expect_err("the push fails, and the device sends it again");
+        assert!(format!("{error:#}").contains("planted"), "{entry}: {error:#}");
+
+        w.conn.execute_batch("DROP TRIGGER fatal").unwrap();
+        push(&w.conn, &w.s1, apply, T + HOUR, false);
+        assert_eq!(outcomes(&w.conn, &h), Some(json!([])), "{entry}");
+        assert_eq!(kinds(&w.conn).len(), 6, "{entry}: two edits, two switches, two records");
+        devices_agree(&w);
+    }
+}
+
 /// A device whose clock is ahead of its wall clock stamps op after op in one millisecond, counting up.
 /// What the person changes right after confirming still wins over the plan: every entry and record has
 /// the header's own time and counter.

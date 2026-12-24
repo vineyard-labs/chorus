@@ -227,7 +227,8 @@ pub fn write_immediately(conn: &mut Connection) {
 /// The one way the server opens a savepoint (D-519). Outside a transaction, a bare `SAVEPOINT`
 /// begins a DEFERRED one, with the trap [`write_immediately`] describes, so here it is wrapped in
 /// `BEGIN IMMEDIATE` … `COMMIT` (or `ROLLBACK`). Inside the caller's transaction it is only the
-/// savepoint. `name` is a fixed SQL identifier written by the caller.
+/// savepoint. When a failure can't be undone there, the caller's transaction is over
+/// ([`transaction_is_over`]). `name` is a fixed SQL identifier written by the caller.
 pub fn savepoint<T>(conn: &Connection, name: &str, work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     debug_assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "a savepoint name is an identifier");
     let outer = conn.is_autocommit();
@@ -247,13 +248,30 @@ pub fn savepoint<T>(conn: &Connection, name: &str, work: impl FnOnce() -> anyhow
         (Err(_), true) => "ROLLBACK".to_string(),
         (Err(_), false) => format!("ROLLBACK TO {name}; RELEASE {name}"),
     };
-    if let Err(error) = conn.execute_batch(&end) {
-        if outer && !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-        return Err(error.into());
+    let Err(ending) = conn.execute_batch(&end) else { return result };
+    if outer && !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
     }
-    result
+    // the work's own failure is the one to hear; that it could not be undone comes with it
+    let over = TransactionOver(ending.to_string());
+    Err(match (result, outer) {
+        (Ok(_), true) => ending.into(),
+        (Ok(_), false) => anyhow::Error::new(ending).context(over),
+        (Err(error), true) => error,
+        (Err(error), false) => error.context(over),
+    })
+}
+
+/// What [`savepoint`] adds to a failure it could not undo by itself.
+#[derive(Debug, thiserror::Error)]
+#[error("the transaction it was in is over ({0})")]
+struct TransactionOver(String);
+
+/// Whether a failure in a [`savepoint`] took the caller's transaction with it. SQLite ends the whole
+/// transaction for some failures (a full disk, I/O, no memory), and then each further write would be
+/// committed alone: whoever catches such an error passes it on instead of going on with the next thing.
+pub fn transaction_is_over(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<TransactionOver>().is_some()
 }
 
 /// Whether a failure is SQLite saying the database is busy or locked: another connection held it
@@ -619,6 +637,34 @@ mod tests {
         let n: i64 = conn.query_row("SELECT count(*) FROM t WHERE n = 3", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Some failures make SQLite roll the whole transaction back, the savepoints with it (here a trigger
+    /// that asks for it). The caller hears the failure itself, not "no such savepoint", and that its
+    /// transaction is over: what it wrote next would each be committed alone.
+    #[test]
+    fn a_failure_that_ends_the_callers_transaction_says_so() {
+        let mut conn = open_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(n INTEGER);
+             CREATE TRIGGER fatal BEFORE INSERT ON t WHEN NEW.n = 3 BEGIN SELECT RAISE(ROLLBACK, 'planted'); END",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        let work = || Ok(tx.execute("INSERT INTO t VALUES (3)", [])?);
+        let error = savepoint(&tx, "outer_one", || savepoint(&tx, "inner_one", work)).unwrap_err();
+        assert!(tx.is_autocommit(), "precondition: SQLite ended it");
+        assert!(format!("{error:#}").contains("planted"), "{error:#}");
+        assert!(transaction_is_over(&error), "{error:#}");
+        drop(tx);
+        // one that began its own transaction has only itself to answer for
+        let error = savepoint(&conn, "alone", || Ok(conn.execute("INSERT INTO t VALUES (3)", [])?)).unwrap_err();
+        assert!(format!("{error:#}").contains("planted") && !transaction_is_over(&error), "{error:#}");
+        // and an ordinary failure ends nothing
+        let tx = conn.transaction().unwrap();
+        let error = savepoint(&tx, "bad", || -> anyhow::Result<()> { anyhow::bail!("refused") }).unwrap_err();
+        assert!(!transaction_is_over(&error) && !tx.is_autocommit());
     }
 
     /// Inside the caller's transaction `savepoint` is only a savepoint: a failure undoes its own

@@ -924,6 +924,11 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   on the row writes to it while another connection holds its write lock, and the test opens a plain
   `BEGIN` first, since `BEGIN IMMEDIATE` locks every attached database at once
   (`transient_error_fails_the_push`).
+- **SQLite can end the whole transaction under a savepoint** (disk full, I/O, no memory). Code that
+  catches a savepoint's error and goes on would then commit each further write alone. `db::savepoint`
+  keeps the first error and marks it (`db::transaction_is_over`), and `ingest::is_transient` answers yes
+  for it, so whoever asks that before swallowing an error is safe. `RAISE(ROLLBACK, …)` in a TEMP trigger
+  tests it (`a_failure_that_ends_the_transaction_stops_the_unpack`).
 - **Checking a change here:** `identity_held_replay` compares the live server with core's fold after
   every op of random histories. `HELD_REPLAY_CASES=2000` runs more, `HELD_REPLAY_SEED=n` prints one.
   A `front.switch` in a fixture needs an `entity_id`, or ingest refuses it without failing the test.

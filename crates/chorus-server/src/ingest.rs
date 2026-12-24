@@ -1290,18 +1290,20 @@ pub(crate) fn foreign_speaker(conn: &Connection, author: &str, o: &Op) -> anyhow
     Ok(None)
 }
 
-/// A database failure that says nothing about the op (a full disk, I/O, a lock): the batch fails
-/// and the device retries it later, rather than the op being refused for good.
+/// A database failure that says nothing about the op (a full disk, I/O, a lock), or one that ended the
+/// whole transaction, whatever it was: the batch fails and the device retries it later, rather than the
+/// op being refused for good and what follows it committed piece by piece.
 pub(crate) fn is_transient(e: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode::*;
-    e.chain().any(|c| {
-        matches!(
-            c.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(f, _))
-                if matches!(f.code, DiskFull | SystemIoFailure | DatabaseBusy | DatabaseLocked | OutOfMemory
-                    | ReadOnly | DatabaseCorrupt | NotADatabase | CannotOpen | FileLockingProtocolFailed)
-        )
-    })
+    db::transaction_is_over(e)
+        || e.chain().any(|c| {
+            matches!(
+                c.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(f, _))
+                    if matches!(f.code, DiskFull | SystemIoFailure | DatabaseBusy | DatabaseLocked | OutOfMemory
+                        | ReadOnly | DatabaseCorrupt | NotADatabase | CannotOpen | FileLockingProtocolFailed)
+            )
+        })
 }
 
 /// The server's own HLC, persisted in `server_meta`.
