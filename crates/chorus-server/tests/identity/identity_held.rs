@@ -2254,7 +2254,7 @@ fn remap_with_a_plan_refused_until_held_review_is_on() {
     drop(conn);
     // where held review runs, the account's own turn-on comes first
     let _g = held::enable_ident3_for_test();
-    let conn = Connection::open(env.cfg.db_path()).unwrap();
+    let conn = chorus_server::db::open(&env.cfg.db_path()).unwrap();
     let (ack, accepted) = ingest::accept(&conn, &s1, header(34), now, false).unwrap();
     let error = ack.error.expect("refused before the turn-on");
     assert_eq!((error.code.as_str(), error.retry), (chorus_core::sync::UPGRADE_REQUIRED, false));
