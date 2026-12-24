@@ -1045,9 +1045,12 @@ impl Sharing {
         past: &mut PastFronts,
     ) -> anyhow::Result<(Vec<Seen>, States)> {
         let (mut view, _) = self.by_rules(q, a, live, &shown.states);
-        // (with nothing left out and nothing placed there is nobody whom only a held change put there)
+        // (with nothing left out and nothing placed there is nobody whom only a held change put there; but for a
+        // held change that was let in, and then counts in another form)
         if let Some(Published { ledger, .. }) = &self.published
-            && (ledger.quarantined || readings(ledger).iter().any(|mask| **mask != Mask::default()))
+            && (ledger.quarantined
+                || q.released.is_some()
+                || readings(ledger).iter().any(|mask| **mask != Mask::default()))
         {
             let now = self.pub_presence.get(&q.front_id).map(Vec::as_slice).unwrap_or_default();
             let now = notify::view_layers(now, a);

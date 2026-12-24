@@ -1102,6 +1102,41 @@ fn a_switch_placed_as_two_can_lose_one_of_them() {
     }
 }
 
+/// With `sequence` the reveal of a placement waits before that of the next switch, when the placement stops
+/// counting and yet nothing is held or placed any more: the held switch counts as it was. Bob is not told of it. (No
+/// item that exists today can be placed and then applied, so the test makes the row by hand: of a switch to Kb, and as
+/// coming from an op that is a placement and folds nowhere.)
+#[test]
+fn a_reveal_of_a_release_asks_the_past_with_nothing_held() {
+    use sha2::{Digest, Sha256};
+    let _g = held::enable_ident3_for_test();
+    let w = shared("tr-released-nothing-held", 1800);
+    w.conn.execute("UPDATE follow SET ceiling = json_set(ceiling, '$.stacking', 'sequence')", []).unwrap();
+    let entry = json!([{"subject_type": "member", "subject_id": w.kb, "layer_id": "front"}]);
+    let payload = json!({"action": "switch", "history_only": true, "effective_at": T, "entries": entry,
+        "replaces": [chorus_core::identity::held::item_id(&uid(36), &chorus_core::identity::held::Part::Lineage)]});
+    let placement = mk_op(&w.s1, 70, "front.change", 2, Some(&w.acct), 0, payload);
+    push(&w.conn, &w.s1, placement, T, false);
+    for (n, who, at) in [(36, &w.kb, T + 1), (37, &w.kc, T + 5 * 60_000)] {
+        push(&w.conn, &w.s1, switch_op(&w.s1, n, who, at), at, false);
+    }
+    assert_eq!(rows(&w.conn, "SELECT id FROM notification WHERE delivered_at IS NULL").len(), 2, "precondition");
+    let ledger = held::load_ledger(&w.conn, &w.acct).unwrap().unwrap();
+    assert_eq!(ledger.mask, Default::default(), "precondition: nothing is held or placed");
+    let of_kb = "due_at = (SELECT min(due_at) FROM notification)";
+    let cause = format!("{:x}", Sha256::digest(uid(70)));
+    let sql = format!(
+        "UPDATE notification SET source_op_id = NULL,
+           payload = json_set(payload, '$.cause', ?1, '$.released', 'x') WHERE {of_kb}"
+    );
+    assert_eq!(w.conn.execute(&sql, [cause]).unwrap(), 1);
+    for minutes in 25..40 {
+        w.deliver(T + minutes * 60_000);
+        assert!(!w.shown("").contains(&w.kb), "shown after {minutes} minutes: {}", w.shown(""));
+    }
+    assert_eq!(members("", &w.shown("")), [(String::new(), w.kc.clone())]);
+}
+
 /// One release is told once, whoever asks again: also when its row is from before rows had a field for
 /// it, and named the release where they now name the switch.
 #[test]
