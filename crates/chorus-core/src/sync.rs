@@ -505,6 +505,11 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
     if enabled_caps.is_empty() {
         return Vec::new();
     }
+    needs_of(ops_with_prefix.into_iter().collect(), enabled_caps)
+}
+
+/// [`needs_for`], in one copy for every kind of iterator (4 to 5 KB of wasm each).
+fn needs_of(mut ops: Vec<&Op>, enabled_caps: &[&str]) -> Vec<String> {
     // A relation patch or time schedule this core does not recognise projects nothing (`model::apply_op` asks
     // `op::validate` the same), so it neither derives a capability nor lends prefix context: a
     // retained malformed v2 patch, an unknown version (R2a1 r2, Astra M3).
@@ -512,7 +517,7 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
         !matches!(o.kind.as_str(), "relationship.set" | "reltype.set" | "system.set")
             || matches!(op::validate(o), Ok(op::Known::Yes(_)))
     };
-    let ops: Vec<&Op> = ops_with_prefix.into_iter().filter(|o| !op::is_purged(&o.payload) && recognised(o)).collect();
+    ops.retain(|o| !op::is_purged(&o.payload) && recognised(o));
     if ops.is_empty() {
         return Vec::new();
     }

@@ -401,7 +401,7 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-core/src/sync.rs",
-                func: "needs_for",
+                func: "needs_of",
                 reason: "D-536/§11.1 capability derivation checks chat_exclude: pref key for ident4",
             },
             FnAllow {
