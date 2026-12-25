@@ -159,7 +159,9 @@ fn held_screen_fixtures_are_what_core_gives_and_takes() {
                     assert_eq!(there, item.reason == Reason::Lineage, "{name}: {key}");
                 }
                 assert_eq!(json!(item), plain, "{name}");
-                assert!(view["ops"].get(&item.op_id).is_some(), "{name}: {}", item.op_id);
+                // the op is there to be read while it waits or is in Trash, and no longer
+                let held = matches!(view["outcomes"][&item.op_id]["state"].as_str(), Some("waiting" | "trash"));
+                assert_eq!(view["ops"].get(&item.op_id).is_some(), held, "{name}: {}", item.op_id);
             }
             for outcome in view["outcomes"].as_object().unwrap().values() {
                 let read: Outcome = serde_json::from_value(outcome.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -154,7 +154,7 @@ impl Case {
         }
         match core["device"].as_str() {
             None | Some("no evidence yet") => {}
-            Some("offline") => c.host.0.disconnect(),
+            Some("offline" | "another tab syncs") => c.host.0.disconnect(),
             Some(other) => panic!("no such device: {other}"),
         }
         c
@@ -179,8 +179,11 @@ impl Case {
     }
 
     /// `heldView`, in the case's ids.
-    fn view(&mut self) -> Value {
-        let v: Value = serde_json::from_str(&self.host.held_answer(r#"{"view":true}"#).unwrap()).unwrap();
+    fn view(&mut self, core: &Value) -> Value {
+        let mut v: Value = serde_json::from_str(&self.host.held_answer(r#"{"view":true}"#).unwrap()).unwrap();
+        if core["device"] == "another tab syncs" {
+            v["checking"] = v["settling"].clone(); // as the web's `SyncClient.heldView`
+        }
         self.ids.swap(&v, false)
     }
 
@@ -232,7 +235,7 @@ fn every_view_in_the_held_fixtures_is_what_core_answers() {
             }
             seen += 1;
             let mut c = Case::open(&case);
-            let got = c.view();
+            let got = c.view(&case["core"]);
             if file == "sync_issues.json" {
                 if got["ops"] != case["input"]["held_ops"] {
                     wrong.push(format!("{name}\nheld_ops {}", got["ops"]));
@@ -252,7 +255,7 @@ fn every_view_in_the_held_fixtures_is_what_core_answers() {
                 let from = c.log.len();
                 c.log.extend(press["then"]["log"].as_array().unwrap().iter().cloned());
                 c.arrive(&case["core"], from);
-                let got = c.view();
+                let got = c.view(&case["core"]);
                 let then =
                     json!({"log": press["then"]["log"], "can_erase": c.erasable(&got), "outcomes": got["outcomes"]});
                 if then != press["then"] {
@@ -278,7 +281,7 @@ fn every_placement_in_the_held_fixtures_places_its_change() {
         let last = case["expect"]["ops"].as_array().unwrap().iter().find(|o| o["payload"]["resolution"] == "replaced");
         let want = json!({"state": "replaced", "by": last.unwrap()["payload"]["by"]});
         let op = case["input"]["op_id"].as_str().unwrap();
-        assert_eq!(c.view()["outcomes"][op], want, "{name}");
+        assert_eq!(c.view(&case["core"])["outcomes"][op], want, "{name}");
         placed += 1;
     }
     assert!(placed > 8, "{placed}");

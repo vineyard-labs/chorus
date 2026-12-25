@@ -1,7 +1,7 @@
 {
   "description": "Placing a held change with the right members (IDENTITY §4.10, §8.5) and the changes set aside in Trash (§8.7); slices I2b and I2c. Web and Android run every case.",
   "format": {
-    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both",
+    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, another tab syncs (`view` is then what the web's SyncClient makes of core's), or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both",
     "input.view": "core's heldView answer",
     "input.dates": "milliseconds to the words the app's own short date gives, so that only the sentences are compared",
     "input.status": "the connection: live or offline",
@@ -2639,7 +2639,7 @@
       },
       "input": {
         "view": {
-          "checking": false,
+          "checking": true,
           "items": [
             {
               "at_ingest": true,
@@ -2753,7 +2753,7 @@
           },
           {"id": "r-1", "kind": "front.review_resolve", "payload": {"review_id": "held:rm-1", "resolution": "discard"}}
         ],
-        "device": "offline"
+        "device": "another tab syncs"
       },
       "input": {
         "view": {
@@ -2809,7 +2809,7 @@
           "outcomes": {"rm-1": {"state": "trash"}},
           "paused": false,
           "quarantined": false,
-          "settling": true,
+          "settling": false,
           "waiting_remaps": 0
         },
         "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "moss": "Moss"},
@@ -2875,7 +2875,7 @@
       },
       "input": {
         "view": {
-          "checking": false,
+          "checking": true,
           "items": [
             {
               "at_ingest": true,
@@ -2927,7 +2927,7 @@
           "outcomes": {"rm-1": {"state": "trash"}},
           "paused": false,
           "quarantined": false,
-          "settling": true,
+          "settling": false,
           "waiting_remaps": 0
         },
         "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "moss": "Moss"},

@@ -174,10 +174,10 @@ fn held_view_checking_and_quarantine_states() {
     caught(&mut j.0, &log);
     assert_eq!(states(&mut j), (false, false, false, 1));
 
-    // opened again without a connection: what it knew, and nothing can be erased
+    // opened again without a connection: what it knew, and others may have sent something since
     let saved = j.0.take_record_changes();
     let mut cold = host(Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last)));
-    assert_eq!(states(&mut cold), (false, true, false, 1));
+    assert_eq!(states(&mut cold), (true, false, false, 1));
 
     // a restored server: nothing known until its own evidence
     j.0.on_frame(welcome("E2", true, true), 0);
@@ -234,10 +234,12 @@ fn held_view_is_made_once_per_change() {
     let before = ANSWERS.with(std::cell::Cell::get);
     assert_eq!(j.held_answer(VIEW).unwrap(), first);
     assert_eq!(ANSWERS.with(std::cell::Cell::get), before);
-    // losing the connection changes what can be erased, and nothing else
+    // losing the connection changes what it can know, and nothing else
+    let mut before: Value = serde_json::from_str(&first).unwrap();
     j.0.disconnect();
-    let v = ask(&mut j);
-    assert_eq!((&v["settling"], &v["checking"]), (&json!(true), &json!(false)));
+    assert_eq!(before["checking"], false);
+    before["checking"] = json!(true);
+    assert_eq!(ask(&mut j), before);
     assert!(j.held_answer(r#"{"items":true}"#).is_err() && j.held_answer("{}").is_err());
 }
 
@@ -311,4 +313,50 @@ fn held_view_projects_nothing_at_a_start_from_a_snapshot() {
             assert_eq!(read.ids, heirs, "{what}: as the remaps shown say");
         }
     }
+}
+
+/// A list that may be short never reads as "nothing waits": newer evidence has hidden a change that the older one calls
+/// applied, or in Trash, and the connection was lost before the ops that say why came. So also after a restart, and
+/// for any device that is not caught up, since what others wrote may wait.
+#[test]
+fn held_view_is_checking_whenever_the_device_cannot_know() {
+    let whole = |op: &Op| held::item_id(&op.id, &held::Part::Whole);
+    let answers = |seq: i64, op: &Op, resolution: &str| {
+        let payload = json!({"review_id": whole(op), "resolution": resolution});
+        Op { v: 2, ..acked(seq as u64, seq, "front.review_resolve", None, payload) }
+    };
+    for was in ["apply", "discard"] {
+        let mut log = history();
+        log.push(answers(5, &log[3], was));
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let v = ask(&mut j);
+        assert_eq!((&v["checking"], &v["waiting_remaps"]), (&json!(false), &json!(0)), "{was}: caught up");
+
+        // put back on hold elsewhere: the evidence comes first, and the connection goes before the op
+        log.push(answers(6, &log[3], "hold"));
+        evidence(&mut j.0, &snapshot("E", &log));
+        let split = log[3].entity_id.clone().unwrap();
+        assert!(j.0.projection().row("remap", &split).is_none(), "{was}: it shows nowhere");
+        assert_eq!(ask(&mut j)["checking"], true, "{was}: newer evidence is here");
+        j.0.disconnect();
+        assert_eq!(ask(&mut j)["checking"], true, "{was}: offline");
+        let saved = j.0.take_record_changes();
+        let mut cold = host(Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last)));
+        assert_eq!(ask(&mut cold)["checking"], true, "{was}: opened again");
+
+        // back, and the op comes
+        cold.0.set_caps(vec![CAP_IDENT3.into()]);
+        cold.0.on_frame(welcome("E", false, true), 0);
+        assert_eq!(ask(&mut cold)["checking"], true, "{was}: catching up");
+        arrives(&mut cold, &log, 5);
+        let v = ask(&mut cold);
+        assert_eq!((&v["checking"], &v["waiting_remaps"]), (&json!(false), &json!(1)), "{was}: it waits again");
+    }
+    // nothing waited when the connection was lost: another device may have sent something since
+    let mut j = connected(true);
+    arrives(&mut j, &history()[..3], 0);
+    assert_eq!(ask(&mut j)["checking"], false);
+    j.0.disconnect();
+    assert_eq!(ask(&mut j)["checking"], true, "offline, and the list is empty");
 }

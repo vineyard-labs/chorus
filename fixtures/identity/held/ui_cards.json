@@ -1,7 +1,7 @@
 {
   "description": "Waiting for you, in Front history (IDENTITY §8.5, slices I2b and I2c): the cards of one heldView answer, their words, the badge, the rows that lead there, and the ops a press writes. Web and Android run every case.",
   "format": {
-    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both",
+    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, another tab syncs (`view` is then what the web's SyncClient makes of core's), or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both",
     "input.view": "core's heldView answer",
     "input.dates": "milliseconds to the words the app's own short date gives, so that only the sentences are compared",
     "input.status": "the connection: live or offline",
@@ -11,6 +11,7 @@
     "ids": "readable here; a runner may use them as they are",
     "input.repeat": "the view also has `item` and `op`, waiting, `times` times: n in sw-n is 1, 2 …",
     "expect.badge … bulk": "null, or false, where it isn't shown. front_banner and remap_banner are followed by · Review",
+    "expect.empty": "the line for a link that leads here with nothing in it; never while `checking` or `quarantined`, whose lines are in `banners`",
     "expect.groups": "by device, the newest change's group first; in a group the oldest first. `apply`: the button in the device's heading",
     "card.reasons": "every line, in the order of the op's items; then the ops it clashed with that are remaps, then the switches",
     "a lineage item's lines": "one for each member in `heirs`, in the order the change names them; none in it: the general line",
@@ -2849,6 +2850,127 @@
       }
     },
     {
+      "name": "offline, and the list is empty",
+      "why": "L3: others may have sent something since, so it never says that nothing waits",
+      "core": {"log": [{"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}}], "device": "offline"},
+      "input": {
+        "view": {
+          "checking": true,
+          "items": [],
+          "on": true,
+          "ops": {},
+          "outcomes": {},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 0
+        },
+        "names": {},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "offline",
+        "can_erase": [],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": null,
+        "badge_label": null,
+        "front_banner": null,
+        "notification": null,
+        "remap_banner": null,
+        "empty": null,
+        "banners": ["Checking held changes. Some may not be listed yet."],
+        "bulk": null,
+        "groups": [],
+        "presses": []
+      }
+    },
+    {
+      "name": "put back on hold elsewhere, and not here yet",
+      "why": "M2: the evidence came before the op that says why; the change shows nowhere until then",
+      "core": {
+        "log": [
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "rm-0",
+            "kind": "remap.create",
+            "entity_id": "r0",
+            "device_id": "tablet",
+            "at": 2000,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["moss"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "rm-1",
+            "kind": "remap.create",
+            "entity_id": "r1",
+            "device_id": "phone",
+            "at": 3000,
+            "seen": 1,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {"id": "r-1", "kind": "front.review_resolve", "payload": {"review_id": "held:rm-1", "resolution": "apply"}}
+        ],
+        "coming": [{"id": "r-2", "kind": "front.review_resolve", "payload": {"review_id": "held:rm-1", "resolution": "hold"}}]
+      },
+      "input": {
+        "view": {
+          "checking": true,
+          "items": [
+            {
+              "at_ingest": true,
+              "by": [],
+              "decided_by": "rm-1",
+              "detail": ["rm-0"],
+              "front_id": null,
+              "item_id": "held:rm-1",
+              "kind": "remap.create",
+              "op_id": "rm-1",
+              "reason": "late",
+              "resolution": "apply",
+              "resolution_op": "r-1"
+            }
+          ],
+          "on": true,
+          "ops": {},
+          "outcomes": {"rm-1": {"state": "applied"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": true,
+          "waiting_remaps": 0
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": [],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": null,
+        "badge_label": null,
+        "front_banner": null,
+        "notification": null,
+        "remap_banner": null,
+        "empty": null,
+        "banners": ["Checking held changes. Some may not be listed yet."],
+        "bulk": null,
+        "groups": [],
+        "presses": []
+      }
+    },
+    {
       "name": "the server's evidence is broken",
       "why": "H6: everything stays readable, nothing can be decided",
       "core": {
@@ -3005,7 +3127,7 @@
       },
       "input": {
         "view": {
-          "checking": false,
+          "checking": true,
           "items": [
             {
               "at_ingest": true,
@@ -3057,7 +3179,7 @@
           "outcomes": {"rm-1": {"state": "waiting"}},
           "paused": false,
           "quarantined": false,
-          "settling": true,
+          "settling": false,
           "waiting_remaps": 1
         },
         "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "moss": "Moss"},
@@ -3074,7 +3196,7 @@
         "notification": "1 change from Phone is waiting for you",
         "remap_banner": "1 remap is waiting for you",
         "empty": null,
-        "banners": [],
+        "banners": ["Checking held changes. Some may not be listed yet."],
         "bulk": null,
         "groups": [
           {

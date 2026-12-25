@@ -2407,7 +2407,9 @@ compares every surface of two other accounts before, while a remap with a plan w
   `heirs`: whoever the change as corrected names and has no single heir then, and those it was held for (`detail`, fixed
   when it was held) that it still names. The sheet and the card go by `heirs`, never by `detail`; with nobody in it the
   change is placed as corrected.
-  `checking` says that some may not be listed yet: an empty list then means nothing. Whether a change may be
+  `checking` says that some may not be listed yet: it is true whenever the device cannot know, so also offline and while
+  it catches up, and only an empty list without it means that nothing waits. (`settling` is the part of it that what
+  is saved says by itself, for a browser tab that another tab syncs; no screen reads it.) Whether a change may be
   deleted for good is asked at the press (`canEraseHeld`). `outcomes` has only ops with an item: a remap or switch that a
   held remap clashed with has none. `at` is the time a change counts at, the same on its item and in `ops`.
   What both apps say and write for it is `fixtures/identity/held/{ui_cards,place_trash,sync_issues}.json`, whose views

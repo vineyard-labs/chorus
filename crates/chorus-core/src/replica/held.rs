@@ -483,9 +483,11 @@ fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
 /// All a held-changes screen shows (I2b), `heldView` on the hosts.
 /// - `on`: this device has the account's held review (saved, so also offline). Without it nothing is folded and
 ///   the rest is empty;
-/// - `checking`: something is held out that `items` does not list, or no evidence of this epoch came yet, so an
-///   empty list does not mean that nothing waits;
-/// - `settling`: nothing can be erased for now; `quarantined`: nothing can be decided (D-546);
+/// - `checking`: this device cannot know that `items` is all of it, so an empty list does not mean that nothing
+///   waits: it is offline or catching up, or `settling`. When unsure it is true;
+/// - `settling`: what is saved here says so by itself, whatever the connection (no evidence of this epoch, newer
+///   evidence than its ops, a copy on its way back). For a tab that another one syncs: it has no connection;
+/// - `quarantined`: nothing can be decided (D-546);
 /// - `waiting_remaps`: how many remaps wait;
 /// - `items`: every [`held::HeldItem`], and on an open `lineage` one what placing it needs: `at` and `change`, the
 ///   switch as it counts ([`held::counted`]), and `heirs`, whom each member to ask about is read as then: those it
@@ -500,10 +502,7 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
     let hs = store.held_sync.as_ref();
     let none = Ledger::default();
     let ledger = view.and_then(|v| v.ledger.as_ref()).unwrap_or(&none);
-    let no_evidence = hs.is_some_and(|h| h.adopted.is_none());
-    let settling = view.is_some_and(|v| v.settling);
-    let unlisted = view
-        .is_some_and(|v| v.overlay.hidden.difference(&v.overlay.purged).any(|id| !ledger.outcomes.contains_key(id)));
+    let settling = hs.is_some_and(|h| h.adopted.is_none()) || view.is_some_and(|v| v.settling);
     let newest = hs.and_then(|h| h.staged.as_ref().or(h.adopted.as_ref()));
 
     let mut named = BTreeSet::new();
@@ -558,8 +557,8 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
     }
     json!({
         "on": hs.is_some(),
-        "checking": no_evidence || (settling && unlisted),
-        "settling": hs.is_some() && (no_evidence || settling || pulling),
+        "checking": hs.is_some() && (settling || pulling),
+        "settling": settling,
         "quarantined": ledger.quarantined || newest.is_some_and(|s| s.evidence.quarantined),
         // the server says so from I2a2c step 10 on
         "paused": false,
