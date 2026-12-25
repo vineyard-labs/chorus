@@ -24,9 +24,6 @@ internal class HeldWords(
     fun device(id: String?): String = id?.let { devices[it] ?: if (it == me) "This device" else null } ?: "Another device"
 }
 
-/** Where "Delete forever" of a change stands, by its own ops in core's outbox: with the server until it is gone, or refused. */
-internal data class HeldErase(val refused: String? = null)
-
 /** One change that waits. [items]: its review items, which a press answers together. */
 internal data class HeldCard(
     val opId: String, val deviceId: String?, val at: Long,
@@ -179,14 +176,12 @@ internal object HeldUi {
 
     // ── the section ──
 
-    /** [erasable]: the items core's `canEraseHeld` says yes to. [remaps]: `remaps()`'s rows, to date a reversal.
-     * [erases]: the changes "Delete forever" was pressed for. */
-    fun section(view: JSONObject?, words: HeldWords, erasable: Set<String> = emptySet(), remaps: List<JSONObject> = emptyList(),
-        erases: Map<String, HeldErase> = emptyMap()): HeldSection {
+    /** [erasable]: the items core's `canEraseHeld` says yes to. [remaps]: `remaps()`'s rows, to date a reversal. */
+    fun section(view: JSONObject?, words: HeldWords, erasable: Set<String> = emptySet(), remaps: List<JSONObject> = emptyList()): HeldSection {
         if (view == null || !view.says("on")) return HeldSection(emptyList(), null, null, emptyList(), false)
         val quarantined = view.says("quarantined")
         val items = view.rowsOf("items").groupBy { it.optString("op_id") }
-        val cards = waiting(view).map { card(view, it, items[it].orEmpty(), words, erasable, remaps, erases[it]) }
+        val cards = waiting(view).map { card(view, it, items[it].orEmpty(), words, erasable, remaps) }
         val open = cards.filter { !it.deleting }
         val toPlace = open.count { it.place }
         val byDevice = cards.groupBy { it.deviceId }.values.map { g -> g.sortedWith(compareBy({ it.at }, { it.opId })) }
@@ -206,12 +201,11 @@ internal object HeldUi {
     }
 
     /** Trash's "Set-aside changes", the newest first: what core says was set aside. [live]: connected to the server. */
-    fun trash(view: JSONObject?, words: HeldWords, erasable: Set<String> = emptySet(), live: Boolean = true, remaps: List<JSONObject> = emptyList(),
-        erases: Map<String, HeldErase> = emptyMap()): HeldSection {
+    fun trash(view: JSONObject?, words: HeldWords, erasable: Set<String> = emptySet(), live: Boolean = true, remaps: List<JSONObject> = emptyList()): HeldSection {
         if (view == null || !view.says("on")) return HeldSection(emptyList(), null, null, emptyList(), false)
         val items = view.rowsOf("items").groupBy { it.optString("op_id") }
         val rows = trashed(view).map { id ->
-            val c = card(view, id, items[id].orEmpty(), words, erasable, remaps, erases[id], trash = true)
+            val c = card(view, id, items[id].orEmpty(), words, erasable, remaps, trash = true)
             c.copy(reasons = c.reasons + RETURNS, whyNot = if (c.erase.isEmpty() && !c.disabled) whyNot(view, id, live) else null)
         }.sortedWith(compareByDescending<HeldCard> { it.at }.thenBy { it.opId })
         val quarantined = view.says("quarantined")
@@ -233,8 +227,11 @@ internal object HeldUi {
     /** Every item of it is answered, whichever of them core still waits for: it doesn't say which, and answering one again
      * changes nothing. Only who it was isn't asked twice. Out of [trash] come only those that were set aside. */
     private fun card(view: JSONObject, id: String, all: List<JSONObject>, words: HeldWords, erasable: Set<String>, remaps: List<JSONObject>,
-        erase: HeldErase?, trash: Boolean = false): HeldCard {
+        trash: Boolean = false): HeldCard {
         val op = view.op(id)
+        // with the server until it is gone, or refused
+        val erase = op?.optJSONObject("erase")
+        val refused = erase?.optJSONObject("refused")
         val payload = op?.optJSONObject("payload") ?: JSONObject()
         val items = if (trash) all.filter { it.optString("resolution") == "discard" } else all.filter { it.optString("resolution") != "replaced" }
         val lineage = items.firstOrNull { it.optString("reason") == "lineage" }
@@ -260,7 +257,7 @@ internal object HeldUi {
             all.map { it.optString("item_id") }.takeIf { it.isNotEmpty() && erasable.containsAll(it) }.orEmpty(),
             if (!trash && remap && items.any { it.optString("reason") == "late" }) aside(payload, op?.rowsOf("unpacked").orEmpty()) else null,
             disabled = view.says("quarantined"), eraseOff = view.says("quarantined") || view.says("paused"),
-            deleting = erase != null && erase.refused == null, problem = erase?.refused, trash = trash)
+            deleting = erase != null && refused == null, problem = refused?.let(::eraseRefused), trash = trash)
     }
 
     private fun reasons(items: List<JSONObject>, remap: JSONObject, remaps: List<JSONObject>, switches: List<JSONObject>, placing: HeldPlacing?,
@@ -268,9 +265,9 @@ internal object HeldUi {
         val lines = items.flatMap { item ->
             when (item.optString("reason")) {
                 "late" -> listOfNotNull(
-                    if (remaps.isEmpty()) null else "Sent offline at the same time as another remap touching ${touched(remap, remaps, words)}.",
+                    if (remaps.isEmpty()) null else "Sent offline at the same time as another remap${over("touching", item, remap, remaps, words)}.",
                     if (switches.isEmpty()) null else "Sent offline for ${words.date(remap.optLong("effective_at"))}, before ${switches.size} " +
-                        "${if (switches.size == 1) "switch" else "switches"} naming ${named(remap, switches, words)}.")
+                        "${if (switches.size == 1) "switch" else "switches"}${over("naming", item, remap, switches, words)}.")
                 "lineage" -> placing?.ask.orEmpty().map { recorded(it, words) }
                 "restored" -> listOf(RESTORED)
                 else -> emptyList()
@@ -288,24 +285,14 @@ internal object HeldUi {
         }
     }
 
-    private fun from(remap: JSONObject) = remap.rowsOf("entries").flatMapTo(LinkedHashSet()) { it.idsOf("from") }
-
-    private fun everyone(remap: JSONObject) = from(remap) + remap.rowsOf("entries").flatMap { it.idsOf("to") }
-
-    /** Those both this remap and another one name. That the two clash is core's word; it doesn't say over whom. */
-    private fun touched(remap: JSONObject, others: List<JSONObject>, words: HeldWords): String {
-        val theirs = others.flatMapTo(HashSet()) { everyone(it.optJSONObject("payload") ?: JSONObject()) }
-        return namesOf(everyone(remap).filter { it in theirs }.ifEmpty { from(remap).toList() }.map(words.name))
+    /** Whom the remap and [others] clash over, as core has it, in the order the remap names them; nothing when it names
+     * nobody (any more). */
+    private fun over(verb: String, item: JSONObject, remap: JSONObject, others: List<JSONObject>, words: HeldWords): String {
+        val whom = others.flatMapTo(HashSet()) { item.optJSONObject("over")?.idsOf(it.optString("id")).orEmpty() }
+        val entries = remap.rowsOf("entries")
+        val order = entries.flatMap { it.idsOf("from") } + entries.flatMap { it.idsOf("to") }
+        return if (whom.isEmpty()) "" else " $verb ${namesOf(order.distinct().filter { it in whom }.map(words.name))}"
     }
-
-    /** Those the remap changes whom the switches name. One that names somebody who reads as them names them all. */
-    private fun named(remap: JSONObject, switches: List<JSONObject>, words: HeldWords): String {
-        val mine = from(remap)
-        val hit = switches.flatMapTo(HashSet<String>()) { s -> members(s.optJSONObject("change")).filter { it in mine }.ifEmpty { mine } }
-        return namesOf(mine.filter { it in hit }.map(words.name))
-    }
-
-    private fun members(change: JSONObject?) = HeldPlace.subjects(change).filter { it.first == "member" }.map { it.second }.distinct()
 
     private fun title(op: JSONObject?, change: JSONObject?, words: HeldWords, view: JSONObject, remaps: List<JSONObject>): String {
         val payload = op?.optJSONObject("payload") ?: JSONObject()
@@ -414,8 +401,8 @@ internal object HeldUi {
     }
 
     /** What the card says when the server refused to delete it. */
-    fun eraseRefused(issue: SyncIssue): String =
-        if (issue.code == SyncIssues.APPLIED) NOT_ERASED else SyncIssues.reason(issue).replaceFirst("Not saved", "Not deleted")
+    private fun eraseRefused(why: JSONObject): String = if (why.optString("code") == SyncIssues.APPLIED) NOT_ERASED
+        else SyncIssues.reason(why.optString("code"), why.optString("message")).replaceFirst("Not saved", "Not deleted")
 
     /** Why a change can't be deleted for good after all, asked at the press; null: it only changed. */
     fun notErased(view: JSONObject?, id: String, live: Boolean): String? = when {

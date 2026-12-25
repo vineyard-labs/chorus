@@ -296,13 +296,15 @@ class HeldUiTest {
             more = ""","y":{"id":"y","kind":"remap.create","entity_id":"r","payload":{"effective_at":4,"entries":[]}}""").title)
         assertEquals("Reverse a remap", card(reverse(true)).title)
 
-        // two remaps that clash over whom this one makes: whom both name, not whom this one changes
+        // two remaps that clash over whom this one makes: whom core says, in this one's order, and nobody where that is over
         val other = ""","o":{"id":"o","kind":"remap.create","entity_id":"r2","payload":{"effective_at":4,"entries":[{"id":"f","from":["kc"],"mode":"replaced","to":["moss"]}]}}"""
-        assertEquals(listOf("Sent offline at the same time as another remap touching Kc."), card(remap(), """{"reason":"late","detail":["o"]}""", other).reasons)
+        assertEquals(listOf("Sent offline at the same time as another remap touching Kc."), card(remap(), """{"reason":"late","detail":["o"],"over":{"o":["kc"]}}""", other).reasons)
+        assertEquals(listOf("Sent offline at the same time as another remap touching Kit and Kc."), card(remap(), """{"reason":"late","detail":["o"],"over":{"o":["kc","kit"]}}""", other).reasons)
+        assertEquals(listOf("Sent offline at the same time as another remap."), card(remap(), """{"reason":"late","detail":["o"],"over":{"o":[]}}""", other).reasons)
 
         // a switch that names somebody who reads as Kit since; one that is set aside is in Trash and counts no more
         val clash = ""","s":{"id":"s","kind":"front.change","entity_id":"acct","change":{"action":"add","entry":${entry("old")}},"retracted":false}"""
-        val late = """{"reason":"late","detail":["s"]}"""
+        val late = """{"reason":"late","detail":["s"],"over":{"s":["kit"]}}"""
         assertEquals(listOf("Sent offline for day 3, before 1 switch naming Kit."), card(remap(), late, clash).reasons)
         val view = JSONObject("""{"on":true,"items":[{"item_id":"held:x","op_id":"x","reason":"late","detail":["s"]}],
             "outcomes":{"x":{"state":"waiting"},"s":{"state":"trash"}},"ops":{"x":${remap()}$clash}}""")
@@ -418,8 +420,8 @@ class HeldUiTest {
         }
     }
 
-    /** Core counts an erase only once the server has done it: until then the change is listed as before, and nothing but where
-     * the op stands says that it was asked for. So nothing may be said to be deleted at the press. */
+    /** Core counts an erase only once the server has done it: until then the change is listed as before, and says that it
+     * was asked for. So nothing may be said to be deleted at the press. */
     @Test fun aChangeBeingDeletedIsStillListed() {
         online(10).use { r ->
             r.take(log(), 0)
@@ -430,13 +432,16 @@ class HeldUiTest {
             assertEquals(listOf("erase"), ops.map { it.payload.getString("resolution") })
             r.createUnit(JSONArray(ops.map { it.json(ReplicaKit.ME) }).toString(), """{"now":7000,"tz_offset_min":0}""")
             assertEquals("pending", r.opStatus(ops.single().id))
-            assertEquals(before, JSONObject(r.heldView()).toString())
+            val after = JSONObject(r.heldView())
+            assertTrue("so it says after a start too", HeldUi.section(after, HeldWords({ it }, date = { "" })).cards.single().deleting)
+            assertEquals("""{"refused":null}""", after.getJSONObject("ops").getJSONObject(late).remove("erase").toString())
+            assertEquals(before, after.toString())
         }
         // the screen's own state lives in the desk, over a rotation too
         val screen = src().resolve("ui/WaitingForYou.kt").readText()
         assertTrue(screen.contains("if (!host.isChangingConfigurations) desk.leave()"))
         assertTrue(screen.contains("if (to.top) list.scrollToItem(0)"))
-        assertEquals("only through the desk", 1, Regex("""chorus\.saveRemap\(""").findAll(screen).count())
+        assertEquals("only through the desk", 1, Regex("""chorus\.save(Remap|Held)\(""").findAll(screen).count())
         val app = src().resolve("MainActivity.kt").readText()
         assertTrue("left by Back too", app.contains("LaunchedEffect(tab) { if (tab != Tab.History) historyWaiting = 0L }"))
     }

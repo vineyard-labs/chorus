@@ -55,7 +55,6 @@ import garden.vayne.chorus.data.HeldApp
 import garden.vayne.chorus.data.HeldAsk
 import garden.vayne.chorus.data.HeldCard
 import garden.vayne.chorus.data.HeldDesk
-import garden.vayne.chorus.data.HeldErases
 import garden.vayne.chorus.data.HeldKnown
 import garden.vayne.chorus.data.HeldQuestion
 import garden.vayne.chorus.data.HeldScreen
@@ -106,8 +105,6 @@ private class ChorusHeld(private val chorus: Chorus) : HeldApp {
     override suspend fun status(op: String) = chorus.opStatus(op)
     override fun issue(op: String) = chorus.syncIssues.value.firstOrNull { it.id == op }
     override fun newId() = chorus.newId()
-    override suspend fun kept(key: String) = chorus.setting(key)
-    override suspend fun keep(key: String, value: String) = chorus.putSetting(key, value)
 }
 
 /** Keeps the desks over a rotation. In memory only: they hold members' names. */
@@ -115,7 +112,7 @@ internal class HeldSession : androidx.lifecycle.ViewModel() {
     private var desks: Pair<String, List<HeldDesk>>? = null
     /** The one of "Waiting for you", or of the [trash]. */
     fun desk(owner: String, app: () -> HeldApp, trash: Boolean): HeldDesk {
-        val both = desks?.takeIf { it.first == owner }?.second ?: app().let { a -> HeldErases(a).let { listOf(HeldDesk(a, it), HeldDesk(a, it, trash = true)) } }
+        val both = desks?.takeIf { it.first == owner }?.second ?: app().let { listOf(HeldDesk(it), HeldDesk(it, trash = true)) }
             .also { desks = owner to it }
         return both[if (trash) 1 else 0]
     }

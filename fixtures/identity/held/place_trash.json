@@ -2056,6 +2056,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-1"
@@ -2398,6 +2399,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-2"
@@ -2524,6 +2526,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-1"
@@ -2919,6 +2922,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-1"
@@ -3037,6 +3041,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-1"
@@ -3155,6 +3160,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-1"
@@ -3288,6 +3294,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-1"
@@ -3405,6 +3412,7 @@
               "item_id": "held:rm-1",
               "kind": "remap.create",
               "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
               "reason": "late",
               "resolution": "discard",
               "resolution_op": "r-1"

@@ -162,7 +162,6 @@ class HeldPlaceTrashTest {
         val written = ArrayList<List<RemapOp>>()
         val units = ArrayList<List<RemapOp>>()
         val statuses = HashMap<String, String>()
-        val settings = HashMap<String, String>()
         val asked = ArrayList<String>()
         private var n = 0
         override fun model() = now
@@ -181,12 +180,16 @@ class HeldPlaceTrashTest {
                 .put("state", mapOf("hold" to "waiting", "replaced" to "replaced", "discard" to "trash")[o.payload.getString("resolution")] ?: "applied")
             view = next
         }
-        override suspend fun unit(ops: List<RemapOp>) { units += ops; ops.forEach { statuses[it.id] = "pending" } }
+        override suspend fun unit(ops: List<RemapOp>) {
+            units += ops
+            ops.forEach { statuses[it.id] = "pending" }
+            view = JSONObject(view.toString())
+            for (o in ops) view.getJSONObject("ops").getJSONObject(o.payload.getString("review_id").removePrefix("held:").substringBefore('#'))
+                .put("erase", JSONObject().put("refused", JSONObject.NULL))
+        }
         override suspend fun status(op: String) = statuses[op] ?: "unknown"
         override fun issue(op: String): SyncIssue? = null
         override fun newId() = "op-${++n}"
-        override suspend fun kept(key: String) = settings[key]
-        override suspend fun keep(key: String, value: String) { settings[key] = value }
         fun drop(id: String) { view = JSONObject(view.toString()).also { v -> v.getJSONObject("outcomes").remove(id) } }
     }
 
@@ -273,9 +276,8 @@ class HeldPlaceTrashTest {
     @Test fun aDeletionShowsOnBothPages() = runBlocking {
         val input = case("a remap that can be deleted").getJSONObject("input")
         val app = App(input.getJSONObject("view"), input.idsOf("can_erase").toHashSet(), words(input))
-        val erases = HeldErases(app)
-        val waiting = HeldDesk(app, erases)
-        val trash = HeldDesk(app, erases, trash = true)
+        val waiting = HeldDesk(app)
+        val trash = HeldDesk(app, trash = true)
         waiting.show(app.view, app.now)
         trash.show(app.view, app.now)
         trash.press("Delete forever", trash.cards.single(), emptyList())
@@ -284,8 +286,10 @@ class HeldPlaceTrashTest {
         app.view = JSONObject(app.view.toString()).also { it.getJSONObject("outcomes").getJSONObject("rm-1").put("state", "waiting") }
         waiting.show(app.view, app.now)
         assertTrue(waiting.cards.single().deleting)
-        // and what was kept is all of it, whoever writes next
-        assertEquals(setOf("rm-1"), HeldErases(app).all().keys)
+        // and one opened later, or after a start
+        val later = HeldDesk(app)
+        later.show(app.view, app.now)
+        assertTrue(later.cards.single().deleting)
     }
 
     /** Core can't say `paused` yet: these two are made by hand from its answers. */

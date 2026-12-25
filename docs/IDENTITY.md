@@ -2407,6 +2407,11 @@ compares every surface of two other accounts before, while a remap with a plan w
   `heirs`: whoever the change as corrected names and has no single heir then, and those it was held for (`detail`, fixed
   when it was held) that it still names. The sheet and the card go by `heirs`, never by `detail`; with nobody in it the
   change is placed as corrected.
+  Two more answers no app works out for itself. `over` on a `late` item: for each remap and switch it clashed with, whom
+  the two clash over, by the rules that held it (§4.3, §4.10) as things are now; nobody when that is over since, and then
+  the card names nobody. `erase` on an op: "Delete forever" was asked for, by the answers this device has, so also after a
+  restart; `refused` is null until the server has answered, then its code and message. It ends when the evidence no
+  longer lists the change, when another deletion is asked for, or when the refusal is let go of in Sync issues.
   `checking` says that some may not be listed yet: it is true whenever the device cannot know, so also offline and while
   it catches up, and only an empty list without it means that nothing waits. (`settling` is the part of it that what
   is saved says by itself, for a browser tab that another tab syncs; no screen reads it.) Whether a change may be

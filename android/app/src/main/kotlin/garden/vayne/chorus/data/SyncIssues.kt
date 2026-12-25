@@ -51,9 +51,11 @@ object SyncIssues {
     }
 
     /** "Not saved · the channel was deleted": the server's reason, as a sentence's tail. */
-    fun reason(issue: SyncIssue): String = "Not saved · ${why(issue).replaceFirstChar { it.lowercase() }}"
+    fun reason(issue: SyncIssue): String = reason(issue.code, issue.message)
 
-    private fun why(issue: SyncIssue): String = issue.message.trim().trimEnd('.').ifEmpty { issue.code.replace('_', ' ') }
+    fun reason(code: String, message: String): String = "Not saved · ${why(code, message).replaceFirstChar { it.lowercase() }}"
+
+    private fun why(code: String, message: String): String = message.trim().trimEnd('.').ifEmpty { code.replace('_', ' ') }
 
     /** The words the person wrote, if the op carried any. */
     fun text(issue: SyncIssue): String = issue.payload.let { p ->
@@ -127,7 +129,7 @@ object SyncIssues {
                     // card says what it was, and asks before that is gone
                     if (p.has("plan") || held?.optBoolean("on") == true)
                         Card(group, title(issue, model), listOfNotNull(line, sentence(issue.message)), more = changes(p), confirm = LET_GO)
-                    else Card(group, title(issue, model), listOf(line), why(issue), retry = true, dismiss = false)
+                    else Card(group, title(issue, model), listOf(line), why(issue.code, issue.message), retry = true, dismiss = false)
                 }
                 about(issue) != null -> when {
                     // the change is gone, so it can't be looked at again

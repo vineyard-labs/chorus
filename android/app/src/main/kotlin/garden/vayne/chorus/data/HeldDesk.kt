@@ -6,7 +6,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 
 /** What the held-changes screens need of the app: core's answers, and the ways to write. */
@@ -28,8 +27,6 @@ internal interface HeldApp {
     suspend fun status(op: String): String
     fun issue(op: String): SyncIssue?
     fun newId(): String
-    suspend fun kept(key: String): String?
-    suspend fun keep(key: String, value: String)
 }
 
 internal class HeldKnown(val remaps: List<JSONObject> = emptyList(), val gone: Map<String, String> = emptyMap())
@@ -65,33 +62,10 @@ internal data class HeldScreen(
 }
 
 /**
- * The changes "Delete forever" was pressed for, with the ops of it: kept, since core lists a change until the server has
- * deleted it and doesn't say that it was asked to. Where those ops stand, core says. One for every page that shows them.
- */
-internal class HeldErases(private val app: HeldApp) {
-    private var kept: Map<String, List<String>>? = null
-
-    suspend fun all(): Map<String, List<String>> = kept ?: runCatching {
-        JSONObject(app.kept(KEY) ?: "{}").let { o -> o.keys().asSequence().associateWith { o.idsOf(it) } }
-    }.getOrDefault(emptyMap()).also { kept = it }
-
-    suspend fun add(id: String, ops: List<String>) = keep(all() + (id to ops))
-
-    suspend fun drop(ids: Set<String>) = keep(all() - ids)
-
-    private suspend fun keep(next: Map<String, List<String>>) {
-        kept = next
-        app.keep(KEY, JSONObject(next.mapValues { JSONArray(it.value) }).toString())
-    }
-
-    private companion object { const val KEY = "held:erases" }
-}
-
-/**
  * The state of "Waiting for you", or of the [trash]'s "Set-aside changes", and what a press on it does, without a screen:
  * it outlives a rotation, and the tests press it. Used from one thread.
  */
-internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases = HeldErases(app), private val trash: Boolean = false) {
+internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = false) {
     private val state = MutableStateFlow(HeldScreen())
     val screen: StateFlow<HeldScreen> = state
 
@@ -124,8 +98,7 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
         // put back by a refusal, core's answer can be word for word the one before the press, and isn't handed in again
         if (sent?.ops?.any { app.status(it) == "refused" } == true) app.view()?.let { newest = it }
         val view = newest ?: return
-        val pressed = erases.all().filterKeys { view.isHere(it) }.mapNotNull { (id, ops) -> stand(ops)?.let { id to it } }.toMap()
-        val section = read(view, model, pressed)
+        val section = read(view, model)
         val tell = sent?.let { said(it, view) }
         if (mine != turn) return
         val now = section.cards.map { it.opId }
@@ -228,7 +201,7 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
             var written = emptyList<String>()
             for (last in 3 downTo 0) {
                 val model = app.model()
-                val latest = read(app.view() ?: JSONObject(), model).cards.associateBy { it.opId }
+                val latest = read(app.view() ?: JSONObject(), model, compare = true).cards.associateBy { it.opId }
                 check(cards.all { !it.disabled && latest[it.opId]?.change == it.change }) { RemapDraft.CHANGED }
                 if (last > 0 && model !== app.model()) continue
                 try { app.save(model, unit) { next -> ops(cards, next).also { l -> written = l.map { it.id } } } }
@@ -246,8 +219,6 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
         val able = !view.optBoolean("quarantined") && !view.optBoolean("paused") && card.erase.isNotEmpty() && card.erase.all { app.canErase(it) }
         check(able) { HeldUi.notErased(view, card.opId, app.live) ?: RemapDraft.CHANGED }
         val ops = HeldUi.erase(card, app::newId)
-        // before the ops, so that no stop in between can leave them unknown; core knows no op that was never written
-        erases.add(card.opId, ops.map { it.id })
         app.unit(ops)
         state.update { it.copy(said = HeldUi.DELETING, focus = HeldFocus(card.opId)) }
     }
@@ -271,20 +242,21 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
         } finally { state.update { it.copy(busy = false, acted = true) } }
     }
 
-    private suspend fun read(view: JSONObject, model: Model, pressed: Map<String, HeldErase>? = null): HeldSection {
+    /** [compare]: only to see whether the cards are still what they were. */
+    private suspend fun read(view: JSONObject, model: Model, compare: Boolean = false): HeldSection {
         val ids = (if (trash) HeldUi.trashed(view) else HeldUi.waiting(view)).toHashSet()
         val people = model.members.mapTo(HashSet()) { it.id }
         val s = seen?.takeIf { it.view === view && it.people == people } ?: Seen(view, people,
             if (ids.isEmpty()) HeldKnown() else app.known(),
             // each is a question to core about the whole log: only of what is listed, only for a new answer, and not to compare cards
-            if (pressed == null) emptySet() else view.rowsOf("items").filter { it.optString("op_id") in ids }.map { it.optString("item_id") }
+            if (compare) emptySet() else view.rowsOf("items").filter { it.optString("op_id") in ids }.map { it.optString("item_id") }
                 .filterTo(HashSet()) { app.canErase(it) })
-        if (pressed != null) seen = s
+        if (!compare) seen = s
         val live = app.live
         return withContext(Dispatchers.Default) {
             val words = app.words(model, s.known.gone)
-            if (trash) HeldUi.trash(view, words, s.erasable, live, s.known.remaps, pressed.orEmpty())
-            else HeldUi.section(view, words, s.erasable, s.known.remaps, pressed.orEmpty())
+            if (trash) HeldUi.trash(view, words, s.erasable, live, s.known.remaps)
+            else HeldUi.section(view, words, s.erasable, s.known.remaps)
         }
     }
 
@@ -302,29 +274,14 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
         }
     }
 
-    // ── "Delete forever", from the press to the server's answer ──
-
-    /** Null: never written, or let go of in Sync issues. */
-    private suspend fun stand(ops: List<String>): HeldErase? {
-        val at = ops.associateWith { app.status(it) }
-        val refused = at.filterValues { it == "refused" }.keys.mapNotNull(app::issue)
-        return when {
-            refused.isNotEmpty() -> HeldErase(HeldUi.eraseRefused(refused.firstOrNull { it.code == SyncIssues.APPLIED } ?: refused.first()))
-            at.values.any { it == "pending" || it == "confirmed" } -> HeldErase()
-            else -> null
-        }
-    }
-
-    /** Those that are here no more were deleted, or something else came first. While core can't tell, neither can this. */
-    private suspend fun gone(view: JSONObject) {
+    /** Those that were being deleted here and are here no more: deleted, or something else came first. While core can't
+     * tell, neither can this. */
+    private fun gone(view: JSONObject) {
         if (!view.optBoolean("on") || view.optBoolean("checking") || view.optBoolean("quarantined") || state.value.busy) return
-        val done = erases.all().keys.filter { !view.isHere(it) }
-        if (done.isEmpty()) return
-        for (id in done) if (going.remove(id)) when (view.optJSONObject("outcomes")?.optJSONObject(id)?.optString("state")) {
+        for (id in going.filter { !view.isHere(it) }) if (going.remove(id)) when (view.optJSONObject("outcomes")?.optJSONObject(id)?.optString("state")) {
             null, "erased" -> state.update { it.copy(said = HeldUi.DELETED, error = null, acted = true) }
             "applied" -> state.update { it.copy(said = null, error = HeldUi.NOT_ERASED, acted = true) }
         }
-        erases.drop(done.toSet())
     }
 
     private fun JSONObject.isHere(op: String) = optJSONObject("outcomes")?.optJSONObject(op)?.optString("state") in setOf("waiting", "trash")

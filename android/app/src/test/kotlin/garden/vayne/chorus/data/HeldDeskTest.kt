@@ -20,7 +20,6 @@ class HeldDeskTest {
         val units = ArrayList<List<RemapOp>>()
         val statuses = HashMap<String, String>()
         val issues = HashMap<String, SyncIssue>()
-        val settings = HashMap<String, String>()
         val asked = ArrayList<String>()
         var reads = 0
         /** Runs between a read of core and the write after it. */
@@ -36,7 +35,7 @@ class HeldDeskTest {
                 items.put(JSONObject().put("item_id", "held:$id").put("op_id", id).put("reason", "unsettled").put("detail", JSONArray()))
                 outcomes.put(id, JSONObject().put("state", state))
                 ops.put(id, JSONObject().put("id", id).put("kind", "front.change").put("entity_id", "acct").put("at", states.keys.indexOf(id) + 1L)
-                    .put("device_id", devices[id] ?: "phone").put("change", JSONObject("""{"action":"remove","subject_type":"member","subject_id":"m"}""")))
+                    .put("device_id", devices[id] ?: "phone").put("change", JSONObject("""{"action":"remove","subject_type":"member","subject_id":"m"}""")).put("erase", erase(id)))
             }
             return v.put("items", items).put("ops", ops).put("outcomes", outcomes)
         }
@@ -68,8 +67,16 @@ class HeldDeskTest {
         override suspend fun status(op: String) = statuses[op] ?: "unknown"
         override fun issue(op: String) = issues[op]
         override fun newId() = "op-${++n}"
-        override suspend fun kept(key: String) = settings[key]
-        override suspend fun keep(key: String, value: String) { settings[key] = value }
+
+        /** Where the last deletion of [id] stands, as core reads it from its outbox. */
+        private fun erase(id: String): JSONObject? {
+            val op = units.flatten().lastOrNull { it.payload.getString("review_id") == "held:$id" }?.id ?: return null
+            return when (statuses[op]) {
+                null -> null
+                "refused" -> JSONObject().put("refused", issues.getValue(op).let { JSONObject().put("code", it.code).put("message", it.message) })
+                else -> JSONObject().put("refused", JSONObject.NULL)
+            }
+        }
 
         fun refuse(op: String, code: String, message: String) {
             statuses[op] = "refused"
@@ -242,7 +249,6 @@ class HeldDeskTest {
         app.flags.put("checking", false)
         later.again(app)
         assertEquals("Deleted forever.", later.now.said)
-        assertEquals("nothing is kept of it", "{}", app.settings.values.single())
         // one that finished while nobody looked is not news
         val fresh = HeldDesk(app)
         fresh.show(app.answer(), app.now)
