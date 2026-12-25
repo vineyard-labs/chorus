@@ -429,6 +429,16 @@ fn an_undo_with_sequence_moves_nobody_elses_turn() {
         assert_eq!(sees(&h, 91), ["Lee", "Rin"], "named {named}");
         assert_eq!(sees(&h, 93), ["Kai", "Lee"], "named {named}");
 
+        // Kai is there by the last switch, not by the add after the undone one
+        let mut h = known(named);
+        h.sequence();
+        let first = h.send("add", &["Kai"], "default", CAME);
+        h.send("add", &["June"], "default", CAME + MINUTE);
+        h.send("switch", &["Kai", "June"], "extra_delay", CAME + 2 * MINUTE);
+        h.undo(&first, CAME + 3 * MINUTE);
+        assert_eq!(sees(&h, 91), ["June", "Lee", "Rin"], "named {named}");
+        assert_eq!(sees(&h, 93), ["June", "Kai"], "named {named}");
+
         // Rin left by a switch that stands, and came back by the last one
         let mut h = known(named);
         h.sequence();

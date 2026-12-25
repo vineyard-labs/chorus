@@ -1371,9 +1371,11 @@ struct Undone {
 /// Where a row stands in line: when it is due, and its id.
 type Place = (i64, String);
 
-/// Who the follower knew before an undone op, whom of them it took away, and the place in line after which these belong.
+/// Who the follower knew before an undone op, whom it brought and whom of them it took away, and the place in line
+/// after which these belong.
 struct Knew {
     all: Vec<Seen>,
+    came: Vec<Seen>,
     left: Vec<Seen>,
     place: Option<Place>,
 }
@@ -1696,15 +1698,23 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
     let known = back.into_iter().map(|(n, place)| {
         let r = &chain[n];
         let all: Vec<Seen> = read_row(&r.id, &r.before).unwrap_or_default();
-        let left = if again.contains(&n) { Vec::new() } else { turns_of(r, &r.before).1 };
-        Knew { all, left, place }
+        let (came, left) = if again.contains(&n) { Default::default() } else { turns_of(r, &r.before) };
+        Knew { all, came, left, place }
     });
     let known: Vec<_> = known.collect();
     let mut turned = HashMap::new();
-    for r in chain.iter_mut().filter(|r| r.linked) {
+    // those whose extra delay is for more people now, in a row that another took the place of
+    let mut more = Vec::new();
+    for (n, r) in chain.iter_mut().enumerate().filter(|(_, r)| r.linked) {
         let Some(extra) = &mut r.extra else { continue };
         let read = |json: &str| read_row::<Vec<Seen>>(&r.id, json).unwrap_or_default();
         let (came, went) = turns(&read(&r.before), &read(&extra.view));
+        if r.pending
+            && r.cancelled_at.is_some()
+            && (came.iter().any(|e| !extra.came.contains(e)) || went.iter().any(|e| !extra.went.contains(e)))
+        {
+            more.push(n);
+        }
         for (all, more) in [(&mut extra.came, came), (&mut extra.went, went)] {
             all.extend(more);
             all.sort();
@@ -1729,7 +1739,7 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
         .map(|(n, r)| (n, r.own.happened()))
         .collect();
     let mut waited = Vec::new();
-    for (n, waits) in gives {
+    for (n, waits) in gives.into_iter().chain(more.into_iter().map(|n| (n, vec![n]))) {
         // (what it had itself: only the extra delays, the rest is in the rows it had replaced)
         let extra = |c: &Carried| !c.came.is_empty() || !c.went.is_empty();
         let own = chain[n].carries.iter().chain(&chain[n].handed).filter(|c| extra(c)).cloned().map(|c| (n, c));
@@ -2167,11 +2177,13 @@ fn queue_for_front(
                     r.q.view.sort();
                 }
             }
-            for r in earlier {
+            for r in earlier.iter_mut() {
                 r.q.view.retain(|e| has(&view, e) || !has(&known, e) || has(&shown.view, e));
-                for Knew { left, place, .. } in &undone {
+                for Knew { came, left, place, .. } in &undone {
                     if place.as_ref().is_none_or(|at| *at < (r.due, r.id.clone())) {
-                        // (who is gone all the same goes with the last: that one's delay may be the longer)
+                        // (Who is gone all the same goes with the last, and who is there all the same comes with it:
+                        // that one's delay may be the longer.)
+                        r.q.view.retain(|e| !has(came, e) || has(&shown.view, e));
                         let back = left.iter().filter(|e| has(&shown.view, e));
                         let back: Vec<Seen> = back.filter(|e| !has(&r.q.view, e)).cloned().collect();
                         r.q.view.extend(back);
@@ -2179,8 +2191,9 @@ fn queue_for_front(
                     }
                 }
             }
+            let sees = earlier.last().map_or(&shown.view, |r| &r.q.view);
             // so may who is as an undone switch had them, by one that had nothing to tell then (D-550)
-            let anew = untold((&turned.0, &turned.1), &view, &shown.view);
+            let anew = untold((&turned.0, &turned.1), &view, sees);
             let gone = base.iter().any(|e| !has(&seen, e) && has(&shown.view, e));
             if anew || gone || seen.iter().any(|e| !has(&base, e) && !has(&shown.view, e)) {
                 last.due = last.due.max(usual(last.q.draws));
