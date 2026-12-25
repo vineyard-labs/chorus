@@ -135,7 +135,8 @@ asked for (they left again, or came back), the newer switch has its own delay. A
 everything that waits, after the settle time. Where the friend's ceiling doesn't allow `now`, it still ends the
 extra delay, and the usual one is left. Undoing the switch that ended it, by `now` or by taking somebody back,
 brings the extra delay back for whoever is news again, also when more was switched since or the mistake was told by
-then. Not if a `now` that stands ended it. Redoing the switch it was asked for asks for it again, if the friend
+then, and however many of those later switches are undone too. Not if a `now` that stands ended it. If the mistake's
+time or list is corrected instead, or a held switch is placed as somebody else, a friend has the usual delay (a space keeps the extra one). Redoing the switch it was asked for asks for it again, if the friend
 was not told of it yet.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
@@ -266,7 +267,8 @@ Rules:
    reveal time** — the `due_at` computed in §2.7 — whether or not a notification is delivered
    (muted, silent switch, prefs-filtered, digest). Silent switches still reveal on the default
    schedule; `silent` means "don't ping", not "rewrite history". A late, older change never brings a
-   waiting reveal forward (D-549), and only `now` ends an extra delay early (D-550).
+   waiting reveal forward (D-549), nor somebody the follower was not told of yet who was there before it synced
+   (D-531): they have the usual delay from then. And only `now` ends an extra delay early (D-550).
    *Exception:* `switch_notifications: false` + `share_current_front: false` → never revealed.
 2. `displayed_since` in the view is fuzzed with the same `time` rule.
 3. View-sync frames for F are emitted at reveal time only. No version bumps, counters or `ETag`s

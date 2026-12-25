@@ -144,9 +144,8 @@ struct Queued {
     /// the correction that joined it last ([`Queued::corrected`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     carries: Vec<Carried>,
-    /// What an undo of an earlier change gave back while this didn't wait itself, another having taken its place:
-    /// it is for this one too if that is undone as well ([`undo`]). As [`Queued::carries`], but nothing here counts
-    /// before.
+    /// What undos of earlier changes gave back. It is for this one if another undo makes it news again, and for those
+    /// after this one if this one is undone ([`undo`]). As [`Queued::carries`], but nothing here counts before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handed: Vec<Carried>,
     /// D-550, with an extra delay: who came by this change, and who went, as it was made; and by an earlier one
@@ -1500,9 +1499,13 @@ impl TakenBack {
 /// **What an undo gives back survives the undo of any later row, and never sooner than what is left allows.** Where
 /// a row can't wait again itself, since the friend was told something since or more came after, the changes that
 /// wait in it are for every row that is or may again be last in line: [`Undone::waited`] for the one that is,
-/// `Queued::handed` for those another one replaced, and who was known before for these too. When one of them waits
-/// again, that is given back with it. The undo may have made it news again; [`Queued::keep`] asks. Not what a
-/// `now` that stands told since.
+/// `Queued::handed` for all of them, and whom the undone one took away for these too. When one of them waits again,
+/// or is undone, that is given back with it. The undo may have made it news again; [`Queued::keep`] asks. Not what a
+/// `now` that stands told since. An extra delay that is for more people now, in a row that another took the place
+/// of, is handed on in the same way.
+///
+/// Who came or went by an undone op alone, and is there or away all the same, is so by a switch that had nothing to
+/// tell: [`Undone::turned`] has them wait the usual delay from now.
 ///
 /// The chain is read once, whatever the number of ops: a remap can take back thousands (D-548).
 fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -> anyhow::Result<Undone> {
