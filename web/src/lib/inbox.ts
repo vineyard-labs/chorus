@@ -183,9 +183,10 @@ export function fromActivity(activity: JournalActivity | null | undefined): Inbo
 
 export interface FollowRow { id: string; status: string; created_at?: number; account: { id: string; handle: string | null; display_name: string | null } }
 
-/** What waits on us: follow requests, alert requests and front reviews. Always unread. */
+/** What waits on us: follow requests, alert requests, front reviews and held changes. Always unread. */
 export function needsYou(followers: FollowRow[], alerts: Json[], reviews: { id: string }[], person: boolean,
-  memberName: (id: string) => string | undefined, now: number, review: (r: { id: string }) => [string, number] | null = () => null): InboxItem[] {
+  memberName: (id: string) => string | undefined, now: number, review: (r: { id: string }) => [string, number] | null = () => null,
+  heldWaiting: { title: string; at: number } | null = null): InboxItem[] {
   const out: InboxItem[] = [];
   for (const f of followers.filter((f) => f.status === 'requested')) {
     const who = f.account.display_name || (f.account.handle ? `@${f.account.handle}` : 'Someone');
@@ -205,7 +206,19 @@ export function needsYou(followers: FollowRow[], alerts: Json[], reviews: { id: 
     out.push({ id: `review:${r.id}`, kind: 'review', category: 'system', shows: null, at: said?.[1] ?? now, actor: null,
       title: 'Two devices switched within a minute', detail: said?.[0] ?? null, needsYou: true, untimed: !said });
   }
+  if (heldWaiting && !person) {
+    out.push({ id: 'held_waiting', kind: 'held_waiting', category: 'system', shows: null, at: heldWaiting.at || now, actor: null,
+      title: heldWaiting.title, needsYou: true, untimed: !(heldWaiting.at > 0) });
+  }
   return out;
+}
+
+/** Merge the live local held-changes row into inbox items without duplicates (IDENTITY §8.5). */
+export function withHeldWaiting(items: InboxItem[], heldWaiting: { title: string; at: number } | null): InboxItem[] {
+  const rest = items.filter((i) => i.kind !== 'held_waiting');
+  if (!heldWaiting) return rest;
+  return [...rest, { id: 'held_waiting', kind: 'held_waiting', category: 'system', shows: null, at: heldWaiting.at, actor: null,
+    title: heldWaiting.title, needsYou: true, untimed: !(heldWaiting.at > 0) }];
 }
 
 export function isRead(read: InboxRead, item: InboxItem): boolean {

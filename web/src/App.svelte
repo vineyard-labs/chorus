@@ -32,7 +32,8 @@
   import More from './lib/ui/More.svelte';
   import Notifications from './lib/ui/Notifications.svelte';
   import { inbox, refreshInbox } from './lib/inbox-state.svelte';
-  import { readMarks, showsPref, unread as unreadCount } from './lib/inbox';
+  import { readMarks, showsPref, unread as unreadCount, withHeldWaiting } from './lib/inbox';
+  import { heldBadge, heldNotification } from './lib/held-ui';
   import { bodyAuthors } from './lib/front-view';
   import Switcher from './lib/ui/Switcher.svelte';
   import Fronts from './lib/ui/Fronts.svelte';
@@ -147,11 +148,20 @@
     const t = setInterval(() => { const p = latest(); if (p) void refreshInbox(p); }, 60_000);
     return () => clearInterval(t);
   });
+  const heldSummary = $derived.by(() => {
+    void projection;
+    if (!projection || person) return null;
+    return heldBadge(sync.heldView?.() ?? null);
+  });
   const inboxUnread = $derived.by(() => {
-    if (!projection || inbox.account !== sync.accountId) return 0;
+    if (!projection) return 0;
+    const base = inbox.account === sync.accountId ? inbox.items : [];
+    const devices = new Map(Object.entries(projection.rows.device ?? {}).map(([id, row]) => [id, String(row.fields.name ?? '')]));
+    const heldRow = person ? null : heldNotification(sync.heldView?.() ?? null, devices, sync.device?.device_id);
+    const items = withHeldWaiting(base, heldRow);
     const reader = selfMember(projection)?.id ?? bodyAuthors(projection, sync.accountId)[0] ?? members(projection)[0]?.id;
     const read = (reader && readMarks(projection.rows.pref, sync.accountId).get(reader)) || { until: 0, ids: [] };
-    return unreadCount(inbox.items, read, showsPref(projection.rows.pref, sync.accountId));
+    return unreadCount(items, read, showsPref(projection.rows.pref, sync.accountId));
   });
   const active = $derived(['member', 'profile'].includes(router.route.name) ? 'members' : ['post', 'board'].includes(router.route.name) ? 'journal' :
     router.route.name === 'stage' ? 'chat' : router.route.name === 'friend' ? 'people' : ['history', 'fronts', 'layers', 'review'].includes(router.route.name) ? 'fronting' :
@@ -198,7 +208,7 @@
       <nav aria-label="Sections">
         {#each tabs as t (t.name)}
           <a href="#{t.path}" class:on={active === t.name} class:wide-only={'wide' in t && t.wide} aria-current={active === t.name ? 'page' : undefined}
-            aria-label={t.name === 'notifications' && inboxUnread ? `Notifications, ${inboxUnread} unread` : undefined}><span class="tab-icon"><Icon name={t.icon} />{#if t.name === 'notifications' && inboxUnread}<span class="badge">{inboxUnread > 99 ? '99+' : inboxUnread}</span>{/if}</span><span>{t.label}</span></a>
+            aria-label={t.name === 'notifications' && inboxUnread ? `Notifications, ${inboxUnread} unread` : t.name === 'fronting' && heldSummary ? heldSummary.label : undefined}><span class="tab-icon"><Icon name={t.icon} />{#if t.name === 'notifications' && inboxUnread}<span class="badge">{inboxUnread > 99 ? '99+' : inboxUnread}</span>{:else if t.name === 'fronting' && heldSummary}<span class="badge warn">{heldSummary.badge}</span>{/if}</span><span>{t.label}</span></a>
         {/each}
       </nav>
       <button class="new-post" onclick={() => openComposer()}><Icon name="edit" size={20} />New post</button>
@@ -329,6 +339,7 @@
   @media (min-width: 1024px) { .tab-icon:has(.badge) { margin-right: var(--s-2); } }
   .badge { position: absolute; top: -6px; right: -10px; min-width: 16px; height: 16px; padding: 0 var(--s-1); border-radius: 8px; background: var(--sun); color: var(--on-sun);
     font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; }
+  .badge.warn { background: var(--warn); color: var(--on-sun); }
   nav a.on :global(.icon) { color: var(--accent); }
   nav a:hover { background: var(--surface); }
   .new-post { display: none; align-items: center; justify-content: center; gap: var(--s-2); min-height: 48px; border: 0; border-radius: var(--r-full); background: var(--accent); color: var(--on-accent);

@@ -12,6 +12,7 @@
   import { listedBeside, shownBody } from '../identity-device';
   import { dualsOf } from '../duals';
   import { statusLines, stretchStarts } from '../member-status-line';
+  import { heldFrontBanner } from '../held-ui';
   import LinkDevice from './LinkDevice.svelte';
   import Icon from './Icon.svelte';
   import Face from './Face.svelte';
@@ -62,6 +63,7 @@
     const open = configured ? sync.frontHistory(frontId)?.reviews ?? [] : projection.reviews?.[sync.accountId] ?? [];
     return open.filter((r) => !projection.rows.front_review?.[r.id]?.fields?.resolution).length;
   });
+  const heldBanner = $derived.by(() => { void projection; return heldFrontBanner(sync.heldView?.() ?? null); });
   const showEmpty = $derived(!view.hideEmpty || view.preset === 'complete');
   const rings = $derived(scene.nested.filter((l, i) => i === 0 || showEmpty || l.entries.length));
   let awayOpen = $state<boolean | null>(null);
@@ -145,6 +147,12 @@
     {/if}
 
     <ReviewRow count={reviews} front={configured ? frontId : ''} />
+    {#if heldBanner}
+      <a class="held-banner" href="#/history?waiting=1">
+        <span>{heldBanner}</span>
+        <span class="held-review">Review ›</span>
+      </a>
+    {/if}
 
     {#if view.preset === 'simple'}
       {@const inner = scene.nested[0] ?? scene.all.find((l) => !l.separate)}
@@ -343,4 +351,7 @@
   .data-links { display: grid; gap: var(--s-1); justify-items: start; }
   .data-links a { color: var(--accent); text-decoration: none; font-size: var(--fs-sm); }
   .data-links h2 { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); }
+  .held-banner { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); padding: 10px 14px; border-radius: var(--r-md); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 12%, var(--surface)); color: var(--ink); font-size: var(--fs-sm); text-decoration: none; }
+  .held-banner:hover { background: color-mix(in srgb, var(--warn) 18%, var(--surface)); }
+  .held-review { color: var(--accent); font-weight: 600; white-space: nowrap; }
 </style>

@@ -5,6 +5,7 @@ import { apiBase } from './sync/device';
 import { sync, type Projection } from './sync/client';
 import { selfMember, members } from './data';
 import { deviceName, summary } from './front-reviews';
+import { heldNotification } from './held-ui';
 import { whoKey, whoMap } from './fronting-subjects';
 import { fromActivity, fromNotifications, needsYou, withReactors, type FollowRow, type InboxItem, type JournalActivity } from './inbox';
 
@@ -56,8 +57,10 @@ async function readAll(projection: Projection): Promise<void> {
   const switches = new Map((projection.fronts[sync.accountId]?.switches ?? []).map((s) => [s.id, { ...s, entries: s.resulting_front }]));
   const said = (r: { switch_a: string; switch_b: string }) => summary(switches.get(r.switch_a), switches.get(r.switch_b), (t, id) => who.get(whoKey(t, id))?.name ?? 'Someone',
     (s) => deviceName(devices, s.device_id, sync.device?.device_id));
+  const person = !!selfMember(projection);
+  const heldWaiting = person ? null : heldNotification(sync.heldView?.() ?? null, devices, sync.device?.device_id);
   inbox.items = [...fromNotifications(notes), ...fromActivity(activity),
-    ...needsYou(follows ?? [], alerts ?? [], reviews, !!selfMember(projection), (id) => names.get(id), Date.now(), (r) => said(r as never))];
+    ...needsYou(follows ?? [], alerts ?? [], reviews, person, (id) => names.get(id), Date.now(), (r) => said(r as never), heldWaiting)];
   inbox.account = sync.accountId;
   inbox.loaded = true;
 }

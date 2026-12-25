@@ -15,7 +15,8 @@
   import { canWriteAs } from '../posts';
   import { longPress } from '../long-press';
   import { inbox, refreshInbox } from '../inbox-state.svelte';
-  import { chips, isRead, mark, readMarks, readPayload, section, SHOWS, shows, showsPayload, showsPref, unmark, unread, visible, type InboxItem, type InboxRead } from '../inbox';
+  import { chips, isRead, mark, readMarks, readPayload, section, SHOWS, shows, showsPayload, showsPref, unmark, unread, visible, withHeldWaiting, type InboxItem, type InboxRead } from '../inbox';
+  import { heldNotification } from '../held-ui';
   import { shortAgo } from '../journal-presentation';
   import AvatarImage from './AvatarImage.svelte';
   import Icon from './Icon.svelte';
@@ -36,7 +37,12 @@
   const marks = $derived(readMarks(projection.rows.pref, sync.accountId));
   const read = $derived<InboxRead>((reader && marks.get(reader.id)) || { until: 0, ids: [] });
   const pref = $derived(showsPref(projection.rows.pref, sync.accountId));
-  const items = $derived(inbox.account === sync.accountId ? inbox.items : []);
+  const devices = $derived(new Map(Object.entries(projection.rows.device ?? {}).map(([id, row]) => [id, String(row.fields.name ?? '')])));
+  const heldRow = $derived.by(() => {
+    void projection;
+    return person ? null : heldNotification(sync.heldView?.() ?? null, devices, sync.device?.device_id);
+  });
+  const items = $derived(withHeldWaiting(inbox.account === sync.accountId ? inbox.items : [], heldRow));
   let chip = $state('all');
   const chipList = $derived(chips(person));
   const shown = $derived(visible(items, chip, pref));
@@ -71,7 +77,8 @@
   }
   function open(item: InboxItem) {
     if (!item.needsYou) save(mark(read, item));
-    if (item.kind === 'review') router.go('/review');
+    if (item.kind === 'held_waiting') router.go('/history?waiting=1');
+    else if (item.kind === 'review') router.go('/review');
     else if (item.kind === 'own_switch') router.go('/history');
     // a request waits for Allow here; the answer opens whose it was
     else if (item.kind === 'alert_request' || item.kind === 'alert_ask' || item.kind === 'follow_request') return;
@@ -123,7 +130,7 @@
     mention: ['@', 'accent'], reply: ['reply', 'accent'], post_reply: ['reply', 'accent'], poll_nudge: ['bell', 'accent'], dm: ['chat', 'accent'], message: ['chat', 'accent'],
     member_dm: ['chat', 'accent'], switch: ['swap', 'accent'], own_switch: ['swap', 'accent'], handover: ['handover', 'accent'], reaction: ['heart', 'danger'],
     repost: ['repost', 'ok'], quote: ['message', 'ok'], post: ['book', 'ink-2'], follow_request: ['users', 'warn'],
-    alert_ask: ['bell', 'warn'], alert_request: ['bell', 'warn'], alert_accepted: ['bell', 'warn'], review: ['!', 'warn'], export_ready: ['doc', 'ink-2'],
+    alert_ask: ['bell', 'warn'], alert_request: ['bell', 'warn'], alert_accepted: ['bell', 'warn'], review: ['!', 'warn'], held_waiting: ['!', 'warn'], export_ready: ['doc', 'ink-2'],
   };
   const look = (item: InboxItem) => core.adaptColor(item.color ?? '#A09184', dark);
   const lead = (item: InboxItem) => item.actor && item.title.startsWith(item.actor) ? item.actor : null;
@@ -182,6 +189,8 @@
               <div class="asks"><Button size="sm" variant="primary" onclick={() => accept(item)}>{item.kind === 'alert_ask' ? 'Allow' : person ? 'Accept' : 'Accept…'}</Button><Button size="sm" onclick={() => decline(item)}>Decline</Button></div>
             {:else if item.kind === 'review'}
               <div class="asks"><Button size="sm" variant="primary" onclick={() => router.go('/review')}>Review</Button></div>
+            {:else if item.kind === 'held_waiting'}
+              <div class="asks"><Button size="sm" variant="primary" onclick={() => router.go('/history?waiting=1')}>Review</Button></div>
             {/if}
           </div>
           <div class="side">
