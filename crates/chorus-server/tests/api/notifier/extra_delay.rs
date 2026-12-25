@@ -642,15 +642,18 @@ fn a_space_forgets_an_extra_delay_for_one_of_two() {
             assert_eq!(h.space().1, Some(due), "named {named}, {notify}: Rin's leave");
         }
 
-        // two mistakes, each for one of them: undoing the one that Kai left by is enough for Kai
-        let mut h = known(named);
-        h.send("switch", &["Lee", "Kai"], "extra_delay", CAME);
-        let due = h.space().1.unwrap();
-        let mistake = h.send("remove", &["Kai"], "default", CAME + MINUTE);
-        h.send("add", &["Rin"], "default", CAME + 2 * MINUTE);
-        assert_eq!(h.space().1, None, "named {named}: nothing to tell");
-        h.undo(&mistake, CAME + 3 * MINUTE);
-        assert_eq!(h.space().1, Some(due), "named {named}: Kai, who left by the first");
+        // two mistakes, each for one of them: undoing the first is enough for whom that was about
+        let (kai, rin) = (("remove", "Kai"), ("add", "Rin"));
+        for [first, second] in [[kai, rin], [rin, kai]] {
+            let mut h = known(named);
+            h.send("switch", &["Lee", "Kai"], "extra_delay", CAME);
+            let due = h.space().1.unwrap();
+            let mistake = h.send(first.0, &[first.1], "default", CAME + MINUTE);
+            h.send(second.0, &[second.1], "default", CAME + 2 * MINUTE);
+            assert_eq!(h.space().1, None, "named {named}: nothing to tell");
+            h.undo(&mistake, CAME + 3 * MINUTE);
+            assert_eq!(h.space().1, Some(due), "named {named}: {}", first.1);
+        }
     }
 }
 
