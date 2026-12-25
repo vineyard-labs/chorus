@@ -3,6 +3,7 @@ package garden.vayne.chorus.data
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.mapLatest
 import org.json.JSONObject
@@ -23,7 +24,10 @@ internal class HeldWords(
     fun device(id: String?): String = id?.let { devices[it] ?: if (it == me) "This device" else null } ?: "Another device"
 }
 
-/** One change that waits. [items]: its review items without an answer yet, which a press answers together. */
+/** Where "Delete forever" of a change stands, by its own ops in core's outbox: with the server until it is gone, or refused. */
+internal data class HeldErase(val refused: String? = null)
+
+/** One change that waits. [items]: its review items, which a press answers together. */
 internal data class HeldCard(
     val opId: String, val deviceId: String?, val at: Long,
     /** What it is ("Switch to Kit (Fronting)", "Remap from 3 Nov 2026, 10:48"), a remap's changes under it, and what else it would do. */
@@ -40,7 +44,14 @@ internal data class HeldCard(
     val aside: HeldQuestion?,
     /** Its buttons are there and can't be pressed. */
     val disabled: Boolean, val eraseOff: Boolean,
+    /** "Delete forever" was pressed and it is still here: the server says when it is gone. */
+    val deleting: Boolean = false,
+    /** Why it couldn't be deleted. */
+    val problem: String? = null,
 ) {
+    /** What the card says of the change itself. Whether it can be deleted goes by the connection, and says nothing about it. */
+    val change get() = copy(erase = emptyList(), eraseOff = false, deleting = false, problem = null)
+
     val actions get() = listOf(if (place) HeldUi.PLACE else HeldUi.APPLY, HeldUi.SET_ASIDE)
     val more get() = listOfNotNull(HeldUi.UP_TO.takeIf { upTo.isNotEmpty() }, HeldUi.ERASE.takeIf { erase.isNotEmpty() })
 }
@@ -63,6 +74,7 @@ internal data class HeldSection(val banners: List<String>, val empty: String?, v
 /**
  * "Waiting for you" (IDENTITY §8.5): the one place that turns core's `heldView` into what the badge, the rows and the
  * cards say, and a press into its ops (D-443). Which change waits, and why, core says; nothing here decides it again.
+ * `HeldDesk` does the pressing.
  * The web's `held-ui.ts` agrees (`fixtures/identity/held/ui_cards.json`).
  */
 internal object HeldUi {
@@ -73,11 +85,21 @@ internal object HeldUi {
     const val ERASE = "Delete forever"
     const val APPLY_ALL = "Apply all"
     const val DISCARD_ALL = "Discard all"
+    const val MORE = "More"
     const val TITLE = "Waiting for you"
     const val QUARANTINED = "Held changes need a repair on your server. Ask whoever runs it. Your own front history still works here."
     const val PAUSED = "Held changes are paused on your server. What you chose here is saved and sent when it goes on."
     const val EMPTY = "Nothing waiting for you."
     const val SAVED = "Saved on this device. Your server checks it when you're online."
+    const val SAVING = "Saving…"
+    const val DELETING = "Deleting…"
+    const val DELETED = "Deleted forever."
+    const val CONNECT = "Connect to your server to delete forever."
+    const val CHECKING = "Checking with your server."
+    val NOT_ERASABLE = setOf(NOT_ERASED, CONNECT, CHECKING)
+    const val REFUSED = "Not saved. Look at it again in Waiting for you."
+    /** The remap sheet's words, for one change among several. */
+    const val CHANGED = "Something changed while you were looking. Nothing was changed; check it over again."
     const val ASIDE_TITLE = "Set this remap aside?"
     const val NOT_ERASED = "It became part of your history on another device."
     val DISCARD_ASK = HeldQuestion("Discard all waiting changes?", listOf("Keep the last online state and set these aside in Trash?"))
@@ -86,12 +108,12 @@ internal object HeldUi {
     private const val RESTORED = "Recovered after a restore. Waiting for you to check."
 
     /** Core's answer, asked again with every new [model] and every new [status]: going offline brings no new model, and
-     * still makes the list one that may be short. */
+     * still makes the list one that may be short. The same answer isn't given twice: every chat message is a new model. */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun watch(model: Flow<*>, status: Flow<*>, read: suspend () -> JSONObject?): Flow<JSONObject?> =
         combine(model, status) { _, _ -> }.mapLatest {
             try { read() ?: JSONObject() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
-        }.filterNotNull()
+        }.filterNotNull().distinctUntilChanged { a, b -> a.toString() == b.toString() }
 
     // ── how many, on the tab, over the front, in Notifications ──
 
@@ -138,34 +160,39 @@ internal object HeldUi {
 
     // ── the section ──
 
-    /** [erasable]: the items core's `canEraseHeld` says yes to. [remaps]: `remaps()`'s rows, to date a reversal. */
-    fun section(view: JSONObject?, words: HeldWords, erasable: Set<String> = emptySet(), remaps: List<JSONObject> = emptyList()): HeldSection {
+    /** [erasable]: the items core's `canEraseHeld` says yes to. [remaps]: `remaps()`'s rows, to date a reversal.
+     * [erases]: the changes "Delete forever" was pressed for. */
+    fun section(view: JSONObject?, words: HeldWords, erasable: Set<String> = emptySet(), remaps: List<JSONObject> = emptyList(),
+        erases: Map<String, HeldErase> = emptyMap()): HeldSection {
         if (view == null || !view.says("on")) return HeldSection(emptyList(), null, null, emptyList(), false)
         val quarantined = view.says("quarantined")
         val items = view.rowsOf("items").groupBy { it.optString("op_id") }
-        val cards = waiting(view).map { card(view, it, items[it].orEmpty(), words, erasable, remaps) }
-        val toPlace = cards.count { it.place }
+        val cards = waiting(view).map { card(view, it, items[it].orEmpty(), words, erasable, remaps, erases[it]) }
+        val open = cards.filter { !it.deleting }
+        val toPlace = open.count { it.place }
         val byDevice = cards.groupBy { it.deviceId }.values.map { g -> g.sortedWith(compareBy({ it.at }, { it.opId })) }
             .sortedWith(compareByDescending<List<HeldCard>> { it.last().at }.thenBy { it.last().opId })
+        val names = byDevice.map { words.device(it.first().deviceId) }
         return HeldSection(
             listOfNotNull(QUARANTINED.takeIf { quarantined }, PAUSED.takeIf { view.says("paused") && !quarantined }, CHECKING_HELD.takeIf { view.says("checking") }),
             EMPTY.takeIf { cards.isEmpty() && !quarantined && !view.says("checking") },
-            if (cards.size < 2 || quarantined) null else HeldBulk(toPlace < cards.size,
+            if (open.size < 2 || quarantined) null else HeldBulk(toPlace < open.size,
                 when (toPlace) { 0 -> null; 1 -> "1 needs placing first."; else -> "$toPlace need placing first." }),
-            byDevice.map { g ->
-                val device = words.device(g.first().deviceId)
-                HeldGroup(device, applyLabel(device).takeIf { byDevice.size > 1 && !quarantined && g.any { c -> !c.place } }, g)
+            byDevice.zip(names) { g, device ->
+                // two devices of one name, or without any: told apart by when each last changed something
+                HeldGroup(if (names.count { it == device } > 1) "$device · ${words.time(g.last().at)}" else device,
+                    applyLabel(device).takeIf { byDevice.size > 1 && !quarantined && g.any { c -> !c.place && !c.deleting } }, g)
             },
             quarantined)
     }
 
-    /** An item nobody answered yet, or put back on hold. Applying is no answer to who this was (§8.1). */
-    private fun open(item: JSONObject) = item.isNull("resolution") || item.optString("resolution") == "hold" || item.optString("reason") == "lineage"
-
-    private fun card(view: JSONObject, id: String, all: List<JSONObject>, words: HeldWords, erasable: Set<String>, remaps: List<JSONObject>): HeldCard {
+    /** Every item of it is answered, whichever of them core still waits for: it doesn't say which, and answering one again
+     * changes nothing. Only who it was isn't asked twice. */
+    private fun card(view: JSONObject, id: String, all: List<JSONObject>, words: HeldWords, erasable: Set<String>, remaps: List<JSONObject>,
+        erase: HeldErase?): HeldCard {
         val op = view.op(id)
         val payload = op?.optJSONObject("payload") ?: JSONObject()
-        val items = all.filter(::open)
+        val items = all.filter { it.optString("resolution") != "replaced" }
         val lineage = items.firstOrNull { it.optString("reason") == "lineage" }
         // a correction is in the item's change, never in the op's own payload
         val change = lineage?.optJSONObject("change") ?: op?.optJSONObject("change")
@@ -184,7 +211,8 @@ internal object HeldUi {
             switches.map { it.optString("id") to if (it.optString("kind") == "front.change") it.optString("entity_id") else null },
             all.map { it.optString("item_id") }.takeIf { it.isNotEmpty() && erasable.containsAll(it) }.orEmpty(),
             if (remap && items.any { it.optString("reason") == "late" }) aside(payload, op?.rowsOf("unpacked").orEmpty()) else null,
-            disabled = view.says("quarantined"), eraseOff = view.says("quarantined") || view.says("paused"))
+            disabled = view.says("quarantined"), eraseOff = view.says("quarantined") || view.says("paused"),
+            deleting = erase != null && erase.refused == null, problem = erase?.refused)
     }
 
     private fun reasons(items: List<JSONObject>, remap: JSONObject, remaps: List<JSONObject>, switches: List<JSONObject>, change: JSONObject?,
@@ -219,13 +247,10 @@ internal object HeldUi {
 
     private fun everyone(remap: JSONObject) = from(remap) + remap.rowsOf("entries").flatMap { it.idsOf("to") }
 
-    /** Those of this remap whom another one changes too, or the other way round: where the two touch. */
+    /** Those both this remap and another one name. That the two clash is core's word; it doesn't say over whom. */
     private fun touched(remap: JSONObject, others: List<JSONObject>, words: HeldWords): String {
-        val payloads = others.map { it.optJSONObject("payload") ?: JSONObject() }
-        val theirs = payloads.flatMapTo(HashSet(), ::everyone)
-        val changed = payloads.flatMapTo(HashSet(), ::from)
-        val mine = from(remap)
-        return namesOf(everyone(remap).filter { it in changed || it in mine && it in theirs }.ifEmpty { mine.toList() }.map(words.name))
+        val theirs = others.flatMapTo(HashSet()) { everyone(it.optJSONObject("payload") ?: JSONObject()) }
+        return namesOf(everyone(remap).filter { it in theirs }.ifEmpty { from(remap).toList() }.map(words.name))
     }
 
     /** Those the remap changes whom the switches name. One that names somebody who reads as them names them all. */
@@ -337,20 +362,24 @@ internal object HeldUi {
     /** All of them or none: they go as one unit when there are more than one (D-547). */
     fun erase(card: HeldCard, next: () -> String): List<RemapOp> = card.erase.map { answer(it, "erase", next) }
 
-    /** Said once a press is saved: what it did, or that the server has yet to take it. */
-    fun said(press: String, live: Boolean, paused: Boolean = false): String = when {
+    /** Said of a press that is saved. [taken]: the server has it; until then nothing claims that it is done. */
+    fun said(press: String, live: Boolean, paused: Boolean = false, taken: Boolean = false): String = when {
+        taken && (press == SET_ASIDE || press == DISCARD_ALL) -> "Set aside in Trash."
+        taken -> "Applied."
         !live -> SAVED
         paused -> PAUSED
-        press == ERASE -> "Deleted forever."
-        press == SET_ASIDE || press == DISCARD_ALL -> "Set aside in Trash."
-        else -> "Applied."
+        else -> SAVING
     }
+
+    /** What the card says when the server refused to delete it. */
+    fun eraseRefused(issue: SyncIssue): String =
+        if (issue.code == SyncIssues.APPLIED) NOT_ERASED else SyncIssues.reason(issue).replaceFirst("Not saved", "Not deleted")
 
     /** Why a change can't be deleted for good after all, asked at the press; null: it only changed. */
     fun notErased(view: JSONObject?, id: String, live: Boolean): String? = when {
         view?.state(id) == "applied" -> NOT_ERASED
-        !live -> "Connect to your server to delete forever."
-        view.says("checking") -> "Checking with your server."
+        !live -> CONNECT
+        view.says("checking") -> CHECKING
         else -> null
     }
 

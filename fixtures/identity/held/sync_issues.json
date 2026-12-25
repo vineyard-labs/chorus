@@ -143,7 +143,7 @@
     },
     {
       "name": "a remap with a plan refused",
-      "why": "M5: no archive was an op of its own",
+      "why": "M5: no archive was an op of its own; the card says what it was, to make it again from",
       "input": {
         "issues": [
           {
@@ -170,7 +170,17 @@
         "remaps": [],
         "held_ops": {}
       },
-      "expect": {"cards": [{"ids": ["i-1"], "title": "Remap not recorded", "lines": ["Nobody reads as anyone else."], "confirm": null, "retry": false}]}
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Remap not recorded",
+            "lines": ["Nobody reads as anyone else.", "Kit → Kb · Replaced by someone new"],
+            "confirm": ["Discard this remap?", "It is removed from this device. Any new members stay."],
+            "retry": false
+          }
+        ]
+      }
     },
     {
       "name": "a remap with a plan and a new member refused",
@@ -206,8 +216,8 @@
           {
             "ids": ["i-1"],
             "title": "Remap not recorded",
-            "lines": ["Nobody reads as anyone else. New members it created stay."],
-            "confirm": null,
+            "lines": ["Nobody reads as anyone else. New members it created stay.", "Kit → Kb · Replaced by someone new"],
+            "confirm": ["Discard this remap?", "It is removed from this device. Any new members stay."],
             "retry": false
           }
         ]
@@ -246,8 +256,8 @@
           {
             "ids": ["i-1"],
             "title": "Remap not recorded",
-            "lines": ["Nobody reads as anyone else. Members it created or archived stay that way."],
-            "confirm": null,
+            "lines": ["Nobody reads as anyone else. Members it created or archived stay that way.", "Kit → Kb · Replaced by someone new"],
+            "confirm": ["Discard this remap?", "It is removed from this device. Any new members stay."],
             "retry": false
           }
         ]
@@ -619,7 +629,7 @@
     },
     {
       "name": "deleting what was applied meanwhile",
-      "why": "I2a2c step 7's code; until the server has it the general words are used",
+      "why": "the server's code (I2a2c step 7)",
       "input": {
         "issues": [
           {
@@ -653,7 +663,7 @@
     },
     {
       "name": "placing what was deleted meanwhile",
-      "why": "the code of I2a2c step 7: named `target_erased` here until that step fixes it",
+      "why": "the server's code (I2a2c step 7)",
       "input": {
         "issues": [
           {
@@ -670,7 +680,7 @@
               "replaces": ["held:sw-9#lineage"]
             },
             "at": 2000,
-            "code": "target_erased",
+            "code": "already_erased",
             "message": ""
           }
         ],

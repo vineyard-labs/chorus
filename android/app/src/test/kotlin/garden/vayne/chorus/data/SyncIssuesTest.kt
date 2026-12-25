@@ -4,6 +4,7 @@ import java.io.File
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -82,6 +83,8 @@ class SyncIssuesTest {
                 assertEquals(name, want.idsOf("lines"), got.lines + got.more)
                 assertEquals(name, want.idsOf("confirm").takeIf { it.isNotEmpty() }, got.confirm?.toList())
                 assertEquals(name, want.getBoolean("retry"), got.retry)
+                assertTrue("$name: the button says Dismiss", got.dismiss)
+                assertNull(name, got.why)
             }
         }
     }
@@ -119,6 +122,9 @@ class SyncIssuesTest {
         val plan = """{"companion_ids":["c"],"entries":[],"plan":{"edits":[],"trash":["s"]}}"""
         val refused = SyncIssues.cards(listOf(issue("remap.create", plan, entity = "r")), model, held = JSONObject().put("on", true)).single()
         assertEquals("Nobody reads as anyone else. New members it created stay. The channel was deleted.", refused.text)
+        val wordless = issue("remap.create", plan, entity = "r", message = "").copy(code = "forbidden")
+        assertEquals("a code is not words", "Nobody reads as anyone else. New members it created stay.",
+            SyncIssues.cards(listOf(wordless), model, held = JSONObject().put("on", true)).single().text)
         // a deleted member keeps their name; the switches of one plan are one line
         val row = JSONObject("""{"id":"r","plan":{"edits":[{"kind":"member.archive","entity_id":"gone","payload":{}},
             {"kind":"member.archive","entity_id":"nobody","payload":{}}],"trash":["a","b","c"]}}""")

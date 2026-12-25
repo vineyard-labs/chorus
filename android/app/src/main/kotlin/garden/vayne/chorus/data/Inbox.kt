@@ -211,7 +211,7 @@ object Inbox {
     val state: StateFlow<Pair<String, List<InboxItem>>?> = latest
 
     /** Forget what was read (D-152's erase). */
-    fun forget() { waiting = null; latest.value = null }
+    fun forget() { waiting = null; heard = null; latest.value = null }
 
     fun of(accountId: String?): List<InboxItem>? = latest.value?.takeIf { it.first == accountId }?.second
 
@@ -228,8 +228,15 @@ object Inbox {
         if (now != null || row != null) latest.value = accountId to listOfNotNull(row) + now?.second.orEmpty().filter { it.kind != "held" }
     }
 
+    @Volatile private var heard: Pair<String, List<InboxItem>>? = null
+
+    /** Only what the server told, null before it was first read: the unread widget counts this. What waits is no message, and
+     * only an open app knows of it. */
+    fun messages(accountId: String?): List<InboxItem>? = heard?.takeIf { it.first == accountId }?.second
+
     /** What was just read, in place of all that was read before. */
     fun read(accountId: String, items: List<InboxItem>) {
+        heard = accountId to items
         latest.value = accountId to listOfNotNull(waiting?.takeIf { it.first == accountId }?.second) + items
     }
 

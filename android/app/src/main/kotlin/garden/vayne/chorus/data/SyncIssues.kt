@@ -80,16 +80,18 @@ object SyncIssues {
     /** The core's own codes, and those of the server for held changes. */
     private const val BEFORE_UPDATE = "made_before_update"
     private const val NOT_UNPACKED = "remap_unpacked"
-    private const val APPLIED = "already_applied"
-    private const val ERASED = "target_erased"
+    const val APPLIED = "already_applied"
+    private const val ERASED = "already_erased"
 
-    /** The held change an answer or a replacement is about: a held item's id is `held:<op>`, or `held:<op>#<reason>`. */
+    /** The held change an item is of: a held item's id is `held:<op>`, or `held:<op>#<reason>`. */
     private fun heldOp(item: String): String? = item.takeIf { it.startsWith("held:") }?.removePrefix("held:")?.substringBefore('#')
 
-    private fun answered(issue: SyncIssue): String? =
-        if (issue.kind == "front.review_resolve") heldOp(issue.payload.optString("review_id")) else null
-
-    private fun places(issue: SyncIssue): Boolean = issue.kind == "front.change" && issue.payload.has("replaces")
+    /** The held change an issue is about: an answer to it, or what was to take its place. */
+    private fun about(issue: SyncIssue): String? = when (issue.kind) {
+        "front.review_resolve" -> heldOp(issue.payload.optString("review_id"))
+        "front.change" -> issue.payload.idsOf("replaces").firstNotNullOfOrNull(::heldOp)
+        else -> null
+    }
 
     /** Whether a card about this one needs the remap list or the held view to say what it is about. */
     fun needsRemaps(issue: SyncIssue): Boolean = issue.kind.startsWith("remap.")
@@ -101,10 +103,10 @@ object SyncIssues {
     internal fun cards(issues: List<SyncIssue>, model: Model, remaps: List<JSONObject> = emptyList(), held: JSONObject? = null,
         gone: Map<String, String> = emptyMap()): List<Card> {
         fun name(id: String) = model.member(id)?.shownName ?: gone[id] ?: "Someone"
-        // several answers to one change are refused together (D-547): one card, let go of as one
-        val groups = issues.groupBy { i ->
-            answered(i)?.let { "$it ${i.payload.optString("resolution") == "erase"}" } ?: "issue ${i.id}"
-        }
+        fun changes(p: JSONObject) = p.rowsOf("entries").map { RemapChange.read(it).line(::name) }
+        // one card for a held change, whatever of it was refused: its answers (D-547), what was to take its place, and the
+        // answer that said so. Let go of as one
+        val groups = issues.groupBy { i -> about(i)?.let { "change $it" } ?: "issue ${i.id}" }
         return groups.values.map { group ->
             val issue = group.first()
             val p = issue.payload
@@ -115,26 +117,33 @@ object SyncIssues {
                         p.optBoolean("partial_sent") -> SENT_STAYS
                         p.optInt("new_members") > 0 -> "New members it created are already saved and ready to pick."
                         else -> null
-                    }), more = p.rowsOf("entries").map { RemapChange.read(it).line(::name) },
-                    confirm = "Discard this remap?" to "It is removed from this device. Any new members stay.")
+                    }), more = changes(p), confirm = LET_GO)
                 issue.code == NOT_UNPACKED -> Card(group, "Some remap edits weren't made", emptyList(),
                     more = notMade(issue, remaps, held, ::name) { id -> model.groups.firstOrNull { it.id == id }?.name ?: "a group" })
-                issue.kind == "remap.create" -> Card(group, title(issue, model), listOf(
-                    if (!p.has("plan")) "Nobody reads as anyone else. $SENT_STAYS"
-                    else "Nobody reads as anyone else." + if (p.idsOf("companion_ids").isEmpty()) "" else " New members it created stay."),
-                    // with held review a remap is made again in its sheet, where what changed since is seen first
-                    why(issue), retry = !p.has("plan") && held?.optBoolean("on") != true, dismiss = false)
-                answered(issue) != null || places(issue) -> when {
-                    p.optString("resolution") == "erase" && group.any { it.code == APPLIED } ->
-                        Card(group, "Change not deleted", listOf("It became part of your history on another device."))
-                    places(issue) && issue.code == ERASED ->
-                        Card(group, "Change not placed", listOf("This change was deleted forever on another device."))
-                    else -> Card(group, "Change not saved", listOf("Not saved. Look at it again in Waiting for you."))
+                issue.kind == "remap.create" -> {
+                    val line = if (!p.has("plan")) "Nobody reads as anyone else. $SENT_STAYS"
+                        else "Nobody reads as anyone else." + if (p.idsOf("companion_ids").isEmpty()) "" else " New members it created stay."
+                    // with held review a remap is made again in its sheet, where what changed since is seen first: so the
+                    // card says what it was, and asks before that is gone
+                    if (p.has("plan") || held?.optBoolean("on") == true)
+                        Card(group, title(issue, model), listOfNotNull(line, sentence(issue.message)), more = changes(p), confirm = LET_GO)
+                    else Card(group, title(issue, model), listOf(line), why(issue), retry = true, dismiss = false)
+                }
+                about(issue) != null -> when {
+                    // the change is gone, so it can't be looked at again
+                    group.any { it.code == ERASED } -> Card(group, "Change not placed", listOf("This change was deleted forever on another device."))
+                    group.any { it.code == APPLIED } -> Card(group, "Change not deleted", listOf(HeldUi.NOT_ERASED))
+                    else -> Card(group, "Change not saved", listOf(HeldUi.REFUSED))
                 }
                 else -> Card(group, title(issue, model), listOf(reason(issue)), retry = true, dismiss = false)
             }
         }
     }
+
+    private val LET_GO = "Discard this remap?" to "It is removed from this device. Any new members stay."
+
+    /** The server's own words, if it gave any: a code is not one of them. */
+    private fun sentence(message: String): String? = message.trim().trimEnd('.').takeIf { it.isNotEmpty() }?.let { "${it.replaceFirstChar(Char::uppercase)}." }
 
     private const val SENT_STAYS = "Members it created or archived stay that way."
 

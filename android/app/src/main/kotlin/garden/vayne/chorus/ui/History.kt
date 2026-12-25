@@ -84,7 +84,7 @@ private enum class Zoom(val label: String, val days: Int) { Day("Day", 1), Week(
  * be edited, undone or restored, and Log a past switch (F3.5). Read offline through shared core.
  */
 @Composable
-fun History(chorus: Chorus, model: Model, initialFront: String? = null, openReview: Boolean = false, openWaiting: Boolean = false,
+fun History(chorus: Chorus, model: Model, initialFront: String? = null, openReview: Boolean = false, waitingLink: Long = 0,
     onWaitingLeft: () -> Unit = {}, onBack: () -> Unit = {}) {
     val p = LocalChorusPalette.current
     val ctx = LocalContext.current
@@ -198,7 +198,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
     }
 
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
-    val waiting = rememberWaiting(chorus, model, openWaiting, list, onWaitingLeft)
+    val waiting = rememberWaiting(chorus, model, waitingLink, list, onWaitingLeft)
     Column(Modifier.fillMaxSize().background(p.bg)) {
         SubpageBar("Front history", dayLabel.format(Date(dayStart)), onBack) {
             BarIcon(R.drawable.ic_plus, "Log a past switch", p.ink) { logging = true }

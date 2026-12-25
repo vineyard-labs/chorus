@@ -96,7 +96,7 @@ class HeldUiTest {
         }
         val written = JSONArray(ops.map { it.json("acct") })
         assertTrue("$at: $written", press.getJSONArray("ops").similar(written))
-        press.optional("toast").let { if (it != null) assertEquals(at, it, HeldUi.said(label, live = input.getString("status") == "live")) }
+        press.optional("toast").let { if (it != null) assertEquals(at, it, HeldUi.said(label, live = input.getString("status") == "live", taken = false)) }
     }
 
     @Test fun android_held_badge_and_notification() {
@@ -140,16 +140,23 @@ class HeldUiTest {
             assertNull("nothing waits: as if it had never been asked", Inbox.state.value)
             Inbox.held("a1", held)
             assertEquals("also on a start without a connection", listOf(held), Inbox.of("a1"))
+            assertNull("the widget still has the server to ask", Inbox.messages("a1"))
             Inbox.read("a1", listOf(note))
             assertEquals("a read of the others keeps it", listOf(held, note), Inbox.of("a1"))
             assertEquals(2, Inbox.unread(Inbox.of("a1")!!, InboxRead(), null))
             assertEquals(1, Inbox.unread(Inbox.of("a1")!!, InboxRead(until = 1_000), null))
+            assertEquals("the widget counts messages only", listOf(note), Inbox.messages("a1"))
             Inbox.held("a1", null)
             assertEquals(listOf(note), Inbox.of("a1"))
             Inbox.held("a1", held)
             Inbox.read("a2", emptyList())
             assertEquals("never in another account", emptyList<InboxItem>(), Inbox.of("a2"))
+            Inbox.forget()
+            assertNull(Inbox.messages("a2"))
         } finally { Inbox.forget() }
+        val widget = src().resolve("widget/UnreadWidget.kt").readText()
+        assertFalse("nor does it take what waits for a read of the server", widget.contains("Inbox.of("))
+        assertTrue(app.contains("LaunchedEffect(told, unreadReader) { if (told != null)"))
     }
 
     @Test fun cap_off_no_badge_section_or_banner() {
@@ -189,6 +196,7 @@ class HeldUiTest {
         assertEquals(1, HeldUi.badge(HeldUi.waiting(paused).size)!!.toInt())
         assertFalse(section(input).cards.single().eraseOff)
         assertEquals("what was chosen is not applied yet", section.banners.single(), HeldUi.said(HeldUi.APPLY, live = true, paused = true))
+        assertEquals("the server had it before it paused", "Applied.", HeldUi.said(HeldUi.APPLY, live = true, paused = true, taken = true))
         // with the server's own evidence broken nothing can be chosen, so nothing is promised about it
         val both = HeldUi.section(view(input).put("paused", true).put("quarantined", true), words(input))
         assertEquals(listOf("Held changes need a repair on your server. Ask whoever runs it. Your own front history still works here."), both.banners)
@@ -212,10 +220,10 @@ class HeldUiTest {
         assertEquals("c", HeldUi.focusAfter(listOf("a", "b", "c"), setOf("b"), listOf("a", "c")))
         assertNull(HeldUi.focusAfter(listOf("a", "b"), setOf("b"), listOf("a")))
         assertNull(HeldUi.focusAfter(listOf("a", "b"), setOf("a", "b"), emptyList()))
-        assertEquals("Applied.", HeldUi.said(HeldUi.APPLY_ALL, live = true))
-        assertEquals("Set aside in Trash.", HeldUi.said(HeldUi.SET_ASIDE, live = true))
-        assertEquals("Deleted forever.", HeldUi.said(HeldUi.ERASE, live = true))
-        assertEquals("Saved on this device. Your server checks it when you're online.", HeldUi.said(HeldUi.ERASE, live = false))
+        assertEquals("Applied.", HeldUi.said(HeldUi.APPLY_ALL, live = true, taken = true))
+        assertEquals("Set aside in Trash.", HeldUi.said(HeldUi.SET_ASIDE, live = true, taken = true))
+        assertEquals("nothing is claimed before the server has it", "Saving…", HeldUi.said(HeldUi.SET_ASIDE, live = true))
+        assertEquals("Saved on this device. Your server checks it when you're online.", HeldUi.said(HeldUi.APPLY, live = false))
     }
 
     /** Asked again at the press, "Delete forever" can turn out to be too late (M7). */
@@ -288,6 +296,10 @@ class HeldUiTest {
             more = ""","y":{"id":"y","kind":"remap.create","entity_id":"r","payload":{"effective_at":4,"entries":[]}}""").title)
         assertEquals("Reverse a remap", card(reverse(true)).title)
 
+        // two remaps that clash over whom this one makes: whom both name, not whom this one changes
+        val other = ""","o":{"id":"o","kind":"remap.create","entity_id":"r2","payload":{"effective_at":4,"entries":[{"id":"f","from":["kc"],"mode":"replaced","to":["moss"]}]}}"""
+        assertEquals(listOf("Sent offline at the same time as another remap touching Kc."), card(remap(), """{"reason":"late","detail":["o"]}""", other).reasons)
+
         // a switch that names somebody who reads as Kit since; one that is set aside is in Trash and counts no more
         val clash = ""","s":{"id":"s","kind":"front.change","entity_id":"acct","change":{"action":"add","entry":${entry("old")}},"retracted":false}"""
         val late = """{"reason":"late","detail":["s"]}"""
@@ -311,6 +323,8 @@ class HeldUiTest {
         answer = JSONObject().put("n", 2); status.value = Status.Offline
         answer = JSONObject().put("n", 3); model.value = "m2"
         assertEquals(listOf(1, 2, 3), seen)
+        model.value = "a chat message"; model.value = "another one"
+        assertEquals("the same answer is not given again", listOf(1, 2, 3), seen)
         // no replica any more: nothing waits, rather than what the last account had
         answer = null; status.value = Status.SignedOut
         assertEquals(listOf(1, 2, 3, 0), seen)
@@ -402,6 +416,29 @@ class HeldUiTest {
             assertEquals(emptyList<HeldCard>(), r.section().cards)
             assertNull("still no promise that nothing waits", r.section().empty)
         }
+    }
+
+    /** Core counts an erase only once the server has done it: until then the change is listed as before, and nothing but where
+     * the op stands says that it was asked for. So nothing may be said to be deleted at the press. */
+    @Test fun aChangeBeingDeletedIsStillListed() {
+        online(10).use { r ->
+            r.take(log(), 0)
+            val before = JSONObject(r.heldView()).toString()
+            var n = 70
+            val card = HeldUi.section(JSONObject(before), HeldWords({ it }, date = { "" }), setOf("held:$late")).cards.single()
+            val ops = HeldUi.erase(card) { uuid(n++) }
+            assertEquals(listOf("erase"), ops.map { it.payload.getString("resolution") })
+            r.createUnit(JSONArray(ops.map { it.json(ReplicaKit.ME) }).toString(), """{"now":7000,"tz_offset_min":0}""")
+            assertEquals("pending", r.opStatus(ops.single().id))
+            assertEquals(before, JSONObject(r.heldView()).toString())
+        }
+        // the screen's own state lives in the desk, over a rotation too
+        val screen = src().resolve("ui/WaitingForYou.kt").readText()
+        assertTrue(screen.contains("if (!host.isChangingConfigurations) desk.leave()"))
+        assertTrue(screen.contains("if (to.top) list.scrollToItem(0)"))
+        assertEquals("only through the desk", 1, Regex("""chorus\.saveRemap\(""").findAll(screen).count())
+        val app = src().resolve("MainActivity.kt").readText()
+        assertTrue("left by Back too", app.contains("LaunchedEffect(tab) { if (tab != Tab.History) historyWaiting = 0L }"))
     }
 
     @Test fun two_devices_answering_differently_converge() {
