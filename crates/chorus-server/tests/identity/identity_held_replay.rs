@@ -587,6 +587,8 @@ impl Run {
     /// What a backup checks: a copy, rebuilt, against the live server. The history goes on in the copy.
     fn check_rebuild(&mut self, when: &str) {
         let mut copy = Connection::open_in_memory().unwrap();
+        // as the server's connections have it: no file in a directory another history's scrub chose
+        copy.execute_batch("PRAGMA temp_store = MEMORY").unwrap();
         rusqlite::backup::Backup::new(&self.conn, &mut copy).unwrap().step(-1).unwrap();
         project::rebuild(&mut copy).unwrap();
         let refused = |e| panic!("seed {} {when}: {e}", self.seed);

@@ -669,14 +669,15 @@ fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyh
     // half-done and then stopped the server from starting (round 2 H3).
     check_scrub_space(cfg)?;
     let previous = conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0);
+    // SQLite's temp directory is one global: two scrubs in one process (tests run in parallel)
+    // must not point each other at a directory that is about to go.
+    let _one_at_a_time = SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // (read under the lock: before it, this is the directory of a scrub under way)
     let previous_dir: String = conn
         .query_row("PRAGMA temp_store_directory", [], |r| r.get::<_, Option<String>>(0))
         .optional()?
         .flatten()
         .unwrap_or_default();
-    // SQLite's temp directory is one global: two scrubs in one process (tests run in parallel)
-    // must not point each other at a directory that is about to go.
-    let _one_at_a_time = SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> anyhow::Result<bool> {
         conn.execute_batch("PRAGMA temp_store = FILE;")?;
         // the directory is deprecated and process-global: refusing to set it (a path SQLite will
@@ -866,6 +867,31 @@ mod tests {
             .expect("a finisher with no file work must not wait for an upload's lock")
             .unwrap();
         assert!(!pending(&conn).unwrap(), "the record is finished");
+    }
+
+    /// SQLite's temp directory belongs to the process. A scrub that waits for another one must not take that
+    /// one's directory for what was set before, and leave it set when both are done: it may be gone by then.
+    #[test]
+    fn a_waiting_scrub_does_not_leave_the_first_ones_temp_directory_set() {
+        let ((_one, first), (_two, second)) = (data_dir("purge-scrub-one"), data_dir("purge-scrub-two"));
+        let conn = crate::db::open(&first.db_path()).unwrap();
+        let (done, waiting) = std::sync::mpsc::channel();
+        AFTER_VACUUM.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    let conn = crate::db::open(&second.db_path()).unwrap();
+                    done.send(scrub(&second, &conn).unwrap()).unwrap();
+                });
+                // time to come as far as the lock
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            })));
+        });
+        assert!(scrub(&first, &conn).unwrap());
+        assert!(waiting.recv_timeout(std::time::Duration::from_secs(60)).unwrap());
+        let _one_at_a_time = SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let left: Option<String> =
+            conn.query_row("PRAGMA temp_store_directory", [], |r| r.get(0)).optional().unwrap().flatten();
+        assert_ne!(left, Some(first.server.data_dir.display().to_string()));
     }
 
     #[test]

@@ -1112,6 +1112,10 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   cut can take back a commit that was already acted on, and the seqs in the line would then belong to
   other ops, which a restore would refuse to bring back. So the record is confirmed by a commit with
   `synchronous=FULL` first (`purge::Unlogged::take`). A torn last line is closed and written again.
+- **SQLite's `temp_store_directory` belongs to the process.** A scrub sets it and puts back what it read; read
+  before the scrub's lock is taken, that is another scrub's directory, which stays set after it is gone,
+  and the next temp table on a connection without `temp_store = MEMORY` fails with "unable to open database file"
+  (about one replay run in five, before `purge::scrub_database` read it under the lock).
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.
