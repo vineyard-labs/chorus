@@ -146,6 +146,9 @@ pub(crate) fn admit_erase_group(
         }
         erases.push(stored);
     }
+    if op::is_purged(&change.payload) {
+        return no("the server's operator already deleted what this change said");
+    }
     let account = o.scope.strip_prefix("account:").unwrap_or_default();
     let not_alone =
         "other changes depend on this one, or it came back from a backup: it can be set aside, not deleted for good";

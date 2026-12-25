@@ -924,3 +924,17 @@ fn erase_of_a_remap_whose_record_was_purged_is_refused() {
         assert_eq!(a.state(), state);
     }
 }
+
+/// Each refusal says what is so.
+#[test]
+fn a_change_the_operator_purged_is_refused_as_that() {
+    let a = Account::new();
+    let held = a.held_switch();
+    let purge = "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1";
+    a.f.s.db.write(Class::Other).execute(purge, [&held.id]).unwrap();
+    let state = a.state();
+    let answer = a.push(2, vec![a.erase(&lineage(&held))]).remove(0).error.unwrap();
+    assert_eq!((answer.code.as_str(), answer.retry), ("forbidden", false));
+    assert!(answer.message.contains("operator already deleted"), "{}", answer.message);
+    assert_eq!(a.state(), state);
+}
