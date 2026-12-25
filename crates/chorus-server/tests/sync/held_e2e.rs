@@ -303,6 +303,21 @@ impl Dev {
         self.wrote.push(op.id.clone());
         op.id
     }
+
+    /// Write `ops` (as the apps' `RemapOp`s: with ids of their own) as one unit, through the hosts' own call.
+    pub(crate) async fn write_unit(&mut self, ops: &Value) {
+        let mut host = chorus_core::api::JsonReplica::new(&self.device_id, 0);
+        std::mem::swap(&mut host.0, &mut self.replica);
+        let now = json!({"now": chorus_server::now_ms(), "tz_offset_min": 0}).to_string();
+        let out = host.create_unit(&ops.to_string(), &now);
+        std::mem::swap(&mut host.0, &mut self.replica);
+        let out: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        self.save();
+        let frames = out["frames"].as_array().unwrap().iter();
+        let frames = frames.map(|f| serde_json::from_str(f.as_str().unwrap()).unwrap()).collect();
+        self.send(frames).await;
+        self.wrote.extend(ops.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()));
+    }
 }
 
 // ─── the account's front and held changes ────────────────────────────────────

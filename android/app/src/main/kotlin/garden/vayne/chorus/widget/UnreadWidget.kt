@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
 
 /**
  * The unread widget (Figma F3.8 "Chorus · 3 unread for Foxglove"): the Notifications count for
- * whoever reads now, the same number as the bottom bar's badge; a tap opens Notifications.
+ * whoever reads now, as the bottom bar's badge has it but for changes that wait; a tap opens Notifications.
  * Counted from the last read of the inbox; with none on this run yet, it reads it once.
  */
 class UnreadWidget : AppWidgetProvider() {
@@ -32,7 +32,7 @@ class UnreadWidget : AppWidgetProvider() {
                 val chorus = Chorus.get(ctx)
                 val model = chorus.awaitModel()
                 val dev = chorus.device
-                if (dev != null && Inbox.of(dev.accountId) == null) runCatching { Inbox.refresh(dev, model) }
+                if (dev != null && Inbox.messages(dev.accountId) == null) runCatching { Inbox.refresh(dev, model) }
                 for (id in ids) manager.updateAppWidget(id, views(ctx, model))
             } finally { pending.finish() }
         }
@@ -53,7 +53,7 @@ class UnreadWidget : AppWidgetProvider() {
         /** The count and whose it is, from the inbox this run last read. */
         internal fun count(ctx: Context, model: Model): Pair<Int, String?> {
             val reader = inboxReader(model, null)
-            val items = Inbox.of(Chorus.get(ctx).device?.accountId).orEmpty()
+            val items = Inbox.messages(Chorus.get(ctx).device?.accountId).orEmpty()
             val read = reader?.let { model.accountPrefs.inboxRead[it.id] } ?: InboxRead()
             return Inbox.unread(items, read, model.accountPrefs.inboxShows) to reader?.shownName?.takeIf { !model.isPerson }
         }

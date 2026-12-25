@@ -158,6 +158,13 @@ fn held_screen_fixtures_are_what_core_gives_and_takes() {
                     let there = plain.as_object_mut().unwrap().remove(key).is_some();
                     assert_eq!(there, item.reason == Reason::Lineage, "{name}: {key}");
                 }
+                let over = plain.as_object_mut().unwrap().remove("over");
+                // whom a remap that waits or is in Trash clashes over, for all it clashed with that is still there
+                let clash = item.reason == Reason::Late && view["ops"].get(&item.op_id).is_some();
+                let mut with: Vec<String> = item.detail.clone();
+                with.retain(|id| view["ops"].get(id).is_some());
+                with.sort();
+                assert_eq!(over.as_ref().map(keys), clash.then_some(with), "{name}: over");
                 assert_eq!(json!(item), plain, "{name}");
                 // the op is there to be read while it waits or is in Trash, and no longer
                 let held = matches!(view["outcomes"][&item.op_id]["state"].as_str(), Some("waiting" | "trash"));

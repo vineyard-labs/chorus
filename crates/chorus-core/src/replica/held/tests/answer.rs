@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::api::JsonReplica;
+use crate::sync::AckError;
 
 const VIEW: &str = r#"{"view":true}"#;
 
@@ -376,4 +377,158 @@ fn held_view_leaves_out_what_the_server_purged() {
     assert!(j.0.store.shown(&log[2].id).is_some_and(|o| !crate::op::is_purged(&o.payload)), "precondition: a copy");
     let there: Vec<&String> = v["ops"].as_object().unwrap().keys().collect();
     assert_eq!(there, [&log[0].id, &log[3].id], "the remap and the other switch");
+}
+
+fn became(pairs: &[(&str, &str)]) -> Value {
+    let entry = |(n, (from, to)): (usize, &(&str, &str))| json!({"id": format!("e{n}"), "from": [from], "to": [to], "mode": "replaced", "past": "heirs"});
+    let entries: Vec<Value> = pairs.iter().enumerate().map(entry).collect();
+    json!({"effective_at": 1000, "scope": "partial", "entries": entries})
+}
+
+/// Whom a held remap clashes over with each remap and switch is the rule that held it: whom one of two remaps changes and
+/// the other names, and whom of its own a switch names or is read as. Never everybody both name, or it changes.
+#[test]
+fn held_view_says_whom_a_late_remap_clashes_over() {
+    let (moss, fern, kb, one, two) = (id(1), id(2), id(3), id(4), id(5));
+    let over = |then: Vec<Op>, late: Value| {
+        let mut log = history()[..2].to_vec();
+        log.extend(then);
+        let n = log.len() as i64 + 1;
+        // written offline, before it heard of the last of them
+        let phone = Op {
+            device_id: Some("phone".into()),
+            seen_seq: 3,
+            ..acked(n as u64, n, "remap.create", Some(&id(9)), late)
+        };
+        log.push(phone);
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let v = ask(&mut j);
+        items_of(&v, &log[n as usize - 1].id)[0].clone()
+    };
+    let other = |payload| acked(4, 4, "remap.create", Some(&id(8)), payload);
+    let switch = |n: u64, who: &str| {
+        change(n, json!({"action": "switch", "entries": entries(&[who]), "effective_at": 1000 + n as i64}))
+    };
+    let first = || acked(3, 3, "remap.create", Some(&id(7)), became(&[(&kit(), &kb)]));
+
+    // both name Moss, and neither changes them
+    let known = switch(3, &id(6));
+    let item = over(vec![known.clone(), other(became(&[(&kit(), &kb), (&fern, &moss)]))], became(&[(&kit(), &moss)]));
+    assert_eq!(item["over"], json!({item["detail"][0].as_str().unwrap(): [kit()]}));
+    // one of them was made of someone the other changes
+    let item = over(vec![known, other(became(&[(&kit(), &moss)]))], became(&[(&moss, &one)]));
+    assert_eq!(item["over"], json!({item["detail"][0].as_str().unwrap(): [moss]}));
+
+    // Kit is Kb since: a switch to Kit is about Kb, and never about Fern, whom the remap changes too
+    let late = || became(&[(&kb, &one), (&fern, &two)]);
+    let (to_kit, to_fern) = (switch(4, &kit()), switch(5, &fern));
+    let item = over(vec![first(), to_kit.clone(), to_fern.clone()], late());
+    assert_eq!(item["over"], json!({&to_kit.id: [kb], &to_fern.id: [fern]}));
+    // corrected to someone else since: the two still clashed, over nobody any more
+    let amend = json!({"action": "amend", "target_op_id": to_fern.id, "entries": entries(&[&id(6)])});
+    let mut log = vec![first(), to_kit.clone(), to_fern.clone()];
+    log.push(change(6, amend.clone()));
+    assert_eq!(over(log, late())["over"], json!({&to_kit.id: [kb]}), "it didn't clash when the remap came");
+
+    // a remap that applied has none to show
+    let mut j = connected(true);
+    let mut log = history();
+    log.push(resolve(5, 5, &log[3], "apply"));
+    arrives(&mut j, &log, 0);
+    let v = ask(&mut j);
+    assert_eq!(v["outcomes"][&log[3].id]["state"], "applied");
+    assert_eq!(items_of(&v, &log[3].id)[0].get("over"), None);
+}
+
+/// "Delete forever" of a change, from the press to the server's answer, is in the device's own copies of the answers:
+/// also after a restart, and of another device's.
+#[test]
+fn held_view_says_where_a_deletion_stands() {
+    let mut log = history();
+    let split = log[3].id.clone();
+    let mut j = connected(true);
+    arrives(&mut j, &log, 0);
+    let stands = |j: &mut JsonReplica| ask(j)["ops"][&split].get("erase").cloned();
+    assert_eq!(stands(&mut j), None);
+
+    let items = [held::Part::Whole, held::Part::Unsettled].map(|part| held::item_id(&split, &part));
+    // one answer for each of its items, as the apps write them; the batch it goes out in
+    let press = |j: &mut JsonReplica, ids: &[u8]| -> String {
+        let ops: Vec<Value> = ids
+            .iter()
+            .zip(&items)
+            .map(|(n, r)| json!({"id": id(*n), "kind": "front.review_resolve", "scope": scope(), "entity_id": null, "payload": {"review_id": r, "resolution": "erase"}}))
+            .collect();
+        let out = j.create_unit(&json!(ops).to_string(), r#"{"now": 9000, "tz_offset_min": 0}"#).unwrap();
+        let out: Value = serde_json::from_str(&out).unwrap();
+        let frames = out["frames"].as_array().unwrap().iter();
+        let frames = frames.map(|f| serde_json::from_str::<Frame>(f.as_str().unwrap()).unwrap());
+        frames.filter_map(|f| if let Frame::Push { batch, .. } = f { Some(batch) } else { None }).next().unwrap()
+    };
+    let answer = |j: &mut JsonReplica, batch: String, said: &[(u8, Result<i64, &str>)]| {
+        let results = said
+            .iter()
+            .map(|(n, r)| crate::sync::AckResult {
+                id: id(*n),
+                seq: r.ok(),
+                occurred_at: Some(9000),
+                received_at: Some(9000),
+                account_id: Some(account()),
+                device_id: Some("tab".into()),
+                error: r.err().map(|code| AckError {
+                    code: code.into(),
+                    message: format!("{code}!"),
+                    retry: false,
+                    retry_after_ms: None,
+                }),
+            })
+            .collect();
+        j.0.on_frame(Frame::Ack { batch, results }, 0);
+    };
+
+    let batch = press(&mut j, &[20, 21]);
+    assert_eq!(stands(&mut j), Some(json!({"refused": null})), "not answered");
+    let saved = j.0.take_record_changes();
+    let mut again = host(Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last)));
+    again.0.set_caps(vec![CAP_IDENT3.into()]);
+    assert_eq!(stands(&mut again), Some(json!({"refused": null})), "after a restart");
+
+    // refused as a unit: the one refused for its own sake says why, whichever it is
+    answer(&mut j, batch, &[(20, Err("forbidden")), (21, Err("unit_refused"))]);
+    let why = |code: &str| Some(json!({"refused": {"code": code, "message": format!("{code}!"), "retry": false}}));
+    assert_eq!(stands(&mut j), why("forbidden"));
+    // asked again: that refusal is over, though Sync issues still has it
+    let batch = press(&mut j, &[22, 23]);
+    assert_eq!(stands(&mut j), Some(json!({"refused": null})));
+    answer(&mut j, batch, &[(22, Err("unit_refused")), (23, Err("already_applied"))]);
+    assert_eq!(stands(&mut j), why("already_applied"));
+    // let go of in Sync issues
+    for n in 20..24 {
+        j.0.dismiss_issue(&id(n));
+    }
+    assert_eq!(stands(&mut j), None);
+
+    // taken: the evidence that says so is still on its way
+    let batch = press(&mut j, &[24]);
+    answer(&mut j, batch, &[(24, Ok(5))]);
+    assert_eq!(stands(&mut j), Some(json!({"refused": null})));
+    // evidence that covers it and still lists the change: it was no deletion, and the change is the person's to answer
+    log.push(resolve(5, 5, &log[3], "erase"));
+    log[4].id = id(24);
+    evidence(&mut j.0, &snapshot("E", &log));
+    assert_eq!(ask(&mut j)["outcomes"][&split]["state"], "waiting");
+    assert_eq!(stands(&mut j), None);
+    // any other answer is no deletion
+    let mut j = connected(true);
+    let mut log = history();
+    log.push(resolve(5, 5, &log[3], "discard"));
+    arrives(&mut j, &log, 0);
+    assert_eq!(ask(&mut j)["outcomes"][&split]["state"], "trash");
+    assert_eq!(stands(&mut j), None);
+}
+
+fn resolve(n: u64, seq: i64, target: &Op, resolution: &str) -> Op {
+    let payload = json!({"resolution": resolution, "review_id": held::item_id(&target.id, &held::Part::Whole)});
+    Op { v: 2, ..acked(n, seq, "front.review_resolve", None, payload) }
 }

@@ -58,6 +58,8 @@ export interface HeldItem {
   at?: number;
   change?: HeldChange;
   heirs?: Record<string, { ids: string[]; ended: boolean }>;
+  /** On a `late` one, by the remap or switch it clashed with: whom the two clash over now (nobody: that is over). */
+  over?: Record<string, string[]>;
 }
 
 /** An op that waits or is in Trash, or one it clashed with. */
@@ -71,6 +73,8 @@ export interface HeldOp {
   change?: HeldChange;
   retracted?: boolean;
   unpacked?: { part: string; outcomes: Record<string, unknown>[] }[];
+  /** "Delete forever" was asked for: `refused` is null until the server has answered. */
+  erase?: { refused: { code: string; message: string } | null };
 }
 
 /** Core's `heldView`: all the held-changes screens show. `checking`: some may not be listed yet, so only without it
@@ -1558,7 +1562,7 @@ export class SyncClient {
   /** Keep `heldUntil` current and wake at the soonest one to send it (D-076). */
   private watchHeld(): void {
     if (!this.replica) return;
-    const held = JSON.parse(this.replica.held()) as { id: string; entity_id: string | null; until: number }[];
+    const held = JSON.parse(this.replica.held()) as { id: string; kind: string; entity_id: string | null; until: number }[];
     const next: typeof this.heldUntil = {};
     for (const h of held) if (h.entity_id) next[h.entity_id] = { op: h.id, until: h.until };
     this.heldUntil = next;

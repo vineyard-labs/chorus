@@ -162,7 +162,7 @@ private fun rememberFrontNote(chorus: Chorus, model: Model, frontId: String): St
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (String) -> Unit = {}, onReview: (String) -> Unit = {}, onLayers: (String) -> Unit = {},
-    onNewFront: () -> Unit = onFronts) {
+    onNewFront: () -> Unit = onFronts, onWaiting: () -> Unit = {}) {
     val p = LocalChorusPalette.current
     val accountId = chorus.device?.accountId.orEmpty()
     val named = model.namedFronts
@@ -177,6 +177,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     val view = display.front(frontId)
     val since = rememberSince(chorus, model, frontId)
     val statuses = rememberStatusLines(chorus, model)
+    val waiting = garden.vayne.chorus.data.HeldUi.run { frontBanner(waiting(LocalHeldView.current).size) }
     val note = if (view.preset == Preset.Complete) rememberFrontNote(chorus, model, frontId) else null
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(30_000); now = System.currentTimeMillis() } }
@@ -286,6 +287,8 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
                 }
             }
             error?.let { item { Text(it, color = p.danger, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) } }
+            // changes held for a person to look at (IDENTITY §8.5); the reviews below are another question
+            waiting?.let { line -> item(key = "waiting") { WaitingRow(line, onWaiting, Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) } }
             // an unconfigured account's two-devices reviews (F3.6)
             val reviews = if (named == null) model.reviews.count { it.id !in model.resolvedReviews } else 0
             if (reviews > 0) item {

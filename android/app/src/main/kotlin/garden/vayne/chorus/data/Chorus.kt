@@ -395,6 +395,10 @@ class Chorus private constructor(private val ctx: Context) {
     internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
         saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan = plan)
 
+    /** An answer to a held change, checked as a remap is. [unit]: the server takes all of it or none (D-547). */
+    internal suspend fun saveHeld(owner: String, snapshot: Model, unit: Boolean, plan: (nextId: () -> String) -> List<RemapOp>) =
+        saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, unit, plan)
+
     /** Plan Save and Apply in the same store turn as the batch, including a queued rebuild. */
     internal suspend fun saveRelationshipType(owner: String, draft: TypeDraft, delete: Boolean,
         reviewed: TypeImpact?, advanced: Boolean): TypePlan = withContext(dispatcher) {
@@ -417,12 +421,12 @@ class Chorus private constructor(private val ctx: Context) {
         plan
     }
 
-    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String,
+    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String, unit: Boolean = false,
         plan: (nextId: () -> String) -> List<RemapOp>) =
         withContext(dispatcher) {
             check(!signedOut && owner == editorOwner && _status.value != Status.StorageError) { changed }
             check(!rebuildPending.get() && snapshot === _model.value) { changed }
-            commitEditorBatch(plan(::newId))
+            commitEditorBatch(plan(::newId), unit)
         }
 
     /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null before the replica is open. */

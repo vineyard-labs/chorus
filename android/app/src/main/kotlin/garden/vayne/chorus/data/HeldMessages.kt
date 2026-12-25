@@ -12,7 +12,8 @@ object HeldMessages {
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val op = row.optString("id")
             val entity = if (row.isNull("entity_id")) "" else row.optString("entity_id")
-            if (op.isBlank() || entity.isBlank() || !row.has("until")) null
+            // what else waits can name an entity too: a switch placed for a held change names its front
+            if (!row.optString("kind").startsWith("message.") || op.isBlank() || entity.isBlank() || !row.has("until")) null
             else HeldMessage(op, entity, row.getLong("until"))
         }.sortedWith(compareBy<HeldMessage> { it.until }.thenBy { it.opId })
     }
