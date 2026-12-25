@@ -61,6 +61,12 @@ impl Waits {
         self.w.body(self.named, action, payload, at)
     }
 
+    /// The friend is told each change by itself from now on.
+    fn sequence(&mut self) {
+        let hour = json!({"min_s": 3600, "max_s": 3600});
+        self.w.rules(json!({"stacking": "sequence", "allow_now": true, "extra_delay": hour}), NOW + 90 * MINUTE);
+    }
+
     fn undo(&mut self, op: &str, at: i64) {
         self.w.body(self.named, "retract", json!({"target_op_id": op}), at);
     }
@@ -348,6 +354,78 @@ fn who_an_undo_gives_back_stays_through_later_undos() {
         h.undo(&last, CAME + 6 * MINUTE);
         notifier::process_due(&h.w.c, CAME + HOUR).unwrap();
         assert_eq!(h.w.sorted_view(), ["June", "Kai", "Rin"], "named {named}");
+    }
+}
+
+/// It survives too if nothing of it was news after the first undo, and if a `now` stood until the second.
+#[test]
+fn what_an_undo_gives_back_counts_once_it_is_news_again() {
+    for named in [false, true] {
+        let mut h = waits(named, "remove", "Rin");
+        let mistake = h.send("switch", &["Rin", "Lee"], "now", CAME + MINUTE);
+        notifier::process_due(&h.w.c, CAME + 2 * MINUTE).unwrap();
+        let other = h.send("switch", &["Rin", "Lee", "June"], "default", CAME + 3 * MINUTE);
+        h.undo(&mistake, CAME + 4 * MINUTE);
+        assert_eq!(h.due(), [CAME + 3 * MINUTE + USUAL], "named {named}: Rin stays by the other one");
+        h.undo(&other, CAME + 5 * MINUTE);
+        assert_eq!(h.due(), [CAME + LONG], "named {named}: Rin leaves after all");
+
+        let mut h = waits(named, "add", "Kai");
+        let mistake = h.send("switch", &["Rin", "Lee"], "now", CAME + MINUTE);
+        notifier::process_due(&h.w.c, CAME + 2 * MINUTE).unwrap();
+        let now = h.send("add", &["June"], "now", CAME + 5 * MINUTE);
+        notifier::process_due(&h.w.c, CAME + 6 * MINUTE).unwrap();
+        h.undo(&mistake, CAME + 7 * MINUTE);
+        assert_eq!(h.due(), [CAME + 7 * MINUTE + USUAL], "named {named}: the now stands");
+        h.undo(&now, CAME + 8 * MINUTE);
+        assert_eq!(h.due(), [CAME + LONG], "named {named}: it doesn't");
+    }
+}
+
+/// Somebody is there only by a switch that had nothing to tell when it came: the usual delay from the undo, also when
+/// another change waits (D-550).
+#[test]
+fn a_switch_that_told_nothing_has_the_usual_delay_from_the_undo() {
+    for named in [false, true] {
+        let mut h = known(named);
+        let first = h.send("add", &["Kai"], "default", CAME);
+        h.send("add", &["Kai"], "default", CAME + 10 * MINUTE);
+        h.send("add", &["June"], "default", CAME + 11 * MINUTE);
+        h.undo(&first, CAME + 12 * MINUTE);
+        assert_eq!(h.due(), [CAME + 12 * MINUTE + USUAL], "named {named}");
+    }
+}
+
+/// One reveal after the other: an undo changes in those that wait only what the undone switch did.
+#[test]
+fn an_undo_with_sequence_moves_nobody_elses_turn() {
+    let sees = |h: &Waits, minute: i64| {
+        notifier::process_due(&h.w.c, CAME + minute * MINUTE).unwrap();
+        h.w.sorted_view()
+    };
+    for named in [false, true] {
+        // Rin left by the last switch, not by the add after the undone one
+        let mut h = known(named);
+        h.sequence();
+        let mistake = h.send("switch", &[], "default", CAME);
+        h.send("add", &["Lee"], "default", CAME + MINUTE);
+        h.send("switch", &["Kai", "Lee"], "extra_delay", CAME + 2 * MINUTE);
+        h.undo(&mistake, CAME + 3 * MINUTE);
+        assert_eq!(sees(&h, 91), ["Lee", "Rin"], "named {named}");
+        assert_eq!(sees(&h, 93), ["Kai", "Lee"], "named {named}");
+
+        // Rin left by a switch that stands, and came back by the last one
+        let mut h = known(named);
+        h.sequence();
+        let first = h.send("add", &["June"], "default", CAME);
+        h.send("remove", &["Rin"], "default", CAME + MINUTE);
+        h.send("add", &["Kai"], "default", CAME + 2 * MINUTE);
+        let lee = h.send("remove", &["Lee"], "default", CAME + 3 * MINUTE);
+        h.undo(&first, CAME + 4 * MINUTE);
+        h.send("add", &["Rin"], "default", CAME + 20 * MINUTE);
+        h.undo(&lee, CAME + 21 * MINUTE);
+        assert_eq!(sees(&h, 34), ["Kai", "Lee"], "named {named}: too soon for Rin");
+        assert_eq!(sees(&h, 52), ["Kai", "Lee", "Rin"], "named {named}");
     }
 }
 
