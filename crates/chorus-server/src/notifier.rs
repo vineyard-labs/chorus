@@ -1110,8 +1110,9 @@ enum Trigger<'a> {
 /// waits, appears only through a real switch on that front and from that switch's time, or when
 /// the op itself puts them there (then they alone). Everything else only narrows.
 enum How {
-    /// A switch, add or remove that reached this front: everyone the rules allow now.
-    Switch(Latest),
+    /// A switch, add or remove that reached this front: everyone the rules allow now. If something newer was known, also
+    /// who was in front before it: they didn't come by this one.
+    Switch(Latest, Vec<Presence>),
     /// Another op put these in the front, or took some out (a move to another layer, following
     /// another front).
     Placed(Vec<Presence>, Latest),
@@ -1175,7 +1176,7 @@ fn how(
                 notify: cause.notify,
             };
             return Ok(if direct {
-                How::Switch(at)
+                How::Switch(at, was)
             } else {
                 How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
             });
@@ -1220,7 +1221,8 @@ fn how(
         notify,
     };
     Ok(if real {
-        How::Switch(at)
+        let older = event.occurred_at < now && newer_known(conn, account, event.occurred_at)?;
+        How::Switch(at, if older { was } else { Vec::new() })
     } else {
         How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
     })
@@ -1231,6 +1233,17 @@ fn is_legacy(trigger: &Trigger) -> bool {
 }
 
 /// Did the account edit its sharing after `at`?
+/// Was a change of the front known that happened after `at`?
+pub(crate) fn newer_known(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
+               AND kind GLOB 'front.*' AND coalesce(occurred_at, device_at) > ?2
+               AND coalesce(json_extract(payload, '$.effective_at'), occurred_at) > ?2)",
+        )?
+        .query_row(params![account, at], |r| r.get(0))?)
+}
+
 fn edited_since(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
     let mut st = conn.prepare_cached(
         "SELECT kind,payload FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
@@ -2040,7 +2053,7 @@ fn queue_for_front(
     let known = queued.last().map_or(&shown.view, |r| &r.q.view).clone();
     let (base, mut held) = match queued.last() {
         Some(r) => s.by_rules(&r.q, audience, &ctx.states, &shown.states),
-        None if matches!(ctx.how, How::Switch(_)) => (shown.view.clone(), shown.states.clone()),
+        None if matches!(ctx.how, How::Switch(..)) => (shown.view.clone(), shown.states.clone()),
         // a layer taken out just now is news
         None => (s.standing(conn, &ctx.id, &known, audience)?, shown.states.clone()),
     };
@@ -2075,9 +2088,22 @@ fn queue_for_front(
         ..quiet.clone()
     });
     let (placed, at) = match &ctx.how {
-        How::Switch(at) => (ctx.here, Some(at)),
+        How::Switch(at, _) => (ctx.here, Some(at)),
         How::Placed(placed, at) => (&placed[..], Some(at)),
         _ => (&[][..], again.as_ref()),
+    };
+    // the whole usual delay from now
+    let usual = |draws: Draws| {
+        let settle_ms = notify::DEFAULT_SETTLE_MS;
+        let at = ScheduleIn {
+            occurred_at: now,
+            accepted_at: now,
+            notify: Notify::Default,
+            settle_ms,
+            member_extra: &[],
+            draws,
+        };
+        notify::due_at(ceiling, &at)
     };
     let corrects = matches!(ctx.how, How::Undo(_) | How::Redo(_) | How::Narrow);
     let mut source = None;
@@ -2110,6 +2136,15 @@ fn queue_for_front(
             new.due = due;
             for r in queued.iter().filter(|r| cancel.contains(&r.id)) {
                 new.due = new.due.max(new.q.carry(r, &shown.view).unwrap_or(new.due));
+            }
+            // Somebody the follower was never told of (D-531), and an older change that syncs late tells it: not by its
+            // time, which can be before they came (D-549).
+            if let How::Switch(_, there) = &ctx.how
+                && notify::plan(&[], there, there, audience)
+                    .iter()
+                    .any(|e| has(&seen, e) && !has(&base, e) && !has(&shown.view, e))
+            {
+                new.due = new.due.max(usual(new.q.draws));
             }
             new.due = new.due.max(new.q.keep(waited, &shown.view).unwrap_or(new.due));
             for id in &cancel {
@@ -2147,15 +2182,7 @@ fn queue_for_front(
             let anew = untold((&turned.0, &turned.1), &view, &shown.view);
             let gone = base.iter().any(|e| !has(&seen, e) && has(&shown.view, e));
             if anew || gone || seen.iter().any(|e| !has(&base, e) && !has(&shown.view, e)) {
-                let due = ScheduleIn {
-                    occurred_at: now,
-                    accepted_at: now,
-                    notify: Notify::Default,
-                    settle_ms: notify::DEFAULT_SETTLE_MS,
-                    member_extra: &[],
-                    draws: last.q.draws,
-                };
-                last.due = last.due.max(notify::due_at(ceiling, &due));
+                last.due = last.due.max(usual(last.q.draws));
                 last.q.corrected(now, last.due);
             }
             last.q.view = view;

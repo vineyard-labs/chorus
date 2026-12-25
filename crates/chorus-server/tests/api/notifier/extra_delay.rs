@@ -429,6 +429,33 @@ fn an_undo_with_sequence_moves_nobody_elses_turn() {
     }
 }
 
+/// Nobody told the friend of Kai (D-531): Kai was added twice and the first add undone, or a corrected list brought them
+/// in. A tablet's older switch does, but by the time it has, Kai was not there yet: the usual delay from now (D-549).
+#[test]
+fn an_older_switch_tells_nobody_sooner_who_was_there() {
+    for (named, twice, notify) in
+        [(false, true, "default"), (false, false, "now"), (true, true, "now"), (true, false, "default")]
+    {
+        let mut h = known(named);
+        if twice {
+            let first = h.send("add", &["Kai"], "default", CAME);
+            h.send("add", &["Kai"], "default", CAME + MINUTE);
+            h.undo(&first, CAME + 12 * MINUTE);
+        } else {
+            let first = h.send("switch", &["Rin", "Lee"], "default", CAME);
+            let entries = h.payload("switch", &["Rin", "Lee", "Kai"], "default")["entries"].clone();
+            h.w.body(named, "amend", json!({"target_op_id": first, "entries": entries}), CAME + 12 * MINUTE);
+        }
+        notifier::process_due(&h.w.c, CAME + 12 * MINUTE).unwrap();
+        let older = h.payload("add", &["June"], notify);
+        let older = h.w.body_op(named, "add", older, CAME - 20 * MINUTE);
+        let at = CAME + 13 * MINUTE;
+        h.w.accept_from("tablet", older, at);
+        let due = h.due();
+        assert!(due == [at + USUAL] || due == [CAME + 12 * MINUTE + USUAL], "named {named}, {twice}: {due:?}");
+    }
+}
+
 /// The switch with the extra delay undone and redone has it again, from the redo on. One sent with `now` tells
 /// nothing at once when it is redone, as a space sees it.
 #[test]

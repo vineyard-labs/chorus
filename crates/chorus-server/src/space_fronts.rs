@@ -209,13 +209,7 @@ fn waits_json(waits: &[Wait]) -> anyhow::Result<Option<String>> {
 /// older one that syncs late pulls nothing forward (D-549).
 fn overrides(conn: &Connection, account: &str, cause: &Cause) -> anyhow::Result<bool> {
     let Some((_, Notify::Now, at)) = cause.switch else { return Ok(false) };
-    Ok(conn
-        .prepare_cached(
-            "SELECT NOT EXISTS(SELECT 1 FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
-               AND kind GLOB 'front.*' AND coalesce(occurred_at, device_at) > ?2
-               AND coalesce(json_extract(payload, '$.effective_at'), occurred_at) > ?2)",
-        )?
-        .query_row(params![account, at], |r| r.get(0))?)
+    Ok(!crate::notifier::newer_known(conn, account, at)?)
 }
 
 /// Something about `account`'s front, its sharing policy or its spaces changed (inside the ingest
