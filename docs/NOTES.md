@@ -1071,8 +1071,19 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   so resolved items and selected replacements can drop out of its own front until it has caught up. It
   hides too much, never too little, and always ends.
 - **An operator purge changes no scope digest** (digests are over op ids; D-463 lets devices keep their
-  copy). So a device can fold a copy the server folds as purged, for good, not just until the next
-  repair. Own devices only. I2a2c closes it: the evidence names the account's purged ledger ops.
+  copy). So a device would fold a copy the server folds as purged, for good, not just until the next
+  repair. The evidence therefore names the account's purged ledger ops (I2a2c E2, `Snapshot::purged`
+  and `erased`), and the device folds tombstones for them. It must also **hide** them: a held change
+  that was purged has no item any more, so nothing else would hold its full copy out, and it would
+  show as applied. Hidden for this reason they are no held change, so they give an account no empty
+  front system (`HeldSync::purged_there`; replay seed 269 found it).
+- **The purge lists have a name of their own** (`held_wire::purges_id`, in the head), beside `lists_id`:
+  in it, a core from before them would refuse every advance. The queue's slot compares both.
+- **No index finds purged ops**, and evidence goes out with every switch. `held/evidence.rs`
+  (`purged_ops`) reads an account's log for them once per `server_meta` generation and purge counter
+  and then only past the last seq read; every id is looked up again before it is sent. A code path
+  that writes a tombstone must rotate the generation in the same transaction, or devices are not told
+  until the server starts again.
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.

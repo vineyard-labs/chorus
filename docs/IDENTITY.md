@@ -2497,11 +2497,11 @@ and each of its `#lineage`, `#unsettled` items); if O is not eligible, or an ite
 whole batch is refused `forbidden` ("already part of history", or "erase every part of this
 change"), and nothing changes. If eligible, the server runs a **scoped never-applied erase rule**
 (`purge::erase_never_applied_held_op` / `data_locations::PurgeTarget::NeverAppliedHeldOp`) in the
-same transaction that accepts the resolutions: it rewrites **only** O's payload to `{"purged":true}`
-(keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
+same transaction that accepts the resolutions: it rewrites **only** O's payload to the marked
+tombstone `{"purged":true,"held_erase":true}` (keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
 `identity_ledger_checkpoint`, so `T_held` and unrelated pins stay intact and the checkpoint digest
-advances cleanly), clears `scope_digest`, and advances the tombstone watermark (D-463) so
-replicas already holding O and restores invalidate O together; it **never touches** follower
+advances cleanly), clears `scope_digest`, and starts a new `server_meta.generation`, as every purge
+does; it **never touches** follower
 history, space views, notifications, or any applied state. Audit logging (`data/purge.log` with
 account, op id and "held erase"), derived export artifact deletion, and free-page scrubbing
 (`VACUUM`) run in resumable D-462 after-commit work. A purged op is opaque everywhere
@@ -2511,6 +2511,21 @@ takes precedence over every other resolution of O's items (§8.1's combination n
 Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It amends D-053 only
 for proven never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in
 a follower surface.
+
+**The marker (I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
+exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is
+never taken for it. The held fold counts an `erase` register only on a marked O; on any other op, a
+decision from an old client included, it has no effect. **The person's devices** learn of it from the
+held evidence (§8.3; no digest changes with a purge), whose snapshot lists the account's own purged
+ledger-moving ops:
+
+- `erased`, the marked ones: once a device adopts that evidence it replaces its copy with the marked
+  tombstone, in what it saved too. This is the only word on which it drops content, and it is final:
+  no copy from anywhere (the server, the disk, another tab, a restore) puts the content back.
+- `purged`, the others: the device folds them as purged and leaves them out of its view, as the server
+  does, and **keeps its copy** (D-463).
+
+Older evidence without the lists parses as none, and an older client reads past them.
 
 ---
 

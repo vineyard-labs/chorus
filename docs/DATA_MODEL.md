@@ -96,10 +96,12 @@ Rules:
   §8.7), which covers **only** proven **never-applied** held ops: an indivisible `front.review_resolve`
   v2 `erase` group triggers a scoped registry rule (`purge::erase_never_applied_held_op` /
   `data_locations::PurgeTarget::NeverAppliedHeldOp`) that rewrites only the target op's payload to
-  `{"purged":true}` (keeping its id), clears only held-ledger/derived caches (`front_held`,
-  `identity_ledger_checkpoint`, `scope_digest`) and advances the tombstone watermark so replicas and
-  restores invalidate O together, and **never touches** follower history, space views, notifications,
+  the marked tombstone `{"purged":true,"held_erase":true}` (keeping its id; `op::is_held_erased` is the
+  one check), clears only held-ledger/derived caches (`front_held`, `identity_ledger_checkpoint`,
+  `scope_digest`), and **never touches** follower history, space views, notifications,
   or any applied state; it is refused for any op that was ever applied or replaced by a folded op.
+  The account's devices drop their copy of a marked op, and of no other purged one, when the held
+  evidence lists it (`IDENTITY.md` §8.7).
   Audit logging (`data/purge.log`), derived export artifact cleanup, and free-page scrubbing (`VACUUM`)
   run in resumable D-462 after-commit work rather than inside the SQLite write transaction.
   For CLI purges, everything else that can hold the target's content is declared in `data_locations.rs`
