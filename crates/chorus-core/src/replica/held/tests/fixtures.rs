@@ -53,10 +53,11 @@ impl Ids {
 
     fn swap(&self, v: &Value, real: bool) -> Value {
         let mut out = v.to_string();
+        let item = format!("\"{}", held::ITEM_PREFIX);
         for (name, id) in &self.0 {
             let (from, to) = if real { (name, id) } else { (id, name) };
             // a whole string, the account in a scope, or the op in a held item's id
-            for (open, close) in [("\"", "\""), ("\"account:", "\""), ("\"held:", "\""), ("\"held:", "#")] {
+            for (open, close) in [("\"", "\""), ("\"account:", "\""), (&item, "\""), (&item, "#")] {
                 out = out.replace(&format!("{open}{from}{close}"), &format!("{open}{to}{close}"));
             }
         }
