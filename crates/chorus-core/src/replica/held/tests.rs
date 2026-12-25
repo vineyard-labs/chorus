@@ -8,6 +8,8 @@ use crate::identity::held::HOLDS_ON;
 use crate::replica::{DeviceNow, NewOp, Replica};
 use serde_json::{Value, json};
 
+mod purged;
+
 pub(in crate::replica) fn account() -> String {
     new_id(1, [0xac; 10])
 }
@@ -56,7 +58,7 @@ pub(in crate::replica) fn snapshot(epoch: &str, ops: &[Op]) -> Snapshot {
     evidence.before.clear();
     evidence.through_seq = ops.iter().filter_map(|o| o.seq).max();
     let covered = ops.iter().filter_map(|o| o.seq).max().unwrap_or(0);
-    Snapshot { account_id: account(), epoch: epoch.into(), covered, evidence }
+    Snapshot { account_id: account(), epoch: epoch.into(), covered, evidence, ..Default::default() }
 }
 
 pub(in crate::replica) fn welcome(epoch: &str, reconcile: bool, server_caps: bool) -> Frame {
@@ -289,7 +291,7 @@ fn restored_snapshot(epoch: &str, ops: &[Op], unproven: &[i64]) -> Snapshot {
     evidence.before.clear();
     evidence.through_seq = ops.iter().filter_map(|o| o.seq).max();
     let covered = ops.iter().filter_map(|o| o.seq).max().unwrap_or(0);
-    Snapshot { account_id: account(), epoch: epoch.into(), covered, evidence }
+    Snapshot { account_id: account(), epoch: epoch.into(), covered, evidence, ..Default::default() }
 }
 
 fn hidden(r: &mut Replica, id: &str) -> bool {

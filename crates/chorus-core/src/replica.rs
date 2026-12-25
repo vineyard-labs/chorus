@@ -213,7 +213,7 @@ impl Replica {
     /// tab shows catches up, and ops it evicted leave (SYNC §6.1). Nothing here is saved again.
     pub fn absorb<R: Into<Record>>(&mut self, ops: Vec<R>, removed: Vec<String>) {
         for o in ops {
-            let o = o.into();
+            let mut o = o.into();
             // a confirmed copy never goes back to pending here: a broadcast is older than what
             // this tab may have heard since (a takeover does not come through here: it builds the
             // replica again from what is saved, [`Replica::restore`])
@@ -221,7 +221,11 @@ impl Replica {
                 && mine.seq.is_some()
                 && o.seq.is_none()
             {
-                continue;
+                // but a change deleted for good is, whatever its seq
+                if !op::is_held_erased(&o.payload) {
+                    continue;
+                }
+                o.set_local_seq(mine.seq);
             }
             self.take_copy(o);
         }
@@ -246,7 +250,7 @@ impl Replica {
     fn take_copy(&mut self, o: Record) {
         match (self.store.ops.get(&o.id), &o) {
             (Some(current), _) if current.change_to(&o) == CopyChange::Same => return,
-            (Some(Record::WithEvidence(_)), Record::Unsigned(_)) => return,
+            (Some(Record::WithEvidence(_)), Record::Unsigned(new)) if !op::is_held_erased(&new.payload) => return,
             _ => {}
         }
         // the clock must be above anything this tab can see, or an op it makes next can sort
@@ -978,7 +982,8 @@ impl Replica {
             }
         }
         if let Some(account) = self.store.account.clone() {
-            let named = after.hidden.iter().any(|id| {
+            let hs = self.store.held_sync.as_ref();
+            let named = after.hidden.iter().filter(|id| !hs.is_some_and(|h| h.purged_there(id))).any(|id| {
                 self.store.shown(id).is_some_and(|o| {
                     o.scope.strip_prefix("account:") == Some(account.as_str())
                         && crate::front_history::is_named_kind(&o.kind)

@@ -24,6 +24,11 @@
 //!   ledger-moving op is still on its way or above what that snapshot covers;
 //! - evidence the device's log cannot bind (an op it lacks) folds fail-closed, as the server folds a
 //!   quarantined account;
+//! - **what the server purged** ([`Snapshot::erased`], [`Snapshot::purged`]) is folded as the server
+//!   folds it, a tombstone ([`Snapshot::tombstone`]), and is out of the view: with its item gone from
+//!   the evidence, a held change an operator purged would otherwise show as applied. An op deleted
+//!   for good loses its content on this device once the evidence is adopted
+//!   ([`MemStore::drop_erased`]); of any other the device keeps its copy (D-463);
 //! - without `ident3` on both sides there is no [`HeldSync`] at all: frames, saved data and every
 //!   fold are exactly as before.
 
@@ -56,6 +61,20 @@ pub struct HeldSync {
     /// Chunks of a snapshot still arriving (not saved: the server sends whole ones again).
     #[serde(skip)]
     pub assembling: Option<Assembly>,
+}
+
+impl HeldSync {
+    /// Whether the adopted evidence says `o` was deleted for good.
+    pub(crate) fn erases(&self, o: &Op) -> bool {
+        self.adopted.as_ref().is_some_and(|s| s.erases(o))
+    }
+
+    /// Whether the newest evidence says the op `id` is purged there, for good or by an operator. Such
+    /// an op is out of the view as if it were not in the log: it is no held change, so it does not
+    /// give its account a front system either (`Projector::set_selected`).
+    pub(crate) fn purged_there(&self, id: &str) -> bool {
+        [&self.adopted, &self.staged].into_iter().flatten().any(|s| s.purged.contains(id) || s.erased.contains(id))
+    }
 }
 
 /// The ops a device's projection leaves out, and the replacements it takes in.
@@ -184,6 +203,7 @@ pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
         if held_to >= covered {
             let hs = store.held_sync.as_mut().expect("checked above");
             hs.adopted = hs.staged.take();
+            store.drop_erased();
             changed = true;
         }
     }
@@ -313,7 +333,8 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     let settling = hs.stale.is_some() || hs.staged.is_some() || restoring || !withheld.is_empty();
     let mut v = View { settling, ..View::default() };
     if let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) {
-        let (ledger, whole) = fold(account, &ops, &snap.evidence);
+        let (ledger, whole) = fold(account, &ops, snap);
+        v.overlay.hidden.extend(snap.purged.iter().chain(&snap.erased).cloned());
         v.never_applied = whole.then(|| ledger.never_applied.clone());
         v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
         v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
@@ -330,7 +351,8 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     // and so does what a fold of it holds out; no replacement is taken.
     if let Some(snap) = staged {
         v.overlay.hidden.extend(snap.evidence.items.values().map(|p| p.op_id.clone()));
-        let (ledger, _) = fold(account, &ops, &snap.evidence);
+        let (ledger, _) = fold(account, &ops, snap);
+        v.overlay.hidden.extend(snap.purged.iter().chain(&snap.erased).cloned());
         v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
         v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
         v.overlay.selected.clear();
@@ -372,13 +394,29 @@ fn fold_input<'a>(
 /// ([`held::restore_evidence_refs`]). Evidence the log cannot bind folds as the server folds a
 /// quarantined account (fail closed). True when the whole log was folded (`never_applied` is then
 /// the erase answer; a frontier fold leaves it empty).
-fn fold(account: &str, ops: &[&Op], evidence: &Evidence) -> (Ledger, bool) {
-    let none = BTreeSet::new();
+fn fold(account: &str, ops: &[&Op], snap: &Snapshot) -> (Ledger, bool) {
+    let (none, evidence) = (BTreeSet::new(), &snap.evidence);
+    let gone = tombstones(ops, snap);
+    let ops = &as_purged(ops, &gone)[..];
     match held::restore_frontier_refs(account, &held::frontier_of(ops, evidence, &none), evidence, &none) {
         Ok(Ok(ledger)) => (ledger, false),
         Ok(Err(held::NeedsWhole)) => (whole(account, ops, evidence), true),
         Err(_) => (closed(account, ops, evidence), true),
     }
+}
+
+/// The ops `snap` names as purged of which this device holds a copy that is not, as tombstones.
+fn tombstones(ops: &[&Op], snap: &Snapshot) -> Vec<Op> {
+    if snap.purged.is_empty() && snap.erased.is_empty() {
+        return Vec::new();
+    }
+    ops.iter().filter_map(|o| snap.tombstone(o)).collect()
+}
+
+/// `ops` with `gone` in the place of the copies they stand for (the fold sorts them).
+fn as_purged<'a>(ops: &[&'a Op], gone: &'a [Op]) -> Vec<&'a Op> {
+    let ids: BTreeSet<&str> = gone.iter().map(|o| o.id.as_str()).collect();
+    ops.iter().copied().filter(|o| ids.is_empty() || !ids.contains(o.id.as_str())).chain(gone).collect()
 }
 
 fn whole(account: &str, ops: &[&Op], evidence: &Evidence) -> Ledger {
@@ -409,7 +447,8 @@ pub fn complete(store: &MemStore, device: &str, view: &mut View) {
     let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) else { return };
     let turn_on = None; // an active snapshot decides alone
     let (ops, ..) = fold_input(store, hs, device, &scope, turn_on);
-    view.never_applied = Some(whole(account, &ops, &snap.evidence).never_applied);
+    let gone = tombstones(&ops, snap);
+    view.never_applied = Some(whole(account, &as_purged(&ops, &gone), &snap.evidence).never_applied);
 }
 
 /// `{items, settling}` for the held review screen, and whether one item may be erased: the one

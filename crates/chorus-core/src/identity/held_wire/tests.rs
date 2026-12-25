@@ -30,7 +30,13 @@ fn snapshot(items: usize) -> Snapshot {
             e.ever_won.insert(format!("won-{n}"));
         }
     }
-    Snapshot { account_id: "acct".into(), epoch: "inst:2-branch".into(), covered: 95, evidence: e }
+    Snapshot {
+        account_id: "acct".into(),
+        epoch: "inst:2-branch".into(),
+        covered: 95,
+        evidence: e,
+        ..Default::default()
+    }
 }
 
 fn wire(f: &Frame) -> String {
@@ -126,4 +132,74 @@ fn an_advance_moves_only_the_head_of_the_lists_it_names() {
     assert!(assemble(&mut slot, frames[0].clone()).is_none());
     assert!(assemble(&mut slot, f).is_none());
     assert!(slot.is_none(), "an advance breaks a run");
+}
+
+fn with_purges(items: usize, purges: usize) -> Snapshot {
+    let ids = |tag: &str| (0..purges).map(|n| format!("0192f8c2-{tag}-7000-8000-{n:012x}")).collect();
+    Snapshot { erased: ids("0001"), purged: ids("0002"), ..snapshot(items) }
+}
+
+/// The purge lists travel in the chunks like the others.
+#[test]
+fn the_purge_lists_travel_in_the_chunks() {
+    for (items, purges, budget) in [(0, 1, 4096), (3, 150, 4096), (100, 60, 600), (1, 9, 0)] {
+        let s = with_purges(items, purges);
+        let (mut slot, mut out) = (None, None);
+        for f in to_frames(&s, budget) {
+            let text = wire(&f);
+            assert!(text.len() <= budget.max(MIN_BUDGET), "{} bytes at {budget}", text.len());
+            out = out.or(assemble(&mut slot, serde_json::from_str(&text).unwrap()));
+        }
+        assert_eq!(out, Some(s));
+    }
+}
+
+/// Saved data and frames from before the lists parse, and mean none; without a purge nothing new is
+/// written or sent; and the lists' own name leaves the old one alone, so a core from before them, which
+/// reads past what it does not know, still takes an advance.
+#[test]
+fn the_purge_lists_change_nothing_for_a_peer_without_them() {
+    let s = snapshot(4);
+    let text = serde_json::to_string(&s).unwrap() + &to_frames(&s, 4096).iter().map(wire).collect::<String>();
+    for word in ["erased", "purged", "purges"] {
+        assert!(!text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(serde_json::from_str::<Snapshot>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+    assert_eq!(purges_id(&s), None);
+
+    let purged = with_purges(4, 2);
+    assert_eq!(lists_id(&purged), lists_id(&s));
+    // what such a core reads of the frames
+    let mut old: Vec<serde_json::Value> =
+        to_frames(&purged, 4096).iter().map(|f| serde_json::to_value(f).unwrap()).collect();
+    for f in &mut old {
+        let f = f.as_object_mut().unwrap();
+        f.remove("erased");
+        f.remove("purged");
+        if let Some(head) = f.get_mut("head").and_then(|h| h.as_object_mut()) {
+            head.remove("purges");
+        }
+    }
+    let mut slot = None;
+    let got = old.into_iter().find_map(|f| assemble(&mut slot, serde_json::from_value(f).unwrap()));
+    assert_eq!(got, Some(s));
+}
+
+/// An advance keeps the purge lists of the snapshot it moves, and moves none whose lists are others: a
+/// device that missed the lists would keep an erased op's content.
+#[test]
+fn an_advance_names_the_purge_lists_too() {
+    let base = with_purges(3, 2);
+    let mut newer = base.clone();
+    newer.covered = 140;
+    newer.evidence.through_seq = Some(140);
+    assert_eq!(advance(&base, &advance_frame(&newer)), Some(newer.clone()));
+    let bare = Snapshot { erased: Default::default(), purged: Default::default(), ..base.clone() };
+    let mut moved = base.clone();
+    let id = moved.purged.pop_first().unwrap();
+    moved.erased.insert(id);
+    for other in [bare, moved] {
+        assert_eq!(advance(&other, &advance_frame(&newer)), None);
+        assert_ne!(purges_id(&other), purges_id(&base));
+    }
 }
