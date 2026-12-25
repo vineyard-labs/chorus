@@ -771,12 +771,13 @@ discarded, reversed), not by every switch.
   counter with the server's node. That is after the header and before the device's next write, also when
   the device's clock is ahead and it only counts up, so anything the person changed after confirming
   wins and is recorded `superseded`. Entries need no order among themselves: no two write one field.
+  Handle moves are the exception to both, below.
 - `handle.move` entries of `edits` are judged together on their end state (D-552) so handle swaps and
   cycles at the 5-handle limit succeed whole: (1) each entry is judged alone first (`id_taken`,
-  `superseded` when `from` no longer holds the handle, `gone`, and `taken` ignoring a holder giving the
-  handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
+  `superseded` when `from` no longer holds the handle, `gone`, and `taken` by `handles::taken_unless`, not
+  counting a holder giving the handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
   member exceeds 5 the last entry in plan order adding to an over-limit member is dropped
-  (`unprocessable`), re-running `taken` if any entry was dropped; (3) in one savepoint all removals are
+  (`unprocessable`) and the counts are made again; (3) in one savepoint all removals are
   written and then all additions, in plan order, each op judged by `ingest::refusal_of` and stamped
   strictly above its own member's fresh `handles` clock and never below `at`; (4) a non-transient write
   refusal or failure rolls back the savepoint, records that entry's code and restarts without it (a

@@ -934,7 +934,9 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   stamp `at`, not at wall-clock apply time. A tablet that set the heir's handles offline while the remap
   waited, and syncs after it was applied, wins on the heir's whole list: the handle has left `from` and
   is not on the heir. The same edit on `from` is refused `conflict`. Whole-list last-writer-wins always
-  had this; the wait makes the window longer.
+  had this; the wait makes the window longer. A restore that cuts the log between a plan's removals and its
+  additions can do the same to all its moves, when the heir is full or deleted by the time the part is made
+  again: the record then says only `unprocessable` or `gone`.
 - **Dependent handle moves unpack removals before additions** (D-552, S-pre). In `remap/plan.rs`,
   `handle.move` entries in `EDITS` are judged alone first (`id_taken`, `superseded`, `gone`, `taken`),
   trimmed to the 5-handle limit by dropping the last entry adding to any over-limit member, and written
