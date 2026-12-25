@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import garden.vayne.chorus.data.HeldUi
 import garden.vayne.chorus.data.Inbox
 import garden.vayne.chorus.data.InboxRead
 import garden.vayne.chorus.ui.InboxRoutes
@@ -326,6 +327,19 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
     // the front Front history opens on (the one Fronting was showing)
     var historyFront by rememberSaveable { mutableStateOf<String?>(null) }
     var historyReview by rememberSaveable { mutableStateOf(false) }
+    var historyWaiting by rememberSaveable { mutableStateOf(false) }
+    val openWaiting: () -> Unit = remember { {
+        historyFront = null; historyReview = false; historyWaiting = true
+        searchOpen = false; settingsOpen = false; insightsOpen = false; frontsOpen = false; layersFront = null
+        tab = Tab.History
+    } }
+    // the changes that wait for the person (IDENTITY §8.5): core's answer, read once for every screen that shows it
+    val heldView by remember(chorus) { HeldUi.watch(chorus.model, chorus.status) { chorus.heldView() } }.collectAsState(null)
+    val waiting = remember(heldView) { HeldUi.waiting(heldView).size }
+    LaunchedEffect(heldView, model, navAccount) {
+        if (heldView != null && navAccount.isNotEmpty()) Inbox.held(navAccount, Inbox.heldRow(
+            HeldUi.notification(heldView, garden.vayne.chorus.ui.heldWords(model, chorus.device?.deviceId)), HeldUi.newest(heldView)))
+    }
     var lastAccount by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(chorus.device?.accountId, status) {
         if (status == Status.Loading) return@LaunchedEffect
@@ -417,7 +431,9 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
         navPrefs.edit().putString(navAccount, choices.joinToString(",")).apply()
     }
     if (remapAt != null && status != Status.Loading && status != Status.NoDevice && status != Status.SignedOut && status != Status.StorageError)
-        garden.vayne.chorus.ui.RemapSheet(chorus, model, at = remapAt, close = onRemapClosed)
+        androidx.compose.runtime.CompositionLocalProvider(garden.vayne.chorus.ui.LocalHeldReview provides openWaiting) {
+            garden.vayne.chorus.ui.RemapSheet(chorus, model, at = remapAt, close = onRemapClosed)
+        }
     if (quickSwitchOpen && !model.isPerson) Switcher(chorus, model, handover = handoverOpen) { quickSwitchOpen = false; handoverOpen = false }
     BackHandler(sharedDraft == null && !quickSwitchOpen && !settingsOpen && !searchOpen && !insightsOpen && !frontsOpen && layersFront == null && routedTab != Tab.Home) {
         // Front history is a Fronting page (F3.7): back returns there when Fronting is on the bar; a
@@ -442,7 +458,8 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
         Status.StorageError -> Box(Modifier.fillMaxSize().background(p.bg).padding(24.dp), contentAlignment = Alignment.Center) {
             Text("The local replica could not be opened or saved. Keep this app's data intact and check the device storage.", color = p.danger)
         }
-        else -> Row(Modifier.fillMaxSize().background(p.bg)) {
+        else -> androidx.compose.runtime.CompositionLocalProvider(garden.vayne.chorus.ui.LocalHeldReview provides openWaiting,
+            garden.vayne.chorus.ui.LocalHeldView provides heldView) { Row(Modifier.fillMaxSize().background(p.bg)) {
             val person = model.isPerson
             val activeTab = routedTab
             val destinations = navigationTabs
@@ -465,9 +482,11 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
             @Composable fun TabIcon(t: Tab) {
                 if (t == Tab.Notifications && unread > 0) BadgedBox(badge = {
                     Badge(containerColor = p.sun, contentColor = p.onSun) { Text(if (unread > 99) "99+" else unread.toString()) }
-                }) { ChorusIcon(t.icon, "${t.label}, $unread unread") } else ChorusIcon(t.icon)
+                }) { ChorusIcon(t.icon, "${t.label}, $unread unread") }
+                else if (t == Tab.Fronting && waiting > 0) garden.vayne.chorus.ui.WaitingBadge(waiting) { ChorusIcon(t.icon, HeldUi.badgeLabel(waiting)) }
+                else ChorusIcon(t.icon)
             }
-            fun select(t: Tab) { tab = t; settingsOpen = false; searchOpen = false; insightsOpen = false; frontsOpen = false; layersFront = null }
+            fun select(t: Tab) { tab = t; historyWaiting = false; settingsOpen = false; searchOpen = false; insightsOpen = false; frontsOpen = false; layersFront = null }
             // Front history belongs to Fronting (F3.7) when Fronting is on the bar; settings and insights are More's pages (F10.1)
             fun barSelected(t: Tab) = (t == activeTab || (t == Tab.Fronting && activeTab == Tab.History) ||
                 (t == Tab.More && activeTab !in destinations && activeTab != Tab.Home && !(activeTab == Tab.History && Tab.Fronting in destinations))) &&
@@ -484,12 +503,15 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                     val on = barSelected(t)
                     Box(Modifier.size(44.dp).background(if (on) p.accentSoft else androidx.compose.ui.graphics.Color.Transparent, androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
                         .clickable(role = androidx.compose.ui.semantics.Role.Tab, onClickLabel = t.label) { select(t) }
-                        .semantics(mergeDescendants = true) { this.selected = on; contentDescription = if (t == Tab.Notifications && unread > 0) "${t.label}, $unread unread" else t.label },
+                        .semantics(mergeDescendants = true) { this.selected = on; contentDescription = if (t == Tab.Notifications && unread > 0) "${t.label}, $unread unread"
+                            else HeldUi.badgeLabel(waiting).takeIf { t == Tab.Fronting } ?: t.label },
                         contentAlignment = Alignment.Center) {
                         androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides (if (on) p.accent else p.ink3)) {
                         if (t == Tab.Notifications && unread > 0) BadgedBox(badge = {
                             Badge(containerColor = p.sun, contentColor = p.onSun) { Text(if (unread > 99) "99+" else unread.toString()) }
-                        }) { ChorusIcon(t.icon) } else ChorusIcon(t.icon)
+                        }) { ChorusIcon(t.icon) }
+                        else if (t == Tab.Fronting && waiting > 0) garden.vayne.chorus.ui.WaitingBadge(waiting) { ChorusIcon(t.icon) }
+                        else ChorusIcon(t.icon)
                         }
                     }
                 }
@@ -572,15 +594,15 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                             tab = Tab.Chat
                         },
                         onFriends = { route -> friendsRoute = route; tab = Tab.People },
-                        onHistory = { historyFront = null; historyReview = false; tab = Tab.History },
+                        onHistory = { historyFront = null; historyReview = false; historyWaiting = false; tab = Tab.History },
                         onJournal = { tab = Tab.Journal },
                         onPost = { id -> journalReplyPost = null; journalOpenPost = id; tab = Tab.Journal },
                         onReply = { req -> journalReplyPost = req; tab = Tab.Journal },
                         onWrite = { journalReplyPost = null; journalOpenPost = null; journalNewEntry = System.nanoTime(); tab = Tab.Journal },
                         onProfile = { id -> journalOpenProfile = id; journalOpenPost = null; tab = Tab.Journal }))
-                    Tab.Fronting -> Home(chorus, model, onFronts = { frontsOpen = true }, onHistory = { historyFront = it; historyReview = false; tab = Tab.History },
-                        onReview = { historyFront = it; historyReview = true; tab = Tab.History },
-                        onLayers = { layersFront = it }, onNewFront = { frontsNaming = true; frontsOpen = true })
+                    Tab.Fronting -> Home(chorus, model, onFronts = { frontsOpen = true }, onHistory = { historyFront = it; historyReview = false; historyWaiting = false; tab = Tab.History },
+                        onReview = { historyFront = it; historyReview = true; historyWaiting = false; tab = Tab.History },
+                        onLayers = { layersFront = it }, onNewFront = { frontsNaming = true; frontsOpen = true }, onWaiting = openWaiting)
                     Tab.Notifications -> Notifications(chorus, model, InboxRoutes(
                         onPost = { id -> journalReplyPost = null; journalOpenPost = id; tab = Tab.Journal },
                         onChat = { channel, message ->
@@ -588,9 +610,10 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                             chatMessage = message; chatSearchHit = null; tab = Tab.Chat
                         },
                         onFriends = { route -> friendsRoute = route; tab = Tab.People },
-                        onHistory = { historyReview = false; tab = if (person) Tab.Journal else Tab.History },
-                        onReview = { historyFront = null; historyReview = true; tab = if (person) Tab.Journal else Tab.History },
-                        onSettings = { openSettings(garden.vayne.chorus.ui.SettingsPage.Notifications) }))
+                        onHistory = { historyReview = false; historyWaiting = false; tab = if (person) Tab.Journal else Tab.History },
+                        onReview = { historyFront = null; historyReview = true; historyWaiting = false; tab = if (person) Tab.Journal else Tab.History },
+                        onSettings = { openSettings(garden.vayne.chorus.ui.SettingsPage.Notifications) },
+                        onWaiting = openWaiting))
                     Tab.Chat -> Chat(chorus, model, chatSpace, chatChannel, chatSearchHit,
                         onStageCapture = { chatStageCapture = it }, onDismissSearchHit = { chatSearchHit = null },
                         sharedDraft = chatShare, sharedChannel = sharedChannel,
@@ -620,7 +643,8 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                     Tab.Members -> Members(chorus, model, onJournal = { member, post ->
                         journalOpenProfile = member; journalOpenPost = post; tab = Tab.Journal
                     }, onMessage = { space, channel -> chatSpace = space; chatChannel = channel; chatMessage = null; chatSearchHit = null; tab = Tab.Chat }, active = shownTab == activeTab, onFocusedRoute = { membersFocused = it })
-                    Tab.History -> History(chorus, model, historyFront, historyReview, onBack = { historyReview = false; tab = Tab.Fronting })
+                    Tab.History -> History(chorus, model, historyFront, historyReview, historyWaiting, onWaitingLeft = { historyWaiting = false },
+                        onBack = { historyReview = false; historyWaiting = false; tab = Tab.Fronting })
                     Tab.More -> MoreScreen(chorus, model, destinations.filter { it != Tab.More }.map { it.key }, unread, garden.vayne.chorus.ui.MoreRoutes(
                         go = { key -> Tab.of(key)?.let { tab = it } }, onInsights = { insightsOpen = true }, onSettings = { openSettings(it) },
                         onSearch = { searchSection = "Messages"; searchOpen = true }, onEditBar = { editingBar = true }))
@@ -657,7 +681,7 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
             }
             }
 
-        }
+        } }
     }
 }
 

@@ -84,7 +84,8 @@ private enum class Zoom(val label: String, val days: Int) { Day("Day", 1), Week(
  * be edited, undone or restored, and Log a past switch (F3.5). Read offline through shared core.
  */
 @Composable
-fun History(chorus: Chorus, model: Model, initialFront: String? = null, openReview: Boolean = false, onBack: () -> Unit = {}) {
+fun History(chorus: Chorus, model: Model, initialFront: String? = null, openReview: Boolean = false, openWaiting: Boolean = false,
+    onWaitingLeft: () -> Unit = {}, onBack: () -> Unit = {}) {
     val p = LocalChorusPalette.current
     val ctx = LocalContext.current
     val actions = rememberCoroutineScope()
@@ -196,12 +197,16 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
         }
     }
 
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    val waiting = rememberWaiting(chorus, model, openWaiting, list, onWaitingLeft)
     Column(Modifier.fillMaxSize().background(p.bg)) {
         SubpageBar("Front history", dayLabel.format(Date(dayStart)), onBack) {
             BarIcon(R.drawable.ic_plus, "Log a past switch", p.ink) { logging = true }
         }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            waitingForYou(waiting)
             item { Segmented(Zoom.entries.map { it.label }, zoom.ordinal) { zoom = Zoom.entries[it] } }
             if (configured && fronts.size > 1) item {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -304,6 +309,8 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
                 }
             }
             item { Spacer(Modifier.height(24.dp)) }
+        }
+        WaitingSaid(waiting, Modifier.align(Alignment.BottomCenter).padding(16.dp))
         }
     }
 }

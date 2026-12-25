@@ -27,7 +27,7 @@ class RemapTest {
             assertFalse(file, Regex("""\bmodel\.(members|active)\b""").containsMatchIn(contents))
         }
         assertEquals(setOf("data/Remap.kt"), files.filterValues { it.contains("remapPreview(") }.keys)
-        assertEquals(setOf("data/RemapDraft.kt", "data/SyncIssues.kt"), files.filterValues {
+        assertEquals(setOf("data/HeldUi.kt", "data/RemapDraft.kt", "data/SyncIssues.kt"), files.filterValues {
             it.contains("\"remap.create\"") || it.contains("\"remap.reverse\"")
         }.keys)
     }

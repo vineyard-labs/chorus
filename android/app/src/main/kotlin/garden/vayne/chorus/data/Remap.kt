@@ -13,9 +13,10 @@ internal fun JSONObject.idsOf(key: String): List<String> = optJSONArray(key)?.le
     List(a.length()) { a.getString(it) }
 }.orEmpty()
 
-internal data class RemapOp(val id: String, val kind: String, val entity: String, val payload: JSONObject = JSONObject()) {
+/** [entity] is null for an op about none: the answer to a held change. */
+internal data class RemapOp(val id: String, val kind: String, val entity: String?, val payload: JSONObject = JSONObject()) {
     fun json(account: String) = JSONObject().put("id", id).put("kind", kind).put("scope", "account:$account")
-        .put("entity_id", entity).put("payload", payload)
+        .put("entity_id", entity ?: JSONObject.NULL).put("payload", payload)
 }
 
 internal data class CountedSwitch(val id: String, val front: String?, val at: Long)
