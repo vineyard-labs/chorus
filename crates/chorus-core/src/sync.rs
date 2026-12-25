@@ -2897,15 +2897,10 @@ impl MemStore {
     /// The rows the adopted held evidence lists as erased lose their content ([`MemStore::put_row`]).
     pub(crate) fn drop_erased(&mut self) {
         let Some(snap) = self.held_sync.as_ref().and_then(|h| h.adopted.as_ref()) else { return };
-        let rows: Vec<Record> = snap
-            .erased
-            .iter()
-            .filter_map(|id| self.ops.get(id))
-            .filter(|r| !crate::op::is_held_erased(&r.payload))
-            .cloned()
-            .collect();
-        for r in rows {
-            self.put_row(r);
+        for id in snap.erased.clone() {
+            if let Some(r) = self.ops.get(&id).filter(|r| !crate::op::is_held_erased(&r.payload)).cloned() {
+                self.put_row(r);
+            }
         }
     }
 

@@ -413,10 +413,17 @@ fn tombstones(ops: &[&Op], snap: &Snapshot) -> Vec<Op> {
     ops.iter().filter_map(|o| snap.tombstone(o)).collect()
 }
 
-/// `ops` with `gone` in the place of the copies they stand for (the fold sorts them).
+/// `ops` with `gone` ([`tombstones`] of them, so in their order) in the place of the copies they stand for.
 fn as_purged<'a>(ops: &[&'a Op], gone: &'a [Op]) -> Vec<&'a Op> {
-    let ids: BTreeSet<&str> = gone.iter().map(|o| o.id.as_str()).collect();
-    ops.iter().copied().filter(|o| ids.is_empty() || !ids.contains(o.id.as_str())).chain(gone).collect()
+    let (mut out, mut gone) = (ops.to_vec(), gone.iter());
+    let mut next = gone.next();
+    for o in &mut out {
+        if let Some(t) = next.filter(|t| t.id == o.id) {
+            *o = t;
+            next = gone.next();
+        }
+    }
+    out
 }
 
 fn whole(account: &str, ops: &[&Op], evidence: &Evidence) -> Ledger {
