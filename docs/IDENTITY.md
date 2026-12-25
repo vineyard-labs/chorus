@@ -2521,7 +2521,7 @@ Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It 
 for proven never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in
 a follower surface.
 
-**The marker (I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
+**The marker (D-553, I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
 exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is
 never taken for it. The held fold counts an `erase` register only on a marked O; on any other op, a
 decision from an old client included, it has no effect. **The person's devices** learn of it from the
@@ -2532,7 +2532,13 @@ ledger-moving ops:
   tombstone, in what it saved too. This is the only word on which it drops content, and it is final:
   no copy from anywhere (the server, the disk, another tab, a restore) puts the content back.
 - `purged`, the others: the device folds them as purged and leaves them out of its view, as the server
-  does, and **keeps its copy** (D-463).
+  does, and **keeps its copy** (D-463). That holds for a switch that had come into effect too (Q75).
+  It needs held review: a device folds no evidence while the account has it off, so such a switch
+  stays visible there until the turn-on, and leaves the view then.
+
+The marker is final only on the ops an erase can reach, the account's own ledger ops
+(`held::erase_reaches`). On any other op it is a tombstone like an operator's: a device takes the
+server's content over it, and a server refuses one that a device sends back in a restore window.
 
 Older evidence without the lists parses as none, and an older client reads past them.
 

@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 409 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 410 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -430,3 +430,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-550** *(One more switch a minute after "extra delay" dropped it: Kai, sent with 30 to 120 minutes on top, was shown after 5 to 20, for friends and spaces alike. The owner chose to keep it.)*: Extra delays queue up; now overrides the queue (OWNER 2026-12-24: "those with delays are…
 - **D-551** *(Claude Opus 5.6 (I2a2b step 5); (d) by the owner)*: A device around its account's turn-on (2026-12-24; IDENTITY §4.11, §8.2; I2a2b step 5). (a)…
 - **D-552** *(Claude Opus 5.6 (design/review); Gemini (S-pre))*: Handle moves of one remap that depend on each other are judged on their end state (2026-12-25…
+- **D-553** *(Claude Opus 5.6 (design and review))*: The marker of a change deleted for good: what it is, where it counts, who may write it…

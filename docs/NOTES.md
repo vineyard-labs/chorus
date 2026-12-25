@@ -1086,13 +1086,17 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   and `erased`), and the device folds tombstones for them. It must also **hide** them: a held change
   that was purged has no item any more, so nothing else would hold its full copy out, and it would
   show as applied. Hidden for this reason they are no held change, so they give an account no empty
-  front system (`HeldSync::purged_there`; replay seed 269 found it).
+  front system (`Overlay::purged`; replay seed 269 found it). A Welcome of a new epoch forgets the
+  evidence, not this: until there is evidence of that epoch the last one's word stands.
+- **The marker is final only where an erase reaches** (D-553): ask `MemStore::erased_for_good` about a
+  row, never `op::is_held_erased` alone. A restore push may carry another author's op, so a marked
+  tombstone can stand under a message somebody else wrote, and a rule without the scope would keep it there.
 - **The purge lists have a name of their own** (`held_wire::purges_id`, in the head), beside `lists_id`:
   in it, a core from before them would refuse every advance. The queue's slot compares both.
 - **No index finds purged ops**, and evidence goes out with every switch. `held/evidence.rs`
   (`purged_ops`) reads an account's log for them once per `server_meta` generation and purge counter
   and then only past the last seq read; every id is looked up again before it is sent. A code path
-  that writes a tombstone must rotate the generation in the same transaction, or devices are not told
+  that writes a tombstone must move one of the two in the same transaction, or devices are not told
   until the server starts again.
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
