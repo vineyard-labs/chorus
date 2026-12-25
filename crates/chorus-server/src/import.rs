@@ -446,6 +446,11 @@ pub fn import_account(
             }
             // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`),
             // and carries `unproven = 1` (I2a2a, D-544).
+            // A change its owner deleted for good arrives as any purged op: that it was deleted is this
+            // server's word only where this server did it (IDENTITY §8.7).
+            if op::is_held_erased(&o.payload) {
+                o.payload = serde_json::json!({"purged": true});
+            }
             let seq = oplog::insert(&tx, &o, false, true)?;
             o.seq = Some(seq);
             project::after_insert(&tx, &o).with_context(|| format!("projecting op {} ({})", o.id, o.kind))?;
