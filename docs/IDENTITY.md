@@ -2400,6 +2400,13 @@ compares every surface of two other accounts before, while a remap with a plan w
 - **Where**: "Waiting for you" on Fronting › History, with a badge on Fronting and one own-account
   notification ("2 switches from Phone are waiting for you"), which replaces the review-card row of
   NOTIFICATIONS §7 for accounts past T. Items are grouped by device and time.
+- **One answer for every screen** (I2b/I2c S0): the badge, the cards, Trash and the remap list read core's `heldView`
+  (`{on, checking, settling, quarantined, paused, waiting_remaps, items, outcomes, ops}`, `replica/held.rs`
+  `answer`) and nothing else: held ops are out of the projection and of `remaps()`. It has the switch as it counts
+  (after its corrections) with its time and today's heirs, so no app reads a held op's own payload to place it.
+  `checking` says that some may not be listed yet: an empty list then means nothing. Whether a change may be
+  deleted for good is asked at the press (`canEraseHeld`). What both apps say and write for it is
+  `fixtures/identity/held/{ui_cards,place_trash,sync_issues}.json`.
 - **Actions** (owner): **Apply all**, **Apply <device>'s** (one per device), **Discard all** ("Keep
   the last online switch and set these aside?", confirmed), and per item; on a card whose op was
   never applied, also **Delete forever** (§8.7).
