@@ -136,8 +136,9 @@ everything that waits, after the settle time. Where the friend's ceiling doesn't
 extra delay, and the usual one is left. Undoing the switch that ended it, by `now` or by taking somebody back,
 brings the extra delay back for whoever is news again, also when more was switched since or the mistake was told by
 then, and however many of those later switches are undone too. Not if a `now` that stands ended it. If the mistake's
-time or list is corrected instead, or a held switch is placed as somebody else, a friend has the usual delay (a space keeps the extra one). Redoing the switch it was asked for asks for it again, if the friend
-was not told of it yet.
+time or list is corrected instead, or a held switch is placed as somebody else, a friend has the usual delay. (After a
+correction a space keeps the extra one, unless the mistake was sent with `now`.) Redoing the switch it was asked for
+asks for it again, if the friend was not told of it yet.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
 it had replaced waits again as it was, with its time, delay and alert. If the mistake was already

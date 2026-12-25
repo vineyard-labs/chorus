@@ -589,6 +589,42 @@ fn a_space_forgets_an_extra_delay_that_is_over() {
     }
 }
 
+/// June came with an extra delay, by a switch that names Kai too, who was there by then; June left again, so the delay was
+/// over. Kai's own switch undone, they came by that one, and it is for them.
+#[test]
+fn an_extra_delay_that_was_over_counts_for_who_came_by_it_after_an_undo() {
+    for named in [false, true] {
+        let mut h = known(named);
+        let first = h.send("add", &["Kai"], "default", CAME);
+        h.send("switch", &["Rin", "Lee", "Kai", "June"], "extra_delay", CAME + MINUTE);
+        h.send("remove", &["June"], "default", CAME + 2 * MINUTE);
+        assert_eq!(h.due(), [CAME + 2 * MINUTE + USUAL], "named {named}: over");
+        h.undo(&first, CAME + 3 * MINUTE);
+        assert_eq!(h.due(), [CAME + MINUTE + LONG], "named {named}: for Kai");
+    }
+}
+
+/// The mistake is corrected instead: it was earlier, or Kai was there too. A space goes on waiting for the extra delay,
+/// but not if the mistake was sent with `now`, which still stands. (A friend has the usual delay, D-550.)
+#[test]
+fn a_space_keeps_the_extra_delay_when_the_mistake_is_corrected() {
+    for named in [false, true] {
+        for (what, notify) in [("time", "default"), ("list", "default"), ("time", "now"), ("list", "now")] {
+            let mut h = waits(named, "add", "Kai");
+            let mistake = h.send("switch", &["Rin"], notify, CAME + MINUTE);
+            let mut amend = match what {
+                "time" => json!({"occurred_at": CAME - 30 * MINUTE}),
+                _ => json!({"entries": h.payload("switch", &["Rin", "Kai"], notify)["entries"]}),
+            };
+            amend["target_op_id"] = json!(mistake);
+            h.w.body(named, "amend", amend, CAME + 2 * MINUTE);
+            h.send("add", &["June"], "default", CAME + 10 * MINUTE);
+            let due = h.space().1.unwrap();
+            assert_eq!(due >= h.space_due, notify == "default", "named {named}, {what}, {notify}: {}", due - CAME);
+        }
+    }
+}
+
 /// It is over for each of them alone. Kai came and Rin left with an extra delay; a mistaken switch takes that back, and
 /// Kai comes back by a switch of their own. The mistake undone, Rin's leave still waits as it did.
 #[test]
@@ -605,6 +641,16 @@ fn a_space_forgets_an_extra_delay_for_one_of_two() {
             h.undo(&mistake, CAME + 3 * MINUTE);
             assert_eq!(h.space().1, Some(due), "named {named}, {notify}: Rin's leave");
         }
+
+        // two mistakes, each for one of them: undoing the one that Kai left by is enough for Kai
+        let mut h = known(named);
+        h.send("switch", &["Lee", "Kai"], "extra_delay", CAME);
+        let due = h.space().1.unwrap();
+        let mistake = h.send("remove", &["Kai"], "default", CAME + MINUTE);
+        h.send("add", &["Rin"], "default", CAME + 2 * MINUTE);
+        assert_eq!(h.space().1, None, "named {named}: nothing to tell");
+        h.undo(&mistake, CAME + 3 * MINUTE);
+        assert_eq!(h.space().1, Some(due), "named {named}: Kai, who left by the first");
     }
 }
 
