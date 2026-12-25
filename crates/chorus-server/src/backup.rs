@@ -536,7 +536,7 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     let dir = BackupDir::open(&root)?;
     for attempt in 0..2 {
         // Neon H1: a backup never captures a purge's generation while its live files still exist.
-        crate::purge::finish_pending(cfg, &live)?;
+        crate::purge::finish_before_backup(cfg, &live)?;
         // What held changes deleted in the app left in free pages goes now, once for all of them (IDENTITY
         // §8.7). The snapshot is a VACUUM of its own and copies no free page, so a scrub that can't
         // run (no space, a long reader) does not cost the backup.

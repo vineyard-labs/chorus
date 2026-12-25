@@ -1604,14 +1604,16 @@ pub fn authors(conn: &Connection) -> anyhow::Result<Vec<String>> {
 /// bundles, CLI exports and scratch copies of the accounts in `authors`). The database's own
 /// scrub and the attachment files are the purge's last steps.
 pub fn erase_files(cfg: &Config, conn: &Connection, authors: &[String]) -> anyhow::Result<()> {
-    erase_exports(cfg, conn, authors)?;
+    let all: Vec<(&str, Option<i64>)> = authors.iter().map(|a| (a.as_str(), None)).collect();
+    erase_exports(cfg, conn, &all)?;
     clear_scratch(cfg)
 }
 
-/// The finished exports of the accounts in `authors`: bundles and CLI exports. A deletion in the app stops
+/// The finished exports of `accounts`: bundles and CLI exports. With a time, a CLI export that started after it
+/// stays: it doesn't have what was deleted then ([`crate::exports::write_files`]). A deletion in the app stops
 /// here: a scratch copy has no account in its name, and on a running server it can be somebody else's
 /// export. This account's own job is cancelled (`export_job`'s rule) and removes its copy when it ends.
-pub fn erase_exports(cfg: &Config, conn: &Connection, authors: &[String]) -> anyhow::Result<()> {
+pub fn erase_exports(cfg: &Config, conn: &Connection, accounts: &[(&str, Option<i64>)]) -> anyhow::Result<()> {
     for loc in FILES {
         let Some(at) = loc.path.map(|f| f(cfg)) else { continue };
         match loc.erase {
@@ -1622,7 +1624,14 @@ pub fn erase_exports(cfg: &Config, conn: &Connection, authors: &[String]) -> any
                 let Ok(entries) = std::fs::read_dir(&at) else { continue };
                 for e in entries.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    if e.path().is_dir() && authors.iter().any(|a| name.starts_with(&format!("{a}-"))) {
+                    let of = |(account, until): &(&str, Option<i64>)| {
+                        let Some(rest) = name.strip_prefix(account).and_then(|r| r.strip_prefix('-')) else {
+                            return false;
+                        };
+                        let started = rest.split_once('-').and_then(|(ms, _)| ms.parse::<i64>().ok());
+                        !matches!((started, until), (Some(started), Some(until)) if started > *until)
+                    };
+                    if e.path().is_dir() && accounts.iter().any(of) {
                         std::fs::remove_dir_all(e.path())?;
                     }
                 }

@@ -435,6 +435,109 @@ fn a_held_erase_whose_line_cannot_be_written_keeps_its_record() {
     assert_eq!(a.admitted(), [held.id]);
 }
 
+/// What is left of a deletion can't be done, whatever part of it: a backup is taken all the same, for the copy
+/// holds the tombstone and the record, and the record still waits. Else one file that can't be written would
+/// be the end of all backups.
+#[test]
+fn a_backup_is_taken_while_a_held_erase_cannot_be_finished() {
+    for what in ["the log", "21", "22", "23"] {
+        let a = on_disk();
+        let held = noted(&a);
+        let log = a.f.s.cfg.server.data_dir.join("purge.log");
+        crashes_after(21);
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+        crashes_after(0);
+        if what == "the log" {
+            std::fs::create_dir(&log).unwrap();
+        } else {
+            crashes_after(what.parse().unwrap());
+        }
+        let snapshot = crate::backup::create(&a.f.s.cfg, Some(&a.dir.0.join("backups")));
+        crashes_after(0);
+        let snapshot = snapshot.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!(files_with(&snapshot, SAID), Vec::<PathBuf>::new(), "{what}: scrubbed");
+        let copy = Connection::open(snapshot.join("chorus.db")).unwrap();
+        assert!(is_deleted(&copy, &held.id), "{what}");
+        let records = held_erases_unlogged(&a.f.s.db.read(Class::Other)).unwrap();
+        assert_eq!(records.len(), 1, "{what}: it still waits");
+        assert_eq!(held_erases_unlogged(&copy).unwrap(), records, "{what}");
+        let state = crate::purge::state(&a.f.s.db.read(Class::Other)).unwrap();
+        assert_eq!(state["held_erases_unlogged"], json!(1), "{what}: /admin/health");
+        if what == "the log" {
+            std::fs::remove_dir(&log).unwrap();
+        }
+        crate::backup::create(&a.f.s.cfg, Some(&a.dir.0.join("backups"))).unwrap();
+        assert_eq!((a.log().len(), unlogged(&a)), (1, 0), "{what}: the next backup finishes it");
+    }
+}
+
+/// Nor does it keep an operator's purge, and its scrub, from being finished: at a start, or by the next purge,
+/// which then says what is wrong.
+#[test]
+fn a_held_erase_that_cannot_be_finished_does_not_stop_an_operators_purge() {
+    for at_start in [true, false] {
+        let a = on_disk();
+        let held = noted(&a);
+        let note = a.take(2, a.op("member.set", 1, Some(member(2)), json!({"name": "zqxhoperator"})));
+        crashes_after(21);
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+        let mut conn = a.f.s.db.write(Class::Other);
+        let target = crate::purge::Target::Op(note.id.clone());
+        // the operator's purge finishes the deletion first; so that there is still one, it stops as well
+        crashes_after(0);
+        let record = crate::db::meta(&conn, "held_erase_audit").unwrap().unwrap();
+        crashes_after(1);
+        assert!(crate::purge::run(&a.f.s.cfg, &mut conn, &target, "op").is_err());
+        crate::db::set_meta(&conn, "held_erase_audit", &record).unwrap();
+        assert!(crate::purge::pending(&conn).unwrap(), "precondition: the purge is committed and not finished");
+        crashes_after(21);
+        if at_start {
+            crate::purge::finish_if_pending(&a.f.s.cfg, &conn);
+        } else {
+            let error = crate::purge::finish_pending(&a.f.s.cfg, &conn).unwrap_err();
+            assert!(error.to_string().contains("step 21"), "{error:#}");
+        }
+        crashes_after(0);
+        let state = crate::purge::state(&conn).unwrap();
+        assert_eq!((&state["pending"], &state["scrub_pending"]), (&json!(null), &json!(false)), "{at_start}");
+        assert_eq!(state["held_erases_unlogged"], json!(1));
+        if at_start {
+            assert!(state["last_error"].as_str().unwrap().contains("step 21"), "{state}");
+        }
+    }
+}
+
+/// What finishes a deletion later takes the exports from before it, and none made since: that one doesn't have
+/// what was deleted, and its maker is not told that it goes.
+#[test]
+fn a_held_erase_finished_later_leaves_the_exports_made_since() {
+    for step in HELD_ERASE_STEPS[1] {
+        let a = on_disk();
+        let held = noted(&a);
+        crashes_after(*step);
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+        crashes_after(0);
+        let at = held_erases_unlogged(&a.f.s.db.read(Class::Other)).unwrap()[0].at;
+        let exports = crate::export_job::dir(&a.f.s.cfg);
+        let folder = |n: u8, name: String| {
+            let path = exports.join(format!("{}-{name}", id(n)));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("ops.jsonl"), "x").unwrap();
+            path
+        };
+        let made = [
+            folder(1, format!("{}-0000beef", at + 1)),
+            folder(1, format!("{at}-0000beef")),
+            // no name that `chorus-server export` gives: nothing says it is from after
+            folder(1, "mine".into()),
+            folder(9, "123-0000beef".into()),
+        ];
+        crate::purge::finish_if_pending(&a.f.s.cfg, &a.f.s.db.write(Class::Other));
+        assert_eq!((a.log().len(), unlogged(&a)), (1, 0), "{step}");
+        assert_eq!(made.map(|p| p.exists()), [true, false, false, true], "{step}");
+    }
+}
+
 /// While one finisher writes, an erase neither waits for it nor loses its own record; and the finisher takes
 /// away only the records it wrote.
 #[test]

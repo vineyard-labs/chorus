@@ -28,6 +28,7 @@ const AUDIT: &str = "held_erase_audit";
 pub struct HeldErase {
     /// Names this deletion, so that its line is written once.
     pub run: String,
+    /// When, by the clock that names a CLI export: read under the write lock.
     pub at: i64,
     pub account: String,
     /// The deleted op and its seq.
@@ -154,11 +155,11 @@ impl Unlogged {
         Ok((!records.is_empty()).then_some(Unlogged { records, _one }))
     }
 
-    /// The account's export files, then the lines. Writes nothing to the database, and can be done again.
+    /// The account's export files from before the deletion, then the lines. Writes nothing to the database, and
+    /// can be done again, however much later: what was exported since stays.
     pub(crate) fn write(&self, cfg: &Config, conn: &Connection) -> anyhow::Result<()> {
-        let mut accounts: Vec<String> = self.records.iter().map(|r| r.account.clone()).collect();
-        accounts.sort();
-        accounts.dedup();
+        let accounts: Vec<(&str, Option<i64>)> =
+            self.records.iter().map(|r| (r.account.as_str(), Some(r.at))).collect();
         data_locations::erase_exports(cfg, conn, &accounts)?;
         step(22)?;
         let lines: Vec<(&str, String)> = self.records.iter().map(|r| (r.run.as_str(), r.line())).collect();

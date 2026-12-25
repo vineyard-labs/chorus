@@ -403,9 +403,31 @@ fn new_run() -> String {
 
 /// Finish what [`PENDING`] records (D-462): an earlier run's files, blobs, audit line and scrub.
 /// Every step is idempotent, so a run that stops in the middle is finished by the next one; the
-/// key goes last. `None` when there was nothing pending. What deleted held changes left is finished first.
+/// key goes last. `None` when there was nothing pending. What deleted held changes left is finished first; if
+/// it can't be, the purge is finished all the same, and then this fails.
 pub fn finish_pending(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<Pending>> {
-    held_change::finish(cfg, conn)?;
+    let held = held_change::finish(cfg, conn);
+    let finished = finish_purge(cfg, conn)?;
+    held?;
+    Ok(finished)
+}
+
+/// [`finish_pending`] for a backup, which a deleted held change never costs: the snapshot has the tombstone and
+/// the audit record, committed together, so nothing is lost with it. The record waits on, and `/admin/health`
+/// counts it ([`state`]).
+pub fn finish_before_backup(cfg: &Config, conn: &Connection) -> anyhow::Result<()> {
+    if let Err(error) = held_change::finish(cfg, conn) {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "a deleted held change is not in purge.log yet, or its export files are still here; the backup goes on"
+        );
+    }
+    finish_purge(cfg, conn)?;
+    Ok(())
+}
+
+/// Finish the operator's purge that [`PENDING`] records.
+fn finish_purge(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<Pending>> {
     let recorded = read_pending(conn)?;
     let finished = match recorded {
         Some(pending) => {
@@ -737,13 +759,13 @@ fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyh
 /// here is logged and left for the next attempt: it must never keep the server from starting
 /// (round 2 H3 - a systemd restart loop over a nearly full disk is not an answer).
 pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
-    let outcome = (|| -> anyhow::Result<()> {
-        held_change::finish(cfg, conn)?;
+    let held = held_change::finish(cfg, conn);
+    let purge = (|| -> anyhow::Result<()> {
         if pending(conn)? {
             tracing::warn!(
                 "finishing a purge that a stop, a crash or a failure cut short after its commit (this may rewrite the whole database)"
             );
-            finish_pending(cfg, conn)?;
+            finish_purge(cfg, conn)?;
             return Ok(());
         }
         if let Some(marker) = ready_scrub_marker(conn)? {
@@ -754,17 +776,19 @@ pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
         }
         Ok(())
     })();
-    match outcome {
-        Ok(()) => {
+    // neither keeps the other from being done
+    let failed: Vec<String> = [held, purge].into_iter().filter_map(|r| r.err()).map(|e| e.to_string()).collect();
+    match failed.join("; ") {
+        none if none.is_empty() => {
             let _ = crate::db::set_meta(conn, "purge_last_error", "");
         }
-        Err(error) => {
+        error => {
             tracing::error!(
                 error = %error,
                 "a purge's remaining work could not finish; the server serves anyway, /admin/health shows it, \
                  and the next purge or start tries again"
             );
-            let _ = crate::db::set_meta(conn, "purge_last_error", &error.to_string());
+            let _ = crate::db::set_meta(conn, "purge_last_error", &error);
         }
     }
 }
