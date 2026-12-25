@@ -304,7 +304,7 @@ fn held_erase_indivisible_at_slot_500() {
     let mut sizes = Vec::new();
     while let Some(at) = out.iter().position(|f| matches!(f, Frame::Push { .. })) {
         let Frame::Push { batch, ops, .. } = out.swap_remove(at) else { unreachable!() };
-        assert_eq!(a.erased(&held.id), false, "before its own push");
+        assert!(!a.erased(&held.id), "before its own push");
         sizes.push(ops.len());
         let ack = Frame::Ack { batch, results: a.push(2, ops) };
         out.extend(

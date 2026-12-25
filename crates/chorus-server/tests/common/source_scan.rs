@@ -33,7 +33,12 @@ pub fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     out[start..].sort();
 }
 
+/// Whether `path` is only compiled for tests: a `tests.rs` that its parent declares under `#[cfg(test)]`, or a
+/// module of such a one (`tests/held.rs` beside it).
 pub fn is_external_test_module(path: &Path) -> bool {
+    if let Some(dir) = path.parent().filter(|d| d.file_name().is_some_and(|n| n == "tests")) {
+        return is_external_test_module(&dir.with_extension("rs"));
+    }
     if path.file_name().and_then(|n| n.to_str()) != Some("tests.rs") {
         return false;
     }
