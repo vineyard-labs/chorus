@@ -1145,9 +1145,12 @@ mod purged {
             assert!(!shown(&mut again), "reconcile {reconcile}: opened again");
             // a server restored to before the purge has them: its word is the newer one
             if !reconcile {
-                evidence(&mut r, &snapshot("E3", &before));
-                r.on_frame(ops_frame(&before), 0);
-                caught(&mut r, &before);
+                let more = [&before[..], &[acked(9, 9, "member.set", Some(&kit()), json!({"name": "Kit"}))]].concat();
+                evidence(&mut r, &snapshot("E3", &more));
+                assert!(r.store.held_sync.as_ref().unwrap().adopted.is_none(), "it covers an op that is not here yet");
+                assert!(!shown(&mut r), "staged: what was purged is still out, so there is nothing to show");
+                r.on_frame(ops_frame(&more), 0);
+                caught(&mut r, &more);
                 assert!(shown(&mut r), "the new epoch's evidence names none of them");
             }
         }

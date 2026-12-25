@@ -72,13 +72,12 @@ impl HeldSync {
     }
 
     /// The ops the evidence says are purged on the server, for good or by an operator: they are out of
-    /// the view as if they were not in the log. Until there is evidence of a new epoch, the last one's.
+    /// the view as if they were not in the log. Until evidence of a new epoch is adopted, the last one's too: what
+    /// that held out still is ([`HeldSync::stale`]).
     fn purged_there(&self) -> BTreeSet<String> {
-        let mut newest = [&self.adopted, &self.staged].into_iter().flatten().peekable();
-        if newest.peek().is_none() {
-            return self.stale.as_ref().map(|s| s.purged.clone()).unwrap_or_default();
-        }
-        newest.flat_map(|s| s.purged.iter().chain(&s.erased)).cloned().collect()
+        let last = self.stale.iter().filter(|_| self.adopted.is_none()).flat_map(|s| &s.purged);
+        let newest = [&self.adopted, &self.staged].into_iter().flatten();
+        newest.flat_map(|s| s.purged.iter().chain(&s.erased)).chain(last).cloned().collect()
     }
 }
 
