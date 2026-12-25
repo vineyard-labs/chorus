@@ -76,9 +76,7 @@ impl Snapshot {
 
     /// Whether the server says `o` was deleted for good: an own op the held ledger reads, no other.
     pub fn erases(&self, o: &Op) -> bool {
-        self.erased.contains(&o.id)
-            && held::waits_for_turn_on(o)
-            && o.scope.strip_prefix("account:") == Some(self.account_id.as_str())
+        self.erased.contains(&o.id) && held::erase_reaches(o, Some(&self.account_id))
     }
 
     /// `o` as the server folds it, where this snapshot names it as purged and the copy here is not.

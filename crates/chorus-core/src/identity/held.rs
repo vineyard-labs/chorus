@@ -1084,6 +1084,15 @@ pub fn waits_for_turn_on(o: &Op) -> bool {
     is_deciding_kind(&o.kind) && o.scope.starts_with("account:")
 }
 
+/// Whether "Delete forever" (§8.7) can have reached `o` on a device of `account`: a ledger op in that
+/// account's own scope. The one answer (D-443, D-553) to where the marked tombstone
+/// ([`crate::op::is_held_erased`]) is final: anywhere else, a space's messages above all, it is a tombstone
+/// like any other. `None`: the account is not known yet (no Welcome); a device is only ever given the
+/// account scope of its own account.
+pub fn erase_reaches(o: &Op, account: Option<&str>) -> bool {
+    waits_for_turn_on(o) && account.is_none_or(|a| o.scope.strip_prefix("account:") == Some(a))
+}
+
 fn is_holds_on_pref(o: &Op) -> bool {
     !crate::op::is_purged(&o.payload)
         && o.kind == "pref.set"

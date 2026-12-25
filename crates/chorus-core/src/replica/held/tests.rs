@@ -1118,4 +1118,114 @@ mod purged {
         evidence(&mut r, &sent("E", &after));
         assert!(!r.projection().front_systems.contains_key(&account()));
     }
+
+    /// The same while a new epoch catches up: the evidence that named them is forgotten at the Welcome,
+    /// and what it named is not, until the new epoch's evidence says otherwise.
+    #[test]
+    fn purged_front_ops_make_no_front_system_while_a_new_epoch_catches_up() {
+        let before = history();
+        let mut after = purge(&before, 0, false);
+        after[2].payload = json!({"purged": true});
+        for reconcile in [false, true] {
+            let mut r = holding(&before);
+            evidence(&mut r, &sent("E", &after));
+            let shown = |r: &mut Replica| r.projection().front_systems.contains_key(&account());
+            assert!(!shown(&mut r));
+            for epoch in ["E2", "E3"] {
+                r.on_frame(welcome(epoch, reconcile, true), 0);
+                assert!(!shown(&mut r), "{epoch}, reconcile {reconcile}: an empty front system came back");
+            }
+            // saved and opened again before any evidence of the new epoch
+            let saved = r.take_record_changes();
+            let rows: Vec<Record> = r.store.ops.values().cloned().collect();
+            let mut again = Replica::restore("tab", 3, saved.meta, rows, Some(saved.hlc_last));
+            again.set_caps(vec![CAP_IDENT3.into()]);
+            assert!(!shown(&mut again), "reconcile {reconcile}: opened again");
+            // a server restored to before the purge has them: its word is the newer one
+            if !reconcile {
+                evidence(&mut r, &snapshot("E3", &before));
+                r.on_frame(ops_frame(&before), 0);
+                caught(&mut r, &before);
+                assert!(shown(&mut r), "the new epoch's evidence names none of them");
+            }
+        }
+    }
+
+    /// The marker is final only where "Delete forever" reaches: the account's own ledger ops. Anywhere
+    /// else it is a tombstone like any other (review M1): another member of a shared space can get one
+    /// stored under somebody's message, and the server's real copy must still replace it.
+    #[test]
+    fn a_marker_outside_the_accounts_own_ledger_is_not_final() {
+        let marked = |o: &Op| Op { payload: held_erased_payload(), ..o.clone() };
+        let base = |n, kind: &str, payload| acked(n, n as i64, kind, Some(&new_id(7, [n as u8; 10])), payload);
+        let space = |o: Op| Op { scope: "space:x".into(), account_id: Some(new_id(9, [0xbb; 10])), ..o };
+        let cases = [
+            space(base(11, "message.send", json!({"channel_id": "c", "text": "hi"}))),
+            space(base(12, "front.switch", json!({"fronters": []}))),
+            base(13, "member.set", json!({"name": "Kit"})),
+            Op {
+                scope: format!("account:{}", new_id(9, [0xbb; 10])),
+                ..base(14, "front.switch", json!({"fronters": []}))
+            },
+        ];
+        for o in &cases {
+            let how = format!("{} in {}", o.kind, o.scope);
+            let page = |o: &Op| Frame::Ops { scope: o.scope.clone(), ops: vec![o.clone()], to: o.seq.unwrap() };
+            let connected = || {
+                let mut r = device(true);
+                let Frame::Welcome {
+                    mut scopes,
+                    server_time,
+                    epoch,
+                    account_id,
+                    offset_ms,
+                    max_seq,
+                    reconcile,
+                    core_min,
+                    read_only,
+                    enabled_caps,
+                } = welcome("E", false, true)
+                else {
+                    unreachable!()
+                };
+                if !scopes.contains(&o.scope) {
+                    scopes.push(o.scope.clone());
+                }
+                r.on_frame(
+                    Frame::Welcome {
+                        scopes,
+                        server_time,
+                        epoch,
+                        account_id,
+                        offset_ms,
+                        max_seq,
+                        reconcile,
+                        core_min,
+                        read_only,
+                        enabled_caps,
+                    },
+                    0,
+                );
+                r
+            };
+            // the server's copy after a marked one, in an ops frame
+            let mut r = connected();
+            r.on_frame(page(&marked(o)), 0);
+            assert!(is_held_erased(payload(&r, &o.id)), "{how}: taken as the tombstone it is");
+            r.on_frame(page(o), 0);
+            assert_eq!(payload(&r, &o.id), &o.payload, "{how}: the server's content");
+            // from the disk and from another tab
+            let mut r = connected();
+            r.on_frame(page(&marked(o)), 0);
+            r.absorb(vec![o.clone()], vec![]);
+            assert_eq!(payload(&r, &o.id), &o.payload, "{how}: another tab's content");
+            // a marked copy has no way past the rules that keep a tab's better copy
+            r.absorb(vec![Op { seq: None, ..marked(o) }], vec![]);
+            assert_eq!(payload(&r, &o.id), &o.payload, "{how}: an unconfirmed marked copy");
+            let mut r = connected();
+            r.store.ops.insert(o.id.clone(), crate::server_auth::test_record(o.clone(), false));
+            r.absorb(vec![marked(o)], vec![]);
+            assert_eq!(payload(&r, &o.id), &o.payload, "{how}: a copy with a receipt");
+        }
+    }
 }

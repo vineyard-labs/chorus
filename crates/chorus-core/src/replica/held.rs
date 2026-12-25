@@ -69,11 +69,14 @@ impl HeldSync {
         self.adopted.as_ref().is_some_and(|s| s.erases(o))
     }
 
-    /// Whether the newest evidence says the op `id` is purged there, for good or by an operator. Such
-    /// an op is out of the view as if it were not in the log: it is no held change, so it does not
-    /// give its account a front system either (`Projector::set_selected`).
-    pub(crate) fn purged_there(&self, id: &str) -> bool {
-        [&self.adopted, &self.staged].into_iter().flatten().any(|s| s.purged.contains(id) || s.erased.contains(id))
+    /// The ops the evidence says are purged on the server, for good or by an operator: they are out of
+    /// the view as if they were not in the log. Until there is evidence of a new epoch, the last one's.
+    fn purged_there(&self) -> BTreeSet<String> {
+        let mut newest = [&self.adopted, &self.staged].into_iter().flatten().peekable();
+        if newest.peek().is_none() {
+            return self.stale.as_ref().map(|s| s.purged.clone()).unwrap_or_default();
+        }
+        newest.flat_map(|s| s.purged.iter().chain(&s.erased)).cloned().collect()
     }
 }
 
@@ -84,6 +87,9 @@ pub struct Overlay {
     pub hidden: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub selected: BTreeSet<String>,
+    /// Which of the ops left out are purged on the server ([`HeldSync::purged_there`]): no held changes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub purged: BTreeSet<String>,
 }
 
 impl Overlay {
@@ -332,6 +338,7 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     }
     let settling = hs.stale.is_some() || hs.staged.is_some() || restoring || !withheld.is_empty();
     let mut v = View { settling, ..View::default() };
+    v.overlay.purged = hs.purged_there();
     if let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) {
         let (ledger, whole) = fold(account, &ops, snap);
         v.overlay.hidden.extend(snap.purged.iter().chain(&snap.erased).cloned());
