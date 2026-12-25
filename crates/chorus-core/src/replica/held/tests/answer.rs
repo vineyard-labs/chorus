@@ -1,0 +1,242 @@
+//! What a held-changes screen is given ([`super::answer`], `heldView` on the hosts; slice I2b/c S0).
+
+use super::*;
+use crate::api::JsonReplica;
+
+const VIEW: &str = r#"{"view":true}"#;
+
+fn id(n: u8) -> String {
+    new_id(7, [n; 10])
+}
+
+/// The answer as a host reads it.
+fn ask(j: &mut JsonReplica) -> Value {
+    serde_json::from_str(&j.held_answer(VIEW).unwrap()).unwrap()
+}
+
+fn host(r: Replica) -> JsonReplica {
+    let mut j = JsonReplica::new("tab", 0);
+    j.0 = r;
+    j
+}
+
+fn connected(caps: bool) -> JsonReplica {
+    let mut r = device(caps);
+    r.on_frame(welcome("E", false, true), 0);
+    host(r)
+}
+
+/// The rest of the log, the evidence for all of it, and the end of the catch-up.
+fn arrives(j: &mut JsonReplica, log: &[Op], from: usize) {
+    evidence(&mut j.0, &snapshot("E", log));
+    j.0.on_frame(ops_frame(&log[from..]), 0);
+    caught(&mut j.0, log);
+}
+
+fn entries(members: &[&str]) -> Value {
+    members
+        .iter()
+        .map(|m| json!({"subject_type": "member", "subject_id": m, "layer_id": "front", "is_primary": false}))
+        .collect()
+}
+
+fn split(from: &str, to: [&str; 2]) -> Value {
+    json!({"effective_at": 1000, "scope": "partial", "entries": [
+        {"id": "e1", "from": [from], "to": to, "mode": "recreated", "past": "heirs"}]})
+}
+
+fn change(n: u64, payload: Value) -> Op {
+    acked(n, n as i64, "front.change", Some(&account()), payload)
+}
+
+fn items_of<'a>(v: &'a Value, op: &str) -> Vec<&'a Value> {
+    v["items"].as_array().unwrap().iter().filter(|i| i["op_id"] == op).collect()
+}
+
+/// [`history`] (a remap held `late` after a switch) with that switch moved to Trash since; then a split of Moss that
+/// applied, a switch naming Moss after it (`lineage`), and a correction of that switch.
+fn log() -> Vec<Op> {
+    let (moss, fern) = (id(1), id(2));
+    let mut log = history();
+    log.push(change(5, json!({"action": "retract", "target_op_id": log[2].id})));
+    log.push(acked(6, 6, "remap.create", Some(&id(9)), split(&moss, [&id(3), &id(4)])));
+    log.push(change(7, json!({"action": "switch", "entries": entries(&[&moss, &kit()]), "effective_at": 3000})));
+    let amend =
+        json!({"action": "amend", "target_op_id": log[6].id, "occurred_at": 3500, "entries": entries(&[&moss, &fern])});
+    log.push(change(8, amend));
+    log
+}
+
+#[test]
+fn held_view_exposes_hidden_ops_amended_change_heirs_and_waiting_remaps() {
+    let mut log = log();
+    let mut j = connected(true);
+    arrives(&mut j, &log, 0);
+    let v = ask(&mut j);
+    assert_eq!(
+        [&v["on"], &v["checking"], &v["settling"], &v["quarantined"], &v["paused"]],
+        [true, false, false, false, false]
+    );
+    assert_eq!(v["waiting_remaps"], 1, "the split of Kit waits, the one of Moss applied");
+
+    // the items are the ledger's own, each field of them
+    let want = held::fold(&account(), &log, &Evidence::default());
+    assert_eq!(want.items.len(), 2);
+    for (got, want) in v["items"].as_array().unwrap().iter().zip(&want.items) {
+        for (key, value) in json!(want).as_object().unwrap() {
+            assert_eq!(&got[key], value, "{key}");
+        }
+    }
+    assert_eq!(v["outcomes"], json!(want.outcomes));
+
+    // placing the switch starts from the switch as corrected, not from what was first written
+    let lineage = items_of(&v, &log[6].id)[0];
+    assert_eq!((&lineage["reason"], &lineage["detail"]), (&json!("lineage"), &json!([id(1)])));
+    assert_eq!(lineage["at"], 3500);
+    assert_eq!(lineage["change"]["action"], "switch");
+    let named: Vec<&Value> =
+        lineage["change"]["entries"].as_array().unwrap().iter().map(|e| &e["subject_id"]).collect();
+    assert_eq!(named, [&json!(id(1)), &json!(id(2))]);
+    assert_eq!(lineage["heirs"], json!({id(1): {"ids": [id(3), id(4)], "ended": false}}));
+    let late = items_of(&v, &log[3].id)[0];
+    assert!(late["reason"] == "late" && late.get("heirs").is_none() && late.get("change").is_none());
+
+    // the held ops and the switches they clashed with, and no other
+    let ops = v["ops"].as_object().unwrap();
+    let mut ids = vec![&log[3].id, &log[6].id];
+    ids.extend(&want.items.iter().find(|i| i.op_id == log[3].id).unwrap().detail);
+    assert!(ids.contains(&&log[2].id));
+    assert_eq!(crate::sort::set(ops.keys()), crate::sort::set(ids));
+    let held = &ops[&log[3].id];
+    assert_eq!((&held["kind"], &held["device_id"]), (&json!("remap.create"), &json!("phone")));
+    assert_eq!((&held["entity_id"], &held["payload"]), (&json!(log[3].entity_id), &log[3].payload));
+    assert_eq!((&held["at"], &held["unpacked"]), (&json!(log[3].time()), &json!([])));
+    assert!(j.0.projection().row("remap", log[3].entity_id.as_deref().unwrap()).is_none(), "nowhere else to read it");
+    let moved = &ops[&log[2].id];
+    assert_eq!((&moved["retracted"], &moved["at"]), (&json!(true), &json!(2000)), "already in Trash");
+    let switch = &ops[&log[6].id];
+    assert_eq!((&switch["retracted"], &switch["at"]), (&json!(false), &json!(3500)));
+    assert_eq!((&switch["change"], &switch["payload"]), (&lineage["change"], &log[6].payload));
+
+    // the split undone since: Moss is Moss again, and the switch still waits to be placed
+    log.push(acked(9, 9, "remap.reverse", Some(&id(9)), json!({"reversed": true})));
+    arrives(&mut j, &log, 8);
+    let v = ask(&mut j);
+    assert_eq!(items_of(&v, &log[6].id)[0]["heirs"], json!({id(1): {"ids": [id(1)], "ended": false}}));
+
+    // what the server recorded of a plan shows with its remap, though no held change moved
+    let record = json!({"remap_op_id": log[3].id, "part": "edits", "outcomes": []});
+    log.push(acked(10, 10, "remap.unpacked", None, record));
+    j.0.on_frame(ops_frame(&log[9..]), 0);
+    let v = ask(&mut j);
+    assert_eq!(v["ops"][&log[3].id]["unpacked"], json!([{"part": "edits", "outcomes": []}]));
+}
+
+/// An op in Trash is still there to be read; one that was put back, or placed, is no longer a held op.
+#[test]
+fn held_view_lists_the_ops_that_wait_or_are_in_trash() {
+    let decided = |resolution: &str| {
+        let mut log = history();
+        let review = held::item_id(&log[3].id, &held::Part::Whole);
+        let payload = json!({"resolution": resolution, "review_id": review});
+        log.push(Op { v: 2, ..acked(5, 5, "front.review_resolve", None, payload) });
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let v = ask(&mut j);
+        let there = v["ops"].get(&log[3].id).is_some();
+        (v["outcomes"][&log[3].id]["state"].as_str().unwrap().to_string(), there, v["waiting_remaps"].clone())
+    };
+    assert_eq!(decided("discard"), ("trash".into(), true, json!(0)));
+    assert_eq!(decided("hold"), ("waiting".into(), true, json!(1)));
+    assert_eq!(decided("apply"), ("applied".into(), false, json!(0)));
+}
+
+/// While the device doesn't know what waits, it says so: an empty list is then no "nothing waits".
+#[test]
+fn held_view_checking_and_quarantine_states() {
+    let log = history();
+    let states = |j: &mut JsonReplica| {
+        let v = ask(j);
+        assert_eq!(v["on"], true);
+        let flag = |key: &str| v[key].as_bool().unwrap();
+        (flag("checking"), flag("settling"), flag("quarantined"), v["items"].as_array().unwrap().len())
+    };
+    // no evidence yet, then evidence of ops that are not here yet
+    let mut j = connected(true);
+    assert_eq!(states(&mut j), (true, true, false, 0), "no evidence");
+    evidence(&mut j.0, &snapshot("E", &log[..3]));
+    j.0.on_frame(ops_frame(&log[..3]), 0);
+    caught(&mut j.0, &log[..3]);
+    assert_eq!(states(&mut j), (false, false, false, 0), "nothing waits, and it knows");
+    evidence(&mut j.0, &snapshot("E", &log));
+    assert_eq!(states(&mut j), (true, true, false, 0), "newer evidence names a change that is not here");
+    j.0.on_frame(ops_frame(&log[3..]), 0);
+    caught(&mut j.0, &log);
+    assert_eq!(states(&mut j), (false, false, false, 1));
+
+    // opened again without a connection: what it knew, and nothing can be erased
+    let saved = j.0.take_record_changes();
+    let mut cold = host(Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last)));
+    assert_eq!(states(&mut cold), (false, true, false, 1));
+
+    // a restored server: nothing known until its own evidence
+    j.0.on_frame(welcome("E2", true, true), 0);
+    assert_eq!(states(&mut j), (true, true, false, 0));
+
+    // the server cannot trust its own evidence
+    let mut j = connected(true);
+    let evidence_lost = Evidence { quarantined: true, erase_fence_seq: 4, ..Default::default() };
+    evidence(&mut j.0, &Snapshot { evidence: evidence_lost, ..snapshot("E", &log) });
+    j.0.on_frame(ops_frame(&log), 0);
+    caught(&mut j.0, &log);
+    let (checking, settling, quarantined, _) = states(&mut j);
+    assert_eq!((checking, settling, quarantined), (false, false, true));
+}
+
+/// Evidence that held review was never on is an answer: the screens don't say "Checking" for good.
+#[test]
+fn held_view_adopted_inactive_not_checking() {
+    let log = &history()[..1];
+    let mut j = connected(true);
+    arrives(&mut j, log, 0);
+    assert!(j.0.store.held_sync.as_ref().unwrap().adopted.as_ref().is_some_and(|s| !s.active()));
+    let v = ask(&mut j);
+    let nothing = json!({"on": true, "checking": false, "settling": false, "quarantined": false, "paused": false,
+        "waiting_remaps": 0, "items": [], "outcomes": {}, "ops": {}});
+    assert_eq!(v, nothing);
+}
+
+/// Without the cap on both sides there is nothing to fold or to show, and asking folds nothing.
+#[test]
+fn cap_off_held_view_folds_nothing() {
+    let views = || VIEWS.with(std::cell::Cell::get);
+    let nothing = json!({"on": false, "checking": false, "settling": false, "quarantined": false, "paused": false,
+        "waiting_remaps": 0, "items": [], "outcomes": {}, "ops": {}});
+    for (device_caps, server_caps) in [(false, false), (true, false), (false, true)] {
+        let mut j = host(device(device_caps));
+        assert_eq!(ask(&mut j), nothing, "before any connection");
+        j.0.on_frame(welcome("E", false, server_caps), 0);
+        j.0.on_frame(ops_frame(&history()), 0);
+        let (before, pending) = (views(), j.0.store.touched.clone());
+        assert!(!pending.is_empty());
+        assert_eq!(ask(&mut j), nothing, "device {device_caps} server {server_caps}");
+        assert_eq!(views(), before, "device {device_caps} server {server_caps}: no view is folded");
+        assert_eq!(j.0.store.touched, pending, "and nothing else is worked out");
+    }
+}
+
+/// The text is made once for each change: asking again folds nothing and gives the same.
+#[test]
+fn held_view_is_made_once_per_change() {
+    let mut j = connected(true);
+    arrives(&mut j, &log(), 0);
+    let first = j.held_answer(VIEW).unwrap();
+    let before = ANSWERS.with(std::cell::Cell::get);
+    assert_eq!(j.held_answer(VIEW).unwrap(), first);
+    assert_eq!(ANSWERS.with(std::cell::Cell::get), before);
+    // losing the connection changes what can be erased, and nothing else
+    j.0.disconnect();
+    let v = ask(&mut j);
+    assert_eq!((&v["settling"], &v["checking"]), (&json!(true), &json!(false)));
+    assert!(j.held_answer(r#"{"items":true}"#).is_err() && j.held_answer("{}").is_err());
+}

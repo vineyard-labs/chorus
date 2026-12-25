@@ -409,11 +409,11 @@ impl WebReplica {
         self.0.last_leaves(account_id)
     }
 
-    /// The account's held review items this device knows (JSON array; I2a2a step 4): empty unless
-    /// the server sent held evidence.
-    #[wasm_bindgen(js_name = heldItems)]
-    pub fn held_items(&mut self) -> Result<String, JsError> {
-        wrap(self.0.held_answer(r#"{"items":true}"#))
+    /// All the held-changes screens show (JSON `{on, checking, settling, quarantined, paused, waiting_remaps,
+    /// items, outcomes, ops}`; I2b): `on` is false, and the rest empty, unless the server sent held evidence.
+    #[wasm_bindgen(js_name = heldView)]
+    pub fn held_view(&mut self) -> Result<String, JsError> {
+        wrap(self.0.held_answer(r#"{"view":true}"#))
     }
 
     /// Whether the held item `item_id` may be erased (D-262 as this device can tell; I2a2a step 4).
@@ -463,6 +463,13 @@ impl WebReplica {
     #[wasm_bindgen(js_name = dismissIssue)]
     pub fn dismiss_issue(&mut self, id: &str) -> bool {
         self.0.dismiss_issue(id)
+    }
+
+    /// How many unsent ops nothing on this connection can move now: they wait for a later time, or for another
+    /// connection.
+    #[wasm_bindgen(js_name = deferredCount)]
+    pub fn deferred_count(&self) -> u32 {
+        self.0.deferred_count() as u32
     }
 
     /// Slow mode (D-076): frames for held ops whose wait is over (JSON array).

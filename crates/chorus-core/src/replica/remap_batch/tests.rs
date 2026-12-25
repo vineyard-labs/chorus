@@ -244,6 +244,59 @@ fn a_batch_whose_remap_had_arrived_is_let_go() {
     assert!(r.sync_issues().is_empty());
 }
 
+/// The issue says what the server has of the batch all the same: how many new members there are, and whether
+/// anything else of it is there (an archive, a move to Trash), so that the words beside it are true.
+#[test]
+fn made_before_update_partial_sent_and_new_members() {
+    let facts = |r: &Replica| {
+        let issues = r.sync_issues();
+        let issue = issues.iter().find(|i| i.code == "made_before_update").unwrap();
+        (issue.payload["partial_sent"].clone(), issue.payload["new_members"].clone())
+    };
+    // nothing of it was sent: the new member goes at the update, and is all there is
+    let mut r = device(true);
+    step1(&mut r, 10, 1000);
+    sent_when_on(&mut r);
+    assert_eq!(facts(&r), (json!(false), json!(1)));
+
+    // the server took the first `n` of the batch, and the connection was lost: the archive went, or a move to Trash
+    for (taken, partial) in [(&[0][..], false), (&[0, 1], true), (&[0, 3], true), (&[0, 4], true)] {
+        let mut r = device(true);
+        let batch = step1(&mut r, 10, 1000);
+        let there: Vec<Op> = taken
+            .iter()
+            .map(|&i| Op {
+                seq: Some(i as i64 + 1),
+                account_id: Some(account()),
+                device_id: Some("tab".into()),
+                occurred_at: Some(1000),
+                received_at: Some(1000),
+                ..r.store.ops[&batch[i]].op().clone()
+            })
+            .collect();
+        r.on_frame(welcome("E", false, false), 2000);
+        r.on_frame(ops_frame(&there), 2000);
+        r.disconnect();
+        sent_when_on(&mut r);
+        assert_eq!(facts(&r), (json!(partial), json!(1)), "{taken:?}");
+        let mut r = reload(&mut r);
+        assert_eq!(facts(&r), (json!(partial), json!(1)), "{taken:?}, opened again");
+        assert!(r.dismiss_issue(&batch[2]) && r.sync_issues().is_empty());
+    }
+
+    // no new member, and a switch moved to Trash by hand at another time is no part of it
+    let mut r = device(true);
+    let by_hand = write(&mut r, "front.retract", None, json!({"target_op_id": id(202)}), 999).0;
+    let archive = (id(41), new_op("member.archive", Some(&kit()), json!({})));
+    let header = remap_payload(&id(59), json!({"companion_ids": [id(41)]}));
+    let now = DeviceNow { now: 1000, tz_offset_min: 0, mono: None, boot_id: None };
+    r.create_batch_with(vec![archive, (id(42), new_op("remap.create", Some(&id(48)), header))], &now, Egress::Unsigned)
+        .unwrap();
+    sent_when_on(&mut r);
+    assert_eq!(r.op_status(&by_hand.id), "confirmed");
+    assert_eq!(facts(&r), (json!(false), json!(0)));
+}
+
 // ─── undone before its first sync ────────────────────────────────────────────
 
 /// An heir, a remap with a plan and its reversal, written without a connection.

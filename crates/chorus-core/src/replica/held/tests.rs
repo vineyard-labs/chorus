@@ -8,6 +8,8 @@ use crate::identity::held::HOLDS_ON;
 use crate::replica::{DeviceNow, NewOp, Replica};
 use serde_json::{Value, json};
 
+mod answer;
+
 pub(in crate::replica) fn account() -> String {
     new_id(1, [0xac; 10])
 }
