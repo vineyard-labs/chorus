@@ -563,3 +563,48 @@ fn a_held_erase_does_not_read_the_front_history() {
         assert!(a.erased(&held.id));
     }
 }
+
+/// What stands without being folded again was right before. A published row that was not for the ledger, whatever
+/// left it behind, is made again and not taken for good: followers read it.
+#[test]
+fn a_held_erase_makes_a_stale_published_row_again() {
+    let a = Account::new();
+    a.take(2, a.switch(4));
+    let held = a.held_switch();
+    let conn = a.f.s.db.write(Class::Other);
+    let published = |stale: bool| {
+        let mut rows = BTreeSet::new();
+        let undone = crate::db::savepoint(&conn, "attempt", || -> anyhow::Result<()> {
+            if stale {
+                conn.execute("UPDATE front_publication_cache SET masks = 'stale', without_unproven = '{}'", [])?;
+            }
+            let before = crate::held::BeforeErase::of(&conn, &id(1))?;
+            let marked = chorus_core::op::held_erased_payload().to_string();
+            conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", [&held.id, &marked])?;
+            crate::held::sign_after_erase(&conn, &id(1), &held, held.seq.unwrap() + 1, before)?;
+            rows = everything(&conn)["front_publication_cache"].clone();
+            anyhow::bail!("only to look")
+        });
+        assert_eq!(undone.unwrap_err().to_string(), "only to look");
+        rows
+    };
+    let right = published(false);
+    assert_eq!(right.len(), 1);
+    assert_eq!(published(true), right);
+}
+
+/// No remap that a reversal names is admitted. If one were deleted all the same, its rows would be what a
+/// rebuild makes of the reversal, or no backup would be taken any more.
+#[test]
+fn a_deleted_remap_with_a_reversal_leaves_the_rows_of_a_rebuild() {
+    let a = Account::new();
+    let remap = a.held_remap(json!({}));
+    let reversal = a.take(3, a.op("remap.reverse", 1, remap.entity_id.clone(), json!({"reversed": true})));
+    assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), ["forbidden"]);
+    let mut conn = a.f.s.db.write(Class::Other);
+    let change = ingest::admitted_for_test(&id(1), &remap.id, &[&reversal.id]);
+    crate::db::savepoint(&conn, "attempt", || crate::purge::erase_never_applied_held_op(&conn, &change)).unwrap();
+    let live = everything(&conn)["remap"].clone();
+    crate::project::rebuild(&mut conn).unwrap();
+    assert_eq!(live, everything(&conn)["remap"]);
+}
