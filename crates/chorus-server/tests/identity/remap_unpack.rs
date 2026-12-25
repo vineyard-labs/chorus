@@ -281,7 +281,8 @@ fn handle_move_superseded_only_when_handle_left_from() {
     }
 }
 
-/// The rebased lists win over the later edits they were rebased on, whichever member had the later one.
+/// Each rebased list wins over the later edit on its own member (D-552: each op is stamped strictly
+/// above its member's fresh `handles` clock and never below `at`, rather than one shared stamp).
 #[test]
 fn handle_move_stamp_beats_the_edit_it_rebased_on() {
     let _g = held::enable_ident3_for_test();
@@ -293,9 +294,8 @@ fn handle_move_stamp_beats_the_edit_it_rebased_on() {
         let kb = push(&w.conn, &w.s1, set_handles(&w.s1, kb_n, &w.kb, &["ash"]), T + 2, false);
         resolve(&w, 80, &h, "apply");
         let sets: Vec<Op> = made(&w.conn).into_iter().filter(|o| o.kind == "member.set").collect();
-        let last = kit.hlc.max(kb.hlc);
-        assert_eq!(sets[0].hlc, Hlc { c: last.c + 1, node: SERVER_NODE, ..last }, "just after the last handle edit");
-        assert_eq!(sets[1].hlc, sets[0].hlc, "one stamp for both lists");
+        assert_eq!(sets[0].hlc, Hlc { c: kit.hlc.c + 1, node: SERVER_NODE, ..kit.hlc }, "just after kit's handle edit");
+        assert_eq!(sets[1].hlc, Hlc { c: kb.hlc.c + 1, node: SERVER_NODE, ..kb.hlc }, "just after kb's handle edit");
         assert_eq!(handles(&w.conn, &w.kb), ["ash", "wren"]);
         devices_agree(&w);
         // and a handle edit the person makes after that wins as usual
@@ -607,8 +607,9 @@ fn two_plans_with_one_stamp_never_write_one_field() {
     w.backup_ok();
 }
 
-/// A second handle move of the same members goes just after the first; a counter that runs out carries
-/// into the next millisecond.
+/// A second handle move of the same members goes just after the first (D-552: all removals precede all
+/// additions in plan order, each stamped strictly above its member's fresh clock); a counter that runs
+/// out carries into the next millisecond.
 #[test]
 fn a_second_handle_move_goes_after_the_first() {
     let _g = held::enable_ident3_for_test();
@@ -620,7 +621,7 @@ fn a_second_handle_move_goes_after_the_first() {
     let h = push(&w.conn, &w.s1, op, T + 1, false);
     let at = Hlc { node: SERVER_NODE, ..h.hlc };
     let next = Hlc { pt: at.pt + 1, c: 0, ..at };
-    assert_eq!(made(&w.conn).iter().map(|o| o.hlc).collect::<Vec<_>>(), [at, at, next, next, at, at]);
+    assert_eq!(made(&w.conn).iter().map(|o| o.hlc).collect::<Vec<_>>(), [at, next, at, next, at, at]);
     assert_eq!(outcomes(&w.conn, &h), Some(json!([])));
     assert_eq!(handles(&w.conn, &w.kb), ["wren", "robin"]);
     devices_agree(&w);
@@ -1077,6 +1078,408 @@ fn marker_lists_codes_only() {
     let want = json!([superseded(&[0]), refused("deleted", &[3]), refused("gone", &[1, 2])]);
     assert_eq!(marker.payload, json!({"remap_op_id": h.id, "part": "edits", "outcomes": want}));
     assert!(marker.entity().is_none());
+}
+
+/// D-552: dependent handle swaps (3-for-3, 5-for-5, and a 3-way cycle at the 5-handle limit) are
+/// judged on their end state, with removals written before additions so no intermediate list crosses 5.
+#[test]
+fn handle_swap_3_for_3_and_5_for_5() {
+    let _g = held::enable_ident3_for_test();
+    for n in [3usize, 5usize] {
+        let w = system(&format!("up-swap-{n}"));
+        let a: Vec<String> = (1..=n).map(|i| format!("aa{i}")).collect();
+        let b: Vec<String> = (1..=n).map(|i| format!("bb{i}")).collect();
+        let a_ref: Vec<&str> = a.iter().map(String::as_str).collect();
+        let b_ref: Vec<&str> = b.iter().map(String::as_str).collect();
+        push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &a_ref), T, false);
+        push(&w.conn, &w.s1, set_handles(&w.s1, 36, &w.kb, &b_ref), T, false);
+        let mut plan: Vec<Value> = a.iter().map(|h| move_handle(h, &w.kit, &w.kb)).collect();
+        plan.extend(b.iter().map(|h| move_handle(h, &w.kb, &w.kit)));
+        let h = held_header(&w, 40, plan, &[]);
+        resolve(&w, 60, &h, "apply");
+        assert_eq!(outcomes(&w.conn, &h), Some(json!([])), "n={n}");
+        assert_eq!(handles(&w.conn, &w.kit), b, "n={n}: kit gets kb's handles");
+        assert_eq!(handles(&w.conn, &w.kb), a, "n={n}: kb gets kit's handles");
+        for m in [&w.kit, &w.kb] {
+            let stamps: Vec<Hlc> = made(&w.conn)
+                .into_iter()
+                .filter(|o| o.kind == "member.set" && o.entity() == Some(m.as_str()))
+                .map(|o| o.hlc)
+                .collect();
+            assert_eq!(stamps.len(), 2 * n, "n={n}: removal + addition per handle");
+            assert!(stamps.windows(2).all(|w| w[0] < w[1]), "n={n}: stamps move forward: {stamps:?}");
+        }
+        devices_agree(&w);
+        w.backup_ok();
+    }
+
+    // 3-way cycle at the 5-handle limit: kit -> kb -> kc -> kit
+    let w = system("up-swap-cycle");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["a1", "a2", "a3", "a4", "a5"]), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 36, &w.kb, &["b1", "b2", "b3", "b4", "b5"]), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 37, &w.kc, &["c1", "c2", "c3", "c4", "c5"]), T, false);
+    let plan =
+        vec![move_handle("a1", &w.kit, &w.kb), move_handle("b1", &w.kb, &w.kc), move_handle("c1", &w.kc, &w.kit)];
+    let h = held_header(&w, 40, plan, &[]);
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([])));
+    assert_eq!(handles(&w.conn, &w.kit), ["a2", "a3", "a4", "a5", "c1"]);
+    assert_eq!(handles(&w.conn, &w.kb), ["b2", "b3", "b4", "b5", "a1"]);
+    assert_eq!(handles(&w.conn, &w.kc), ["c2", "c3", "c4", "c5", "b1"]);
+    devices_agree(&w);
+}
+
+/// D-552: one bad handle move never refuses an unrelated move of the same member, and each entry gets
+/// its own true outcome code (including when a bad entry leaves its giver at the limit).
+#[test]
+fn handle_move_gone_heir_keeps_other_move_of_same_member() {
+    let _g = held::enable_ident3_for_test();
+
+    // gone heir leaves the other move of the same member intact
+    let w = system("up-gone-keeps");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["wren", "robin"]), T, false);
+    let plan = vec![move_handle("wren", &w.kit, &uid(99)), move_handle("robin", &w.kit, &w.kc)];
+    let h = held_header(&w, 40, plan, &[]);
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([refused("gone", &[0])])));
+    assert_eq!((handles(&w.conn, &w.kit), handles(&w.conn, &w.kc)), (vec!["wren".into()], vec!["robin".into()]));
+    devices_agree(&w);
+
+    // id_taken on one move keeps the other move of the same member
+    let w = system("up-id-keeps");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["wren", "robin"]), T, false);
+    let plan = vec![move_handle("wren", &w.kit, &w.kb), move_handle("robin", &w.kit, &w.kc)];
+    let op = header(&w.s1, 40, &w.kit, &[&w.kb], plan, &[]);
+    let mut squat = mk_op(&w.s1, 36, "pref.set", 1, None, 0, json!({"device": "", "key": "x", "value": 1}));
+    squat.id = derived(&op, "edits:0:to");
+    push(&w.conn, &w.s1, squat, T, false);
+    let h = push(&w.conn, &w.s1, op, T + 1, false);
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([refused("id_taken", &[0])])));
+    assert_eq!(handles(&w.conn, &w.kit), ["wren"]);
+    assert_eq!(handles(&w.conn, &w.kb), Vec::<String>::new());
+    assert_eq!(handles(&w.conn, &w.kc), ["robin"]);
+
+    // gone heir means giver keeps its 5th handle, so an incoming move to giver is over limit
+    let w = system("up-gone-recount");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["a1", "a2", "a3", "a4", "a5"]), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 36, &w.kb, &["b1", "b2", "b3", "b4"]), T, false);
+    let plan = vec![move_handle("a1", &w.kit, &uid(99)), move_handle("b1", &w.kb, &w.kit)];
+    let h = held_header(&w, 40, plan, &[]);
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([refused("gone", &[0]), refused("unprocessable", &[1])])));
+    assert_eq!(handles(&w.conn, &w.kit), ["a1", "a2", "a3", "a4", "a5"]);
+    assert_eq!(handles(&w.conn, &w.kb), ["b1", "b2", "b3", "b4"]);
+
+    // a taken handle is caught in step 1, freeing the target's 5th slot for the next entry
+    let w = system("up-taken-slot");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.rin, &["robin"]), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 36, &w.kb, &["b1", "b2", "b3", "b4"]), T, false);
+    w.conn.execute("UPDATE account SET handle = 'wren' WHERE id = ?1", [&w.bob]).unwrap();
+    let plan = vec![move_handle("wren", &w.kit, &w.kb), move_handle("robin", &w.rin, &w.kb)];
+    let h = held_header(&w, 40, plan, &[]);
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([refused("taken", &[0])])));
+    assert_eq!(handles(&w.conn, &w.kit), ["wren"]);
+    assert_eq!(handles(&w.conn, &w.rin), Vec::<String>::new());
+    assert_eq!(handles(&w.conn, &w.kb), ["b1", "b2", "b3", "b4", "robin"]);
+
+    // step 4: a write failure on one entry rolls back, marks that entry, and restarts without it
+    let w = system("up-write-fail-keeps");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["wren", "robin"]), T, false);
+    let plan = vec![move_handle("wren", &w.kit, &w.kb), move_handle("robin", &w.kit, &w.kc)];
+    let h = held_header(&w, 40, plan, &[]);
+    fail_on(&w.conn, "member", &format!("NEW.id = '{}'", w.kb));
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([refused("unprocessable", &[0])])));
+    assert_eq!(handles(&w.conn, &w.kit), ["wren"]);
+    assert_eq!(handles(&w.conn, &w.kb), Vec::<String>::new());
+    assert_eq!(handles(&w.conn, &w.kc), ["robin"]);
+}
+
+/// D-552 step 2: when net counts pass 5, drop the last entry in plan order adding to an over-limit
+/// member (`unprocessable`) and recount, keeping everything else that fits.
+#[test]
+fn handle_move_over_limit_drops_only_what_does_not_fit() {
+    let _g = held::enable_ident3_for_test();
+
+    // simple overflow: only the second move to kb is dropped; the first to kb and the move to kc stand
+    let w = system("up-over-simple");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["a1", "a2", "a3"]), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 36, &w.kb, &["b1", "b2", "b3", "b4"]), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 37, &w.kc, &["c1"]), T, false);
+    let plan =
+        vec![move_handle("a1", &w.kit, &w.kb), move_handle("a2", &w.kit, &w.kb), move_handle("a3", &w.kit, &w.kc)];
+    let h = held_header(&w, 40, plan, &[]);
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([refused("unprocessable", &[1])])));
+    assert_eq!(handles(&w.conn, &w.kit), ["a2"]);
+    assert_eq!(handles(&w.conn, &w.kb), ["b1", "b2", "b3", "b4", "a1"]);
+    assert_eq!(handles(&w.conn, &w.kc), ["c1", "a3"]);
+    devices_agree(&w);
+
+    // swap + overflow at the limit: drops only the extra move to kb, keeps the 1-for-1 swap
+    let w = system("up-over-swap");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &["a1", "a2", "a3", "a4", "a5"]), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 36, &w.kb, &["b1", "b2", "b3", "b4", "b5"]), T, false);
+    let plan =
+        vec![move_handle("a1", &w.kit, &w.kb), move_handle("a2", &w.kit, &w.kb), move_handle("b1", &w.kb, &w.kit)];
+    let h = held_header(&w, 40, plan, &[]);
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([refused("unprocessable", &[1])])));
+    assert_eq!(handles(&w.conn, &w.kit), ["a2", "a3", "a4", "a5", "b1"]);
+    assert_eq!(handles(&w.conn, &w.kb), ["b2", "b3", "b4", "b5", "a1"]);
+    devices_agree(&w);
+    w.backup_ok();
+}
+
+/// D-552: a 5-for-5 swap after staggered handle edits produces identical state across live projection,
+/// `project::rebuild`, devices, backup verification, and export/import.
+#[test]
+fn handle_swap_rebuild_matches_live() {
+    let _g = held::enable_ident3_for_test();
+    let mut w = system("up-swap-rebuild");
+    let a = ["a1", "a2", "a3", "a4", "a5"];
+    let b = ["b1", "b2", "b3", "b4", "b5"];
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.kit, &a), T, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 36, &w.kb, &b), T, false);
+    let mut plan: Vec<Value> = a.iter().map(|h| move_handle(h, &w.kit, &w.kb)).collect();
+    plan.extend(b.iter().map(|h| move_handle(h, &w.kb, &w.kit)));
+    let h = held_header(&w, 40, plan, &[]);
+    // edit both lists after the header at different stamps so each member starts from its own clock
+    push(&w.conn, &w.s1, set_handles(&w.s1, 50, &w.kit, &a), T + 2, false);
+    push(&w.conn, &w.s1, set_handles(&w.s1, 55, &w.kb, &b), T + 4, false);
+    resolve(&w, 60, &h, "apply");
+    assert_eq!(outcomes(&w.conn, &h), Some(json!([])));
+    assert_eq!(handles(&w.conn, &w.kit), b);
+    assert_eq!(handles(&w.conn, &w.kb), a);
+    let live_made = made(&w.conn);
+
+    project::rebuild(&mut w.conn).unwrap();
+    assert_eq!(made(&w.conn), live_made);
+    assert_eq!(handles(&w.conn, &w.kit), b);
+    assert_eq!(handles(&w.conn, &w.kb), a);
+    devices_agree(&w);
+    w.backup_ok();
+
+    // export / import keeps the exact same ops and final handles
+    chorus_server::export_job::build(&w.env.cfg, &w.conn, "swap1", &w.acct, T + HOUR, &mut |_| true).unwrap();
+    let zip = chorus_server::export_job::dir(&w.env.cfg).join("swap1.zip");
+    let dst = Env::new("up-swap-import");
+    {
+        let (_l, mut conn) = dst.open_server();
+        chorus_server::import::import_account(&dst.cfg, &mut conn, &zip, &Default::default(), T + 2 * HOUR).unwrap();
+    }
+    let (_l, conn) = dst.open_server();
+    assert_eq!(handles(&conn, &w.kit), b);
+    assert_eq!(handles(&conn, &w.kb), a);
+    let snap = backup::create(&dst.cfg, None).unwrap();
+    backup::check_restorable(&snap, &dst.root).unwrap();
+}
+
+/// D-552 step 5: a half lost in a restore rebases on its member's current list and stamps strictly
+/// above that member's clock (never taking the other half's stamp).
+#[test]
+fn handle_swap_restore_missing_half_rebases_and_advances_stamp() {
+    let _g = held::enable_ident3_for_test();
+
+    // (a) swap where restore kept all removals + first two additions to kb, lost the 3rd addition to kb,
+    //     and kb also gained an unrelated handle afterwards: missing half must rebase and beat kb's clock
+    //     (not reuse the older removal's stamp).
+    let a = ["a1", "a2", "a3"];
+    let b = ["b1", "b2", "b3"];
+    let make_plan = |w: &World| {
+        let mut p: Vec<Value> = a.iter().map(|h| move_handle(h, &w.kit, &w.kb)).collect();
+        p.extend(b.iter().map(|h| move_handle(h, &w.kb, &w.kit)));
+        p
+    };
+    let w1 = system("up-rswap-src");
+    push(&w1.conn, &w1.s1, set_handles(&w1.s1, 35, &w1.kit, &a), T, false);
+    push(&w1.conn, &w1.s1, set_handles(&w1.s1, 36, &w1.kb, &b), T, false);
+    let h1 = held_header(&w1, 40, make_plan(&w1), &[]);
+    resolve(&w1, 60, &h1, "apply");
+    let first = made(&w1.conn);
+    let missing_id = derived(&h1, "edits:2:to");
+    let removal_op = first.iter().find(|o| o.id == derived(&h1, "edits:2")).unwrap().clone();
+
+    let mut w2 = system("up-rswap-dst");
+    push(&w2.conn, &w2.s1, set_handles(&w2.s1, 35, &w2.kit, &a), T, false);
+    push(&w2.conn, &w2.s1, set_handles(&w2.s1, 36, &w2.kb, &b), T, false);
+    let h2 = held_header(&w2, 40, make_plan(&w2), &[]);
+    assert_eq!(h2.id, h1.id);
+    reconcile::start(&w2.conn, T + 3).unwrap();
+    for o in &first {
+        if o.id == missing_id || o.kind == "remap.unpacked" {
+            continue;
+        }
+        let (ack, _) = ingest::accept(&w2.conn, &w2.s1, o.clone(), T + 3, true).unwrap();
+        assert!(ack.error.is_none(), "{:?}", ack.error);
+    }
+    // kb now has ["a1", "a2"]; add an unrelated handle on kb with a later clock than removal_op
+    let extra = push(&w2.conn, &w2.s1, set_handles(&w2.s1, 55, &w2.kb, &["a1", "a2", "extra"]), T + 4, false);
+    assert!(extra.hlc > removal_op.hlc);
+    resolve(&w2, 61, &h2, "apply");
+    let repaired = oplog::by_id(&w2.conn, &missing_id).unwrap().unwrap();
+    assert!(repaired.hlc > extra.hlc, "stamped above kb's clock, not the removal's: {} vs {}", repaired.hlc, extra.hlc);
+    assert_eq!(handles(&w2.conn, &w2.kb), ["a1", "a2", "extra", "a3"]);
+    assert_eq!(handles(&w2.conn, &w2.kit), b);
+    project::rebuild(&mut w2.conn).unwrap();
+    assert_eq!(handles(&w2.conn, &w2.kb), ["a1", "a2", "extra", "a3"]);
+    assert_eq!(handles(&w2.conn, &w2.kit), b);
+    devices_agree(&w2);
+    w2.backup_ok();
+
+    // (b) lost addition half when giver's clock was far ahead of heir's: heir must stamp at `at`, not
+    //     giver's high stamp.
+    let w3 = system("up-rhalf-src");
+    let h3 = held_header(&w3, 40, vec![move_handle("wren", &w3.kit, &w3.kb)], &[]);
+    let kit_hi = push(&w3.conn, &w3.s1, set_handles(&w3.s1, 75, &w3.kit, &["wren", "robin"]), T + 10, false);
+    resolve(&w3, 80, &h3, "apply");
+    let off_op = oplog::by_id(&w3.conn, &derived(&h3, "edits:0")).unwrap().unwrap();
+    assert!(off_op.hlc > kit_hi.hlc);
+
+    let mut w4 = system("up-rhalf-dst");
+    let h4 = held_header(&w4, 40, vec![move_handle("wren", &w4.kit, &w4.kb)], &[]);
+    push(&w4.conn, &w4.s1, set_handles(&w4.s1, 75, &w4.kit, &["wren", "robin"]), T + 10, false);
+    reconcile::start(&w4.conn, T + 11).unwrap();
+    let (ack, _) = ingest::accept(&w4.conn, &w4.s1, off_op.clone(), T + 11, true).unwrap();
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    resolve(&w4, 81, &h4, "apply");
+    let on_op = oplog::by_id(&w4.conn, &derived(&h4, "edits:0:to")).unwrap().unwrap();
+    let at = Hlc { node: SERVER_NODE, ..h4.hlc };
+    assert_eq!(on_op.hlc, at, "heir stamps from its own clock (>= at), not giver's {}", off_op.hlc);
+    assert_eq!(handles(&w4.conn, &w4.kb), ["wren"]);
+    project::rebuild(&mut w4.conn).unwrap();
+    assert_eq!(handles(&w4.conn, &w4.kb), ["wren"]);
+    devices_agree(&w4);
+    w4.backup_ok();
+
+    // (c) partial swap restore stopped mid-removals: `edits:0`, `edits:1`, `edits:2` survived (advancing
+    //     both members' clocks), while `edits:3` (kb still holds `b2`) and all four additions were lost.
+    //     Reapplying writes the missing removal and all four additions, rebasing on current lists with
+    //     strictly advancing stamps per member.
+    let mut w5 = system("up-rswap-partial");
+    push(&w5.conn, &w5.s1, set_handles(&w5.s1, 35, &w5.kit, &["a1", "a2"]), T, false);
+    push(&w5.conn, &w5.s1, set_handles(&w5.s1, 36, &w5.kb, &["b1", "b2"]), T, false);
+    let swap2 = vec![
+        move_handle("a1", &w5.kit, &w5.kb),
+        move_handle("a2", &w5.kit, &w5.kb),
+        move_handle("b1", &w5.kb, &w5.kit),
+        move_handle("b2", &w5.kb, &w5.kit),
+    ];
+    let h5_src = {
+        let w_src = system("up-rswap-partial-src");
+        push(&w_src.conn, &w_src.s1, set_handles(&w_src.s1, 35, &w_src.kit, &["a1", "a2"]), T, false);
+        push(&w_src.conn, &w_src.s1, set_handles(&w_src.s1, 36, &w_src.kb, &["b1", "b2"]), T, false);
+        let h = held_header(&w_src, 40, swap2.clone(), &[]);
+        resolve(&w_src, 60, &h, "apply");
+        (h, made(&w_src.conn))
+    };
+    let h5 = held_header(&w5, 40, swap2, &[]);
+    assert_eq!(h5.id, h5_src.0.id);
+    reconcile::start(&w5.conn, T + 5).unwrap();
+    let keep: Vec<String> = ["edits:0", "edits:1", "edits:2"].into_iter().map(|n| derived(&h5, n)).collect();
+    for o in &h5_src.1 {
+        if keep.contains(&o.id) {
+            let (ack, _) = ingest::accept(&w5.conn, &w5.s1, o.clone(), T + 5, true).unwrap();
+            assert!(ack.error.is_none(), "{:?}", ack.error);
+        }
+    }
+    let kb_before = oplog::by_id(&w5.conn, &derived(&h5, "edits:2")).unwrap().unwrap().hlc;
+    let kit_before = oplog::by_id(&w5.conn, &derived(&h5, "edits:1")).unwrap().unwrap().hlc;
+    resolve(&w5, 81, &h5, "apply");
+    let e3_off = oplog::by_id(&w5.conn, &derived(&h5, "edits:3")).unwrap().unwrap();
+    let e0_on = oplog::by_id(&w5.conn, &derived(&h5, "edits:0:to")).unwrap().unwrap();
+    let e1_on = oplog::by_id(&w5.conn, &derived(&h5, "edits:1:to")).unwrap().unwrap();
+    let e2_on = oplog::by_id(&w5.conn, &derived(&h5, "edits:2:to")).unwrap().unwrap();
+    let e3_on = oplog::by_id(&w5.conn, &derived(&h5, "edits:3:to")).unwrap().unwrap();
+    assert!(kb_before < e3_off.hlc && e3_off.hlc < e0_on.hlc && e0_on.hlc < e1_on.hlc, "kb stamps strictly advance");
+    assert!(kit_before < e2_on.hlc && e2_on.hlc < e3_on.hlc, "kit stamps strictly advance");
+    assert_eq!(handles(&w5.conn, &w5.kit), ["b1", "b2"]);
+    assert_eq!(handles(&w5.conn, &w5.kb), ["a1", "a2"]);
+    project::rebuild(&mut w5.conn).unwrap();
+    assert_eq!(handles(&w5.conn, &w5.kit), ["b1", "b2"]);
+    assert_eq!(handles(&w5.conn, &w5.kb), ["a1", "a2"]);
+    devices_agree(&w5);
+    w5.backup_ok();
+}
+
+/// D-552: ordinary remaps without dependent moves produce the exact same ops as before.
+#[test]
+fn ordinary_remap_without_dependent_moves_keeps_ops() {
+    let _g = held::enable_ident3_for_test();
+    let w = system("up-ordinary");
+    let sw = push(&w.conn, &w.s1, switch_op(&w.s1, 35, &w.rin, T), T, false);
+    let h = push(&w.conn, &w.s1, header(&w.s1, 40, &w.kit, &[&w.kb], usual(&w), &[&sw.id]), T + 1, false);
+    let at = Hlc { node: SERVER_NODE, ..h.hlc };
+    let ops = made(&w.conn);
+    let summary: Vec<(String, String, Option<String>, Value, Hlc)> =
+        ops.iter().map(|o| (o.id.clone(), o.kind.clone(), o.entity_id.clone(), o.payload.clone(), o.hlc)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (derived(&h, "edits:0"), "member.archive".into(), Some(w.kit.clone()), json!({}), at),
+            (derived(&h, "edits:1"), "member.set".into(), Some(w.kit.clone()), json!({"handles": []}), at),
+            (derived(&h, "edits:1:to"), "member.set".into(), Some(w.kb.clone()), json!({"handles": ["wren"]}), at),
+            (derived(&h, "edits:2"), "group.add_member".into(), Some(group()), json!({"member_id": w.kb}), at,),
+            (
+                derived(&h, "edits:marker"),
+                "remap.unpacked".into(),
+                None,
+                json!({"remap_op_id": h.id, "part": "edits", "outcomes": []}),
+                at,
+            ),
+            (
+                derived(&h, "trash:0"),
+                "front.change".into(),
+                Some(w.acct.clone()),
+                json!({"action": "retract", "target_op_id": sw.id}),
+                at,
+            ),
+            (
+                derived(&h, "trash:marker"),
+                "remap.unpacked".into(),
+                None,
+                json!({"remap_op_id": h.id, "part": "trash", "outcomes": []}),
+                at,
+            ),
+        ]
+    );
+    devices_agree(&w);
+    w.backup_ok();
+
+    // two disjoint handle moves (no shared members, no recent edits): exact ids, payloads and `at` stamp
+    let w = system("up-ordinary-disjoint");
+    push(&w.conn, &w.s1, set_handles(&w.s1, 35, &w.rin, &["robin"]), T, false);
+    let plan = vec![move_handle("wren", &w.kit, &w.kb), move_handle("robin", &w.rin, &w.kc)];
+    let h = push(&w.conn, &w.s1, header(&w.s1, 40, &w.kit, &[&w.kb], plan, &[]), T + 1, false);
+    let at = Hlc { node: SERVER_NODE, ..h.hlc };
+    let mut got: Vec<(String, String, Option<String>, Value, Hlc)> =
+        made(&w.conn).into_iter().map(|o| (o.id, o.kind, o.entity_id, o.payload, o.hlc)).collect();
+    let mut want = vec![
+        (derived(&h, "edits:0"), "member.set".into(), Some(w.kit.clone()), json!({"handles": []}), at),
+        (derived(&h, "edits:0:to"), "member.set".into(), Some(w.kb.clone()), json!({"handles": ["wren"]}), at),
+        (derived(&h, "edits:1"), "member.set".into(), Some(w.rin.clone()), json!({"handles": []}), at),
+        (derived(&h, "edits:1:to"), "member.set".into(), Some(w.kc.clone()), json!({"handles": ["robin"]}), at),
+        (
+            derived(&h, "edits:marker"),
+            "remap.unpacked".into(),
+            None,
+            json!({"remap_op_id": h.id, "part": "edits", "outcomes": []}),
+            at,
+        ),
+        (
+            derived(&h, "trash:marker"),
+            "remap.unpacked".into(),
+            None,
+            json!({"remap_op_id": h.id, "part": "trash", "outcomes": []}),
+            at,
+        ),
+    ];
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(got, want);
+    devices_agree(&w);
+    w.backup_ok();
 }
 
 /// The budget for the edits part (SPEC §9, D-548): unpacking 250 edits of an account with 10,000 switches,
