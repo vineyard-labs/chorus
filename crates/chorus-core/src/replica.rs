@@ -222,7 +222,7 @@ impl Replica {
                 && o.seq.is_none()
             {
                 // but a change deleted for good is, whatever its seq
-                if !op::is_held_erased(&o.payload) {
+                if !self.store.erased_for_good(&o) {
                     continue;
                 }
                 o.set_local_seq(mine.seq);
@@ -250,7 +250,7 @@ impl Replica {
     fn take_copy(&mut self, o: Record) {
         match (self.store.ops.get(&o.id), &o) {
             (Some(current), _) if current.change_to(&o) == CopyChange::Same => return,
-            (Some(Record::WithEvidence(_)), Record::Unsigned(new)) if !op::is_held_erased(&new.payload) => return,
+            (Some(Record::WithEvidence(_)), Record::Unsigned(new)) if !self.store.erased_for_good(new) => return,
             _ => {}
         }
         // the clock must be above anything this tab can see, or an op it makes next can sort
@@ -982,8 +982,8 @@ impl Replica {
             }
         }
         if let Some(account) = self.store.account.clone() {
-            let hs = self.store.held_sync.as_ref();
-            let named = after.hidden.iter().filter(|id| !hs.is_some_and(|h| h.purged_there(id))).any(|id| {
+            // (a purged op is no held change, so it gives the account no front system either)
+            let named = after.hidden.difference(&after.purged).any(|id| {
                 self.store.shown(id).is_some_and(|o| {
                     o.scope.strip_prefix("account:") == Some(account.as_str())
                         && crate::front_history::is_named_kind(&o.kind)

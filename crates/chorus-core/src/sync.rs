@@ -2872,14 +2872,21 @@ impl MemStore {
         self.put_row(Record::Unsigned(op));
     }
 
+    /// Whether `o` is the tombstone of a change this account deleted for good, which nothing replaces: the
+    /// marker ([`crate::op::is_held_erased`]) where an erase reaches
+    /// ([`crate::identity::held::erase_reaches`]). Under any other op the marker is a tombstone like an
+    /// operator's: the server's content still takes its place (D-553).
+    pub(crate) fn erased_for_good(&self, o: &Op) -> bool {
+        crate::op::is_held_erased(&o.payload) && crate::identity::held::erase_reaches(o, self.account.as_deref())
+    }
+
     /// The one place a row enters `ops`, wherever it comes from: the server, the disk, another tab, a
     /// takeover. So here, and only here, a change deleted for good stays deleted (I2a2c E2): a copy of
-    /// an op whose row is the marked tombstone ([`crate::op::is_held_erased`]), or which the adopted
-    /// held evidence lists as erased, comes in as that tombstone, without its content.
+    /// an op whose row is its tombstone ([`MemStore::erased_for_good`]), or which the adopted held
+    /// evidence lists as erased, comes in as that tombstone, without its content.
     pub(crate) fn put_row(&mut self, mut record: Record) {
-        let gone = |p: &serde_json::Value| crate::op::is_held_erased(p);
-        if !gone(&record.payload)
-            && (self.ops.get(&record.id).is_some_and(|r| gone(&r.payload))
+        if !self.erased_for_good(record.op())
+            && (self.ops.get(&record.id).is_some_and(|r| self.erased_for_good(r.op()))
                 || self.held_sync.as_ref().is_some_and(|h| h.erases(&record)))
         {
             // a receipt was for the body that goes

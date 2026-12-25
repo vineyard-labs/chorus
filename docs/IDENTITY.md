@@ -771,12 +771,13 @@ discarded, reversed), not by every switch.
   counter with the server's node. That is after the header and before the device's next write, also when
   the device's clock is ahead and it only counts up, so anything the person changed after confirming
   wins and is recorded `superseded`. Entries need no order among themselves: no two write one field.
+  Handle moves are the exception to both, below.
 - `handle.move` entries of `edits` are judged together on their end state (D-552) so handle swaps and
   cycles at the 5-handle limit succeed whole: (1) each entry is judged alone first (`id_taken`,
-  `superseded` when `from` no longer holds the handle, `gone`, and `taken` ignoring a holder giving the
-  handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
+  `superseded` when `from` no longer holds the handle, `gone`, and `taken` by `handles::taken_unless`, not
+  counting a holder giving the handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
   member exceeds 5 the last entry in plan order adding to an over-limit member is dropped
-  (`unprocessable`), re-running `taken` if any entry was dropped; (3) in one savepoint all removals are
+  (`unprocessable`) and the counts are made again; (3) in one savepoint all removals are
   written and then all additions, in plan order, each op judged by `ingest::refusal_of` and stamped
   strictly above its own member's fresh `handles` clock and never below `at`; (4) a non-transient write
   refusal or failure rolls back the savepoint, records that entry's code and restarts without it (a
@@ -2529,7 +2530,7 @@ Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It 
 for proven never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in
 a follower surface.
 
-**The marker (I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
+**The marker (D-553, I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
 exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is
 never taken for it. **Only an admitted erase writes it**: `purge::erase_never_applied_held_op` takes an
 `Admitted`, which only `admit_erase_group` makes. A pushed marker is refused whatever the kind and whoever
@@ -2544,7 +2545,13 @@ ledger-moving ops:
   tombstone, in what it saved too. This is the only word on which it drops content, and it is final:
   no copy from anywhere (the server, the disk, another tab, a restore) puts the content back.
 - `purged`, the others: the device folds them as purged and leaves them out of its view, as the server
-  does, and **keeps its copy** (D-463).
+  does, and **keeps its copy** (D-463). That holds for a switch that had come into effect too (Q75).
+  It needs held review: a device folds no evidence while the account has it off, so such a switch
+  stays visible there until the turn-on, and leaves the view then.
+
+The marker is final only on the ops an erase can reach, the account's own ledger ops
+(`held::erase_reaches`). On any other op it is a tombstone like an operator's: a device takes the
+server's content over it, and a server refuses one that a device sends back in a restore window.
 
 Older evidence without the lists parses as none, and an older client reads past them.
 

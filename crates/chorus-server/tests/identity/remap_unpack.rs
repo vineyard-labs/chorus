@@ -495,18 +495,63 @@ fn transient_error_fails_the_push() {
     assert_eq!(noted, 1, "the entry is what met the lock");
 }
 
+/// The same in the middle of the handle moves, which are written together (D-552): the removal is made
+/// already when its addition meets the lock. No code is recorded for it, and the move is made whole when
+/// the push comes again.
+#[test]
+fn transient_error_among_the_handle_moves_fails_the_push() {
+    let _g = held::enable_ident3_for_test();
+    let w = system("up-busy-handles");
+    let h = held_header(&w, 40, usual(&w), &[]);
+    let side = w.env.root.join("side.db");
+    let other = Connection::open(&side).unwrap();
+    other.execute_batch("CREATE TABLE side_note (x)").unwrap();
+    w.conn.execute("ATTACH ?1 AS side", [side.to_str().unwrap()]).unwrap();
+    // the op that gives the heir the handle also writes to the locked database, and says that the
+    // removal was in the log by then
+    w.conn
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER slow AFTER INSERT ON main.op WHEN NEW.id = '{}'
+             BEGIN INSERT INTO side_note SELECT count(*) FROM main.op WHERE id = '{}'; END",
+            derived(&h, "edits:1:to"),
+            derived(&h, "edits:1")
+        ))
+        .unwrap();
+    w.conn.busy_timeout(Duration::from_millis(50)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE; INSERT INTO side_note VALUES (0)").unwrap();
+
+    let apply = resolve_op(&w.s1, 60, &whole(&h), "apply");
+    let before = oplog::count(&w.conn).unwrap();
+    w.conn.execute_batch("BEGIN").unwrap();
+    let err = ingest::accept(&w.conn, &w.s1, apply.clone(), T + HOUR, false).expect_err("the push must fail");
+    w.conn.execute_batch("ROLLBACK").unwrap();
+    assert!(db::is_busy(&err), "{err:#}");
+    assert_eq!((oplog::count(&w.conn).unwrap(), outcomes(&w.conn, &h)), (before, None));
+    assert_eq!(handles(&w.conn, &w.kit), ["wren"], "the removal went with it");
+
+    other.execute_batch("ROLLBACK").unwrap();
+    push(&w.conn, &w.s1, apply, T + HOUR, false);
+    assert_usual_made(&w, &h);
+    let noted: Vec<i64> = {
+        let mut st = w.conn.prepare("SELECT x FROM side_note").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    assert_eq!(noted, [1], "the addition is what met the lock, after its removal");
+}
+
 /// SQLite ends the whole transaction for some failures. An entry that meets one, an edit or a move to
 /// Trash, fails the push: the entries after it would otherwise each be committed alone, without the
 /// decision that asked for them.
 #[test]
 fn a_failure_that_ends_the_transaction_stops_the_unpack() {
     let _g = held::enable_ident3_for_test();
-    for entry in ["edits:0", "trash:0"] {
-        let w = system(&format!("up-over-{}", &entry[..5]));
+    for (i, entry) in ["edits:0", "edits:2:to", "trash:0"].into_iter().enumerate() {
+        let w = system(&format!("up-over-{i}"));
         for n in [35, 36] {
             push(&w.conn, &w.s1, switch_op(&w.s1, n, &w.rin, T), T, false);
         }
-        let h = held_header(&w, 40, vec![archive(&w.kc), add_to(&group(), &w.kb)], &[&uid(35), &uid(36)]);
+        let edits = vec![archive(&w.kc), add_to(&group(), &w.kb), move_handle("wren", &w.kit, &w.kb)];
+        let h = held_header(&w, 40, edits, &[&uid(35), &uid(36)]);
         w.conn
             .execute_batch(&format!(
                 "CREATE TEMP TRIGGER fatal BEFORE INSERT ON main.op WHEN NEW.id = '{}'
@@ -527,7 +572,7 @@ fn a_failure_that_ends_the_transaction_stops_the_unpack() {
         w.conn.execute_batch("DROP TRIGGER fatal").unwrap();
         push(&w.conn, &w.s1, apply, T + HOUR, false);
         assert_eq!(outcomes(&w.conn, &h), Some(json!([])), "{entry}");
-        assert_eq!(kinds(&w.conn).len(), 6, "{entry}: two edits, two switches, two records");
+        assert_eq!(kinds(&w.conn).len(), 8, "{entry}: two edits, a move's two halves, two switches, two records");
         devices_agree(&w);
     }
 }
@@ -1403,7 +1448,9 @@ fn handle_swap_restore_missing_half_rebases_and_advances_stamp() {
     w5.backup_ok();
 }
 
-/// D-552: ordinary remaps without dependent moves produce the exact same ops as before.
+/// D-552: a remap whose handle moves don't depend on each other makes the ops it made before, by id and
+/// payload, and by stamp where neither list was edited since. Only their order in the log is another:
+/// every removal comes before the first addition.
 #[test]
 fn ordinary_remap_without_dependent_moves_keeps_ops() {
     let _g = held::enable_ident3_for_test();
@@ -1453,12 +1500,12 @@ fn ordinary_remap_without_dependent_moves_keeps_ops() {
     let plan = vec![move_handle("wren", &w.kit, &w.kb), move_handle("robin", &w.rin, &w.kc)];
     let h = push(&w.conn, &w.s1, header(&w.s1, 40, &w.kit, &[&w.kb], plan, &[]), T + 1, false);
     let at = Hlc { node: SERVER_NODE, ..h.hlc };
-    let mut got: Vec<(String, String, Option<String>, Value, Hlc)> =
+    let got: Vec<(String, String, Option<String>, Value, Hlc)> =
         made(&w.conn).into_iter().map(|o| (o.id, o.kind, o.entity_id, o.payload, o.hlc)).collect();
-    let mut want = vec![
+    let want = vec![
         (derived(&h, "edits:0"), "member.set".into(), Some(w.kit.clone()), json!({"handles": []}), at),
-        (derived(&h, "edits:0:to"), "member.set".into(), Some(w.kb.clone()), json!({"handles": ["wren"]}), at),
         (derived(&h, "edits:1"), "member.set".into(), Some(w.rin.clone()), json!({"handles": []}), at),
+        (derived(&h, "edits:0:to"), "member.set".into(), Some(w.kb.clone()), json!({"handles": ["wren"]}), at),
         (derived(&h, "edits:1:to"), "member.set".into(), Some(w.kc.clone()), json!({"handles": ["robin"]}), at),
         (
             derived(&h, "edits:marker"),
@@ -1475,9 +1522,7 @@ fn ordinary_remap_without_dependent_moves_keeps_ops() {
             at,
         ),
     ];
-    got.sort_by(|a, b| a.0.cmp(&b.0));
-    want.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(got, want);
+    assert_eq!(got, want, "in log order");
     devices_agree(&w);
     w.backup_ok();
 }

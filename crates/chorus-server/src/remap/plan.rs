@@ -13,7 +13,8 @@
 //!   is in the log, so a rebuild, a backup and every device have it, and it is the only state.
 //! - **What**: ids `UUIDv5(header id, "<part>:<index>")` (a handle move's second op adds `:to`, a part's
 //!   record is `<part>:marker`), device `server`, the header's times, and the header's stamp with the
-//!   server's node, so that anything the person wrote after confirming wins.
+//!   server's node, so that anything the person wrote after confirming wins (a handle move's op goes above
+//!   its member's last edit of the list instead, below).
 //! - **Each entry stands alone** ([`Unpack::edit`], [`Unpack::trash`]): judged by the checks a pushed op
 //!   gets (`ingest::refusal_of`) and stored in its own savepoint, one after the other. An entry that can't
 //!   be made is recorded by code and nothing else is lost; only a failure that says nothing about the entry
@@ -45,7 +46,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ingest::{self, Replay, SERVER_DEVICE, SERVER_NODE, Session};
-use crate::{db, held, oplog};
+use crate::{db, handles, held, oplog};
 
 /// The two parts of a plan, by the names their entries, records and ids go by.
 const EDITS: &str = "edits";
@@ -356,6 +357,28 @@ struct HandleMove {
     to_has: bool,
 }
 
+impl HandleMove {
+    /// Whether it takes the handle off `from`.
+    fn removes(&self) -> bool {
+        !self.off && self.holds
+    }
+
+    /// Count what it changes: `by` 1 when it is made, -1 when it is dropped again.
+    fn count(&self, counts: &mut BTreeMap<String, isize>, by: isize) {
+        if self.removes() {
+            *counts.entry(self.from.clone()).or_default() -= by;
+        }
+        if self.adds() {
+            *counts.entry(self.to.clone()).or_default() += by;
+        }
+    }
+
+    /// Whether it puts the handle on `to`, where it is not yet.
+    fn adds(&self) -> bool {
+        !self.on && !self.to_has
+    }
+}
+
 /// Strictly above `clock` and never below `at` (D-552 step 3): every op on a member's `handles`
 /// advances that member's clock so rebuild and devices fold the same final list.
 fn stamp_for(clock: Option<Hlc>, at: Hlc) -> Hlc {
@@ -408,10 +431,10 @@ impl Unpack<'_> {
 
     /// Judge and write all `handle.move` entries of `EDITS` on their end state (D-552):
     /// 1. Judge each entry alone first (`id_taken`, `superseded`, `gone`, `taken`, ignoring a holder that
-    ///    gives the handle up in this same plan).
+    ///    gives the handle up in this same plan). A plan names a handle once (`plan_problem`), so that
+    ///    holder is the entry's own `from`, and dropping one entry can't make another one `taken`.
     /// 2. Compute each member's net handle count; while any member exceeds [`MAX_CLAIMS`], drop the last
-    ///    entry in plan order adding to an over-limit member (`unprocessable`) and recount. If any entry
-    ///    was dropped, re-run `taken` on those left.
+    ///    entry in plan order adding to an over-limit member (`unprocessable`) and recount.
     /// 3. In one savepoint write all removals, then all additions, in plan order; each addition is still
     ///    judged by `ingest::refusal_of`, and each op is stamped strictly above its member's fresh
     ///    `handles` clock and never below `at`.
@@ -428,8 +451,10 @@ impl Unpack<'_> {
         const SET: &str = "member.set";
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
 
-        // Step 1a: judge each entry alone for `id_taken`, `superseded`, and `gone`.
+        // Step 1: judge each entry alone.
         let mut survivors: Vec<HandleMove> = Vec::with_capacity(moves.len());
+        // how many handles each member has now
+        let mut held: BTreeMap<String, isize> = BTreeMap::new();
         for &(index, entry) in moves {
             let payload = &entry["payload"];
             let (handle, from, to) = (text(&payload["handle"]), text(&payload["from"]), text(&payload["to"]));
@@ -464,54 +489,36 @@ impl Unpack<'_> {
                 continue;
             }
             let to_has = heir.as_ref().is_some_and(|m| m.handles.iter().any(|h| h == &handle));
-            survivors.push(HandleMove { index, from_op_id, to_op_id, handle, from, to, off, on, holds, to_has });
-        }
-
-        // Step 1b: judge `taken` on the entries left, ignoring holders giving the handle up in this plan.
-        let mut step1_taken = Vec::new();
-        while self.drop_taken(&mut survivors, &mut step1_taken)? {}
-        for (why, idx) in step1_taken {
-            not_made.entry(why).or_default().insert(idx);
+            for (id, row) in [(&from, &giver), (&to, &heir)] {
+                held.insert(id.clone(), row.as_ref().map_or(0, |m| m.handles.len()) as isize);
+            }
+            let entry = HandleMove { index, from_op_id, to_op_id, handle, from, to, off, on, holds, to_has };
+            let giving_up = entry.removes().then_some(entry.from.as_str());
+            if !on && handles::taken_unless(self.conn, &entry.handle, self.account, Some(&entry.to), giving_up)? {
+                not_made.entry(NotMade::TAKEN).or_default().insert(index);
+                continue;
+            }
+            survivors.push(entry);
         }
 
         // Steps 2-4: trim over-limit members, write removals then additions in one savepoint, and on a
         // non-transient write failure roll back and restart without the failing entry.
         loop {
             let mut working = survivors.clone();
-            let mut pass_dropped: Vec<(NotMade, usize)> = Vec::new();
-            loop {
-                let mut dropped_over = false;
-                loop {
-                    let counts = self.net_handle_counts(&working)?;
-                    let Some(pos) = working.iter().rposition(|m| {
-                        !m.on && !m.to_has && counts.get(&m.to).copied().unwrap_or(0) > MAX_CLAIMS as isize
-                    }) else {
-                        break;
-                    };
-                    let removed = working.remove(pos);
-                    pass_dropped.push((NotMade::UNPROCESSABLE, removed.index));
-                    dropped_over = true;
-                }
-                if !dropped_over {
-                    break;
-                }
-                if !self.drop_taken(&mut working, &mut pass_dropped)? {
-                    break;
-                }
-            }
-
-            if working.is_empty() {
-                for (why, idx) in pass_dropped {
-                    not_made.entry(why).or_default().insert(idx);
-                }
-                return Ok(Vec::new());
+            let mut over_limit: Vec<usize> = Vec::new();
+            let mut counts = held.clone();
+            working.iter().for_each(|m| m.count(&mut counts, 1));
+            while let Some(pos) = working.iter().rposition(|m| m.adds() && counts[&m.to] > MAX_CLAIMS as isize) {
+                let dropped = working.remove(pos);
+                dropped.count(&mut counts, -1);
+                over_limit.push(dropped.index);
             }
 
             let mut failed_at: Option<usize> = None;
             let attempt = db::savepoint(self.conn, "unpack_handles", || {
                 let mut ops = Vec::new();
                 for m in &working {
-                    if m.off || !m.holds {
+                    if !m.removes() {
                         continue;
                     }
                     failed_at = Some(m.index);
@@ -542,8 +549,8 @@ impl Unpack<'_> {
 
             match attempt {
                 Ok(ops) => {
-                    for (why, idx) in pass_dropped {
-                        not_made.entry(why).or_default().insert(idx);
+                    if !over_limit.is_empty() {
+                        not_made.entry(NotMade::UNPROCESSABLE).or_default().extend(over_limit);
                     }
                     return Ok(ops);
                 }
@@ -561,79 +568,9 @@ impl Unpack<'_> {
                     });
                     not_made.entry(why).or_default().insert(idx);
                     survivors.retain(|m| m.index != idx);
-                    let mut retry_taken = Vec::new();
-                    while self.drop_taken(&mut survivors, &mut retry_taken)? {}
-                    for (t_why, t_idx) in retry_taken {
-                        not_made.entry(t_why).or_default().insert(t_idx);
-                    }
                 }
             }
         }
-    }
-
-    /// Net handle count per member if every entry in `working` were applied.
-    fn net_handle_counts(&self, working: &[HandleMove]) -> anyhow::Result<BTreeMap<String, isize>> {
-        let mut counts: BTreeMap<String, isize> = BTreeMap::new();
-        for m in working {
-            for id in [&m.from, &m.to] {
-                if !counts.contains_key(id) {
-                    let n = self.member(id)?.map_or(0, |row| row.handles.len()) as isize;
-                    counts.insert(id.clone(), n);
-                }
-            }
-            if !m.off && m.holds {
-                *counts.get_mut(&m.from).unwrap() -= 1;
-            }
-            if !m.on && !m.to_has {
-                *counts.get_mut(&m.to).unwrap() += 1;
-            }
-        }
-        Ok(counts)
-    }
-
-    /// Drop any entry in `list` whose handle is taken by an account or by another member that is not
-    /// giving it up in `list`. Returns whether anything was dropped.
-    fn drop_taken(&self, list: &mut Vec<HandleMove>, dropped: &mut Vec<(NotMade, usize)>) -> anyhow::Result<bool> {
-        let giving_up: BTreeSet<(String, String)> =
-            list.iter().filter(|m| !m.off && m.holds).map(|m| (m.from.clone(), m.handle.clone())).collect();
-        let mut kept = Vec::with_capacity(list.len());
-        let mut removed = false;
-        for m in std::mem::take(list) {
-            if !m.on && self.handle_taken(&m.handle, &m.to, &giving_up)? {
-                dropped.push((NotMade::TAKEN, m.index));
-                removed = true;
-            } else {
-                kept.push(m);
-            }
-        }
-        *list = kept;
-        Ok(removed)
-    }
-
-    /// Whether `handle` is held by any account or by any member other than `to` that is not giving it up
-    /// in this same plan (matches `handles::taken`'s namespace rule).
-    fn handle_taken(&self, handle: &str, to: &str, giving_up: &BTreeSet<(String, String)>) -> anyhow::Result<bool> {
-        let account_has = self
-            .conn
-            .prepare_cached("SELECT 1 FROM account WHERE lower(handle) = ?1 LIMIT 1")?
-            .query_row([handle], |_| Ok(()))
-            .optional()?
-            .is_some();
-        if account_has {
-            return Ok(true);
-        }
-        let mut st = self.conn.prepare_cached(
-            "SELECT m.id FROM member m, json_each(CASE WHEN json_valid(m.handles) THEN m.handles ELSE '[]' END) h
-             WHERE h.value = ?1 AND m.id IS NOT ?2",
-        )?;
-        let holders = st.query_map(params![handle, to], |r| r.get::<_, String>(0))?;
-        for holder in holders {
-            let holder = holder?;
-            if !giving_up.contains(&(holder, handle.to_string())) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Move one switch to Trash, as undoing it by hand would: `front.change` on the front it was made on,

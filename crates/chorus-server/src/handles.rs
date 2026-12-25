@@ -113,6 +113,19 @@ pub fn stamp(
 /// restore put two live members on one handle. Restoring the member and removing the claim, or a
 /// purge, frees it.
 pub fn taken(conn: &Connection, handle: &str, account: &str, member: Option<&str>) -> rusqlite::Result<bool> {
+    taken_unless(conn, handle, account, member, None)
+}
+
+/// [`taken`], not counting the claim of `giving_up`: a member who gives the handle up in the same change
+/// (a remap's handle move, D-552). The one answer to what is in the handle namespace (D-443;
+/// `tests/guards/handles_choke_point.rs`).
+pub fn taken_unless(
+    conn: &Connection,
+    handle: &str,
+    account: &str,
+    member: Option<&str>,
+    giving_up: Option<&str>,
+) -> rusqlite::Result<bool> {
     let account_has = conn
         .query_row(
             "SELECT 1 FROM account WHERE lower(handle) = ?1 AND (id <> ?2 OR ?3 IS NOT NULL)",
@@ -127,8 +140,8 @@ pub fn taken(conn: &Connection, handle: &str, account: &str, member: Option<&str
     Ok(conn
         .query_row(
             "SELECT 1 FROM member m, json_each(CASE WHEN json_valid(m.handles) THEN m.handles ELSE '[]' END) h
-             WHERE h.value = ?1 AND m.id IS NOT ?2 LIMIT 1",
-            params![handle, member],
+             WHERE h.value = ?1 AND m.id IS NOT ?2 AND m.id IS NOT ?3 LIMIT 1",
+            params![handle, member, giving_up],
             |_| Ok(()),
         )
         .optional()?
