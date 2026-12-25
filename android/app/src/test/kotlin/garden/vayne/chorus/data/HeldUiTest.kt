@@ -64,6 +64,8 @@ class HeldUiTest {
                         assertEquals(name, w.idsOf("actions"), h.actions)
                         assertEquals(name, w.idsOf("more"), h.more)
                         assertEquals(name, w.getBoolean("disabled"), h.disabled)
+                        assertEquals(name, w.optBoolean("deleting"), h.deleting)
+                        assertEquals(name, w.optional("problem"), h.problem)
                     }
                 }
             }
@@ -77,6 +79,8 @@ class HeldUiTest {
         val ids = input.idsOf("op_ids").iterator()
         val card = got.cards.firstOrNull { it.opId == press.optString("op_id") }
         val group = got.groups.firstOrNull { it.apply == label }
+        // the desk takes none that is being deleted
+        val open = got.cards.filter { !it.deleting }
         val asks = when (label) {
             HeldUi.SET_ASIDE -> card!!.aside
             HeldUi.UP_TO -> HeldUi.upToAsk(card!!)
@@ -90,8 +94,8 @@ class HeldUiTest {
             label == HeldUi.APPLY -> HeldUi.apply(listOf(card!!), ids::next)
             label == HeldUi.SET_ASIDE -> HeldUi.setAside(listOf(card!!), ids::next, release = press.optInt("choice") == 1)
             label == HeldUi.UP_TO -> HeldUi.applyUpTo(card!!, ids::next)
-            label == HeldUi.APPLY_ALL -> HeldUi.apply(got.cards, ids::next)
-            label == HeldUi.DISCARD_ALL -> HeldUi.setAside(got.cards, ids::next)
+            label == HeldUi.APPLY_ALL -> HeldUi.apply(open, ids::next)
+            label == HeldUi.DISCARD_ALL -> HeldUi.setAside(open, ids::next)
             else -> HeldUi.apply(group!!.cards, ids::next)
         }
         val written = JSONArray(ops.map { it.json("acct") })

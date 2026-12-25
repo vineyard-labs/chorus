@@ -1,7 +1,7 @@
 {
   "description": "Waiting for you, in Front history (IDENTITY §8.5, slices I2b and I2c): the cards of one heldView answer, their words, the badge, the rows that lead there, and the ops a press writes. Web and Android run every case.",
   "format": {
-    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `purged`: what an operator purged there; `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, another tab syncs (`view` is then what the web's SyncClient makes of core's), or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both",
+    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `purged`: what an operator purged there; `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, another tab syncs (`view` is then what the web's SyncClient makes of core's), or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both. `wrote`: what this device wrote then, each entry as one unit, and the server's `refused` by op (the rest of the unit is `unit_refused`; without it, it hasn't answered)",
     "input.view": "core's heldView answer",
     "input.dates": "milliseconds to the words the app's own short date gives, so that only the sentences are compared",
     "input.status": "the connection: live or offline",
@@ -17,7 +17,9 @@
     "a lineage item's lines": "one for each member in `heirs`, in the order the change names them; none in it: the general line",
     "card.disabled": "its actions, and those in More, are there and can't be pressed",
     "presses": "`press` on `op_id` (or on the section), with the `choice` or the confirmation it asks for; `ops` is what it writes, in one batch",
-    "not here": "the card's own heading (what was switched, or the remap's changes): each app has those lines already"
+    "not here": "the card's own heading (what was switched, or the remap's changes): each app has those lines already",
+    "card.deleting, problem": "`erase` of the op: asked for and not answered yet (Deleting…, and nothing on it can be pressed), or why it was refused. False and null where it isn't said",
+    "groups.device": "its name, or “This device” or “Another device”; two that read the same get when each last changed something: “Phone · ” and the date and time as the app writes them (here the milliseconds, as in a heading)"
   },
   "cases": [
     {
@@ -3130,6 +3132,1044 @@
             ]
           }
         ]
+      }
+    },
+    {
+      "name": "two devices of one name",
+      "why": "told apart by when each last changed something; so are their buttons to a screen reader",
+      "core": {
+        "log": [
+          {
+            "id": "rm-9",
+            "kind": "remap.create",
+            "entity_id": "r9",
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "rm-0",
+            "kind": "remap.create",
+            "entity_id": "r0",
+            "device_id": "tablet",
+            "at": 2000,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kai"], "to": ["moss"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "rm-1",
+            "kind": "remap.create",
+            "entity_id": "r1",
+            "device_id": "phone",
+            "at": 3000,
+            "seen": 2,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kai"], "to": ["fern"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true},
+                {"subject_type": "member", "subject_id": "fern", "layer_id": "front", "is_primary": false}
+              ]
+            }
+          },
+          {
+            "id": "sw-8",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "tablet",
+            "at": 1000,
+            "payload": {"action": "switch", "entries": [{"subject_type": "member", "subject_id": "moss", "layer_id": "front", "is_primary": false}]},
+            "restored": true
+          },
+          {
+            "id": "r-8",
+            "kind": "front.review_resolve",
+            "device_id": "tablet",
+            "restored": true,
+            "payload": {"review_id": "held:sw-8#lineage", "resolution": "discard"}
+          }
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at_ingest": true,
+              "by": [],
+              "decided_by": "rm-1",
+              "detail": ["rm-0"],
+              "front_id": null,
+              "item_id": "held:rm-1",
+              "kind": "remap.create",
+              "op_id": "rm-1",
+              "over": {"rm-0": ["kai"]},
+              "reason": "late",
+              "resolution": null,
+              "resolution_op": null
+            },
+            {
+              "at_ingest": false,
+              "by": [],
+              "decided_by": "r-8",
+              "detail": [],
+              "front_id": "acct",
+              "item_id": "held:sw-8#restored",
+              "kind": "front.change",
+              "op_id": "sw-8",
+              "reason": "restored",
+              "resolution": null,
+              "resolution_op": null
+            },
+            {
+              "at": 2000,
+              "at_ingest": true,
+              "by": [],
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "decided_by": "sw-9",
+              "detail": ["kit"],
+              "front_id": "acct",
+              "heirs": {"kit": {"ended": false, "ids": ["kb", "kc"]}},
+              "item_id": "held:sw-9#lineage",
+              "kind": "front.change",
+              "op_id": "sw-9",
+              "reason": "lineage",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "rm-0": {
+              "at": 2000,
+              "device_id": "tablet",
+              "entity_id": "r0",
+              "id": "rm-0",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kai"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["moss"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            },
+            "rm-1": {
+              "at": 3000,
+              "device_id": "phone",
+              "entity_id": "r1",
+              "id": "rm-1",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kai"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["fern"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            },
+            "sw-8": {
+              "at": 1000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [{"is_primary": false, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "tablet",
+              "entity_id": "acct",
+              "id": "sw-8",
+              "kind": "front.change",
+              "payload": {"action": "switch", "entries": [{"is_primary": false, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}]},
+              "retracted": false
+            },
+            "sw-9": {
+              "at": 2000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "phone",
+              "entity_id": "acct",
+              "id": "sw-9",
+              "kind": "front.change",
+              "payload": {
+                "action": "switch",
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ]
+              },
+              "retracted": false
+            }
+          },
+          "outcomes": {"rm-1": {"state": "waiting"}, "sw-8": {"state": "waiting"}, "sw-9": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 1
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Phone"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": ["held:rm-1", "held:sw-9#lineage"],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "3",
+        "badge_label": "Fronting, 3 waiting for you",
+        "front_banner": "3 changes waiting for you",
+        "notification": "3 changes are waiting for you",
+        "remap_banner": "1 remap is waiting for you",
+        "empty": null,
+        "banners": [],
+        "bulk": {"apply_all": true, "note": "1 needs placing first.", "discard_all": true},
+        "groups": [
+          {
+            "device": "Phone · 3000",
+            "apply": "Apply Phone's",
+            "cards": [
+              {
+                "op_id": "sw-9",
+                "reasons": ["Recorded as Kit after Kit became Kb and Kc."],
+                "actions": ["Place this change", "Set aside"],
+                "more": ["Delete forever"],
+                "disabled": false
+              },
+              {
+                "op_id": "rm-1",
+                "reasons": ["Sent offline at the same time as another remap touching Kai."],
+                "actions": ["Apply", "Set aside"],
+                "more": ["Delete forever"],
+                "disabled": false
+              }
+            ]
+          },
+          {
+            "device": "Phone · 1000",
+            "apply": "Apply Phone's",
+            "cards": [
+              {
+                "op_id": "sw-8",
+                "reasons": ["Recovered after a restore. Waiting for you to check."],
+                "actions": ["Apply", "Set aside"],
+                "more": [],
+                "disabled": false
+              }
+            ]
+          }
+        ],
+        "presses": []
+      }
+    },
+    {
+      "name": "one of them is being deleted",
+      "why": "“Delete forever” was pressed, here or before a restart: it is listed until the server has done it, none of its buttons can be pressed, and the buttons for all are about the others",
+      "core": {
+        "log": [
+          {
+            "id": "rm-9",
+            "kind": "remap.create",
+            "entity_id": "r9",
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "rm-0",
+            "kind": "remap.create",
+            "entity_id": "r0",
+            "device_id": "tablet",
+            "at": 2000,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kai"], "to": ["moss"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "rm-1",
+            "kind": "remap.create",
+            "entity_id": "r1",
+            "device_id": "phone",
+            "at": 3000,
+            "seen": 2,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kai"], "to": ["fern"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true},
+                {"subject_type": "member", "subject_id": "fern", "layer_id": "front", "is_primary": false}
+              ]
+            }
+          },
+          {
+            "id": "sw-8",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "tablet",
+            "at": 1000,
+            "payload": {"action": "switch", "entries": [{"subject_type": "member", "subject_id": "moss", "layer_id": "front", "is_primary": false}]},
+            "restored": true
+          },
+          {
+            "id": "r-8",
+            "kind": "front.review_resolve",
+            "device_id": "tablet",
+            "restored": true,
+            "payload": {"review_id": "held:sw-8#lineage", "resolution": "discard"}
+          }
+        ],
+        "wrote": [
+          {
+            "ops": [
+              {
+                "id": "e-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:rm-1", "resolution": "erase"}
+              }
+            ]
+          }
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at_ingest": true,
+              "by": [],
+              "decided_by": "rm-1",
+              "detail": ["rm-0"],
+              "front_id": null,
+              "item_id": "held:rm-1",
+              "kind": "remap.create",
+              "op_id": "rm-1",
+              "over": {"rm-0": ["kai"]},
+              "reason": "late",
+              "resolution": null,
+              "resolution_op": null
+            },
+            {
+              "at_ingest": false,
+              "by": [],
+              "decided_by": "r-8",
+              "detail": [],
+              "front_id": "acct",
+              "item_id": "held:sw-8#restored",
+              "kind": "front.change",
+              "op_id": "sw-8",
+              "reason": "restored",
+              "resolution": null,
+              "resolution_op": null
+            },
+            {
+              "at": 2000,
+              "at_ingest": true,
+              "by": [],
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "decided_by": "sw-9",
+              "detail": ["kit"],
+              "front_id": "acct",
+              "heirs": {"kit": {"ended": false, "ids": ["kb", "kc"]}},
+              "item_id": "held:sw-9#lineage",
+              "kind": "front.change",
+              "op_id": "sw-9",
+              "reason": "lineage",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "rm-0": {
+              "at": 2000,
+              "device_id": "tablet",
+              "entity_id": "r0",
+              "id": "rm-0",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kai"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["moss"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            },
+            "rm-1": {
+              "at": 3000,
+              "device_id": "phone",
+              "entity_id": "r1",
+              "erase": {"refused": null},
+              "id": "rm-1",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kai"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["fern"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            },
+            "sw-8": {
+              "at": 1000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [{"is_primary": false, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "tablet",
+              "entity_id": "acct",
+              "id": "sw-8",
+              "kind": "front.change",
+              "payload": {"action": "switch", "entries": [{"is_primary": false, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}]},
+              "retracted": false
+            },
+            "sw-9": {
+              "at": 2000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "phone",
+              "entity_id": "acct",
+              "id": "sw-9",
+              "kind": "front.change",
+              "payload": {
+                "action": "switch",
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ]
+              },
+              "retracted": false
+            }
+          },
+          "outcomes": {"rm-1": {"state": "waiting"}, "sw-8": {"state": "waiting"}, "sw-9": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 1
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": ["held:rm-1", "held:sw-9#lineage"],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "3",
+        "badge_label": "Fronting, 3 waiting for you",
+        "front_banner": "3 changes waiting for you",
+        "notification": "3 changes are waiting for you",
+        "remap_banner": "1 remap is waiting for you",
+        "empty": null,
+        "banners": [],
+        "bulk": {"apply_all": true, "note": "1 needs placing first.", "discard_all": true},
+        "groups": [
+          {
+            "device": "Phone",
+            "apply": null,
+            "cards": [
+              {
+                "op_id": "sw-9",
+                "reasons": ["Recorded as Kit after Kit became Kb and Kc."],
+                "actions": ["Place this change", "Set aside"],
+                "more": ["Delete forever"],
+                "disabled": false
+              },
+              {
+                "op_id": "rm-1",
+                "reasons": ["Sent offline at the same time as another remap touching Kai."],
+                "actions": ["Apply", "Set aside"],
+                "more": ["Delete forever"],
+                "disabled": false,
+                "deleting": true
+              }
+            ]
+          },
+          {
+            "device": "Tablet",
+            "apply": "Apply Tablet's",
+            "cards": [
+              {
+                "op_id": "sw-8",
+                "reasons": ["Recovered after a restore. Waiting for you to check."],
+                "actions": ["Apply", "Set aside"],
+                "more": [],
+                "disabled": false
+              }
+            ]
+          }
+        ],
+        "presses": [
+          {
+            "press": "Apply all",
+            "ops": [
+              {
+                "id": "op-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:sw-8#restored", "resolution": "apply"}
+              }
+            ]
+          },
+          {
+            "press": "Discard all",
+            "confirm": ["Discard all waiting changes?", "Keep the last online state and set these aside in Trash?"],
+            "ops": [
+              {
+                "id": "op-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:sw-9#lineage", "resolution": "discard"}
+              },
+              {
+                "id": "op-2",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:sw-8#restored", "resolution": "discard"}
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a deletion refused",
+      "why": "the server's words; its buttons are back",
+      "core": {
+        "log": [
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "rm-0",
+            "kind": "remap.create",
+            "entity_id": "r0",
+            "device_id": "tablet",
+            "at": 2000,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["moss"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "rm-1",
+            "kind": "remap.create",
+            "entity_id": "r1",
+            "device_id": "phone",
+            "at": 3000,
+            "seen": 1,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          }
+        ],
+        "wrote": [
+          {
+            "ops": [
+              {
+                "id": "e-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:rm-1", "resolution": "erase"}
+              }
+            ],
+            "refused": {"e-1": {"code": "forbidden", "message": "Another change leans on this one."}}
+          }
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at_ingest": true,
+              "by": [],
+              "decided_by": "rm-1",
+              "detail": ["rm-0"],
+              "front_id": null,
+              "item_id": "held:rm-1",
+              "kind": "remap.create",
+              "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
+              "reason": "late",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "rm-0": {
+              "at": 2000,
+              "device_id": "tablet",
+              "entity_id": "r0",
+              "id": "rm-0",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kit"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["moss"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            },
+            "rm-1": {
+              "at": 3000,
+              "device_id": "phone",
+              "entity_id": "r1",
+              "erase": {"refused": {"code": "forbidden", "message": "Another change leans on this one.", "retry": false}},
+              "id": "rm-1",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kit"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["kb", "kc"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            }
+          },
+          "outcomes": {"rm-1": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 1
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": ["held:rm-1"],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "1",
+        "badge_label": "Fronting, 1 waiting for you",
+        "front_banner": "1 change waiting for you",
+        "notification": "1 change from Phone is waiting for you",
+        "remap_banner": "1 remap is waiting for you",
+        "empty": null,
+        "banners": [],
+        "bulk": null,
+        "groups": [
+          {
+            "device": "Phone",
+            "apply": null,
+            "cards": [
+              {
+                "op_id": "rm-1",
+                "reasons": ["Sent offline at the same time as another remap touching Kit."],
+                "actions": ["Apply", "Set aside"],
+                "more": ["Delete forever"],
+                "disabled": false,
+                "problem": "Not deleted · another change leans on this one"
+              }
+            ]
+          }
+        ],
+        "presses": []
+      }
+    },
+    {
+      "name": "a deletion refused, since it was applied meanwhile",
+      "why": "the evidence that says so isn't here yet",
+      "core": {
+        "log": [
+          {
+            "id": "rm-9",
+            "kind": "remap.create",
+            "entity_id": "r9",
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true},
+                {"subject_type": "member", "subject_id": "fern", "layer_id": "front", "is_primary": false}
+              ]
+            }
+          }
+        ],
+        "wrote": [
+          {
+            "ops": [
+              {
+                "id": "e-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:sw-9#lineage", "resolution": "erase"}
+              }
+            ],
+            "refused": {"e-1": {"code": "already_applied", "message": "this change is part of your history"}}
+          }
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at": 2000,
+              "at_ingest": true,
+              "by": [],
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "decided_by": "sw-9",
+              "detail": ["kit"],
+              "front_id": "acct",
+              "heirs": {"kit": {"ended": false, "ids": ["kb", "kc"]}},
+              "item_id": "held:sw-9#lineage",
+              "kind": "front.change",
+              "op_id": "sw-9",
+              "reason": "lineage",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "sw-9": {
+              "at": 2000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "phone",
+              "entity_id": "acct",
+              "erase": {"refused": {"code": "already_applied", "message": "this change is part of your history", "retry": false}},
+              "id": "sw-9",
+              "kind": "front.change",
+              "payload": {
+                "action": "switch",
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ]
+              },
+              "retracted": false
+            }
+          },
+          "outcomes": {"sw-9": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 0
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "fern": "Fern"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": ["held:sw-9#lineage"],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "1",
+        "badge_label": "Fronting, 1 waiting for you",
+        "front_banner": "1 change waiting for you",
+        "notification": "1 change from Phone is waiting for you",
+        "remap_banner": null,
+        "empty": null,
+        "banners": [],
+        "bulk": null,
+        "groups": [
+          {
+            "device": "Phone",
+            "apply": null,
+            "cards": [
+              {
+                "op_id": "sw-9",
+                "reasons": ["Recorded as Kit after Kit became Kb and Kc."],
+                "actions": ["Place this change", "Set aside"],
+                "more": ["Delete forever"],
+                "disabled": false,
+                "problem": "It became part of your history on another device."
+              }
+            ]
+          }
+        ],
+        "presses": []
+      }
+    },
+    {
+      "name": "a deletion asked for again after a refusal",
+      "why": "the refusal is over, though Sync issues still lists it",
+      "core": {
+        "log": [
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "rm-0",
+            "kind": "remap.create",
+            "entity_id": "r0",
+            "device_id": "tablet",
+            "at": 2000,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["moss"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "rm-1",
+            "kind": "remap.create",
+            "entity_id": "r1",
+            "device_id": "phone",
+            "at": 3000,
+            "seen": 1,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          }
+        ],
+        "wrote": [
+          {
+            "ops": [
+              {
+                "id": "e-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:rm-1", "resolution": "erase"}
+              }
+            ],
+            "refused": {"e-1": {"code": "forbidden", "message": ""}}
+          },
+          {
+            "ops": [
+              {
+                "id": "e-2",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:rm-1", "resolution": "erase"}
+              }
+            ],
+            "at": 2500
+          }
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at_ingest": true,
+              "by": [],
+              "decided_by": "rm-1",
+              "detail": ["rm-0"],
+              "front_id": null,
+              "item_id": "held:rm-1",
+              "kind": "remap.create",
+              "op_id": "rm-1",
+              "over": {"rm-0": ["kit"]},
+              "reason": "late",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "rm-0": {
+              "at": 2000,
+              "device_id": "tablet",
+              "entity_id": "r0",
+              "id": "rm-0",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kit"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["moss"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            },
+            "rm-1": {
+              "at": 3000,
+              "device_id": "phone",
+              "entity_id": "r1",
+              "erase": {"refused": null},
+              "id": "rm-1",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kit"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["kb", "kc"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            }
+          },
+          "outcomes": {"rm-1": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 1
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": ["held:rm-1"],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "1",
+        "badge_label": "Fronting, 1 waiting for you",
+        "front_banner": "1 change waiting for you",
+        "notification": "1 change from Phone is waiting for you",
+        "remap_banner": "1 remap is waiting for you",
+        "empty": null,
+        "banners": [],
+        "bulk": null,
+        "groups": [
+          {
+            "device": "Phone",
+            "apply": null,
+            "cards": [
+              {
+                "op_id": "rm-1",
+                "reasons": ["Sent offline at the same time as another remap touching Kit."],
+                "actions": ["Apply", "Set aside"],
+                "more": ["Delete forever"],
+                "disabled": false,
+                "deleting": true
+              }
+            ]
+          }
+        ],
+        "presses": []
       }
     },
     {

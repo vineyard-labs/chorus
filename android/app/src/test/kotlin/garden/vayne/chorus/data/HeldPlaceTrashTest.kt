@@ -62,6 +62,7 @@ class HeldPlaceTrashTest {
         val start = expect.getJSONObject("preselected")
         assertEquals(name, start.keys().asSequence().associateWith { start.idsOf(it) }, HeldPlace.start(p).mapValues { (_, l) -> l.map { it.member } })
         assertEquals(name, expect.optString("problem").ifEmpty { null }, HeldPlace.problem(p, choices(input)))
+        if (expect.has("ops")) assertEquals(name, expect.optString("primary").takeUnless { expect.isNull("primary") }, HeldPlace.primary(p, choices(input))?.second)
         if (expect.has("ops")) same(name, expect.getJSONArray("ops"), placed(input))
         else assertThrows(IllegalStateException::class.java) { placed(input) }
     }
@@ -70,7 +71,9 @@ class HeldPlaceTrashTest {
         val name = case.getString("name")
         val input = case.getJSONObject("input")
         val expect = case.getJSONObject("expect")
-        val rows = aside(input).cards
+        val section = aside(input)
+        val rows = section.cards
+        assertEquals(name, expect.optString("empty").ifEmpty { null }, section.empty)
         val want = expect.rowsOf("rows")
         assertEquals(name, want.map { it.getString("op_id") }, rows.map { it.opId })
         want.zip(rows).forEach { (w, h) ->
@@ -78,6 +81,7 @@ class HeldPlaceTrashTest {
             assertEquals(name, w.getBoolean("restore"), h.actions == listOf("Restore") && !h.disabled)
             assertEquals(name, w.getBoolean("delete_forever"), h.more == listOf("Delete forever") && !h.eraseOff)
             assertEquals(name, w.optional("why_not"), h.whyNot)
+            assertEquals(name, w.optBoolean("deleting"), h.deleting)
         }
         for (press in expect.rowsOf("presses")) press("$name: ${press.getString("press")}", press, input, rows.single { it.opId == press.getString("op_id") })
     }

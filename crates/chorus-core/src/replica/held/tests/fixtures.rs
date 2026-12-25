@@ -1,11 +1,14 @@
 //! The held-changes fixtures of both apps (`fixtures/identity/held/`), from core: a case's `core` is an account's log
 //! and what the device went through; its `input.view` is all that `heldView` then answers and `input.can_erase` what
-//! `canEraseHeld` says yes to. A case that says anything else fails here, so none can be written to fit a screen.
+//! `canEraseHeld` says yes to; in `sync_issues.json`, `input.issues` is `syncIssues`, and `remaps` what a card reads of
+//! `remaps()`. A case that says anything else fails here, so none can be written to fit a screen; what core has no way
+//! to is made by hand, and its `by_hand` says why.
 //!
 //! To change one: write its `core`, run this test, and take the view it prints.
 
 use super::*;
 use crate::api::JsonReplica;
+use crate::sync::{AckResult, unit_answers};
 
 const NOW: &str = r#"{"now": 5000, "tz_offset_min": 0}"#;
 
@@ -47,11 +50,19 @@ impl Ids {
         let trash = log.iter().flat_map(|o| o["payload"]["plan"]["trash"].as_array().into_iter().flatten());
         names.extend(trash.filter_map(text));
         names.extend(case["input"]["op_ids"].as_array().into_iter().flatten().filter_map(text));
+        names.extend(case["core"]["others"].as_array().into_iter().flatten().filter_map(text));
         let coming = case["core"]["coming"].as_array().into_iter().flatten();
+        let wrote = case["core"]["wrote"].as_array().into_iter().flatten();
+        let wrote = wrote.flat_map(|u| u["ops"].as_array().into_iter().flatten());
         let then = case["expect"]["presses"].as_array().into_iter().flatten();
         let then = then.flat_map(|p| p["then"]["log"].as_array().into_iter().flatten());
         names.extend(
-            log.iter().chain(coming).chain(then).flat_map(|o| [text(&o["id"]), text(&o["entity_id"])]).flatten(),
+            log.iter()
+                .chain(coming)
+                .chain(wrote)
+                .chain(then)
+                .flat_map(|o| [text(&o["id"]), text(&o["entity_id"])])
+                .flatten(),
         );
         Self::new(names)
     }
@@ -152,8 +163,15 @@ impl Case {
         let me = ids.swap(&json!("acct"), true).as_str().unwrap().to_string();
         host.0.on_frame(with_account(welcome("E", false, true), &me), 0);
         let mut c = Self { host, ids, log };
+        if core["device"] == "updated since" {
+            c.update(core);
+            return c;
+        }
         if core["device"] != "no evidence yet" {
             c.arrive(core, 0);
+        }
+        for unit in core["wrote"].as_array().into_iter().flatten() {
+            c.write(unit);
         }
         if let Some(coming) = core["coming"].as_array() {
             c.log.extend(coming.iter().cloned());
@@ -166,6 +184,85 @@ impl Case {
             Some(other) => panic!("no such device: {other}"),
         }
         c
+    }
+
+    /// What this device wrote, as one unit; what the server said to it, unless it hasn't: `refused` by op, and
+    /// `unit_refused` to the rest of them.
+    fn write(&mut self, unit: &Value) {
+        let ops = self.ids.swap(&unit["ops"], true);
+        let out: Value = serde_json::from_str(&self.host.create_unit(&ops.to_string(), &at(unit)).unwrap()).unwrap();
+        let frames = out["frames"].as_array().unwrap().iter();
+        let push = frames.map(|f| serde_json::from_str(f.as_str().unwrap()).unwrap());
+        let batch = push.filter_map(|f| if let Frame::Push { batch, .. } = f { Some(batch) } else { None }).next();
+        let Some(refused) = unit["refused"].as_object() else { return };
+        let results = unit["ops"].as_array().unwrap().iter().map(|o| {
+            let id = self.ids.swap(&o["id"], true).as_str().unwrap().to_string();
+            match refused.get(o["id"].as_str().unwrap()) {
+                Some(why) => {
+                    AckResult::err(id, why["code"].as_str().unwrap(), why["message"].as_str().unwrap().into(), false)
+                }
+                None => AckResult::later(id, "", String::new(), 0), // the server never got to it
+            }
+        });
+        let results = unit_answers(results.collect(), &Default::default()).unwrap_err();
+        self.host.0.on_frame(Frame::Ack { batch: batch.expect("it is sent"), results }, 0);
+    }
+
+    /// `core.wrote` by a Chorus from before held review, `taken` of it by the server; then the update, and all that
+    /// still goes is taken.
+    fn update(&mut self, core: &Value) {
+        let me = self.ids.swap(&json!("acct"), true).as_str().unwrap().to_string();
+        self.host.0.disconnect();
+        let mut there = Vec::new();
+        for batch in core["wrote"].as_array().unwrap() {
+            self.host.create_batch(&self.ids.swap(&batch["ops"], true).to_string(), &at(batch)).unwrap();
+            let taken = self.ids.swap(&batch["taken"], true);
+            there.extend(taken.as_array().into_iter().flatten().map(|id| id.as_str().unwrap().to_string()));
+        }
+        let stamp = |(n, id): (usize, &String)| {
+            let mut o = json!(self.host.0.store.ops[id].op());
+            o["seq"] = json!(n + 1);
+            for (key, value) in [("account_id", json!(me)), ("device_id", json!("tab"))] {
+                o[key] = value;
+            }
+            (o["occurred_at"], o["received_at"]) = (json!(2000), json!(2000));
+            serde_json::from_value::<Op>(o).unwrap()
+        };
+        let ops: Vec<Op> = there.iter().enumerate().map(stamp).collect();
+        // what it wrote was sent, and of the answers only these came before the connection was lost
+        self.host.0.on_frame(with_account(welcome("E", false, false), &me), 0);
+        if let Some(first) = ops.first() {
+            let (scope, to) = (first.scope.clone(), ops.len() as i64);
+            self.host.0.on_frame(Frame::Ops { scope, ops, to }, 0);
+        }
+        self.host.0.disconnect();
+        let mut out = self.host.0.on_frame(with_account(welcome("E", false, true), &me), 0);
+        let none = Snapshot { account_id: me, ..snapshot("E", &[]) };
+        for f in held_wire::to_frames(&none, 512) {
+            out.extend(self.host.0.on_frame(f, 0));
+        }
+        let mut seq = there.len() as i64;
+        while let Some(f) = out.pop() {
+            let Frame::Push { batch, ops, .. } = f else { continue };
+            let taken = |o: &Op| {
+                seq += 1;
+                serde_json::from_value(json!({"id": o.id, "seq": seq, "occurred_at": 5000, "received_at": 5000,
+                    "account_id": none.account_id, "device_id": "tab"}))
+                .unwrap()
+            };
+            let results = ops.iter().map(taken).collect();
+            out.extend(self.host.0.on_frame(Frame::Ack { batch, results }, 0));
+        }
+    }
+
+    /// `syncIssues`, and of each of `remaps()` what a card reads.
+    fn issues(&mut self) -> [(&'static str, Value); 2] {
+        let me = self.ids.swap(&json!("acct"), true).as_str().unwrap().to_string();
+        let issues = serde_json::from_str(&self.host.sync_issues()).unwrap();
+        let listed: Value = serde_json::from_str(&self.host.remaps(&me)).unwrap();
+        let read = |r: &Value| json!({"id": r["id"], "plan": r["plan"], "unpacked": r["unpacked"]});
+        let remaps = listed["remaps"].as_array().unwrap().iter().map(read).collect();
+        [("issues", self.ids.swap(&issues, false)), ("remaps", self.ids.swap(&remaps, false))]
     }
 
     /// What the server has: the log, and its evidence for all of it.
@@ -208,6 +305,11 @@ impl Case {
     }
 }
 
+/// When a unit was written.
+fn at(unit: &Value) -> String {
+    json!({"now": unit["at"].as_i64().unwrap_or(2000), "tz_offset_min": 0}).to_string()
+}
+
 fn with_account(mut welcome: Frame, me: &str) -> Frame {
     if let Frame::Welcome { account_id, scopes, .. } = &mut welcome {
         *account_id = me.into();
@@ -237,16 +339,18 @@ fn every_view_in_the_held_fixtures_is_what_core_answers() {
         for case in read(file) {
             let name = format!("{file}: {}", case["name"].as_str().unwrap());
             if case.get("core").is_none() {
-                // an issue needs a view only for the ops its card reads from there
-                assert!(file == "sync_issues.json" && case["input"]["held_ops"] == json!({}), "{name}: no log");
+                assert!(file == "sync_issues.json" && case["by_hand"].is_string(), "{name}: no log");
                 continue;
             }
             seen += 1;
             let mut c = Case::open(&case);
             let got = c.view(&case["core"]);
             if file == "sync_issues.json" {
-                if got["ops"] != case["input"]["held_ops"] {
-                    wrong.push(format!("{name}\nheld_ops {}", got["ops"]));
+                let ops = [("held_ops", got["ops"].clone())];
+                for (key, got) in c.issues().into_iter().chain(ops) {
+                    if got != case["input"][key] {
+                        wrong.push(format!("{name}\n{key} {got}"));
+                    }
                 }
                 continue;
             }
