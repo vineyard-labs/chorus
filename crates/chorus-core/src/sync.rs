@@ -332,6 +332,12 @@ pub enum Frame {
         /// The account's unproven (restored or imported) ops, as inclusive seq ranges.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unproven: Vec<(i64, i64)>,
+        /// Own ledger-moving ops deleted for good, and otherwise purged ones
+        /// ([`crate::identity::held_wire::Snapshot`]); a core from before them reads past them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        erased: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        purged: Vec<String>,
         /// A head-only advance ([`crate::identity::held_wire::advance_frame`]): the lists are those
         /// of the snapshot whose [`crate::identity::held_wire::lists_id`] this names; only the head
         /// moved. Set only on a single chunk 0 with no lists.
@@ -2866,12 +2872,36 @@ impl MemStore {
         self.put_row(Record::Unsigned(op));
     }
 
-    /// The one place a row enters `ops`.
-    pub(crate) fn put_row(&mut self, record: Record) {
+    /// The one place a row enters `ops`, wherever it comes from: the server, the disk, another tab, a
+    /// takeover. So here, and only here, a change deleted for good stays deleted (I2a2c E2): a copy of
+    /// an op whose row is the marked tombstone ([`crate::op::is_held_erased`]), or which the adopted
+    /// held evidence lists as erased, comes in as that tombstone, without its content.
+    pub(crate) fn put_row(&mut self, mut record: Record) {
+        let gone = |p: &serde_json::Value| crate::op::is_held_erased(p);
+        if !gone(&record.payload)
+            && (self.ops.get(&record.id).is_some_and(|r| gone(&r.payload))
+                || self.held_sync.as_ref().is_some_and(|h| h.erases(&record)))
+        {
+            // a receipt was for the body that goes
+            let payload = crate::op::held_erased_payload();
+            record = Record::Unsigned(Op { payload, ..record.op().clone() });
+            self.touched.insert(record.id.clone());
+            self.dirty.insert(record.id.clone());
+        }
         if record.kind == "remap.unpacked" || (record.kind == "remap.create" && record.v > 1) {
             self.planned.insert(record.id.clone());
         }
         self.ops.insert(record.id.clone(), record);
+    }
+
+    /// The rows the adopted held evidence lists as erased lose their content ([`MemStore::put_row`]).
+    pub(crate) fn drop_erased(&mut self) {
+        let Some(snap) = self.held_sync.as_ref().and_then(|h| h.adopted.as_ref()) else { return };
+        for id in snap.erased.clone() {
+            if let Some(r) = self.ops.get(&id).filter(|r| !crate::op::is_held_erased(&r.payload)).cloned() {
+                self.put_row(r);
+            }
+        }
     }
 
     /// Whether `o` is a new op of this device that is still to go, now or once an upgrade lets it

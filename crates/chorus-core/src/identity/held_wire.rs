@@ -10,11 +10,12 @@
 //! puts them back together with [`Assembly`]. A chunk sequence that breaks off is dropped: the server
 //! always sends whole snapshots, and the next one replaces it.
 
-use crate::map::Map as BTreeMap;
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::held::{Evidence, Pinned};
+use super::held::{self, Evidence, Pinned};
+use crate::op::{self, Op};
 use crate::sync::Frame;
 
 /// One account's held evidence, as the server stored it when it read it.
@@ -28,6 +29,16 @@ pub struct Snapshot {
     pub covered: i64,
     /// What the server's readers fold with (`held::inspect_account`): no `judged`, no `before`.
     pub evidence: Evidence,
+    /// The account's own ledger-moving ops the person deleted for good ([`op::is_held_erased`], I2a2c
+    /// E2). The server's word, and the only one on which a device drops an op's content
+    /// ([`crate::sync::MemStore::put_row`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub erased: BTreeSet<String>,
+    /// The other purged ones (an operator's purge). No digest changes with a purge, so a device would
+    /// fold its full copy for good, where the server folds a tombstone. It folds them as purged
+    /// ([`Snapshot::tombstone`]) and keeps its copy (D-463).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub purged: BTreeSet<String>,
 }
 
 /// The fields of chunk 0 that are not lists.
@@ -48,6 +59,10 @@ pub struct Head {
     pub t_held_unproven: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quarantined: bool,
+    /// The name of the snapshot's purge lists ([`purges_id`]), so that an advance moves the head of
+    /// these too. Beside `base`, not in it: a core from before the lists still knows its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purges: Option<String>,
 }
 
 /// The smallest budget [`to_frames`] works to: below this every list entry goes in a chunk of its own.
@@ -59,12 +74,36 @@ impl Snapshot {
         self.evidence.t_held_op.is_some() || self.evidence.quarantined
     }
 
+    /// Whether the server says `o` was deleted for good: an own op the held ledger reads, no other.
+    pub fn erases(&self, o: &Op) -> bool {
+        self.erased.contains(&o.id)
+            && held::waits_for_turn_on(o)
+            && o.scope.strip_prefix("account:") == Some(self.account_id.as_str())
+    }
+
+    /// `o` as the server folds it, where this snapshot names it as purged and the copy here is not.
+    pub fn tombstone(&self, o: &Op) -> Option<Op> {
+        if op::is_held_erased(&o.payload) {
+            return None;
+        }
+        let payload = if self.erases(o) {
+            op::held_erased_payload()
+        } else if self.purged.contains(&o.id) && !op::is_purged(&o.payload) {
+            let mut p = serde_json::json!({"purged": true});
+            if o.kind == "pref.set" {
+                p[op::PREF_TOMBSTONE_KEY] = o.payload[op::PREF_TOMBSTONE_KEY].clone();
+            }
+            p
+        } else {
+            return None;
+        };
+        Some(Op { payload, ..o.clone() })
+    }
+
     /// A short name for this exact snapshot, the same on every replica: chunks of different
     /// snapshots never join.
     fn id(&self) -> String {
-        use sha2::{Digest as _, Sha256};
-        let text = serde_json::to_string(self).unwrap_or_default();
-        Sha256::digest(text.as_bytes())[..12].iter().map(|b| format!("{b:02x}")).collect()
+        name(serde_json::to_string(self))
     }
 
     fn head(&self) -> Head {
@@ -79,6 +118,7 @@ impl Snapshot {
             t_held: e.t_held,
             t_held_unproven: e.t_held_unproven,
             quarantined: e.quarantined,
+            purges: purges_id(self),
         }
     }
 }
@@ -89,6 +129,8 @@ enum Entry<'a> {
     Applied(&'a String),
     Won(&'a String),
     Range((i64, i64)),
+    Erased(&'a String),
+    Purged(&'a String),
 }
 
 fn empty_chunk(snapshot: &str, chunk: u32, head: Option<Head>) -> Frame {
@@ -101,6 +143,8 @@ fn empty_chunk(snapshot: &str, chunk: u32, head: Option<Head>) -> Frame {
         applied: Vec::new(),
         ever_won: Vec::new(),
         unproven: Vec::new(),
+        erased: Vec::new(),
+        purged: Vec::new(),
         base: None,
     }
 }
@@ -108,7 +152,7 @@ fn empty_chunk(snapshot: &str, chunk: u32, head: Option<Head>) -> Frame {
 fn entry_bytes(e: &Entry) -> usize {
     let json = match e {
         Entry::Item(id, pin) => serde_json::to_string(&(id, pin)),
-        Entry::Applied(id) | Entry::Won(id) => serde_json::to_string(id),
+        Entry::Applied(id) | Entry::Won(id) | Entry::Erased(id) | Entry::Purged(id) => serde_json::to_string(id),
         Entry::Range(r) => serde_json::to_string(r),
     };
     json.map_or(64, |s| s.len() + 1)
@@ -130,7 +174,9 @@ pub fn to_frames(s: &Snapshot, budget: usize) -> Vec<Frame> {
         .map(|(k, p)| Entry::Item(k, p))
         .chain(e.applied.iter().map(Entry::Applied))
         .chain(e.ever_won.iter().map(Entry::Won))
-        .chain(e.unproven_ranges.iter().copied().map(Entry::Range));
+        .chain(e.unproven_ranges.iter().copied().map(Entry::Range))
+        .chain(s.erased.iter().map(Entry::Erased))
+        .chain(s.purged.iter().map(Entry::Purged));
     let mut frames = vec![empty_chunk(&id, 0, Some(head.clone()))];
     let mut used = base(Some(&head));
     for entry in entries {
@@ -140,7 +186,8 @@ pub fn to_frames(s: &Snapshot, budget: usize) -> Vec<Frame> {
             used = base(None);
         }
         used += bytes;
-        let Some(Frame::HeldEvidence { items, applied, ever_won, unproven, .. }) = frames.last_mut() else {
+        let Some(Frame::HeldEvidence { items, applied, ever_won, unproven, erased, purged, .. }) = frames.last_mut()
+        else {
             unreachable!("only held evidence chunks are made here")
         };
         match entry {
@@ -150,6 +197,8 @@ pub fn to_frames(s: &Snapshot, budget: usize) -> Vec<Frame> {
             Entry::Applied(x) => applied.push(x.clone()),
             Entry::Won(x) => ever_won.push(x.clone()),
             Entry::Range(r) => unproven.push(r),
+            Entry::Erased(x) => erased.push(x.clone()),
+            Entry::Purged(x) => purged.push(x.clone()),
         }
     }
     if let Some(Frame::HeldEvidence { more, .. }) = frames.last_mut() {
@@ -161,10 +210,20 @@ pub fn to_frames(s: &Snapshot, budget: usize) -> Vec<Frame> {
 /// A short name for a snapshot's lists (items, applied, ever-won, unproven ranges) with its account
 /// and epoch: equal names, equal lists. An advance names the lists it moves the head of.
 pub fn lists_id(s: &Snapshot) -> String {
-    use sha2::{Digest as _, Sha256};
     let e = &s.evidence;
-    let text = serde_json::to_string(&(&s.account_id, &s.epoch, &e.items, &e.applied, &e.ever_won, &e.unproven_ranges))
-        .unwrap_or_default();
+    name(serde_json::to_string(&(&s.account_id, &s.epoch, &e.items, &e.applied, &e.ever_won, &e.unproven_ranges)))
+}
+
+/// The same for its purge lists ([`Snapshot::erased`], [`Snapshot::purged`]); `None` while both are
+/// empty, as in every snapshot from before them.
+pub fn purges_id(s: &Snapshot) -> Option<String> {
+    let any = !s.erased.is_empty() || !s.purged.is_empty();
+    any.then(|| name(serde_json::to_string(&(&s.erased, &s.purged))))
+}
+
+fn name(json: serde_json::Result<String>) -> String {
+    use sha2::{Digest as _, Sha256};
+    let text = json.unwrap_or_default();
     Sha256::digest(text.as_bytes())[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -186,7 +245,11 @@ pub fn advance(base: &Snapshot, frame: &Frame) -> Option<Snapshot> {
     let Frame::HeldEvidence { chunk: 0, more: false, head: Some(h), base: Some(lists), .. } = frame else {
         return None;
     };
-    if h.account_id != base.account_id || h.epoch != base.epoch || *lists != lists_id(base) {
+    if h.account_id != base.account_id
+        || h.epoch != base.epoch
+        || *lists != lists_id(base)
+        || h.purges != purges_id(base)
+    {
         return None;
     }
     let e = &base.evidence;
@@ -203,7 +266,14 @@ pub fn advance(base: &Snapshot, frame: &Frame) -> Option<Snapshot> {
         unproven_ranges: e.unproven_ranges.clone(),
         ..Default::default()
     };
-    Some(Snapshot { account_id: h.account_id.clone(), epoch: h.epoch.clone(), covered: h.covered, evidence })
+    Some(Snapshot {
+        account_id: h.account_id.clone(),
+        epoch: h.epoch.clone(),
+        covered: h.covered,
+        evidence,
+        erased: base.erased.clone(),
+        purged: base.purged.clone(),
+    })
 }
 
 /// A snapshot being put back together from its chunks.
@@ -217,7 +287,9 @@ pub struct Assembly {
 /// Take one chunk into `slot`: the whole snapshot once its last chunk is in, else `None`. A chunk 0
 /// starts again; a chunk of another snapshot or out of order drops what was gathered.
 pub fn assemble(slot: &mut Option<Assembly>, frame: Frame) -> Option<Snapshot> {
-    let Frame::HeldEvidence { snapshot, chunk, more, head, items, applied, ever_won, unproven, base } = frame else {
+    let Frame::HeldEvidence { snapshot, chunk, more, head, items, applied, ever_won, unproven, erased, purged, base } =
+        frame
+    else {
         return None;
     };
     if base.is_some() {
@@ -243,7 +315,13 @@ pub fn assemble(slot: &mut Option<Assembly>, frame: Frame) -> Option<Snapshot> {
         *slot = Some(Assembly {
             snapshot: snapshot.clone(),
             next: 0,
-            partial: Snapshot { account_id: h.account_id, epoch: h.epoch, covered: h.covered, evidence },
+            partial: Snapshot {
+                account_id: h.account_id,
+                epoch: h.epoch,
+                covered: h.covered,
+                evidence,
+                ..Default::default()
+            },
         });
     }
     let fits = slot.as_ref().is_some_and(|a| a.snapshot == snapshot && a.next == chunk);
@@ -257,6 +335,8 @@ pub fn assemble(slot: &mut Option<Assembly>, frame: Frame) -> Option<Snapshot> {
     e.applied.extend(applied);
     e.ever_won.extend(ever_won);
     e.unproven_ranges.extend(unproven);
+    a.partial.erased.extend(erased);
+    a.partial.purged.extend(purged);
     a.next += 1;
     if more {
         return None;

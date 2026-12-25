@@ -929,11 +929,21 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   goes through `notifier::on_undone`, which reads each follower's chain of reveals once and undoes the
   last one told first. `unpack_op_by_op_for_test` stores op by op instead, for
   `unpack_one_pass_equals_n_passes`; a new hook in `store` must be answered in `close_unpacked` too.
-- **A handle can end on nobody** (D-548, accepted). A held remap's handle move is stamped at the header's
-  time, or just after the last handle edit the server knows, not when it is made. A tablet that set the
-  heir's handles offline while the remap waited, and syncs after it was applied, wins on the heir's
-  whole list: the handle has left `from` and is not on the heir. The same edit on `from` is refused
-  `conflict`. Whole-list last-writer-wins always had this; the wait makes the window longer.
+- **A handle can end on nobody** (D-548, D-552, accepted). A held remap's handle move stamps each
+  member's op strictly above that member's fresh `handles` clock and never below the header's server
+  stamp `at`, not at wall-clock apply time. A tablet that set the heir's handles offline while the remap
+  waited, and syncs after it was applied, wins on the heir's whole list: the handle has left `from` and
+  is not on the heir. The same edit on `from` is refused `conflict`. Whole-list last-writer-wins always
+  had this; the wait makes the window longer.
+- **Dependent handle moves unpack removals before additions** (D-552, S-pre). In `remap/plan.rs`,
+  `handle.move` entries in `EDITS` are judged alone first (`id_taken`, `superseded`, `gone`, `taken`),
+  trimmed to the 5-handle limit by dropping the last entry adding to any over-limit member, and written
+  in one savepoint with all removals before all additions so swaps and cycles at the 5-handle cap never
+  trip `MAX_CLAIMS` mid-way. Each written op stamps strictly above its own member's fresh `handles`
+  clock (and `>= at`) so rebuild and devices fold the same list; a half lost in a restore rebases on its
+  member's current list and stamps above that member's clock rather than copying the other half's stamp.
+  A non-transient write failure rolls back the savepoint, records that entry's code and restarts without
+  it, so one bad entry never refuses an unrelated one.
 - **A transient failure in a savepoint can be tested** with a second attached database: a TEMP trigger
   on the row writes to it while another connection holds its write lock, and the test opens a plain
   `BEGIN` first, since `BEGIN IMMEDIATE` locks every attached database at once
@@ -1071,8 +1081,19 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   so resolved items and selected replacements can drop out of its own front until it has caught up. It
   hides too much, never too little, and always ends.
 - **An operator purge changes no scope digest** (digests are over op ids; D-463 lets devices keep their
-  copy). So a device can fold a copy the server folds as purged, for good, not just until the next
-  repair. Own devices only. I2a2c closes it: the evidence names the account's purged ledger ops.
+  copy). So a device would fold a copy the server folds as purged, for good, not just until the next
+  repair. The evidence therefore names the account's purged ledger ops (I2a2c E2, `Snapshot::purged`
+  and `erased`), and the device folds tombstones for them. It must also **hide** them: a held change
+  that was purged has no item any more, so nothing else would hold its full copy out, and it would
+  show as applied. Hidden for this reason they are no held change, so they give an account no empty
+  front system (`HeldSync::purged_there`; replay seed 269 found it).
+- **The purge lists have a name of their own** (`held_wire::purges_id`, in the head), beside `lists_id`:
+  in it, a core from before them would refuse every advance. The queue's slot compares both.
+- **No index finds purged ops**, and evidence goes out with every switch. `held/evidence.rs`
+  (`purged_ops`) reads an account's log for them once per `server_meta` generation and purge counter
+  and then only past the last seq read; every id is looked up again before it is sent. A code path
+  that writes a tombstone must rotate the generation in the same transaction, or devices are not told
+  until the server starts again.
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.

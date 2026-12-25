@@ -602,6 +602,9 @@ struct State<'a> {
     unproven_restricting_regs: Vec<(String, Hlc, String, Resolution, Vec<String>)>,
     /// Op ids that already had a persisted item in `evidence.items` before this fold.
     pinned_item_ops: BTreeSet<String>,
+    /// Op ids in this fold carrying the D-262 held-erase marker (`op::is_held_erased`, E1).
+    /// An `erase` register counts only when its target is in this set.
+    held_erased: BTreeSet<String>,
     evidence: Option<&'a Evidence>,
     /// The ops are the account's frontier ([`fold_frontier`]), not its whole log.
     frontier: bool,
@@ -1360,6 +1363,9 @@ fn fold_inner(
     st.ever_won = evidence.ever_won.clone();
 
     for o in &ops {
+        if crate::op::is_held_erased(&o.payload) {
+            st.held_erased.insert(o.id.clone());
+        }
         if let Some(s) = o.seq {
             st.op_seq.insert(o.id.clone(), s);
         }
@@ -1591,6 +1597,11 @@ fn resolve(st: &mut State, o: &Op) {
     let Some(parsed) = parse_item(item) else { return };
     let target = parsed.op_id.to_string();
     let Some(resolution) = o.payload["resolution"].as_str().and_then(Resolution::parse) else { return };
+    // E1: an `erase` register counts only on an op carrying the held-erase marker
+    // (`op::is_held_erased`); on any unmarked op (live, CLI-purged, or absent) it has no effect.
+    if resolution == Resolution::Erase && !st.held_erased.contains(&target) {
+        return;
+    }
 
     // D-544 Rule 5: unproven `front.review_resolve` v2 is excluded from the own LWW register,
     // except restricting unproven `front.*` ops (Rule 2, regardless of arrival order) and hiding

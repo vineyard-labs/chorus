@@ -95,6 +95,44 @@ fn live_evidence_reaches_the_own_devices_before_their_ops_and_no_one_else() {
     assert!(off.iter().flat_map(|b| b.values()).flatten().all(|f| f["t"] != "held_evidence"));
 }
 
+/// I2a2c E2: a device on the socket has the evidence with these lists already, so the next goes as an
+/// advance, unless an op was purged meanwhile: then it goes whole, or the device would never hear of it.
+#[test]
+fn a_purge_sends_the_whole_evidence_again() {
+    let _g = crate::held::enable_ident3_for_test();
+    let mut f = Fixture::new(&[1], &[(1, 2)]);
+    set_caps(&f, 2, ident3());
+    let on = json!({"device": "", "key": HOLDS_ON, "value": true});
+    f.batch_at(false, None, vec![(1, own(1), "pref.set", id(1), on)]).unwrap();
+    f.batch_at(false, None, vec![(1, own(1), "front.change", id(1), switch(1))]).unwrap();
+    f.frames();
+    let last = |f: &mut Fixture, n: u8| {
+        f.batch_at(false, None, vec![(1, own(1), "front.change", id(1), switch(n))]).unwrap();
+        f.frames().remove(&id(2)).unwrap().remove(0)
+    };
+    assert!(last(&mut f, 2)["base"].is_string(), "nothing purged: a head-only advance");
+    let mut lists = Vec::new();
+    for (n, payload) in [(3, json!({"purged": true})), (4, chorus_core::op::held_erased_payload())] {
+        let op: String = {
+            let conn = f.s.db.write(Class::Other);
+            let op = conn
+                .query_row("SELECT id FROM op WHERE kind = 'front.change' ORDER BY seq LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", rusqlite::params![op, payload.to_string()])
+                .unwrap();
+            crate::db::rotate_generation(&conn).unwrap();
+            op
+        };
+        let sent = last(&mut f, n);
+        assert!(sent["base"].is_null(), "whole: {sent}");
+        lists.push((sent["purged"].clone(), sent["erased"].clone(), op));
+        assert!(last(&mut f, n + 10)["base"].is_string(), "and an advance after it");
+    }
+    let null = serde_json::Value::Null;
+    assert_eq!((&lists[0].0, &lists[0].1), (&json!([lists[0].2]), &null));
+    assert_eq!((&lists[1].0, &lists[1].1), (&null, &json!([lists[1].2])));
+}
+
 fn f_epoch() -> String {
     // a `Fixture` database has no instance id and no meta epoch: `Shared::epoch` reads ":1"
     ":1".to_string()
@@ -119,7 +157,7 @@ fn chunked_held_evidence_completes_over_configured_queue_limit() {
         };
         evidence.items.insert(format!("held:{op}#lineage"), pin);
     }
-    let snap = Snapshot { account_id: id(1), epoch: "e".into(), covered: 9, evidence };
+    let snap = Snapshot { account_id: id(1), epoch: "e".into(), covered: 9, evidence, ..Default::default() };
     let max = 8 * 1024;
     let (queue, mut rx) = queue::Queue::new(max, 0);
     assert!(queue.frame(Frame::Pong { server_time: 1 }));
