@@ -1052,6 +1052,7 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "device reconciled",
         "new device",
         "device took a purge",
+        "device kept its copy",
         "device could erase",
     ] {
         assert!(seen.get(need).copied().unwrap_or(0) as u64 >= cases / 20, "too few '{need}': {seen:?}");
