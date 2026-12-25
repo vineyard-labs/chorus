@@ -3077,7 +3077,9 @@ fn held_review_that_holds_nothing_changes_nothing() {
         let mut st =
             w.c.prepare(
                 "SELECT json_set(json_remove(payload, '$.draws', '$.base', '$.follow_id'), '$.carries',
-                          (SELECT json_group_array(json_remove(value, '$.draws')) FROM json_each(payload, '$.carries'))),
+                          (SELECT json_group_array(json_remove(value, '$.draws')) FROM json_each(payload, '$.carries')),
+                          '$.handed',
+                          (SELECT json_group_array(json_remove(value, '$.draws')) FROM json_each(payload, '$.handed'))),
                         created_at, due_at, delivered_at,
                         cancelled_at, collapsed_into IS NOT NULL
                    FROM notification WHERE kind = 'switch' ORDER BY created_at, rowid",
