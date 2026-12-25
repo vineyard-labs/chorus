@@ -78,11 +78,13 @@ fn projected(w: &World) -> Vec<(&'static str, Vec<String>)> {
             "SELECT audience_id, due_at, released, json_remove(staged, '$.proof', '$.seq')
                FROM identity_release_viewer ORDER BY audience_id",
         ),
-        // what each reveal that was undone or replaced became
+        // what each reveal that was undone or replaced became (`before` is for its undo, so one that is undone has no
+        // more use for it, and op by op it still takes over what an earlier one gives back)
         (
             "told",
             "SELECT json_extract(payload, '$.cause'), json_extract(payload, '$.undone'),
-                    coalesce(json_extract(payload, '$.before'), '[]'), delivered_at, cancelled_at IS NULL, source_op_id
+                    iif(json_extract(payload, '$.undone'), '-', coalesce(json_extract(payload, '$.before'), '[]')),
+                    delivered_at, cancelled_at IS NULL, source_op_id
                FROM notification WHERE json_extract(payload, '$.cause') IS NOT NULL ORDER BY created_at, rowid",
         ),
     ] {

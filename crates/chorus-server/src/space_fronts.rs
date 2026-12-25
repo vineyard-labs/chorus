@@ -111,6 +111,8 @@ pub struct Cause {
     switch: Option<(String, Notify, i64)>,
     /// the ops that no longer count
     undone: Vec<String>,
+    /// a switch, not one sent with `now`, whose time or list is corrected
+    corrected: Option<String>,
 }
 
 impl Cause {
@@ -118,30 +120,34 @@ impl Cause {
     /// a `now` pulls nothing forward.
     pub fn of(conn: &Connection, account: &str, op: &chorus_core::op::Op) -> anyhow::Result<Cause> {
         let Some(event) = Event::from_op(account, op).ok().flatten() else { return Ok(Cause::default()) };
+        let target = |id: &str| -> anyhow::Result<_> {
+            let op = crate::oplog::by_id(conn, id)?;
+            Ok(op.and_then(|op| Event::from_op(account, &op).ok().flatten()).as_ref().and_then(switched))
+        };
         let switch = match &event.action {
             Action::Change(Change::Retract { target_op_id }) => return Ok(Cause::undone(vec![target_op_id.clone()])),
             Action::Change(Change::Unretract { target_op_id }) => {
-                let target = crate::oplog::by_id(conn, target_op_id)?;
-                let target = target.and_then(|op| Event::from_op(account, &op).ok().flatten());
-                target
-                    .as_ref()
-                    .and_then(switched)
-                    .map(|(id, how, at)| (id, if how == Notify::ExtraDelay { how } else { Notify::Default }, at))
+                let asked = |(id, how, at)| (id, if how == Notify::ExtraDelay { how } else { Notify::Default }, at);
+                target(target_op_id)?.map(asked)
+            }
+            Action::Change(Change::Amend { target_op_id, .. }) => {
+                let corrected = target(target_op_id)?.filter(|(_, how, _)| *how != Notify::Now).map(|(id, ..)| id);
+                return Ok(Cause { corrected, ..Cause::default() });
             }
             _ => switched(&event),
         };
-        Ok(Cause { switch, undone: Vec::new() })
+        Ok(Cause { switch, ..Cause::default() })
     }
 
     /// Of held switches let in together: the extra delay of any, else the newest one's word.
     pub fn released(causes: &[crate::held::ReleasedCause]) -> Cause {
         let first = causes.iter().max_by_key(|c| (c.notify == Notify::ExtraDelay, c.occurred_at));
         let name = |c: &crate::held::ReleasedCause| c.folds.first().unwrap_or(&c.target_op_id).clone();
-        Cause { switch: first.map(|c| (name(c), c.notify, c.occurred_at)), undone: Vec::new() }
+        Cause { switch: first.map(|c| (name(c), c.notify, c.occurred_at)), ..Cause::default() }
     }
 
     pub fn undone(ops: Vec<String>) -> Cause {
-        Cause { switch: None, undone: ops }
+        Cause { undone: ops, ..Cause::default() }
     }
 }
 
@@ -164,8 +170,9 @@ struct Wait {
     /// who came and who went, by all that waited then
     came: Vec<Seen>,
     went: Vec<Seen>,
-    /// for whom of them it is over, and by which switch: one sent with `now`, or one that did the same again after
-    /// they had turned back. It is on again for them once none of these counts.
+    /// for whom of them it is over, and by which switch: one sent with `now`, or one that turned them back. Who does the
+    /// same again by a later switch has that one's own delay. It is on again for them once none of these counts, or
+    /// turns them back any more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ended: Vec<(String, Seen)>,
 }
@@ -179,16 +186,29 @@ impl Wait {
         crate::notifier::untold((&on(&self.came), &on(&self.went)), view, shown)
     }
 
-    /// The switch `op` makes `view` of what was `planned`. With `now` it ends the wait. Else whoever is news by it, and
-    /// was not before, is so with that switch's own delay.
+    /// The switch `op` makes `view` of what was `planned`. With `now` it ends the wait, else for whom it turns back.
     fn end(&mut self, op: &str, now: bool, (planned, view): (&[Seen], &[Seen]), shown: &[Seen]) {
         use crate::notifier::untold;
         let again = |came: &[Seen], went: &[Seen]| {
-            now || (untold((came, went), view, shown) && !untold((came, went), planned, shown))
+            now || (untold((came, went), planned, shown) && !untold((came, went), view, shown))
         };
         let came = self.came.iter().filter(|e| again(std::slice::from_ref(e), &[]));
         let went = self.went.iter().filter(|e| again(&[], std::slice::from_ref(e)));
-        self.ended.extend(came.chain(went).map(|e| (op.to_string(), e.clone())).collect::<Vec<_>>());
+        let ended = came.chain(went).map(|e| (op.to_string(), e.clone())).filter(|e| !self.ended.contains(e));
+        self.ended.extend(ended.collect::<Vec<_>>());
+    }
+
+    /// The switch `op` is corrected, and who is news again by that is so as before it.
+    fn resume(&mut self, op: &str, (planned, view): (&[Seen], &[Seen]), shown: &[Seen]) {
+        let turned = |e: &Seen| {
+            let (came, went) = (self.came.contains(e), self.went.contains(e));
+            let one = std::slice::from_ref(e);
+            let news = |view| {
+                crate::notifier::untold((if came { one } else { &[] }, if went { one } else { &[] }), view, shown)
+            };
+            news(view) && !news(planned)
+        };
+        self.ended.retain(|(by, e)| by != op || !turned(e));
     }
 
     /// Is there anything left that could be news to a space that is `shown` that?
@@ -209,13 +229,7 @@ fn waits_json(waits: &[Wait]) -> anyhow::Result<Option<String>> {
 /// older one that syncs late pulls nothing forward (D-549).
 fn overrides(conn: &Connection, account: &str, cause: &Cause) -> anyhow::Result<bool> {
     let Some((_, Notify::Now, at)) = cause.switch else { return Ok(false) };
-    Ok(conn
-        .prepare_cached(
-            "SELECT NOT EXISTS(SELECT 1 FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
-               AND kind GLOB 'front.*' AND coalesce(occurred_at, device_at) > ?2
-               AND coalesce(json_extract(payload, '$.effective_at'), occurred_at) > ?2)",
-        )?
-        .query_row(params![account, at], |r| r.get(0))?)
+    Ok(!crate::notifier::newer_known(conn, account, at)?)
 }
 
 /// Something about `account`'s front, its sharing policy or its spaces changed (inside the ingest
@@ -250,9 +264,14 @@ pub fn on_change(conn: &Connection, account: &str, cause: &Cause, now: i64) -> a
         for w in &mut waits {
             w.ended.retain(|(op, _)| !cause.undone.contains(op));
         }
+        let planned = pending_seen.as_ref().or(shown_seen.as_ref());
+        if let Some(op) = &cause.corrected {
+            for w in &mut waits {
+                w.resume(op, (planned.map(Vec::as_slice).unwrap_or_default(), &view), known);
+            }
+        }
         // the latest of the extra delays that still count
         let extra = |waits: &[Wait]| waits.iter().filter(|w| w.is_news(&view, known)).map(|w| w.due).max();
-        let planned = pending_seen.as_ref().or(shown_seen.as_ref());
         if planned == Some(&view) {
             // nothing new to tell, though an undo can have brought an extra delay back
             let due = was_due.map(|was| extra(&waits).map_or(was, |due| due.max(was)));
@@ -265,6 +284,13 @@ pub fn on_change(conn: &Connection, account: &str, cause: &Cause, now: i64) -> a
             }
             continue;
         }
+        let overrides = overrides(conn, account, cause)?;
+        if let Some((op, ..)) = &cause.switch {
+            let planned = planned.map(Vec::as_slice).unwrap_or_default();
+            for w in &mut waits {
+                w.end(op, overrides, (planned, &view), known);
+            }
+        }
         if pending.is_some() && shown_seen.as_ref() == Some(&view) {
             // back to what the space already knows: drop what was pending
             conn.execute(
@@ -273,13 +299,6 @@ pub fn on_change(conn: &Connection, account: &str, cause: &Cause, now: i64) -> a
                 params![space, account, waits_json(&waits)?],
             )?;
             continue;
-        }
-        let overrides = overrides(conn, account, cause)?;
-        if let Some((op, ..)) = &cause.switch {
-            let planned = planned.map(Vec::as_slice).unwrap_or_default();
-            for w in &mut waits {
-                w.end(op, overrides, (planned, &view), known);
-            }
         }
         let before: BTreeSet<&Seen> = shown_seen.iter().flatten().collect();
         let member_extra: Vec<DelayRange> = view
@@ -456,8 +475,9 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<usize> {
             let existing_seen = existing.as_deref().map(seen_in);
             if existing_seen.as_ref() == Some(&narrowed_seen) || (existing.is_none() && narrowed.is_empty()) {
                 conn.execute(
-                    "UPDATE space_front_view SET pending = NULL, due_at = NULL WHERE space_id = ?1 AND account_id = ?2",
-                    params![space_id, account_id],
+                    "UPDATE space_front_view SET pending = NULL, due_at = NULL, waits = ?3
+                      WHERE space_id = ?1 AND account_id = ?2",
+                    params![space_id, account_id, still(&narrowed_seen)?],
                 )?;
             } else {
                 conn.execute(

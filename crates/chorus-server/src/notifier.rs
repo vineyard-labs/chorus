@@ -144,6 +144,10 @@ struct Queued {
     /// the correction that joined it last ([`Queued::corrected`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     carries: Vec<Carried>,
+    /// What undos of earlier changes gave back. It is for this one if another undo makes it news again, and for those
+    /// after this one if this one is undone ([`undo`]). As [`Queued::carries`], but nothing here counts before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handed: Vec<Carried>,
     /// D-550, with an extra delay: who came by this change, and who went, as it was made; and by an earlier one
     /// undone since ([`undo`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -223,6 +227,11 @@ impl Carried {
         self.happened_at.unwrap_or(self.occurred_at)
     }
 
+    /// The very same change?
+    fn same(&self, other: &Carried) -> bool {
+        (&self.cause, self.notify, self.newest()) == (&other.cause, other.notify, other.newest())
+    }
+
     /// The later of when it happened and what it counts from.
     fn newest(&self) -> i64 {
         self.happened().max(self.occurred_at)
@@ -257,7 +266,7 @@ impl Queued {
         };
         let kept: Vec<Carried> = waited.into_iter().filter(kept).collect();
         let due = kept.iter().map(|c| c.due).max();
-        self.carries.extend(kept);
+        merge(&mut self.carries, kept);
         due
     }
 
@@ -290,6 +299,16 @@ impl Queued {
         };
         let (at, tz) = if newest.occurred_at < own.0 { own } else { (newest.occurred_at, newest.tz_offset_min) };
         (at, tz, newest.notify)
+    }
+}
+
+/// Each change once, at the later time.
+fn merge(all: &mut Vec<Carried>, more: impl IntoIterator<Item = Carried>) {
+    for c in more {
+        match all.iter_mut().find(|known| known.same(&c)) {
+            Some(known) => known.due = known.due.max(c.due),
+            None => all.push(c),
+        }
     }
 }
 
@@ -1090,8 +1109,9 @@ enum Trigger<'a> {
 /// waits, appears only through a real switch on that front and from that switch's time, or when
 /// the op itself puts them there (then they alone). Everything else only narrows.
 enum How {
-    /// A switch, add or remove that reached this front: everyone the rules allow now.
-    Switch(Latest),
+    /// A switch, add or remove that reached this front: everyone the rules allow now. If something newer was known, also
+    /// who was in front before it: they didn't come by this one.
+    Switch(Latest, Vec<Presence>),
     /// Another op put these in the front, or took some out (a move to another layer, following
     /// another front).
     Placed(Vec<Presence>, Latest),
@@ -1155,7 +1175,7 @@ fn how(
                 notify: cause.notify,
             };
             return Ok(if direct {
-                How::Switch(at)
+                How::Switch(at, was)
             } else {
                 How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
             });
@@ -1200,7 +1220,8 @@ fn how(
         notify,
     };
     Ok(if real {
-        How::Switch(at)
+        let older = event.occurred_at < now && newer_known(conn, account, event.occurred_at)?;
+        How::Switch(at, if older { was } else { Vec::new() })
     } else {
         How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
     })
@@ -1211,6 +1232,17 @@ fn is_legacy(trigger: &Trigger) -> bool {
 }
 
 /// Did the account edit its sharing after `at`?
+/// Was a change of the front known that happened after `at`?
+pub(crate) fn newer_known(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
+               AND kind GLOB 'front.*' AND coalesce(occurred_at, device_at) > ?2
+               AND coalesce(json_extract(payload, '$.effective_at'), occurred_at) > ?2)",
+        )?
+        .query_row(params![account, at], |r| r.get(0))?)
+}
+
 fn edited_since(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
     let mut st = conn.prepare_cached(
         "SELECT kind,payload FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
@@ -1328,14 +1360,24 @@ fn release_told(conn: &Connection, f: &Follow, front: &str, key: &str) -> anyhow
 /// What an undo gives back ([`undo`]).
 #[derive(Default)]
 struct Undone {
-    /// for each op, who the follower knew before it, and the place in line after which they belong
-    known: Vec<(Vec<Seen>, Option<Place>)>,
-    /// the changes that waited until one of the ops took their place
+    known: Vec<Knew>,
+    /// the changes that waited until one of the ops took their place, for the row that is last in line now
     waited: Vec<Carried>,
+    /// who came and who went by one of the ops, and by none that stands and may still tell it
+    turned: (Vec<Seen>, Vec<Seen>),
 }
 
 /// Where a row stands in line: when it is due, and its id.
 type Place = (i64, String);
+
+/// Who the follower knew before an undone op, whom it brought and whom of them it took away, and the place in line
+/// after which these belong.
+struct Knew {
+    all: Vec<Seen>,
+    came: Vec<Seen>,
+    left: Vec<Seen>,
+    place: Option<Place>,
+}
 
 /// What [`undo`] reads of a [`Queued`].
 #[derive(Deserialize)]
@@ -1350,7 +1392,9 @@ struct Told<'a> {
     occurred_at: i64,
     #[serde(default)]
     happened_at: Option<i64>,
+    tz_offset_min: i32,
     notify: Notify,
+    draws: Draws,
     #[serde(borrow)]
     view: &'a RawValue,
     #[serde(default)]
@@ -1361,6 +1405,8 @@ struct Told<'a> {
     lost: BTreeMap<String, &'a RawValue>,
     #[serde(default)]
     carries: Vec<Carried>,
+    #[serde(default)]
+    handed: Vec<Carried>,
     #[serde(default)]
     base: Option<String>,
     #[serde(default)]
@@ -1382,21 +1428,40 @@ struct Link {
     revealed_at: Option<String>,
     /// `Queued::before` as JSON
     before: Rc<str>,
+    /// the same until this undo
+    had: Rc<str>,
+    view: Rc<str>,
     /// what has to be written: where it stands in line, what it follows, that it is undone
     moved: bool,
     linked: bool,
+    known_new: bool,
     taken: bool,
     /// it also tells of an op that isn't taken back with the others
     stands: bool,
     /// `Queued::lost` as JSON, with those taken back now, if it stands and there are any
     lost: Option<String>,
-    /// sent with `now`: when that happened
-    now: Option<i64>,
+    /// its own change, but for who came and went ([`Extra`])
+    own: Carried,
     /// with an extra delay
     extra: Option<Extra>,
     /// `Queued::carries` without what is taken back, and whether it has to be written
     carries: Vec<Carried>,
     carries_new: bool,
+    /// the same of `Queued::handed`
+    handed: Vec<Carried>,
+    handed_new: bool,
+}
+
+impl Link {
+    /// Every change that waits in this row, with itself.
+    fn tells(&self) -> impl Iterator<Item = Carried> {
+        let (came, went) = self.extra.as_ref().map(|e| (e.came.clone(), e.went.clone())).unwrap_or_default();
+        let own = Carried { came, went, ..self.own.clone() };
+        self.carries.iter().chain(&self.handed).cloned().chain([own]).map(|c| Carried {
+            due: if c.due == 0 { self.due } else { c.due }, // (a row of an older build didn't say)
+            ..c
+        })
+    }
 }
 
 /// What [`undo`] needs of a change sent with an extra delay (D-550): its name, its view as JSON, and who came by it
@@ -1431,9 +1496,16 @@ impl TakenBack {
 /// taken back (D-549) has its own time and alert again. Who came or went by an op that is taken back did so by the
 /// next one, if that says the same: an extra delay that one was sent with is for them too (D-550).
 ///
-/// What waited in a row that one of these had replaced, and can't wait again as a row since the friend was told or
-/// more came after, is [`Undone::waited`]: the undo may have made it news again. Not what a `now` that stands
-/// told since.
+/// **What an undo gives back survives the undo of any later row, and never sooner than what is left allows.** Where
+/// a row can't wait again itself, since the friend was told something since or more came after, the changes that
+/// wait in it are for every row that is or may again be last in line: [`Undone::waited`] for the one that is,
+/// `Queued::handed` for all of them, and whom the undone one took away for these too. When one of them waits again,
+/// or is undone, that is given back with it. The undo may have made it news again; [`Queued::keep`] asks. Not what a
+/// `now` that stands told since. An extra delay that is for more people now, in a row that another took the place
+/// of, is handed on in the same way.
+///
+/// Who came or went by an undone op alone, and is there or away all the same, is so by a switch that had nothing to
+/// tell: [`Undone::turned`] has them wait the usual delay from now.
 ///
 /// The chain is read once, whatever the number of ops: a remap can take back thousands (D-548).
 fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -> anyhow::Result<Undone> {
@@ -1459,6 +1531,19 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
         let gone = |c: &&Carried| c.cause.as_ref().is_some_and(|name| ops.by_name.contains_key(name));
         let carries_new = q.carries.iter().any(|c| gone(&c));
         let carries: Vec<Carried> = q.carries.iter().filter(|c| !gone(c)).cloned().collect();
+        let handed_new = q.handed.iter().any(|c| gone(&c));
+        let handed: Vec<Carried> = q.handed.iter().filter(|c| !gone(c)).cloned().collect();
+        let own = Carried {
+            cause: q.cause.clone(),
+            occurred_at: q.occurred_at,
+            happened_at: q.happened_at,
+            tz_offset_min: q.tz_offset_min,
+            notify: q.notify,
+            draws: q.draws,
+            due: 0,
+            came: Vec::new(),
+            went: Vec::new(),
+        };
         let extra = (q.notify == Notify::ExtraDelay && !q.undone).then(|| Extra {
             cause: q.cause.clone(),
             view: q.view.get().into(),
@@ -1472,6 +1557,7 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
         for name in names.filter(|name| stands && !q.undone && ops.by_name.contains_key(*name)) {
             lost.entry(name.clone()).or_insert(q.view);
         }
+        let known: Rc<str> = q.before.map_or("[]", RawValue::get).into();
         let link = Link {
             id,
             due: r.get(1)?,
@@ -1482,16 +1568,21 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
             undone: q.undone,
             base: q.base,
             revealed_at: q.revealed_at.map(|at| at.to_string()),
-            before: q.before.map_or_else(|| "[]".into(), |v| v.get().into()),
+            before: Rc::clone(&known),
+            had: known,
+            view: q.view.get().into(),
             moved: false,
             linked: false,
+            known_new: false,
             taken: false,
             stands,
             lost: (lost.len() > had).then(|| serde_json::to_string(&lost)).transpose()?,
-            now: (q.notify == Notify::Now).then(|| q.happened_at.unwrap_or(q.occurred_at)),
+            own,
             extra,
             carries,
             carries_new,
+            handed,
+            handed_new,
         };
         read.push((r.get(7)?, tells, link));
     }
@@ -1512,7 +1603,8 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
         }
         chain.push(link);
     }
-    let (mut back, mut waited) = (Vec::new(), BTreeSet::new());
+    // the rows that wait again; the others that are undone, with those they had replaced
+    let (mut back, mut again, mut gives) = (Vec::new(), Vec::new(), Vec::new());
     for n in told.into_iter().flatten().collect::<BTreeSet<_>>().into_iter().rev() {
         let r = &mut chain[n];
         let before = r.before.clone();
@@ -1547,40 +1639,85 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
             replaced.insert(id.clone(), kept);
         }
         if live && !waits.is_empty() {
-            for m in waits {
+            for &m in &waits {
                 let row = &mut chain[m];
                 (row.cancelled_at, row.into, row.moved) = (None, None, true);
             }
+            again.extend(waits);
             continue;
         }
-        if !live {
-            waited.extend(&waits);
-            // what replaced this one replaced them; if it was told, the next one to come did, while they'd still wait
-            let next = chain.iter().skip(n + 1).find(|r| !r.undone).map(|r| r.id.clone());
-            for m in waits {
-                let into = if was_pending { into.clone() } else { next.clone().filter(|_| chain[m].due > now) };
-                if !was_pending && into.is_none() {
-                    continue;
-                }
+        if was_pending && !live {
+            for &m in &waits {
                 (chain[m].into, chain[m].moved) = (into.clone(), true);
-                if let Some(into) = into {
-                    replaced.entry(into).or_default().push(m);
-                }
+            }
+            if let Some(into) = into {
+                replaced.entry(into).or_default().extend(&waits);
             }
         }
+        gives.push((n, waits));
         back.push((n, live.then_some((due, id))));
     }
+    // The rows whose undo must give back too what one before them did. One that was told tells the ones after it in
+    // its turn, if it is undone itself, so this need go no further, but for those that came since the last.
+    let stands: Vec<usize> = (0..chain.len()).filter(|n| !chain[*n].undone).collect();
+    let told: Vec<usize> = stands.iter().filter(|n| !chain[**n].pending).copied().collect();
+    let open = |n: usize| {
+        let next = told.iter().find(|m| **m > n).copied().unwrap_or(usize::MAX);
+        let last = told.last().copied().unwrap_or(0);
+        stands.iter().copied().filter(move |m| *m > n && (*m <= next || *m > last))
+    };
+    let turns_of = |r: &Link, before: &str| {
+        let read = |json: &str| read_row::<Vec<Seen>>(&r.id, json).unwrap_or_default();
+        turns(&read(before), &read(&r.view))
+    };
+    let (mut came, mut went) = (Vec::new(), Vec::new());
+    for (n, _) in &gives {
+        let (here, more) = turns_of(&chain[*n], &chain[*n].before);
+        came.extend(here);
+        went.extend(more.clone());
+        for m in open(*n) {
+            let r = &mut chain[m];
+            let mut before: Vec<Seen> = read_row(&r.id, &r.before).unwrap_or_default();
+            let had = before.len();
+            before.extend(more.iter().filter(|e| !before.contains(e)).cloned().collect::<Vec<_>>());
+            if before.len() > had {
+                before.sort();
+                (r.before, r.known_new) = (serde_json::to_string(&before)?.into(), true);
+            }
+        }
+    }
+    if !came.is_empty() || !went.is_empty() {
+        // (a correction says nothing of its own)
+        let says = |m: &&usize| chain[**m].own.cause.is_some() && told.last().is_none_or(|last| *m > last);
+        for r in stands.iter().filter(says).map(|m| &chain[*m]) {
+            let (here, gone) = turns_of(r, &r.had);
+            came.retain(|e| !has(&here, e));
+            went.retain(|e| !has(&gone, e));
+        }
+    }
+    again.retain(|m| !chain[*m].undone);
+    back.extend(again.iter().map(|m| (*m, Some((chain[*m].due, String::new())))));
     // Read only now: one told after another that is taken back too gives back what came before both.
     let known = back.into_iter().map(|(n, place)| {
-        let before = read_row(&chain[n].id, &chain[n].before).unwrap_or_default();
-        (before, place)
+        let r = &chain[n];
+        let all: Vec<Seen> = read_row(&r.id, &r.before).unwrap_or_default();
+        let (came, left) = if again.contains(&n) { Default::default() } else { turns_of(r, &r.before) };
+        Knew { all, came, left, place }
     });
     let known: Vec<_> = known.collect();
     let mut turned = HashMap::new();
-    for r in chain.iter_mut().filter(|r| r.linked) {
+    // those whose extra delay is for more people now, in a row that another took the place of
+    let mut more = Vec::new();
+    for (n, r) in chain.iter_mut().enumerate().filter(|(_, r)| r.linked) {
         let Some(extra) = &mut r.extra else { continue };
         let read = |json: &str| read_row::<Vec<Seen>>(&r.id, json).unwrap_or_default();
         let (came, went) = turns(&read(&r.before), &read(&extra.view));
+        if r.pending
+            && r.cancelled_at.is_some()
+            && (came.iter().any(|e| !extra.came.contains(e)) || went.iter().any(|e| !extra.went.contains(e)))
+        {
+            more.push(n);
+        }
         for (all, more) in [(&mut extra.came, came), (&mut extra.went, went)] {
             all.extend(more);
             all.sort();
@@ -1591,12 +1728,45 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
         }
     }
     for r in chain.iter_mut().filter(|_| !turned.is_empty()) {
-        for c in &mut r.carries {
-            if let Some((came, went)) = c.cause.as_ref().and_then(|cause| turned.get(cause)) {
-                (c.came, c.went) = (came.clone(), went.clone());
-                r.carries_new = true;
+        for (all, new) in [(&mut r.carries, &mut r.carries_new), (&mut r.handed, &mut r.handed_new)] {
+            for c in all {
+                if let Some((came, went)) = c.cause.as_ref().and_then(|cause| turned.get(cause)) {
+                    (c.came, c.went) = (came.clone(), went.clone());
+                    *new = true;
+                }
             }
         }
+    }
+    let nows: Vec<(usize, i64)> = (chain.iter().enumerate())
+        .filter(|(_, r)| !r.undone && r.own.notify == Notify::Now)
+        .map(|(n, r)| (n, r.own.happened()))
+        .collect();
+    let mut waited = Vec::new();
+    for (n, waits) in gives.into_iter().chain(more.into_iter().map(|n| (n, vec![n]))) {
+        // (what it had itself: only the extra delays, the rest is in the rows it had replaced)
+        let extra = |c: &Carried| !c.came.is_empty() || !c.went.is_empty();
+        let own = chain[n].carries.iter().chain(&chain[n].handed).filter(|c| extra(c)).cloned().map(|c| (n, c));
+        // each with the first row whose `now` can have told it: its own row's, if it waited before that
+        let row = |m: usize| {
+            let own = &chain[m].own.cause;
+            chain[m].tells().map(|c| (if c.cause == *own { m + 1 } else { m }, c)).collect::<Vec<_>>()
+        };
+        let all = own.chain(waits.into_iter().flat_map(row));
+        let all: Vec<(usize, Carried)> = all.filter(|(_, c)| c.due > now).collect();
+        let left = |to: usize| {
+            // (not one of `to` itself: this is for when that is undone)
+            let over =
+                |(from, c): &&(usize, Carried)| (nows.iter()).any(|(k, at)| from <= k && *k < to && *at >= c.newest());
+            all.iter().filter(|c| !over(c)).map(|(_, c)| c.clone()).collect::<Vec<_>>()
+        };
+        merge(&mut waited, left(usize::MAX));
+        for m in open(n).filter(|_| !all.is_empty()) {
+            merge(&mut chain[m].handed, left(m));
+            chain[m].handed_new = true;
+        }
+    }
+    for m in again {
+        merge(&mut waited, chain[m].handed.iter().filter(|c| c.due > now).cloned());
     }
     let mut place =
         conn.prepare_cached("UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1")?;
@@ -1608,6 +1778,8 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
     )?;
     let mut lighten = conn
         .prepare_cached("UPDATE notification SET payload = json_set(payload, '$.carries', json(?2)) WHERE id = ?1")?;
+    let mut hand =
+        conn.prepare_cached("UPDATE notification SET payload = json_set(payload, '$.handed', json(?2)) WHERE id = ?1")?;
     let mut turn = conn.prepare_cached(
         "UPDATE notification SET payload = json_set(payload, '$.came', json(?2), '$.went', json(?3)) WHERE id = ?1",
     )?;
@@ -1616,6 +1788,9 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
     for r in &chain {
         if r.carries_new {
             lighten.execute([&r.id, &serde_json::to_string(&r.carries)?])?;
+        }
+        if r.handed_new {
+            hand.execute([&r.id, &serde_json::to_string(&r.handed)?])?;
         }
         if let Some(e) = r.extra.as_ref().filter(|_| r.linked) {
             turn.execute([&r.id, &serde_json::to_string(&e.came)?, &serde_json::to_string(&e.went)?])?;
@@ -1626,24 +1801,14 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
         if r.moved {
             place.execute(params![r.id, r.cancelled_at, r.into])?;
         }
-        if r.linked {
+        if r.linked || r.known_new {
             link.execute(params![r.id, r.base, r.before])?;
         }
         if r.taken {
             take.execute([&r.id])?;
         }
     }
-    let mut again = Vec::new();
-    for m in waited.into_iter().filter(|m: &usize| !chain[*m].undone) {
-        let row = conn
-            .prepare_cached("SELECT due_at, created_at, payload FROM notification WHERE id = ?1")?
-            .query_row([&chain[m].id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
-        let Some(q) = read_row::<Queued>(&chain[m].id, &row.2) else { continue };
-        let row = Row { id: chain[m].id.clone(), due: row.0, accepted_at: row.1, q, stored: Some(row.2) };
-        let told = chain[m + 1..].iter().filter(|r| !r.undone).filter_map(|r| r.now).max();
-        again.extend(row.tells().into_iter().filter(|c| told.is_none_or(|now| now < c.newest())));
-    }
-    Ok(Undone { known, waited: again })
+    Ok(Undone { known, waited, turned: (came, went) })
 }
 
 /// Queue follower notifications after a `front.*` op of `account` (inside the ingest tx).
@@ -1858,7 +2023,7 @@ fn queue_for_front(
 ) -> anyhow::Result<()> {
     let ceiling = audience.ceiling;
     let shown = revealed(conn, &f.follower, &s.account, &ctx.id)?;
-    let Undone { known: undone, waited } = match &ctx.how {
+    let Undone { known: undone, mut waited, turned } = match &ctx.how {
         How::Undo(ops) => undo(conn, f, &ctx.id, ops, now)?,
         _ => Undone::default(),
     };
@@ -1901,7 +2066,7 @@ fn queue_for_front(
     let known = queued.last().map_or(&shown.view, |r| &r.q.view).clone();
     let (base, mut held) = match queued.last() {
         Some(r) => s.by_rules(&r.q, audience, &ctx.states, &shown.states),
-        None if matches!(ctx.how, How::Switch(_)) => (shown.view.clone(), shown.states.clone()),
+        None if matches!(ctx.how, How::Switch(..)) => (shown.view.clone(), shown.states.clone()),
         // a layer taken out just now is news
         None => (s.standing(conn, &ctx.id, &known, audience)?, shown.states.clone()),
     };
@@ -1936,15 +2101,28 @@ fn queue_for_front(
         ..quiet.clone()
     });
     let (placed, at) = match &ctx.how {
-        How::Switch(at) => (ctx.here, Some(at)),
+        How::Switch(at, _) => (ctx.here, Some(at)),
         How::Placed(placed, at) => (&placed[..], Some(at)),
         _ => (&[][..], again.as_ref()),
+    };
+    // the whole usual delay from now
+    let usual = |draws: Draws| {
+        let settle_ms = notify::DEFAULT_SETTLE_MS;
+        let at = ScheduleIn {
+            occurred_at: now,
+            accepted_at: now,
+            notify: Notify::Default,
+            settle_ms,
+            member_extra: &[],
+            draws,
+        };
+        notify::due_at(ceiling, &at)
     };
     let corrects = matches!(ctx.how, How::Undo(_) | How::Redo(_) | How::Narrow);
     let mut source = None;
     if !matches!(ctx.how, How::Same) {
         let mut from = known.clone();
-        let back: BTreeSet<&Seen> = undone.iter().flat_map(|(back, _)| back).collect();
+        let back: BTreeSet<&Seen> = undone.iter().flat_map(|b| &b.all).collect();
         from.extend(back.into_iter().cloned());
         from.extend(redo.iter().flat_map(|(q, _)| q.view.clone()));
         if corrects {
@@ -1972,6 +2150,16 @@ fn queue_for_front(
             for r in queued.iter().filter(|r| cancel.contains(&r.id)) {
                 new.due = new.due.max(new.q.carry(r, &shown.view).unwrap_or(new.due));
             }
+            // Somebody the follower was never told of (D-531), and an older change that syncs late tells it: not by its
+            // time, which can be before they came (D-549).
+            if let How::Switch(_, there) = &ctx.how
+                && notify::plan(&[], there, there, audience)
+                    .iter()
+                    .any(|e| has(&seen, e) && !has(&base, e) && !has(&shown.view, e))
+            {
+                new.due = new.due.max(usual(new.q.draws));
+                new.q.corrected(now, new.due);
+            }
             new.due = new.due.max(new.q.keep(waited, &shown.view).unwrap_or(new.due));
             for id in &cancel {
                 conn.execute(
@@ -1992,32 +2180,36 @@ fn queue_for_front(
                     r.q.view.sort();
                 }
             }
-            for r in earlier {
+            for r in earlier.iter_mut() {
                 r.q.view.retain(|e| has(&view, e) || !has(&known, e) || has(&shown.view, e));
-                for (back, undone_at) in &undone {
-                    if undone_at.as_ref().is_none_or(|at| *at < (r.due, r.id.clone())) {
-                        let back = back.iter().filter(|e| has(&view, e) && has(&shown.view, e));
+                for Knew { came, left, place, .. } in &undone {
+                    if place.as_ref().is_none_or(|at| *at < (r.due, r.id.clone())) {
+                        // (Who is gone all the same goes with the last, and who is there all the same comes with it:
+                        // that one's delay may be the longer.)
+                        r.q.view.retain(|e| !has(came, e) || has(&shown.view, e));
+                        let back = left.iter().filter(|e| has(&shown.view, e));
                         let back: Vec<Seen> = back.filter(|e| !has(&r.q.view, e)).cloned().collect();
                         r.q.view.extend(back);
                         r.q.view.sort();
                     }
                 }
             }
+            let sees = earlier.last().map_or(&shown.view, |r| &r.q.view);
+            // so may who is as an undone switch had them, by one that had nothing to tell then (D-550); but who may not
+            // be seen any more goes without waiting for that
+            let went = s.narrow(&ctx.id, &turned.1, audience);
+            let anew = untold((&turned.0, &went), &view, sees);
             let gone = base.iter().any(|e| !has(&seen, e) && has(&shown.view, e));
-            if gone || seen.iter().any(|e| !has(&base, e) && !has(&shown.view, e)) {
-                let due = ScheduleIn {
-                    occurred_at: now,
-                    accepted_at: now,
-                    notify: Notify::Default,
-                    settle_ms: notify::DEFAULT_SETTLE_MS,
-                    member_extra: &[],
-                    draws: last.q.draws,
-                };
-                last.due = last.due.max(notify::due_at(ceiling, &due));
+            if anew || gone || seen.iter().any(|e| !has(&base, e) && !has(&shown.view, e)) {
+                last.due = last.due.max(usual(last.q.draws));
                 last.q.corrected(now, last.due);
             }
             last.q.view = view;
-            // an extra delay that somebody the undo gives back had, or whose leave it gives back (D-550)
+            // an extra delay that somebody the undo gives back had, or whose leave it gives back (D-550), by this undo
+            // or by one before it
+            if matches!(ctx.how, How::Undo(_)) {
+                waited.extend(last.q.handed.iter().filter(|c| c.due > now).cloned());
+            }
             last.due = last.due.max(last.q.keep(waited, &shown.view).unwrap_or(last.due));
         }
     }
