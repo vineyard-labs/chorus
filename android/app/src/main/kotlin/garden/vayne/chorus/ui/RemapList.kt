@@ -1,6 +1,8 @@
 package garden.vayne.chorus.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
@@ -14,10 +16,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import garden.vayne.chorus.data.*
 import garden.vayne.chorus.designsystem.LocalChorusPalette
+import garden.vayne.chorus.designsystem.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -78,11 +82,16 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
     var reversing by remember { mutableStateOf<JSONObject?>(null) }
     var history by remember { mutableStateOf<List<JSONObject>?>(null) }
     var gone by remember { mutableStateOf(emptyMap<String, String>()) }
+    var held by remember { mutableStateOf<JSONObject?>(null) }
+    val status by chorus.status.collectAsState()
+    val review = LocalHeldReview.current
     var note by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(model, creating, reversing) {
+    // the status too: going offline changes what core can say about the ones that wait, and brings no new model
+    LaunchedEffect(model, creating, reversing, status) {
         if (!creating && reversing == null) try {
             val context = chorus.remapContext()
+            held = chorus.heldView()
             gone = context.goneNames
             history = context.history
         } catch (e: CancellationException) { throw e }
@@ -105,7 +114,8 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
         RemapText("Record when members change: who went dormant, who was created again, who took over. Nothing already written is changed.")
         note?.let { FormNote(it) }
         error?.let { FormNote(it, warning = true) }
-        if (history?.isEmpty() == true) RemapText("No remaps yet")
+        waitingRemapsLine(waitingRemaps(held))?.let { WaitingRow(it, review?.let { open -> { close(); open() } }) }
+        if (history?.isEmpty() == true) emptyRemaps(held)?.let { RemapText(it) }
         history.orEmpty().forEach { row ->
             key(row.getString("id")) {
                 val reversed = row.optBoolean("reversed")
@@ -135,6 +145,7 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
                         entries.take(if (short) 4 else entries.size).forEach { RemapText(RemapChange.read(it).line(::name)) }
                         if (short) DrawerButton("Show all ${entries.size}", { all = true }, ButtonKind.Quiet)
                         if (reversed) FormNote("Reversed")
+                        if (waitsForEdits(row)) FormNote("Waiting to apply edits")
                         DrawerButton(if (reversed) "Apply again" else "Reverse", { reversing = row }, ButtonKind.Neutral)
                     }
                 }
@@ -143,30 +154,49 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
     }
 }
 
+/** Opens Front history at Waiting for you; null where nothing can. */
+internal val LocalHeldReview = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+/** "2 changes waiting for you · Review": the quiet row over what waits, wherever that is shown. */
+@Composable
+internal fun WaitingRow(line: String, open: (() -> Unit)?, modifier: Modifier = Modifier) {
+    val p = LocalChorusPalette.current
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).background(p.surface2)
+        .clickable(enabled = open != null, role = Role.Button) { open?.invoke() }.padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Glyph(R.drawable.ic_alert, p.warn, 18.dp)
+        Text("$line · Review", color = p.ink, fontSize = 14.sp, lineHeight = 19.sp, modifier = Modifier.weight(1f))
+        Glyph(R.drawable.ic_chevron_right, p.ink3, 18.dp)
+    }
+}
+
 /** Freeze exactly the question shown until confirmation. The model can change
  * underneath the drawer as other devices sync. */
-internal data class ReverseQuestion(val apply: Boolean, val archived: List<Member>) {
+internal data class ReverseQuestion(val apply: Boolean, val archived: List<Member>, val passed: Boolean = false) {
     fun defaults() = archived.filter(::onlyUs).map { it.id }
 }
 
 private fun onlyUs(m: Member) = m.visibility?.let { JSONObject(it).optString("mode") == "private" } ?: true
 
-private fun JSONObject.companionMembers(model: Model, kind: String) = rowsOf("companions")
+/** What the remap did beside its changes: its companions, and what the server made of its plan. */
+private fun JSONObject.besides() = rowsOf("companions") + madeEdits(this)
+
+private fun JSONObject.companionMembers(model: Model, kind: String) = besides()
     .filter { it.getString("kind") == kind }
     .mapNotNull { model.member(it.optString("entity_id")) }
     .filter { it.id in model.ownMemberIds }.distinctBy { it.id }
 
 internal fun reverseQuestion(row: JSONObject, model: Model) = ReverseQuestion(row.optBoolean("reversed"),
-    row.companionMembers(model, "member.archive").filter { it.archived })
+    row.companionMembers(model, "member.archive").filter { it.archived },
+    row.besides().any { it.optString("kind") in listOf("member.set", "group.add_member", "handle.move") })
 
 @Composable
 private fun ReverseRemap(chorus: Chorus, owner: String, model: Model, row: JSONObject, close: () -> Unit) {
     var question by remember(row) { mutableStateOf(reverseQuestion(row, model)) }
-    val (apply, archived) = question
+    val (apply, archived, passed) = question
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val companions = row.rowsOf("companions")
     val created = row.companionMembers(model, "member.create")
     var ticks by remember(question) { mutableStateOf(question.defaults()) }
     Drawer(close, if (apply) "Apply this remap again?" else "Reverse this remap?", dismissible = !busy, footer = {
@@ -197,8 +227,7 @@ private fun ReverseRemap(chorus: Chorus, owner: String, model: Model, row: JSONO
             RemapText("Everyone reads as they did before it. Nothing written since is lost.")
             if (created.isNotEmpty()) RemapText(namesOf(created.map { it.shownName }) +
                 if (created.size == 1) " stays, as an ordinary member." else " stay, as ordinary members.")
-            if (companions.any { it.optString("kind") in listOf("member.set", "group.add_member") })
-                RemapText("Passed handles and group changes stay as they are.")
+            if (passed) RemapText("Passed handles and group changes stay as they are.")
             archived.forEach { m ->
                 ToggleRow("Unarchive ${m.shownName}", m.id in ticks, enabled = !busy) {
                     ticks = if (it) ticks + m.id else ticks - m.id

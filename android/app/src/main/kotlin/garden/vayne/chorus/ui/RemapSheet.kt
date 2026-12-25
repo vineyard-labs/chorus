@@ -134,7 +134,10 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
         return withContext(Dispatchers.Default) { source.preview(snapshot, d, System.currentTimeMillis()) }
     }
     // a rotation just after the save brings the draft back; its remap must not be sent twice
-    suspend fun alreadySaved() = chorus.remapContext().history.any { it.getString("id") == draft.id }
+    suspend fun alreadySaved() = chorus.remapContext().history.any { it.getString("id") == draft.id } ||
+        chorus.heldView()?.optJSONObject("ops")?.let { ops ->
+            ops.keys().asSequence().any { ops.getJSONObject(it).optString("entity_id") == draft.id }
+        } == true
     LaunchedEffect(step, draft, retry) {
         if (step != RemapStep.Preview) return@LaunchedEffect
         val request = draft
@@ -157,6 +160,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
         scope.launch {
             try {
                 val connected = online
+                var plan = false
                 val reviewed = checkNotNull(preview)
                 if (alreadySaved()) return@launch close(RECORDED)
                 // A message arriving meanwhile changes the model but not the answer: look again
@@ -166,10 +170,14 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                     val fresh = checkPreview(draft, current)
                     check(draft.problem(current) == null && fresh.settled && fresh.sameAs(reviewed, draft)) { RemapDraft.CHANGED }
                     if (left > 0 && current !== chorus.model.value) continue
-                    chorus.saveRemap(owner, current) { next -> draft.offeredBy(fresh).batch(current, fresh, next) }
+                    val held = chorus.heldView()
+                    chorus.saveRemap(owner, current) { next ->
+                        val planMode = remapPlanMode(held, chorus.mayWriteCapability("ident3"))
+                        draft.offeredBy(fresh).batch(current, fresh, planMode, next).also { plan = planned(it.last { op -> op.entity == draft.id }.payload) }
+                    }
                     break
                 }
-                close(if (connected) RECORDED else "Remap recorded on this device. Your other devices get it when you're online.")
+                close(recordedLine(connected, plan))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (e.message == RemapDraft.CHANGED) {
@@ -441,6 +449,13 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
 }
 
 private const val RECORDED = "Remap recorded."
+
+/** What the list says after recording; [plan]: the remap has edits or moves to Trash that the server makes. */
+internal fun recordedLine(connected: Boolean, plan: Boolean): String = when {
+    connected -> RECORDED
+    plan -> "Remap recorded on this device. Its archives, handles and moves to Trash happen when you're online."
+    else -> "Remap recorded on this device. Your other devices get it when you're online."
+}
 
 private fun List<String>.toggle(id: String) = if (id in this) this - id else this + id
 

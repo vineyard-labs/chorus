@@ -174,3 +174,43 @@ internal fun remapExtras(projection: JSONObject, account: String): JSONObject {
         } }.filterValues { it > 0 }
     return JSONObject().put("members", members).put("groups", groups).put("chats", chats).put("notify_rules", JSONObject(rules))
 }
+
+/** How many remaps wait for the person, as core's heldView counts them. */
+internal fun waitingRemaps(held: JSONObject?): Int = held?.optInt("waiting_remaps") ?: 0
+
+/** The row over the remap list, followed by "· Review"; null when none waits. */
+internal fun waitingRemapsLine(n: Int): String? = when {
+    n <= 0 -> null
+    n == 1 -> "1 remap is waiting for you"
+    else -> "$n remaps are waiting for you"
+}
+
+/** What stands where the remaps would be when there are none; null when the row over them says it. A device that can't
+ * know what waits never says that there is nothing. */
+internal fun emptyRemaps(held: JSONObject?): String? = when {
+    waitingRemaps(held) > 0 -> null
+    held?.optBoolean("checking") == true -> CHECKING_HELD
+    else -> "No remaps yet"
+}
+
+/** The one line for "the list may be short" (IDENTITY §8.5), wherever held changes are listed. */
+internal const val CHECKING_HELD = "Checking held changes. Some may not be listed yet."
+
+private fun JSONObject.planPart(part: String) = optJSONObject("plan")?.optJSONArray(part)?.length() ?: 0
+
+/** Whether the server has still to make this remap's plan. It never makes a reversed one's (D-548). */
+internal fun waitsForEdits(row: JSONObject): Boolean = planned(row) &&
+    row.rowsOf("unpacked").isEmpty() && !row.optBoolean("reversed")
+
+/** Whether a remap (a row of `remaps()`, or the payload of one) has anything beside its changes to make. */
+internal fun planned(row: JSONObject): Boolean = row.planPart("edits") + row.planPart("trash") > 0
+
+/** The edits the server made of a remap's plan: none before it got to them, and not those it refused or left as they were changed since. */
+internal fun madeEdits(row: JSONObject): List<JSONObject> {
+    val done = row.rowsOf("unpacked").filter { it.optString("part") == "edits" }
+    if (done.isEmpty()) return emptyList()
+    val not = done.flatMap { it.rowsOf("outcomes") }.flatMapTo(HashSet()) { o ->
+        o.optJSONArray("indexes")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty()
+    }
+    return row.optJSONObject("plan")?.rowsOf("edits").orEmpty().filterIndexed { i, _ -> i !in not }
+}
