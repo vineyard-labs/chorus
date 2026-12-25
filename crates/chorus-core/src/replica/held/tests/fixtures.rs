@@ -36,11 +36,16 @@ impl Ids {
         Self(ids)
     }
 
-    /// Every id of the case: its ops and what they are about, its members, its fresh ids and the account.
+    /// Every id of the case: its ops and what they are about, its members and groups, its fresh ids, the switches a
+    /// plan moves to Trash, and the account.
     fn of(case: &Value, log: &[Value]) -> Self {
         let text = |v: &Value| v.as_str().map(String::from);
         let mut names = vec!["acct".to_string()];
-        names.extend(case["input"]["names"].as_object().into_iter().flat_map(|m| m.keys().cloned()));
+        for known in ["names", "groups"] {
+            names.extend(case["input"][known].as_object().into_iter().flat_map(|m| m.keys().cloned()));
+        }
+        let trash = log.iter().flat_map(|o| o["payload"]["plan"]["trash"].as_array().into_iter().flatten());
+        names.extend(trash.filter_map(text));
         names.extend(case["input"]["op_ids"].as_array().into_iter().flatten().filter_map(text));
         let coming = case["core"]["coming"].as_array().into_iter().flatten();
         let then = case["expect"]["presses"].as_array().into_iter().flatten();

@@ -16,7 +16,7 @@
     "nobody to ask about": "`heirs` is empty: the change is placed as it was corrected",
     "expect.problem": "it can't be written yet: the line under the button",
     "a replacement's payload": "the change's own fields without based_on, notify and what is null; then effective_at, history_only and replaces (the lineage item alone)",
-    "do: trash": "Set-aside changes. `why_not`: the line in More where Delete forever isn't offered",
+    "do: trash": "Set-aside changes. `why_not`: the line in More where Delete forever isn't offered. Null with no Delete forever: More has nothing about deleting",
     "input.leader": "web: this tab does the syncing. Android: always true",
     "press.unit": "written with createUnit: the server takes all of it or none",
     "press.then": "what came between the press and its confirmation (`log`, as in `core`), and what core then answers"
@@ -2586,6 +2586,274 @@
           }
         ],
         "presses": []
+      }
+    },
+    {
+      "name": "a switch corrected before it was set aside",
+      "why": "R3: another op leans on it, so it is never deleted for good; nothing to say about it, and no item in More",
+      "do": "trash",
+      "core": {
+        "log": [
+          {
+            "id": "rm-9",
+            "kind": "remap.create",
+            "entity_id": "r9",
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true},
+                {"subject_type": "member", "subject_id": "fern", "layer_id": "front", "is_primary": false}
+              ]
+            }
+          },
+          {
+            "id": "am-1",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "payload": {
+              "action": "amend",
+              "target_op_id": "sw-9",
+              "occurred_at": 2500,
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": false},
+                {"subject_type": "member", "subject_id": "moss", "layer_id": "front", "is_primary": true}
+              ]
+            }
+          },
+          {"id": "r-1", "kind": "front.review_resolve", "payload": {"review_id": "held:sw-9#lineage", "resolution": "discard"}}
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at": 2500,
+              "at_ingest": true,
+              "by": [],
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": false, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": true, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "decided_by": "sw-9",
+              "detail": ["kit"],
+              "front_id": "acct",
+              "heirs": {"kit": {"ended": false, "ids": ["kb", "kc"]}},
+              "item_id": "held:sw-9#lineage",
+              "kind": "front.change",
+              "op_id": "sw-9",
+              "reason": "lineage",
+              "resolution": "discard",
+              "resolution_op": "r-1"
+            }
+          ],
+          "on": true,
+          "ops": {
+            "sw-9": {
+              "at": 2500,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": false, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": true, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "phone",
+              "entity_id": "acct",
+              "id": "sw-9",
+              "kind": "front.change",
+              "payload": {
+                "action": "switch",
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ]
+              },
+              "retracted": false
+            }
+          },
+          "outcomes": {"sw-9": {"state": "trash"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 0
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "fern": "Fern", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": [],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"],
+        "leader": true
+      },
+      "expect": {
+        "rows": [
+          {
+            "op_id": "sw-9",
+            "lines": ["Recorded as Kit after Kit became Kb and Kc.", "Returns to Waiting for you in Front history."],
+            "restore": true,
+            "delete_forever": false,
+            "why_not": null
+          }
+        ],
+        "presses": [
+          {
+            "press": "Restore",
+            "op_id": "sw-9",
+            "ops": [
+              {
+                "id": "op-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:sw-9#lineage", "resolution": "hold"}
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a restored switch",
+      "why": "R3: whether it ever counted is not known after a restore, so it is never deleted for good",
+      "do": "trash",
+      "core": {
+        "log": [
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true},
+                {"subject_type": "member", "subject_id": "fern", "layer_id": "front", "is_primary": false}
+              ]
+            },
+            "restored": true
+          },
+          {
+            "id": "r-0",
+            "kind": "front.review_resolve",
+            "device_id": "tablet",
+            "restored": true,
+            "payload": {"review_id": "held:sw-9#lineage", "resolution": "discard"}
+          },
+          {"id": "r-1", "kind": "front.review_resolve", "payload": {"review_id": "held:sw-9#restored", "resolution": "discard"}}
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at_ingest": false,
+              "by": [],
+              "decided_by": "r-0",
+              "detail": [],
+              "front_id": "acct",
+              "item_id": "held:sw-9#restored",
+              "kind": "front.change",
+              "op_id": "sw-9",
+              "reason": "restored",
+              "resolution": "discard",
+              "resolution_op": "r-1"
+            }
+          ],
+          "on": true,
+          "ops": {
+            "sw-9": {
+              "at": 2000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "phone",
+              "entity_id": "acct",
+              "id": "sw-9",
+              "kind": "front.change",
+              "payload": {
+                "action": "switch",
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ]
+              },
+              "retracted": false
+            }
+          },
+          "outcomes": {"sw-9": {"state": "trash"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 0
+        },
+        "names": {"kit": "Kit", "fern": "Fern"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": [],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"],
+        "leader": true
+      },
+      "expect": {
+        "rows": [
+          {
+            "op_id": "sw-9",
+            "lines": ["Recovered after a restore. Waiting for you to check.", "Returns to Waiting for you in Front history."],
+            "restore": true,
+            "delete_forever": false,
+            "why_not": null
+          }
+        ],
+        "presses": [
+          {
+            "press": "Restore",
+            "op_id": "sw-9",
+            "ops": [
+              {
+                "id": "op-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:sw-9#restored", "resolution": "hold"}
+              }
+            ]
+          }
+        ]
       }
     },
     {

@@ -66,14 +66,6 @@ class SyncIssuesTest {
             val people = rowsOf(input.getJSONObject("names")).map { (id, n) -> Member(id, n, null, null, "", emptyList(), null, false) }
             val groups = rowsOf(input.getJSONObject("groups")).map { (id, n) -> Group(id, n, "group", null, null) }
             val held = JSONObject().put("on", true).put("ops", input.getJSONObject("held_ops"))
-            if (name == HANDLE_IS_AN_ID) {
-                // The view this case should have is missing from the file: its handle "kit" is also the id of its member
-                // Kit, and what makes the view swaps it for a long id, which is no handle, so core drops the whole plan.
-                // The op is taken from the case's own log. When the file is mended this fails: then remove it.
-                assertEquals(name, 0, input.getJSONObject("held_ops").length())
-                val op = case.getJSONObject("core").rowsOf("log").single { it.getString("id") == "rm-1" }
-                held.put("ops", JSONObject().put("rm-1", op))
-            }
             val cards = SyncIssues.cards(input.rowsOf("issues").map(::issueOf),
                 Model(people, groups, emptyMap(), emptyList(), null, emptyList()), input.rowsOf("remaps"), held)
             val expect = case.getJSONObject("expect").rowsOf("cards")
@@ -136,9 +128,5 @@ class SyncIssuesTest {
             "Couldn't move a switch to Trash: it's no longer here.",
             "Couldn't apply moving 2 switches to Trash: it can't be made as things are now."), card.lines + card.more)
         assertTrue(card.dismiss)
-    }
-
-    private companion object {
-        const val HANDLE_IS_AN_ID = "the remap waits or is in Trash"
     }
 }
