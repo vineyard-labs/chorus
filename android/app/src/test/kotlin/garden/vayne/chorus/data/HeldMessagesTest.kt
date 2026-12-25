@@ -43,12 +43,26 @@ class HeldMessagesTest {
           {"id":"late","entity_id":"message-b","until":24000},
           {"id":"answer","entity_id":null,"until":22000}
         ]"""
-        assertEquals(22000L, HeldMessages.nextWakeAt(held))
+        assertEquals(22000L, HeldMessages.nextWakeAt(held, open = true))
         assertEquals(listOf("message-b"), HeldMessages.parse(held).map { it.messageId })
-        assertNull(HeldMessages.nextWakeAt("[]"))
+        assertNull(HeldMessages.nextWakeAt("[]", open = true))
         val chorus = File("src/main/kotlin/garden/vayne/chorus/data/Chorus.kt").readText()
         val timer = chorus.substringAfter("private fun refreshHeld(").substringBefore("heldTimer = scope.launch")
-        assertTrue(timer.contains("HeldMessages.nextWakeAt(held)"))
+        assertTrue(timer.contains("HeldMessages.nextWakeAt(held, foreground)"))
+    }
+
+    /** A paused server refuses an answer again each minute, for as long as it is paused: with the app closed the phone
+     *  would connect each time. The periodic sync takes it then; a message in slow mode still goes on time. */
+    @Test fun a_paused_answer_does_not_wake_a_closed_app() {
+        val answer = "{\"id\":\"answer\",\"entity_id\":null,\"until\":22000}"
+        assertNull(HeldMessages.nextWakeAt("[$answer]", open = false))
+        assertNull(HeldMessages.nextWakeAt("[]", open = false))
+        val both = "[$answer,{\"id\":\"late\",\"entity_id\":\"message-b\",\"until\":24000}]"
+        assertEquals(24000L, HeldMessages.nextWakeAt(both, open = false))
+        // closed while the timer ran: what it was set for is asked again before anything is woken
+        val chorus = File("src/main/kotlin/garden/vayne/chorus/data/Chorus.kt").readText()
+        val fired = chorus.substringAfter("heldTimer = scope.launch").substringBefore("/** Call on draft changes")
+        assertTrue(fired.substringBefore("SyncWork.enqueue(ctx)").contains("if (HeldMessages.nextWakeAt(held, foreground) == next)"))
     }
 
     /** D-467 rule 3 (Astra r7 #5): core's `settled()` decides, not a count of caught scopes. The

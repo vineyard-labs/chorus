@@ -3,7 +3,7 @@
   "format": {
     "input.issues": "core's syncIssues()",
     "input.remaps": "of core's remaps(): id, plan and unpacked",
-    "input.held_ops": "heldView().ops, where a remap that is not in the list is looked for next",
+    "input.held_ops": "heldView().ops, where a remap that is not in the list is looked for next; `core` is how core comes to them (ui_cards.json)",
     "expect.cards": "`ids`: the issues it stands for, all let go of by Dismiss. `lines` in order; a remap's changes (up to 4, then Show all) as the remap list words them. `confirm`: asked before Dismiss. `retry`: Try again is offered"
   },
   "cases": [
@@ -413,30 +413,30 @@
     {
       "name": "the remap waits or is in Trash",
       "why": "M8: its plan is in the held view",
-      "input": {
-        "issues": [
+      "core": {
+        "log": [
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
           {
-            "id": "i-1",
-            "kind": "remap.unpacked",
-            "scope": "account:acct",
-            "entity_id": "r1",
-            "member_id": null,
-            "payload": {"unpacked": [{"part": "edits", "outcomes": [{"result": "refused", "why": "taken", "indexes": [0]}]}]},
+            "id": "rm-0",
+            "kind": "remap.create",
+            "entity_id": "r0",
+            "device_id": "tablet",
             "at": 2000,
-            "code": "remap_unpacked",
-            "message": ""
-          }
-        ],
-        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
-        "groups": {"g1": "Cats"},
-        "remaps": [],
-        "held_ops": {
-          "rm-1": {
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["moss"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
             "id": "rm-1",
             "kind": "remap.create",
             "entity_id": "r1",
             "device_id": "phone",
             "at": 3000,
+            "seen": 1,
             "payload": {
               "effective_at": 1000,
               "scope": "partial",
@@ -456,10 +456,35 @@
                 ],
                 "trash": ["sw-1", "sw-2", "sw-3"]
               }
-            },
-            "unpacked": []
+            }
+          },
+          {"id": "r-1", "kind": "front.review_resolve", "payload": {"review_id": "held:rm-1", "resolution": "apply"}},
+          {
+            "id": "un-1",
+            "kind": "remap.unpacked",
+            "payload": {"remap_op_id": "rm-1", "part": "edits", "outcomes": [{"result": "refused", "why": "taken", "indexes": [0]}]}
+          },
+          {"id": "r-2", "kind": "front.review_resolve", "payload": {"review_id": "held:rm-1", "resolution": "hold"}}
+        ]
+      },
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.unpacked",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {"unpacked": [{"part": "edits", "outcomes": [{"result": "refused", "why": "taken", "indexes": [0]}]}]},
+            "at": 2000,
+            "code": "remap_unpacked",
+            "message": ""
           }
-        }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
       },
       "expect": {
         "cards": [
@@ -640,9 +665,6 @@
             "payload": {
               "action": "switch",
               "entries": [{"subject_type": "member", "subject_id": "kb", "layer_id": "front", "is_primary": true}],
-              "based_on": null,
-              "note": null,
-              "notify": "default",
               "effective_at": 2000,
               "history_only": true,
               "replaces": ["held:sw-9#lineage"]

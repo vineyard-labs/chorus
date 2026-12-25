@@ -174,10 +174,10 @@ fn held_view_checking_and_quarantine_states() {
     caught(&mut j.0, &log);
     assert_eq!(states(&mut j), (false, false, false, 1));
 
-    // opened again without a connection: what it knew, and nothing can be erased
+    // opened again without a connection: what it knew, and others may have sent something since
     let saved = j.0.take_record_changes();
     let mut cold = host(Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last)));
-    assert_eq!(states(&mut cold), (false, true, false, 1));
+    assert_eq!(states(&mut cold), (true, false, false, 1));
 
     // a restored server: nothing known until its own evidence
     j.0.on_frame(welcome("E2", true, true), 0);
@@ -234,9 +234,146 @@ fn held_view_is_made_once_per_change() {
     let before = ANSWERS.with(std::cell::Cell::get);
     assert_eq!(j.held_answer(VIEW).unwrap(), first);
     assert_eq!(ANSWERS.with(std::cell::Cell::get), before);
-    // losing the connection changes what can be erased, and nothing else
+    // losing the connection changes what it can know, and nothing else
+    let mut before: Value = serde_json::from_str(&first).unwrap();
     j.0.disconnect();
-    let v = ask(&mut j);
-    assert_eq!((&v["settling"], &v["checking"]), (&json!(true), &json!(false)));
+    assert_eq!(before["checking"], false);
+    before["checking"] = json!(true);
+    assert_eq!(ask(&mut j), before);
     assert!(j.held_answer(r#"{"items":true}"#).is_err() && j.held_answer("{}").is_err());
+}
+
+/// A correction doesn't renew what the switch was held for, so the sheet asks about whom it names as corrected: also
+/// someone a later time put after a split of their own, and nobody it no longer names.
+#[test]
+fn heirs_are_asked_for_whom_the_corrected_switch_names() {
+    let (moss, oak, fern) = (id(1), id(5), id(2));
+    // Moss was split at 1000 and Oak at 3000; a switch of both, held for Moss alone, and a correction of it
+    let ask_after = |at: i64, amend: Value| {
+        let mut log = history()[..2].to_vec();
+        log.push(acked(3, 3, "remap.create", Some(&id(9)), split(&moss, [&id(3), &id(4)])));
+        let mut later = split(&oak, [&id(6), &id(7)]);
+        later["effective_at"] = json!(3000);
+        log.push(acked(4, 4, "remap.create", Some(&id(8)), later));
+        log.push(change(5, json!({"action": "switch", "entries": entries(&[&moss, &oak]), "effective_at": at})));
+        let mut payload = json!({"action": "amend", "target_op_id": log[4].id});
+        payload.as_object_mut().unwrap().extend(amend.as_object().unwrap().clone());
+        log.push(change(6, payload));
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let v = ask(&mut j);
+        let item = items_of(&v, &log[4].id)[0].clone();
+        (item["detail"].clone(), item["at"].clone(), item["heirs"].clone())
+    };
+    let two = |a: u8, b: u8| json!({"ids": [id(a), id(b)], "ended": false});
+    let (both, time) = (json!({&moss: two(3, 4), &oak: two(6, 7)}), json!({"occurred_at": 4000}));
+    assert_eq!(ask_after(2000, time), (json!([moss]), json!(4000), both), "its time corrected: Oak is unclear too");
+    let named = |ids: &[&str]| json!({"entries": entries(ids)});
+    let asked = |amend| ask_after(2000, amend).2;
+    assert_eq!(asked(named(&[&fern])), json!({}), "corrected to someone else: nobody is left to ask about");
+    assert_eq!(asked(named(&[])), json!({}));
+    assert_eq!(asked(named(&[&moss, &fern])), json!({&moss: two(3, 4)}));
+    // one it was held for who is clear again since is still the person's to say
+    assert_eq!(asked(json!({"occurred_at": 500})), json!({&moss: {"ids": [&moss], "ended": false}}));
+}
+
+/// The app opens from its snapshot because projecting a whole log takes seconds (D-070), and asks this at once, for the
+/// badge: whatever waits, the answer reads no whole projection. The heirs are still those of the remaps it shows.
+#[test]
+fn held_view_projects_nothing_at_a_start_from_a_snapshot() {
+    let undone = || {
+        let mut log = log();
+        log.push(acked(9, 9, "remap.reverse", Some(&id(9)), json!({"reversed": true})));
+        log
+    };
+    for (what, log, heirs) in [
+        ("nothing waits", history()[..3].to_vec(), None),
+        ("a remap waits", history(), None),
+        ("a switch waits", log(), Some(vec![id(3), id(4)])),
+        ("a switch waits, its remap undone", undone(), Some(vec![id(1)])),
+    ] {
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let first = ask(&mut j);
+        j.0.projection();
+        let (digest, saved) = (j.0.projection_digest(), j.0.take_record_changes());
+
+        let mut r = Replica::begin("tab", 3, saved.meta, Some(saved.hlc_last));
+        r.add_ops(saved.ops);
+        assert!(r.adopt(Some(digest)), "{what}: opened from the snapshot");
+        let mut j = host(r);
+        let v = ask(&mut j);
+        assert!(j.0.projector.is_partial(), "{what}: the whole log was projected");
+        assert_eq!((&v["items"], &v["ops"]), (&first["items"], &first["ops"]), "{what}");
+        if let Some(heirs) = heirs {
+            let got = &items_of(&v, &log[6].id)[0]["heirs"][id(1)];
+            assert_eq!(got, &json!({"ids": heirs, "ended": false}), "{what}");
+            let shown = crate::identity::lineage::from_projection(j.0.projection(), &account());
+            let read = lineage::resolve(&shown, &id(1), 3500, 3500, Reading::Current);
+            assert_eq!(read.ids, heirs, "{what}: as the remaps shown say");
+        }
+    }
+}
+
+/// A list that may be short never reads as "nothing waits": newer evidence has hidden a change that the older one calls
+/// applied, or in Trash, and the connection was lost before the ops that say why came. So also after a restart, and
+/// for any device that is not caught up, since what others wrote may wait.
+#[test]
+fn held_view_is_checking_whenever_the_device_cannot_know() {
+    let whole = |op: &Op| held::item_id(&op.id, &held::Part::Whole);
+    let answers = |seq: i64, op: &Op, resolution: &str| {
+        let payload = json!({"review_id": whole(op), "resolution": resolution});
+        Op { v: 2, ..acked(seq as u64, seq, "front.review_resolve", None, payload) }
+    };
+    for was in ["apply", "discard"] {
+        let mut log = history();
+        log.push(answers(5, &log[3], was));
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let v = ask(&mut j);
+        assert_eq!((&v["checking"], &v["waiting_remaps"]), (&json!(false), &json!(0)), "{was}: caught up");
+
+        // put back on hold elsewhere: the evidence comes first, and the connection goes before the op
+        log.push(answers(6, &log[3], "hold"));
+        evidence(&mut j.0, &snapshot("E", &log));
+        let split = log[3].entity_id.clone().unwrap();
+        assert!(j.0.projection().row("remap", &split).is_none(), "{was}: it shows nowhere");
+        assert_eq!(ask(&mut j)["checking"], true, "{was}: newer evidence is here");
+        j.0.disconnect();
+        assert_eq!(ask(&mut j)["checking"], true, "{was}: offline");
+        let saved = j.0.take_record_changes();
+        let mut cold = host(Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last)));
+        assert_eq!(ask(&mut cold)["checking"], true, "{was}: opened again");
+
+        // back, and the op comes
+        cold.0.set_caps(vec![CAP_IDENT3.into()]);
+        cold.0.on_frame(welcome("E", false, true), 0);
+        assert_eq!(ask(&mut cold)["checking"], true, "{was}: catching up");
+        arrives(&mut cold, &log, 5);
+        let v = ask(&mut cold);
+        assert_eq!((&v["checking"], &v["waiting_remaps"]), (&json!(false), &json!(1)), "{was}: it waits again");
+    }
+    // nothing waited when the connection was lost: another device may have sent something since
+    let mut j = connected(true);
+    arrives(&mut j, &history()[..3], 0);
+    assert_eq!(ask(&mut j)["checking"], false);
+    j.0.disconnect();
+    assert_eq!(ask(&mut j)["checking"], true, "offline, and the list is empty");
+}
+
+/// A switch an operator purged keeps its content on this device (D-463), and is still no switch a remap clashes with:
+/// it is not there to be counted, or to be moved to Trash with the others.
+#[test]
+fn held_view_leaves_out_what_the_server_purged() {
+    let log = history();
+    let mut j = connected(true);
+    evidence(&mut j.0, &Snapshot { purged: [log[2].id.clone()].into_iter().collect(), ..snapshot("E", &log) });
+    j.0.on_frame(ops_frame(&log), 0);
+    caught(&mut j.0, &log);
+    let v = ask(&mut j);
+    let late = items_of(&v, &log[3].id)[0];
+    assert!(late["detail"].as_array().unwrap().contains(&json!(log[2].id)), "precondition: it was a clash");
+    assert!(j.0.store.shown(&log[2].id).is_some_and(|o| !crate::op::is_purged(&o.payload)), "precondition: a copy");
+    let there: Vec<&String> = v["ops"].as_object().unwrap().keys().collect();
+    assert_eq!(there, [&log[0].id, &log[3].id], "the remap and the other switch");
 }

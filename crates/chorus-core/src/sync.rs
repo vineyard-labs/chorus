@@ -2141,11 +2141,20 @@ impl ClientEngine {
     }
 
     /// How many ops of the outbox nothing on this connection can move now: those with a time to go at
-    /// ([`ClientEngine::held`]: slow mode, a server that asked to be asked later) and those kept until another
-    /// connection ([`ClientEngine::parked`]). One that is no longer on its way counts nothing.
+    /// ([`ClientEngine::held`]: slow mode, a server that asked to be asked later), those kept until another
+    /// connection ([`ClientEngine::parked`]) and, once nothing is on its way, those that wait for one of these. One
+    /// that is no longer on its way counts nothing. (What waits for the turn-on may go as soon as the evidence is
+    /// here, so it isn't counted.)
     pub fn deferred_count(&self, store: &dyn ClientStore) -> usize {
         let parked = self.parked.iter().filter(|id| !self.held.contains_key(*id));
-        self.held.keys().chain(parked).filter(|id| store.unaccepted(id)).count()
+        let behind = self.blocked_pending.iter().filter(|(id, (dep, _))| {
+            self.in_flight.is_empty()
+                && dep.table != TURN_ON
+                && !self.held.contains_key(*id)
+                && !self.parked.contains(*id)
+        });
+        let ids = self.held.keys().chain(parked).chain(behind.map(|(id, _)| id));
+        ids.filter(|id| store.unaccepted(id)).count()
     }
 
     /// Whether `scope` is being pulled or repaired: its live delivery is paused until `caught`.

@@ -470,35 +470,40 @@ fn folded<T>(store: &MemStore, device: &str, read: impl FnOnce(&str, &[&Op], &Sn
     Some(read(store.account.as_deref()?, &as_purged(&ops, &gone), snap))
 }
 
-/// All a held-changes screen shows (I2b), `heldView` on the hosts; `lineage`: the account's remaps as this
-/// device shows them.
+/// The account's remaps as this device shows them, read as its projection reads them but from their own ops alone:
+/// a host asks for the answer at a start from a snapshot, which exists so that nothing projects the whole log
+/// (D-070).
+fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
+    let (Some(account), Some(scope)) = (store.account.as_deref(), own_scope(store)) else { return Lineage::default() };
+    let theirs = |o: &&Op| o.scope == scope && matches!(o.kind.as_str(), "remap.create" | "remap.reverse");
+    let ops: Vec<&Op> = store.visible().filter(theirs).filter(|o| !view.overlay.hidden.contains(&o.id)).collect();
+    lineage::from_projection(&crate::model::project_indexed(ops.iter().copied()).0, account)
+}
+
+/// All a held-changes screen shows (I2b), `heldView` on the hosts.
 /// - `on`: this device has the account's held review (saved, so also offline). Without it nothing is folded and
 ///   the rest is empty;
-/// - `checking`: something is held out that `items` does not list, or no evidence of this epoch came yet, so an
-///   empty list does not mean that nothing waits;
-/// - `settling`: nothing can be erased for now; `quarantined`: nothing can be decided (D-546);
+/// - `checking`: this device cannot know that `items` is all of it, so an empty list does not mean that nothing
+///   waits: it is offline or catching up, or `settling`. When unsure it is true;
+/// - `settling`: what is saved here says so by itself, whatever the connection (no evidence of this epoch, newer
+///   evidence than its ops, a copy on its way back). For a tab that another one syncs: it has no connection;
+/// - `quarantined`: nothing can be decided (D-546);
 /// - `waiting_remaps`: how many remaps wait;
 /// - `items`: every [`held::HeldItem`], and on an open `lineage` one what placing it needs: `at` and `change`, the
-///   switch as it counts ([`held::counted`]), and `heirs`, whom each member of `detail` is read as then;
+///   switch as it counts ([`held::counted`]), and `heirs`, whom each member to ask about is read as then: those it
+///   names with no single heir, and of `detail` (fixed when it was held) those it still names. None: it is placed
+///   as corrected;
 /// - `outcomes`: what each op's items combine to;
-/// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id. A switch has `at` and `change` as
+/// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id; one in a `detail` that the server
+///   purged since isn't here, whatever this device still holds of it (D-463). A switch has `at` and `change` as
 ///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan.
-pub(super) fn answer(
-    store: &MemStore,
-    device: &str,
-    view: Option<&View>,
-    lineage: &Lineage,
-    pulling: bool,
-) -> serde_json::Value {
+pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pulling: bool) -> serde_json::Value {
     #[cfg(test)]
     ANSWERS.with(|n| n.set(n.get() + 1));
     let hs = store.held_sync.as_ref();
     let none = Ledger::default();
     let ledger = view.and_then(|v| v.ledger.as_ref()).unwrap_or(&none);
-    let no_evidence = hs.is_some_and(|h| h.adopted.is_none());
-    let settling = view.is_some_and(|v| v.settling);
-    let unlisted = view
-        .is_some_and(|v| v.overlay.hidden.difference(&v.overlay.purged).any(|id| !ledger.outcomes.contains_key(id)));
+    let settling = hs.is_some_and(|h| h.adopted.is_none()) || view.is_some_and(|v| v.settling);
     let newest = hs.and_then(|h| h.staged.as_ref().or(h.adopted.as_ref()));
 
     let mut named = BTreeSet::new();
@@ -515,17 +520,26 @@ pub(super) fn answer(
             named.extend(i.detail.iter().cloned());
         }
     }
-    let counted = folded(store, device, |account, ops, _| held::counted(account, ops, &named)).unwrap_or_default();
+    if let Some(v) = view {
+        named.retain(|id| !v.overlay.purged.contains(id));
+    }
+    // nothing named, as on almost every ask: the account's ops are not read again
+    let counted = (!named.is_empty()).then(|| folded(store, device, |me, ops, _| held::counted(me, ops, &named)));
+    let counted = counted.flatten().unwrap_or_default();
     let mut items = Vec::new();
+    let mut remaps = None;
     for i in &ledger.items {
         let mut item = json!(i);
         if i.reason == Reason::Lineage
-            && let Some(c) = counted.get(&i.op_id)
+            && let (Some(c), Some(view)) = (counted.get(&i.op_id), view)
         {
+            let lineage = remaps.get_or_insert_with(|| remaps_shown(store, view));
             let mut heirs = json!({});
-            for id in &i.detail {
-                let h = lineage::resolve(lineage, id, c.at, c.at, Reading::Current);
-                heirs[id] = json!({"ids": h.ids, "ended": h.ended});
+            for id in held::members(&c.change) {
+                let h = lineage::resolve(lineage, &id, c.at, c.at, Reading::Current);
+                if h.ids.len() != 1 || i.detail.contains(&id) {
+                    heirs[&id] = json!({"ids": h.ids, "ended": h.ended});
+                }
             }
             item["at"] = json!(c.at);
             item["change"] = json!(c.change);
@@ -534,7 +548,7 @@ pub(super) fn answer(
         items.push(item);
     }
     let mut ops = json!({});
-    for o in named.iter().filter_map(|id| store.shown(id)) {
+    for o in named.iter().filter_map(|id| store.shown(id)).filter(|o| !crate::op::is_purged(&o.payload)) {
         let mut op = json!({"id": o.id, "kind": o.kind, "entity_id": o.entity_id, "device_id": o.device_id,
             "at": o.time(), "payload": o.payload});
         if let Some(c) = counted.get(&o.id) {
@@ -549,8 +563,8 @@ pub(super) fn answer(
     }
     json!({
         "on": hs.is_some(),
-        "checking": no_evidence || (settling && unlisted),
-        "settling": hs.is_some() && (no_evidence || settling || pulling),
+        "checking": hs.is_some() && (settling || pulling),
+        "settling": settling,
         "quarantined": ledger.quarantined || newest.is_some_and(|s| s.evidence.quarantined),
         // the server says so from I2a2c step 10 on
         "paused": false,

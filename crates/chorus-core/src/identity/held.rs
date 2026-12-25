@@ -1098,7 +1098,7 @@ fn sorted_unique<'a>(ids: impl IntoIterator<Item = &'a String>) -> Vec<String> {
 }
 
 /// The member ids a presence change names.
-fn members(change: &Change) -> Vec<String> {
+pub(crate) fn members(change: &Change) -> Vec<String> {
     let member = |t: &SubjectType, id: &str| (*t == SubjectType::Member).then(|| id.to_string());
     match change {
         Change::Switch { entries, .. } => {

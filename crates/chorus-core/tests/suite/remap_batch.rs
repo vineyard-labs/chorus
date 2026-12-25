@@ -129,8 +129,8 @@ fn a_plan_is_all_a_v2_remap_writes_beside_its_new_members() {
     assert_eq!(planned, 2);
 }
 
-/// The held-changes fixtures of both apps (`fixtures/identity/held/`): each view is shaped as core's answer is, and
-/// core takes every batch they write.
+/// The held-changes fixtures of both apps (`fixtures/identity/held/`): each view is shaped as core's answer is (that
+/// it is that answer, `replica/held/tests/fixtures.rs` proves), and core takes every batch they write.
 #[test]
 fn held_screen_fixtures_are_what_core_gives_and_takes() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/identity/held");
@@ -159,7 +159,9 @@ fn held_screen_fixtures_are_what_core_gives_and_takes() {
                     assert_eq!(there, item.reason == Reason::Lineage, "{name}: {key}");
                 }
                 assert_eq!(json!(item), plain, "{name}");
-                assert!(view["ops"].get(&item.op_id).is_some(), "{name}: {}", item.op_id);
+                // the op is there to be read while it waits or is in Trash, and no longer
+                let held = matches!(view["outcomes"][&item.op_id]["state"].as_str(), Some("waiting" | "trash"));
+                assert_eq!(view["ops"].get(&item.op_id).is_some(), held, "{name}: {}", item.op_id);
             }
             for outcome in view["outcomes"].as_object().unwrap().values() {
                 let read: Outcome = serde_json::from_value(outcome.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -168,6 +170,11 @@ fn held_screen_fixtures_are_what_core_gives_and_takes() {
             let place = [case["expect"].clone()];
             for press in case["expect"]["presses"].as_array().unwrap_or(&vec![]).iter().chain(&place) {
                 let Some(ops) = press["ops"].as_array().filter(|ops| !ops.is_empty()) else { continue };
+                // an answer names no entity, as both apps write it: what waits to be sent for one is no chat message
+                assert!(
+                    ops.iter().all(|o| o["entity_id"].is_null() == (o["kind"] == "front.review_resolve")),
+                    "{name}: {ops:?}"
+                );
                 let ops = Value::Array(ops.iter().map(real_ids).collect()).to_string();
                 let mut r = JsonReplica::new("dev", 7);
                 let made = if press["unit"] == true { r.create_unit(&ops, NOW) } else { r.create_batch(&ops, NOW) };

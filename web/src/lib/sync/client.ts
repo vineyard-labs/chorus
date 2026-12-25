@@ -73,7 +73,8 @@ export interface HeldOp {
   unpacked?: { part: string; outcomes: Record<string, unknown>[] }[];
 }
 
-/** Core's `heldView`: all the held-changes screens show. `checking`: some may not be listed yet. */
+/** Core's `heldView`: all the held-changes screens show. `checking`: some may not be listed yet, so only without it
+ * does an empty list mean that nothing waits. `settling` is for `SyncClient.heldView`; screens don't read it. */
 export interface HeldView {
   on: boolean;
   checking: boolean;
@@ -82,7 +83,8 @@ export interface HeldView {
   paused: boolean;
   waiting_remaps: number;
   items: HeldItem[];
-  outcomes: Record<string, { state: 'waiting' | 'trash' | 'applied' | 'replaced' | 'erased'; by?: string[] }>;
+  /** Only of ops with an item: one a held change clashed with has none. */
+  outcomes: Record<string, { state: 'waiting' | 'trash' | 'applied' | 'replaced' | 'erased'; by?: string[] } | undefined>;
   ops: Record<string, HeldOp>;
 }
 
@@ -1339,9 +1341,13 @@ export class SyncClient {
     return this.leader;
   }
 
-  /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null while opening. */
+  /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null while opening. The core of a tab
+   * that doesn't sync has no connection and always says it is checking: there the syncing tab's connection counts. */
   heldView(): HeldView | null {
-    return this.replica && !this.opening ? (JSON.parse(this.replica.heldView()) as HeldView) : null;
+    if (!this.replica || this.opening) return null;
+    const view = JSON.parse(this.replica.heldView()) as HeldView;
+    if (!this.leader && this.status === 'live') view.checking = view.settling;
+    return view;
   }
 
   /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
