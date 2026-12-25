@@ -221,7 +221,7 @@ impl History {
         let gone = self.placed_before.take();
         for (id, p) in &mut self.people {
             let here = front.contains(id);
-            // (a held switch that is placed anew, with them in it again, is the same one)
+            // (a held switch that is placed anew, with them in it again, is the same one, and its first time stands)
             let all = p.why.last_mut().into_iter().flat_map(|r| {
                 let Reason { others, op, here, due, space, told_at, .. } = r;
                 let more = others.iter_mut().map(|r| (&mut r.op, r.here, &mut r.due, &mut r.space, &mut r.told_at));
@@ -233,7 +233,7 @@ impl History {
                     && was == here
                 {
                     placed = true;
-                    (*by, *till, *told_at) = (op.into(), due(*happened, notify, at), at);
+                    (*by, *till, *told_at) = (op.into(), (*till).min(due(*happened, notify, at)), at);
                     *space = if changed { at + SPACE } else { *space };
                 }
             }
@@ -319,7 +319,7 @@ impl History {
             // An undo of a redo: what the first undo had them wait for waits again, as it was.
             let first = match &p.turns[..] {
                 [.., first, redo] if new && first.op == op && redo.op == op && p.since < first.told_at => {
-                    Some((first.due, first.space)).filter(|_| matches!(kind, Kind::Undo(_)))
+                    matches!(kind, Kind::Undo(_)).then_some((first.due, first.space))
                 }
                 _ => None,
             };
