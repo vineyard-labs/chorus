@@ -2473,8 +2473,9 @@ compares every surface of two other accounts before, while a remap with a plan w
 - **Resolution validation** is itself prefix-based: an unsettled `apply` has no effect if its
   prefix recheck fails and leaves the item waiting, with the trace. `by` ids must be same-account
   valid replacement ops, not other held/discarded items; resolution may arrive first in replica
-  delivery, so defer until its complete prefix is available. The user writes replacements before
-  their resolution in one batch. Replacements do not rewrite the original or change its ingest
+  delivery, so defer until its complete prefix is available. The apps write replacements before
+  their resolution, and whatever else the placement needs (`front.define` for Body, `apply` on a `#restored`
+  item), as **one unit** (D-547): refused in part it is refused whole, and the change goes on waiting. Replacements do not rewrite the original or change its ingest
   verdict. `hold` restores waiting, then a new apply/edit may resolve it after other config changes.
 
 ### 8.6 Trash

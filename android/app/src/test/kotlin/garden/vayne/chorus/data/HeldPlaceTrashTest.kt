@@ -171,9 +171,10 @@ class HeldPlaceTrashTest {
         override fun words(model: Model, gone: Map<String, String>) = words
         override suspend fun canErase(item: String): Boolean { asked += item; return item in erasable }
         /** As core does it: the answer shows at once, on a copy. */
-        override suspend fun save(model: Model, plan: (() -> String) -> List<RemapOp>) {
+        override suspend fun save(model: Model, unit: Boolean, plan: (() -> String) -> List<RemapOp>) {
             val ops = plan(::newId)
             written += ops
+            if (unit) units += ops
             ops.forEach { statuses[it.id] = "pending" }
             val next = JSONObject(view.toString())
             for (o in ops) if (o.kind == "front.review_resolve") next.getJSONObject("outcomes").getJSONObject(o.payload.getString("review_id").removePrefix("held:").substringBefore('#'))
@@ -218,6 +219,7 @@ class HeldPlaceTrashTest {
         // no named fronts on this device yet: Body's op comes first
         assertEquals(listOf("front.define", "front.change", "front.review_resolve"), app.written.single().map { it.kind })
         assertEquals(listOf("kc", "fern"), app.written.single()[1].payload.rowsOf("entries").map { it.getString("subject_id") })
+        assertEquals("the server takes all of it or none", app.written, app.units)
         assertTrue(desk.cards.isEmpty())
         assertEquals("Saving…", desk.now.said)
         app.statuses.keys.forEach { app.statuses[it] = "confirmed" }

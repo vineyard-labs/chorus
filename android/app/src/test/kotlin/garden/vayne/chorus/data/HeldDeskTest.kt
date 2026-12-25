@@ -47,7 +47,7 @@ class HeldDeskTest {
         override fun words(model: Model, gone: Map<String, String>) =
             HeldWords({ model.member(it)?.shownName ?: "Someone" }, devices = mapOf("phone" to "Phone", "tablet" to "Tablet"), date = { "day $it" }, time = { "time $it" })
         override suspend fun canErase(item: String): Boolean { asked += item; return erasable }
-        override suspend fun save(model: Model, plan: (() -> String) -> List<RemapOp>) {
+        override suspend fun save(model: Model, unit: Boolean, plan: (() -> String) -> List<RemapOp>) {
             cannotSave?.let { error(it) }
             check(model === now) { RemapDraft.CHANGED }
             val ops = plan(::newId)

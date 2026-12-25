@@ -19,8 +19,9 @@ internal interface HeldApp {
     suspend fun known(): HeldKnown
     fun words(model: Model, gone: Map<String, String>): HeldWords
     suspend fun canErase(item: String): Boolean
-    /** Written only while [model] is still the newest one; else it throws [RemapDraft.CHANGED]. */
-    suspend fun save(model: Model, plan: (next: () -> String) -> List<RemapOp>)
+    /** Written only while [model] is still the newest one; else it throws [RemapDraft.CHANGED]. [unit]: the server takes
+     * all of it or none. */
+    suspend fun save(model: Model, unit: Boolean, plan: (next: () -> String) -> List<RemapOp>)
     /** The server takes all of them or none. */
     suspend fun unit(ops: List<RemapOp>)
     /** `confirmed`, `pending`, `refused` or `unknown`. */
@@ -211,7 +212,7 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
             is HeldAsk.UpTo -> write(HeldUi.UP_TO, listOf(ask.card), { l, n -> HeldUi.applyUpTo(l.single(), n) }, back(ask))
             is HeldAsk.Place -> write(HeldUi.PLACE, listOf(ask.card), { l, n ->
                 HeldPlace.ops(l.single().placing!!, ask.picks, app.account, app.model().namedFronts != null, n)
-            }, back(ask))
+            }, back(ask), unit = true)
             is HeldAsk.DiscardAll -> write(HeldUi.DISCARD_ALL, ask.cards, { l, n -> HeldUi.setAside(l, n) }, back(ask))
             is HeldAsk.Erase -> erase(ask.card)
             is HeldAsk.More -> {}
@@ -220,7 +221,8 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
 
     /** Write [ops] of [cards], as they were shown. What came meanwhile and doesn't change them doesn't matter, as in the
      * remap sheet: look again, unless the model never holds still. */
-    private suspend fun write(press: String, cards: List<HeldCard>, ops: (List<HeldCard>, () -> String) -> List<RemapOp>, back: HeldFocus? = null) {
+    private suspend fun write(press: String, cards: List<HeldCard>, ops: (List<HeldCard>, () -> String) -> List<RemapOp>, back: HeldFocus? = null,
+        unit: Boolean = false) {
         if (cards.isEmpty()) return
         attempt(back ?: HeldFocus(cards.singleOrNull()?.opId)) {
             var written = emptyList<String>()
@@ -229,7 +231,7 @@ internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases
                 val latest = read(app.view() ?: JSONObject(), model).cards.associateBy { it.opId }
                 check(cards.all { !it.disabled && latest[it.opId]?.change == it.change }) { RemapDraft.CHANGED }
                 if (last > 0 && model !== app.model()) continue
-                try { app.save(model) { next -> ops(cards, next).also { l -> written = l.map { it.id } } } }
+                try { app.save(model, unit) { next -> ops(cards, next).also { l -> written = l.map { it.id } } } }
                 catch (e: IllegalStateException) { if (last > 0 && e.message == RemapDraft.CHANGED && model !== app.model()) continue else throw e }
                 break
             }

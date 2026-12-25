@@ -67,7 +67,8 @@ internal object HeldPlace {
     fun problem(p: HeldPlacing, picks: Map<String, List<HeldPick>>): String? =
         WHO.takeIf { p.ask.any { !it.ended && picks[it.member].isNullOrEmpty() } }
 
-    /** [configured]: the account has a front system; a replacement needs one, so else Body's comes first (§8.2). */
+    /** They go as one unit (D-547): were a replacement refused and the answer taken, the change would be nowhere.
+     * [configured]: the account has a front system; a replacement needs one, so else Body's comes first (§8.2). */
     fun ops(p: HeldPlacing, picks: Map<String, List<HeldPick>>, account: String, configured: Boolean, next: () -> String): List<RemapOp> {
         check(problem(p, picks) == null) { WHO }
         val changes = replacements(p, picks)

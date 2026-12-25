@@ -101,7 +101,7 @@ private class ChorusHeld(private val chorus: Chorus) : HeldApp {
     override suspend fun known() = chorus.remapContext().let { HeldKnown(it.history, it.goneNames) }
     override fun words(model: Model, gone: Map<String, String>) = heldWords(model, chorus.device?.deviceId, gone)
     override suspend fun canErase(item: String) = chorus.canEraseHeld(item)
-    override suspend fun save(model: Model, plan: (() -> String) -> List<RemapOp>) = chorus.saveRemap(owner, model, plan)
+    override suspend fun save(model: Model, unit: Boolean, plan: (() -> String) -> List<RemapOp>) = chorus.saveHeld(owner, model, unit, plan)
     override suspend fun unit(ops: List<RemapOp>) = chorus.createUnit(ops)
     override suspend fun status(op: String) = chorus.opStatus(op)
     override fun issue(op: String) = chorus.syncIssues.value.firstOrNull { it.id == op }

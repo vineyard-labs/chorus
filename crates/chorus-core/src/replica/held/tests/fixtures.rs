@@ -276,7 +276,8 @@ fn every_view_in_the_held_fixtures_is_what_core_answers() {
     assert!(wrong.is_empty(), "core answers otherwise in {} places:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// What placing a change writes is taken by the device it was written on, and folds in the change's place.
+/// What placing a change writes is one unit (D-547), taken by the device it was written on, and folds in the change's
+/// place. The server takes such a unit whole or not at all (its `sync/held_placement_e2e.rs`).
 #[test]
 fn every_placement_in_the_held_fixtures_places_its_change() {
     let mut placed = 0;
@@ -285,7 +286,7 @@ fn every_placement_in_the_held_fixtures_places_its_change() {
         let Some(ops) = case["expect"]["ops"].as_array() else { continue };
         let mut c = Case::open(case);
         let ops = c.ids.swap(&json!(ops), true).to_string();
-        c.host.create_batch(&ops, NOW).unwrap_or_else(|e| panic!("{name}: {e}"));
+        c.host.create_unit(&ops, NOW).unwrap_or_else(|e| panic!("{name}: {e}"));
         let last = case["expect"]["ops"].as_array().unwrap().iter().find(|o| o["payload"]["resolution"] == "replaced");
         let want = json!({"state": "replaced", "by": last.unwrap()["payload"]["by"]});
         let op = case["input"]["op_id"].as_str().unwrap();

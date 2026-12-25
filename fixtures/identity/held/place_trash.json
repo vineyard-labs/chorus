@@ -14,6 +14,7 @@
     "input.choices": "for each member in the item's `heirs` (never `detail`, which a correction doesn't renew) the members and layers picked, in order; an empty list is “Leave … out”",
     "expect.kept, preselected": "what the sheet shows: the entries that stay as they are, and who is picked when it opens",
     "nobody to ask about": "`heirs` is empty: the change is placed as it was corrected",
+    "expect.ops": "written with createUnit: the server takes all of them or none, so a change can't be answered `replaced` with a replacement missing",
     "expect.problem": "it can't be written yet: the line under the button",
     "a replacement's payload": "the change's own fields without based_on, notify and what is null; then effective_at, history_only and replaces (the lineage item alone)",
     "do: trash": "Set-aside changes. `why_not`: the line in More where Delete forever isn't offered. Null with no Delete forever: More has nothing about deleting",
