@@ -362,3 +362,25 @@ fn deferred_count_tracks_parked_and_held() {
     assert!(r.cancel_held(&sent[0].1.id));
     assert_eq!(counts(&r), (0, 0));
 }
+
+/// What waits for one that can't go can't go either, so the lease has nothing left to wait for (a reaction to one's
+/// own message in slow mode); it goes with it once that one can.
+#[test]
+fn deferred_count_tracks_what_waits_for_a_held_op() {
+    let mut r = device(false);
+    r.on_frame(welcome("E", false, false), 0);
+    let (kb, out) = write(&mut r, "member.create", Some(&id(1)), json!({"name": "Kb"}), 1000);
+    let [(batch, _)] = &pushes(out)[..] else { panic!("it goes out") };
+    let (_, out) = write(&mut r, "member.set", Some(&id(1)), json!({"name": "Kbb"}), 1001);
+    assert!(pushes(out).is_empty(), "precondition: it waits for its member");
+    assert_eq!((r.pending_count(), r.deferred_count()), (2, 0), "the member is on its way, so all of it may still go");
+    let error =
+        AckError { code: "slow_mode".into(), message: String::new(), retry: true, retry_after_ms: Some(60_000) };
+    let held = AckResult { error: Some(error), ..AckResult::err(kb.id.clone(), "", String::new(), true) };
+    r.on_frame(Frame::Ack { batch: batch.clone(), results: vec![held] }, 10_000);
+    assert_eq!((r.pending_count(), r.deferred_count()), (2, 2), "neither can go for a minute");
+    // its minute is over: it goes, and what waits for it may go next
+    let out = r.tick(80_000);
+    assert_eq!(pushes(out).len(), 1);
+    assert_eq!((r.pending_count(), r.deferred_count()), (2, 0));
+}
