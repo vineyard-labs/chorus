@@ -69,29 +69,28 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
-fn rel(path: &Path) -> String {
-    path.strip_prefix(root()).unwrap().to_string_lossy().replace('\\', "/")
-}
-
-#[test]
-fn held_evidence_is_answered_in_one_module() {
+/// The shipped sources of the crate at `root`, what is wrong in them, and which reach the module.
+fn scan(root: &Path) -> [Vec<String>; 3] {
     let mut files = Vec::new();
-    collect_prod_rs_files(&root().join("src"), &mut files);
+    collect_prod_rs_files(&root.join("src"), &mut files);
+    let rel = |path: &Path| path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
     let mut found = Vec::new();
     let mut reached = Vec::new();
     for path in &files {
         let rel = rel(path);
-        // a test helper file below a module's `tests/` folder is not shipped
-        if rel.split('/').any(|part| part == "tests") {
-            continue;
-        }
         let text = std::fs::read_to_string(path).unwrap();
         found.extend(violations(&rel, &text));
         if code(&text).contains("held::evidence::") {
             reached.push(rel);
         }
     }
-    assert!(files.iter().any(|p| rel(p) == HOME), "the module is where the guard says");
+    [files.iter().map(|p| rel(p)).collect(), found, reached]
+}
+
+#[test]
+fn held_evidence_is_answered_in_one_module() {
+    let [files, found, reached] = scan(&root());
+    assert!(files.iter().any(|p| p == HOME), "the module is where the guard says");
     assert_eq!(found, Vec::<String>::new());
     assert_eq!(reached, CALLERS, "every delivery point reaches the module, and nothing else does");
 }
@@ -155,9 +154,8 @@ fn device_violations(rel: &str, text: &str) -> Vec<String> {
     out
 }
 
-#[test]
-fn a_device_folds_and_answers_held_evidence_in_one_place() {
-    let crates = root().join("..");
+/// What is wrong in the shipped device sources below `crates`, and how many hosts answer.
+fn device_scan(crates: &Path) -> (Vec<String>, usize) {
     let mut found = Vec::new();
     let mut hosts = 0;
     for krate in ["chorus-core", "chorus-wasm", "chorus-ffi"] {
@@ -168,9 +166,6 @@ fn a_device_folds_and_answers_held_evidence_in_one_place() {
                 "{krate}/{}",
                 path.strip_prefix(crates.join(krate)).unwrap().to_string_lossy().replace('\\', "/")
             );
-            if rel.split('/').any(|part| part == "tests") {
-                continue;
-            }
             let text = std::fs::read_to_string(&path).unwrap();
             found.extend(device_violations(&rel, &text));
             if krate != "chorus-core" {
@@ -179,6 +174,12 @@ fn a_device_folds_and_answers_held_evidence_in_one_place() {
             }
         }
     }
+    (found, hosts)
+}
+
+#[test]
+fn a_device_folds_and_answers_held_evidence_in_one_place() {
+    let (found, hosts) = device_scan(&root().join(".."));
     assert_eq!(found, Vec::<String>::new());
     assert_eq!(hosts, 4, "wasm and FFI each export heldView and canEraseHeld through `held_answer`");
 }
@@ -247,6 +248,29 @@ fn wasm_and_ffi_held_view_conformance() {
         ] {
             assert!(text.contains(good), "{good}");
             assert!(!host_problems(&text.replacen(good, bad, 1), core).is_empty(), "accepted {bad}");
+        }
+    }
+}
+
+/// A shipped module is scanned wherever it lies: that a folder is called `tests` makes it no test.
+#[test]
+fn planted_bypass_in_a_folder_called_tests() {
+    let dir = common::TestDir::new("held-evidence-scan");
+    for krate in ["chorus-server", "chorus-core", "chorus-wasm", "chorus-ffi"] {
+        std::fs::create_dir_all(dir.join(krate).join("src/replica/tests")).unwrap();
+    }
+    for (krate, planted) in [
+        ("chorus-server", "fn f() { let f = to_frames(&s, 512); }"),
+        ("chorus-core", "fn f() { held::restore_evidence(a, &ops, &e, &s); }"),
+    ] {
+        let src = dir.join(krate).join("src");
+        std::fs::write(src.join("replica/tests/x.rs"), planted).unwrap();
+        std::fs::write(src.join("replica/tests.rs"), "mod x;").unwrap();
+        for (declared, want) in [("mod tests;", 1), ("#[cfg(test)]\nmod tests;", 0)] {
+            std::fs::write(src.join("replica.rs"), declared).unwrap();
+            let found =
+                if krate == "chorus-server" { scan(&dir.join(krate))[1].clone() } else { device_scan(dir.path()).0 };
+            assert_eq!(found.len(), want, "{krate}, {declared}: {found:?}");
         }
     }
 }

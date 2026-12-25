@@ -144,22 +144,20 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn a_held_erase_is_admitted_in_one_place() {
+/// What is wrong in the shipped sources of the repository at `root`, how many files that is (Rust, all), and
+/// where each word of the rules is.
+fn scan(root: &Path) -> (Vec<String>, [usize; 2], Vec<(&'static str, String, String)>) {
     let mut files = Vec::new();
     for krate in ["chorus-core", "chorus-server", "chorus-wasm", "chorus-ffi"] {
-        collect_prod_rs_files(&repo().join("crates").join(krate).join("src"), &mut files);
+        collect_prod_rs_files(&root.join("crates").join(krate).join("src"), &mut files);
     }
     let rust = files.len();
-    collect(&repo().join("web/src"), &mut files);
-    collect(&repo().join("android/app/src/main"), &mut files);
-    assert!(rust > 100 && files.len() > rust + 70, "{rust} {}", files.len());
+    collect(&root.join("web/src"), &mut files);
+    collect(&root.join("android/app/src/main"), &mut files);
+    let count = [rust, files.len()];
     let (mut found, mut seen) = (Vec::new(), Vec::new());
     for path in files {
-        let rel = path.strip_prefix(repo()).unwrap().to_string_lossy().replace('\\', "/");
-        if rel.split('/').any(|part| part == "tests") {
-            continue;
-        }
+        let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(&path).unwrap();
         found.extend(violations(&rel, &text));
         if rel.ends_with(".rs") {
@@ -169,6 +167,13 @@ fn a_held_erase_is_admitted_in_one_place() {
             }
         }
     }
+    (found, count, seen)
+}
+
+#[test]
+fn a_held_erase_is_admitted_in_one_place() {
+    let (found, [rust, all], seen) = scan(&repo());
+    assert!(rust > 100 && all > rust + 70, "{rust} {all}");
     assert_eq!(found, Vec::<String>::new());
     // each place the rules name is still there, so none is a door left open; each is asked once
     for (word, allowed) in RULES {
@@ -180,6 +185,26 @@ fn a_held_erase_is_admitted_in_one_place() {
         let calls = seen.iter().filter(|(w, r, f)| *w == word && r == INGEST && f == "judge").count();
         assert_eq!(calls, 1, "`judge` asks `{word}` once");
     }
+}
+
+/// A shipped module is scanned wherever it lies: that a folder is called `tests` makes it no test.
+#[test]
+fn planted_bypass_in_a_folder_called_tests() {
+    let dir = common::TestDir::new("held-erase-scan");
+    for krate in ["chorus-core", "chorus-server", "chorus-wasm", "chorus-ffi"] {
+        std::fs::create_dir_all(dir.join("crates").join(krate).join("src/ingest/tests")).unwrap();
+    }
+    for other in ["web/src", "android/app/src/main"] {
+        std::fs::create_dir_all(dir.join(other)).unwrap();
+    }
+    let src = dir.join("crates/chorus-server/src");
+    let bypass = "fn f(l: &Ledger, op: &str) -> bool { l.never_applied.contains(op) }";
+    std::fs::write(src.join("ingest/tests/x.rs"), bypass).unwrap();
+    std::fs::write(src.join("ingest/tests.rs"), "mod x;").unwrap();
+    std::fs::write(src.join("ingest.rs"), "mod tests;").unwrap();
+    assert_eq!(scan(dir.path()).0.len(), 1, "shipped");
+    std::fs::write(src.join("ingest.rs"), "#[cfg(test)]\nmod tests;").unwrap();
+    assert_eq!(scan(dir.path()).0, Vec::<String>::new(), "a test's");
 }
 
 #[test]
