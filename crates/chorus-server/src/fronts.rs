@@ -143,6 +143,12 @@ thread_local! {
     static HISTORY_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How often this thread read an account's whole front history.
+#[cfg(test)]
+pub(crate) fn history_loads_for_test() -> usize {
+    HISTORY_LOADS.with(std::cell::Cell::get)
+}
+
 pub fn account_ops(conn: &Connection, account: &str) -> anyhow::Result<Vec<Op>> {
     #[cfg(test)]
     HISTORY_LOADS.with(|count| count.set(count.get() + 1));
@@ -170,6 +176,19 @@ pub fn after_op(conn: &Connection, op: &Op) -> anyhow::Result<()> {
     let row = cached(conn, account)?;
     let has_held = crate::held::has_checkpoint(conn, account)?;
     if !matches!(Event::from_op(account, op), Ok(Some(_))) {
+        // "Delete forever" decides nothing about what is folded: its change is out already (§8.7). Like
+        // a held op it moves the watermark alone.
+        if has_held
+            && chorus_core::identity::held::is_erase(op)
+            && let (Some(row), Some(seq)) = (&row, op.seq)
+            && row.1 == front_seq(conn, account, Some(seq))?
+            && let Some(mut index) = decode(account, row)
+        {
+            let previous = index.current.clone();
+            if index.append_judged(op, true) {
+                return write(conn, account, &index, Some(&previous));
+            }
+        }
         if has_held && (row.is_some() || has_named_ops(conn, account)?) {
             rebuild_account(conn, account)?;
             return Ok(());
@@ -212,6 +231,27 @@ pub fn after_op(conn: &Connection, op: &Op) -> anyhow::Result<()> {
     }
     rebuild_account(conn, account)?;
     Ok(())
+}
+
+/// `erased`, a held front op, is a tombstone now (§8.7). What is stored was folded without it and stands. Only
+/// that there is anything to store may have hung on it, if no other op names a front ([`any_named`]).
+pub(crate) fn after_held_erase(conn: &Connection, account: &str, erased: &Op) -> anyhow::Result<()> {
+    if !chorus_core::front_history::is_named_kind(&erased.kind) {
+        return Ok(());
+    }
+    // (as a rule the first one answers)
+    let mut st = conn.prepare_cached(
+        "SELECT id FROM op WHERE scope=?1 AND status='applied'
+         AND kind IN ('front.define','front.layer','front.change') ORDER BY seq",
+    )?;
+    let mut rows = st.query([format!("account:{account}")])?;
+    while let Some(r) = rows.next()? {
+        let op = oplog::by_id(conn, &r.get::<_, String>(0)?)?;
+        if op.is_some_and(|op| any_named(account, &[op])) {
+            return Ok(());
+        }
+    }
+    rebuild_account(conn, account).map(drop)
 }
 
 /// Own-account read only. Callers authorize the account before reaching this function. Invalid

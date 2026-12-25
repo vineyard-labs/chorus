@@ -2548,7 +2548,9 @@ is valid. It
 3. folds the ledger again, with the group's own ops judged anew now that O is marked (before, an `erase`
    counts for nothing), and **compares**: if anything else would count differently without O, the whole
    decision is refused. Then the account's rows are signed again; `T_held`, the fence and every other pin
-   stay. What is folded from the account's log is derived again, and its `scope_digest` rows are dropped;
+   stay. What is folded from the account's fronts was folded without O and **stands**: the front history is not
+   read again under the write lock (`fronts::after_held_erase`, `publication::after_erase`, which makes the row
+   again if it was not for the ledger from before). The account's `scope_digest` rows are dropped;
 4. counts `server_meta.purge_generation` up, so that a backup under way is taken again, and marks a scrub as
    owed (`purge_scrub`). `server_meta.generation` stays: nothing any other account has cached changes,
    and nobody's log is read again;

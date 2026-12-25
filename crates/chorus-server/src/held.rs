@@ -1238,9 +1238,9 @@ fn fold_frontier_now(conn: &Connection, account: &str, evidence: &Evidence) -> a
     }
 }
 
-/// `erased` is a marked tombstone now: sign the account's rows without it and derive again what is folded
-/// from its log. It never counted, so nothing else may count differently; if anything would, this fails
-/// and the deletion with it.
+/// `erased` is a marked tombstone now: sign the account's rows without it, and bring what is folded from its
+/// log up to that. It never counted, so nothing else may count differently; if anything would, this fails and
+/// the deletion with it.
 ///
 /// `decision` is the seq of the first op of the decision that deletes it. Those ops were judged when they
 /// were stored, while the change had no marker and an `erase` counts for nothing. They are judged again, or a
@@ -1254,7 +1254,7 @@ pub(crate) fn sign_after_erase(
 ) -> anyhow::Result<()> {
     before.evidence.through_seq = before.evidence.through_seq.map(|through| through.min(decision - 1));
     let (ledger, frontier) = fold_frontier_now(conn, account, &before.evidence)?;
-    let (mut was, mut is) = (before.ledger, ledger.clone());
+    let (mut was, mut is) = (before.ledger.clone(), ledger.clone());
     // what the ledger said of the change itself, by the remap it is about
     if let Some(remap) = erased.entity().filter(|_| erased.kind.starts_with("remap.")) {
         if erased.kind == "remap.create" {
@@ -1266,7 +1266,14 @@ pub(crate) fn sign_after_erase(
     }
     anyhow::ensure!(!is.shifts(&was, erased), "without {} other changes would count differently", erased.id);
     write_rows(conn, account, &ledger, &frontier, before.rules, &before.stored.provenance, Some(&before.stored))?;
-    refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
+    // The account's switches, fronts and what is published were folded without it, so they stand: the whole
+    // history is not read again under the write lock.
+    if erased.kind.starts_with("remap.") {
+        crate::remap::recompute_reversals(conn, account, &ledger.excluded_reversals)?;
+    } else {
+        crate::fronts::after_held_erase(conn, account, erased)?;
+    }
+    publication::after_erase(conn, account, &before.ledger, &ledger)?;
     crate::access::identity::after_held_shift(conn, account, erased)
 }
 

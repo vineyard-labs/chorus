@@ -546,3 +546,20 @@ fn a_ledger_is_not_signed_without_an_op_that_others_lean_on() {
     assert_eq!(everything(&conn), rows);
     sign_without(&waiting).unwrap();
 }
+
+/// The change was never part of what is derived from the account's front history, so nothing of that is derived
+/// again: a push that deletes holds the write lock, and the history can be long. (That the rows are those of a
+/// rebuild: `identity_held_replay`, over random histories, and every backup above.)
+#[test]
+fn a_held_erase_does_not_read_the_front_history() {
+    let a = Account::new();
+    a.take(2, a.switch(4));
+    let (one, two) = (a.held_switch(), a.held_switch());
+    let remap = a.held_remap(json!({}));
+    for (held, item) in [(&one, lineage(&one)), (&two, lineage(&two)), (&remap, whole(&remap))] {
+        let before = crate::fronts::history_loads_for_test();
+        assert_eq!(a.codes(2, vec![a.erase(&item)]), ["ok"], "{}", held.kind);
+        assert_eq!(crate::fronts::history_loads_for_test() - before, 0, "{}", held.kind);
+        assert!(a.erased(&held.id));
+    }
+}
