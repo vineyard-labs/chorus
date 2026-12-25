@@ -452,13 +452,12 @@ fn held_view_says_where_a_deletion_stands() {
     let stands = |j: &mut JsonReplica| ask(j)["ops"][&split].get("erase").cloned();
     assert_eq!(stands(&mut j), None);
 
-    let item = held::item_id(&split, &held::Part::Whole);
+    let items = [held::Part::Whole, held::Part::Unsettled].map(|part| held::item_id(&split, &part));
     // one answer for each of its items, as the apps write them; the batch it goes out in
     let press = |j: &mut JsonReplica, ids: &[u8]| -> String {
-        let reviews = [item.clone(), format!("{item}#unsettled")];
         let ops: Vec<Value> = ids
             .iter()
-            .zip(&reviews)
+            .zip(&items)
             .map(|(n, r)| json!({"id": id(*n), "kind": "front.review_resolve", "scope": scope(), "entity_id": null, "payload": {"review_id": r, "resolution": "erase"}}))
             .collect();
         let out = j.create_unit(&json!(ops).to_string(), r#"{"now": 9000, "tz_offset_min": 0}"#).unwrap();
