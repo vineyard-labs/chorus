@@ -1024,7 +1024,6 @@ impl Replica {
 
     /// All the held-changes screens show ([`held::answer`]), as JSON. Without held evidence nothing is folded.
     pub(crate) fn held_answer(&mut self) -> String {
-        let mut remaps = Default::default();
         let pulling = self.own_scope_pulling();
         if self.store.held_sync.is_some() {
             self.refresh();
@@ -1033,12 +1032,9 @@ impl Replica {
             {
                 return text.clone();
             }
-            if let Some(account) = self.store.account.clone().filter(|_| self.held_view.is_some()) {
-                remaps = crate::identity::lineage::from_projection(self.projection(), &account);
-            }
         }
         let view = self.held_view.as_ref().filter(|_| self.store.held_sync.is_some());
-        let text = held::answer(&self.store, &self.engine.device_id, view, &remaps, pulling).to_string();
+        let text = held::answer(&self.store, &self.engine.device_id, view, pulling).to_string();
         self.held_screen = Some((pulling, text.clone()));
         text
     }

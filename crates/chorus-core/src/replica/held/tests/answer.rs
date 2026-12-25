@@ -240,3 +240,41 @@ fn held_view_is_made_once_per_change() {
     assert_eq!((&v["settling"], &v["checking"]), (&json!(true), &json!(false)));
     assert!(j.held_answer(r#"{"items":true}"#).is_err() && j.held_answer("{}").is_err());
 }
+
+/// The app opens from its snapshot because projecting a whole log takes seconds (D-070), and asks this at once, for the
+/// badge: whatever waits, the answer reads no whole projection. The heirs are still those of the remaps it shows.
+#[test]
+fn held_view_projects_nothing_at_a_start_from_a_snapshot() {
+    let undone = || {
+        let mut log = log();
+        log.push(acked(9, 9, "remap.reverse", Some(&id(9)), json!({"reversed": true})));
+        log
+    };
+    for (what, log, heirs) in [
+        ("nothing waits", history()[..3].to_vec(), None),
+        ("a remap waits", history(), None),
+        ("a switch waits", log(), Some(vec![id(3), id(4)])),
+        ("a switch waits, its remap undone", undone(), Some(vec![id(1)])),
+    ] {
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let first = ask(&mut j);
+        j.0.projection();
+        let (digest, saved) = (j.0.projection_digest(), j.0.take_record_changes());
+
+        let mut r = Replica::begin("tab", 3, saved.meta, Some(saved.hlc_last));
+        r.add_ops(saved.ops);
+        assert!(r.adopt(Some(digest)), "{what}: opened from the snapshot");
+        let mut j = host(r);
+        let v = ask(&mut j);
+        assert!(j.0.projector.is_partial(), "{what}: the whole log was projected");
+        assert_eq!((&v["items"], &v["ops"]), (&first["items"], &first["ops"]), "{what}");
+        if let Some(heirs) = heirs {
+            let got = &items_of(&v, &log[6].id)[0]["heirs"][id(1)];
+            assert_eq!(got, &json!({"ids": heirs, "ended": false}), "{what}");
+            let shown = crate::identity::lineage::from_projection(j.0.projection(), &account());
+            let read = lineage::resolve(&shown, &id(1), 3500, 3500, Reading::Current);
+            assert_eq!(read.ids, heirs, "{what}: as the remaps shown say");
+        }
+    }
+}

@@ -470,8 +470,17 @@ fn folded<T>(store: &MemStore, device: &str, read: impl FnOnce(&str, &[&Op], &Sn
     Some(read(store.account.as_deref()?, &as_purged(&ops, &gone), snap))
 }
 
-/// All a held-changes screen shows (I2b), `heldView` on the hosts; `lineage`: the account's remaps as this
-/// device shows them.
+/// The account's remaps as this device shows them, read as its projection reads them but from their own ops alone:
+/// a host asks for the answer at a start from a snapshot, which exists so that nothing projects the whole log
+/// (D-070).
+fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
+    let (Some(account), Some(scope)) = (store.account.as_deref(), own_scope(store)) else { return Lineage::default() };
+    let theirs = |o: &&Op| o.scope == scope && matches!(o.kind.as_str(), "remap.create" | "remap.reverse");
+    let ops: Vec<&Op> = store.visible().filter(theirs).filter(|o| !view.overlay.hidden.contains(&o.id)).collect();
+    lineage::from_projection(&crate::model::project_indexed(ops.iter().copied()).0, account)
+}
+
+/// All a held-changes screen shows (I2b), `heldView` on the hosts.
 /// - `on`: this device has the account's held review (saved, so also offline). Without it nothing is folded and
 ///   the rest is empty;
 /// - `checking`: something is held out that `items` does not list, or no evidence of this epoch came yet, so an
@@ -483,13 +492,7 @@ fn folded<T>(store: &MemStore, device: &str, read: impl FnOnce(&str, &[&Op], &Sn
 /// - `outcomes`: what each op's items combine to;
 /// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id. A switch has `at` and `change` as
 ///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan.
-pub(super) fn answer(
-    store: &MemStore,
-    device: &str,
-    view: Option<&View>,
-    lineage: &Lineage,
-    pulling: bool,
-) -> serde_json::Value {
+pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pulling: bool) -> serde_json::Value {
     #[cfg(test)]
     ANSWERS.with(|n| n.set(n.get() + 1));
     let hs = store.held_sync.as_ref();
@@ -517,11 +520,13 @@ pub(super) fn answer(
     }
     let counted = folded(store, device, |account, ops, _| held::counted(account, ops, &named)).unwrap_or_default();
     let mut items = Vec::new();
+    let mut remaps = None;
     for i in &ledger.items {
         let mut item = json!(i);
         if i.reason == Reason::Lineage
-            && let Some(c) = counted.get(&i.op_id)
+            && let (Some(c), Some(view)) = (counted.get(&i.op_id), view)
         {
+            let lineage = remaps.get_or_insert_with(|| remaps_shown(store, view));
             let mut heirs = json!({});
             for id in &i.detail {
                 let h = lineage::resolve(lineage, id, c.at, c.at, Reading::Current);
