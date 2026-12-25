@@ -1431,25 +1431,26 @@ impl JsonReplica {
     }
 
     /// The account's held review, as this device knows it (I2a2a step 4; JSON). The one reader of a
-    /// device's held answer: `heldItems` asks `{"items": true}`, `canEraseHeld` asks
+    /// device's held answer: `heldView` asks `{"view": true}` ([`Replica::held_answer`]: `{on, checking,
+    /// settling, quarantined, paused, waiting_remaps, items, outcomes, ops}`), `canEraseHeld` asks
     /// `{"can_erase": "<item id>"}`.
     pub fn held_answer(&mut self, question: &str) -> Result<String, String> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Question {
             #[serde(default)]
-            items: bool,
+            view: bool,
             #[serde(default)]
             can_erase: Option<String>,
         }
         let q: Question = parse("held question", question)?;
         let pulling = self.0.own_scope_pulling();
-        match (q.items, q.can_erase) {
-            (true, None) => Ok(js(&crate::replica::held::items(self.0.held_view()))),
+        match (q.view, q.can_erase) {
+            (true, None) => Ok(self.0.held_answer()),
             (false, Some(item)) => {
                 Ok(js(&crate::replica::held::can_erase(self.0.held_view_for_erase(), &item, pulling)))
             }
-            _ => Err("ask for items or one item to erase".into()),
+            _ => Err("ask for the view or one item to erase".into()),
         }
     }
 
@@ -1479,6 +1480,12 @@ impl JsonReplica {
 
     pub fn pending_count(&self) -> u64 {
         self.0.pending_count() as u64
+    }
+
+    /// How many of [`JsonReplica::pending_count`] nothing on this connection can move now
+    /// (`Replica::deferred_count`).
+    pub fn deferred_count(&self) -> u64 {
+        self.0.deferred_count() as u64
     }
 
     /// Nothing left before a background socket may close (D-467; `Replica::settled`).

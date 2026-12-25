@@ -17,10 +17,18 @@ object HeldMessages {
         }.sortedWith(compareBy<HeldMessage> { it.until }.thenBy { it.opId })
     }
 
+    /** When to wake for the soonest op the server asked for later, a message or not (an answer to a held change
+     * names no entity); null when nothing waits. */
+    fun nextWakeAt(json: String): Long? {
+        val rows = JSONArray(json)
+        return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+            .filter { it.has("until") }.minOfOrNull { it.getLong("until") }
+    }
+
     /**
      * Whether a bounded background sync may release its socket: core is [settled] (no catch-up,
-     * check, repair or restore copy left, D-467) and every op still pending is a held message,
-     * which does not keep the lease open for its full wait.
+     * check, repair or restore copy left, D-467) and nothing on this connection can move what is still
+     * [pending] ([deferred], from core): slow mode, a paused review, an op another connection must take.
      */
-    fun caughtUp(settled: Boolean, pending: ULong, held: Int): Boolean = settled && pending == held.toULong()
+    fun caughtUp(settled: Boolean, pending: ULong, deferred: ULong): Boolean = settled && pending == deferred
 }

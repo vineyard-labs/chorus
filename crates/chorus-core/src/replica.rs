@@ -79,6 +79,10 @@ pub struct Replica {
     held_view: Option<held::View>,
     /// The held view must be recomputed: evidence was adopted, or an op it depends on changed.
     held_dirty: bool,
+    /// The last [`Replica::held_answer`], and whether the account scope was being pulled then: until the held view
+    /// is folded again. All it shows is of ops the view depends on ([`held::concerns`]), what the server made of a plan
+    /// too.
+    held_screen: Option<(bool, String)>,
 }
 
 /// What to persist after a call.
@@ -145,6 +149,7 @@ impl Replica {
             indexing: None,
             held_view: None,
             held_dirty: false,
+            held_screen: None,
         }
     }
 
@@ -288,7 +293,16 @@ impl Replica {
         let mut engine = ClientEngine::new(device_id);
         engine.held = store.held.clone();
         let held_dirty = store.held_sync.is_some();
-        Replica { engine, store, clock, projector: Projector::new(), indexing: None, held_view: None, held_dirty }
+        Replica {
+            engine,
+            store,
+            clock,
+            projector: Projector::new(),
+            indexing: None,
+            held_view: None,
+            held_dirty,
+            held_screen: None,
+        }
     }
 
     /// Persisted rows (a slice of them), each a whole record admitted against the saved metadata
@@ -363,8 +377,14 @@ impl Replica {
         self.store.outbox_len()
     }
 
-    /// Whether a background socket may close (D-467 rule 3): see [`ClientEngine::settled`]. The
-    /// host also waits for the new outbox to hold only held ops ([`Replica::pending_count`]).
+    /// How many of [`Replica::pending_count`] wait for a later time or another connection
+    /// ([`ClientEngine::deferred_count`]): a background socket need not stay open for them.
+    pub fn deferred_count(&self) -> usize {
+        self.engine.deferred_count(&self.store)
+    }
+
+    /// Whether a background socket may close (D-467 rule 3): see [`ClientEngine::settled`]. The host also
+    /// waits for the outbox to hold only what is deferred ([`Replica::deferred_count`]).
     pub fn settled(&self) -> bool {
         self.engine.settled(&self.store)
     }
@@ -842,7 +862,7 @@ impl Replica {
                 scope: o.scope.clone(),
                 entity_id: o.entity_id.clone(),
                 member_id: o.member_id.clone(),
-                payload: o.payload.clone(),
+                payload: self.store.issue_payload(o, e),
                 at: o.device_at,
                 code: e.code.clone(),
                 message: e.message.clone(),
@@ -972,6 +992,7 @@ impl Replica {
         if !std::mem::take(&mut self.held_dirty) {
             return Vec::new();
         }
+        self.held_screen = None;
         let before = self.held_view.take().map(|v| v.overlay).unwrap_or_default();
         self.held_view = held::view(&self.store, &self.engine.device_id);
         let after = self.held_view.as_ref().map(|v| v.overlay.clone()).unwrap_or_default();
@@ -999,6 +1020,27 @@ impl Replica {
     pub fn held_view(&mut self) -> Option<&held::View> {
         self.refresh();
         self.held_view.as_ref()
+    }
+
+    /// All the held-changes screens show ([`held::answer`]), as JSON. Without held evidence nothing is folded.
+    pub(crate) fn held_answer(&mut self) -> String {
+        let mut remaps = Default::default();
+        let pulling = self.own_scope_pulling();
+        if self.store.held_sync.is_some() {
+            self.refresh();
+            if let Some((was, text)) = &self.held_screen
+                && *was == pulling
+            {
+                return text.clone();
+            }
+            if let Some(account) = self.store.account.clone().filter(|_| self.held_view.is_some()) {
+                remaps = crate::identity::lineage::from_projection(self.projection(), &account);
+            }
+        }
+        let view = self.held_view.as_ref().filter(|_| self.store.held_sync.is_some());
+        let text = held::answer(&self.store, &self.engine.device_id, view, &remaps, pulling).to_string();
+        self.held_screen = Some((pulling, text.clone()));
+        text
     }
 
     /// [`Replica::held_view`] with the whole fold's erase answer in it ([`held::complete`]): what
