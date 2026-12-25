@@ -131,7 +131,7 @@ fn device_violations(rel: &str, text: &str) -> Vec<String> {
             out.push(format!("{rel} puts held chunks together outside replica/held.rs"));
         }
         if device || host {
-            for w in ["restore_evidence", "fold_with_unproven", "fold_frontier"] {
+            for w in ["restore_evidence", "restore_evidence_to_erase", "fold_with_unproven", "fold_frontier"] {
                 if word(&code, w) {
                     out.push(format!("{rel} folds held evidence outside replica/held.rs"));
                 }
@@ -279,6 +279,8 @@ fn planted_bypass_in_a_folder_called_tests() {
 fn planted_device_bypass() {
     let fold = "fn f() { held::restore_evidence(a, &ops, &e, &s); }";
     assert!(!device_violations("chorus-core/src/replica.rs", fold).is_empty());
+    let one = "fn f() { held::restore_evidence_to_erase(a, &ops, &e, &s, op); }";
+    assert!(!device_violations("chorus-core/src/replica.rs", one).is_empty());
     assert!(!device_violations("chorus-wasm/src/lib.rs", "fn f() { replica::held::items(None); }").is_empty());
     assert!(!device_violations("chorus-core/src/sync.rs", "fn f() { held_wire::assemble(&mut s, f); }").is_empty());
     let api = "impl X {\n    fn held_answer(&mut self) {\n        replica::held::items(v);\n    }\n    fn other(&self) {\n        replica::held::can_erase(v, i);\n    }\n}\n";
