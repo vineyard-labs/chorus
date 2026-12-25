@@ -2516,7 +2516,7 @@ refuses, for that O alone. Refused, nothing of the unit is stored:
 | Refused | Code |
 | --- | --- |
 | O was applied, or something in its place | `already_applied` |
-| O is not the account's (one text for another account's and for none); a part is missing or too much; O has companions, is named by another op, or came back from a backup; its edits were made without it (`companion_action: "release"`, D-548), or are still to be; the ledger is quarantined | `forbidden` |
+| O is not the account's (one text for another account's and for none); a part is missing or too much; O has companions, is named by another op, or came back from a backup; its edits were made without it (`companion_action: "release"`, D-548), or are still to be, also when the operator purged the record of it since; the ledger is quarantined | `forbidden` |
 | the person decided about O again after the erase was made (below) | `forbidden` |
 | a restore copy of an erase whose O is not marked here, in the window or after it (a copy is no decision, D-544) | `forbidden` |
 | held review is off on the server | `upgrade_required`: the device keeps it for a later welcome |

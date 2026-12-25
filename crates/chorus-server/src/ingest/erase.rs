@@ -162,8 +162,8 @@ pub(crate) fn admit_erase_group(
     }
     let held: BTreeSet<&str> =
         ledger.items.iter().filter(|i| i.op_id == change.id).map(|i| i.item_id.as_str()).collect();
-    // `released`: its edits are made, or still to be: they are history without it (D-548)
-    if held.is_empty() || crate::remap::plan::edits_released(conn, &ledger, &change.id)? {
+    // its edits are made, or still to be: they are history without it (D-548)
+    if held.is_empty() || crate::remap::plan::edits_are_history(conn, &ledger, &change)? {
         return no(not_alone);
     }
     if items != held {

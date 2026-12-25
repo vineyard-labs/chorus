@@ -899,3 +899,28 @@ fn an_erase_from_before_a_later_decision_is_refused() {
     assert_eq!(a.codes(2, vec![erase]), ["forbidden"]);
     assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
 }
+
+/// The record that a remap's edits were made may be purged by the operator. The edits stay history: the remap
+/// can't be deleted, whatever is decided about it since.
+#[test]
+fn erase_of_a_remap_whose_record_was_purged_is_refused() {
+    let a = Account::new();
+    let remap = a.held_remap(plan());
+    let mut release = a.resolve(&whole(&remap), "discard");
+    release.payload["companion_action"] = json!("release");
+    a.take(2, release);
+    let made =
+        a.f.s
+            .db
+            .write(Class::Other)
+            .execute("UPDATE op SET payload = '{\"purged\":true}' WHERE kind = 'remap.unpacked'", [])
+            .unwrap();
+    assert_eq!(made, 1, "precondition: its edits were made");
+    for decision in ["hold", "discard"] {
+        a.take(2, a.resolve(&whole(&remap), decision));
+        assert!(a.ledger().never_applied.contains(&remap.id), "precondition: the ledger alone would let it go");
+        let state = a.state();
+        assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), ["forbidden"], "{decision}");
+        assert_eq!(a.state(), state);
+    }
+}

@@ -164,7 +164,7 @@ fn parts_due<'h>(conn: &Connection, ledger: &Ledger, h: &'h Header) -> anyhow::R
 
 /// Whether the decision that stands on the held remap `op_id` is to make its edits without it (`discard`
 /// with `companion_action: "release"`), made by now or not.
-pub(crate) fn edits_released(conn: &Connection, ledger: &Ledger, op_id: &str) -> anyhow::Result<bool> {
+fn edits_released(conn: &Connection, ledger: &Ledger, op_id: &str) -> anyhow::Result<bool> {
     if ledger.outcomes.get(op_id) != Some(&Outcome::Trash) {
         return Ok(false);
     }
@@ -172,6 +172,24 @@ pub(crate) fn edits_released(conn: &Connection, ledger: &Ledger, op_id: &str) ->
     let discard = ledger.items.iter().find(|i| i.item_id == whole && i.resolution == Some(Resolution::Discard));
     let Some(by) = discard.and_then(|i| i.resolution_op.as_deref()) else { return Ok(false) };
     Ok(oplog::by_id(conn, by)?.is_some_and(|o| o.payload["companion_action"] == "release"))
+}
+
+/// Whether the edits of the held remap `change` are history without it, so that it can't be deleted for good
+/// (§8.7): they are to be made ([`edits_released`]), or a part of its plan is closed. That is asked by the
+/// id its record has, not by what the record says: an operator may have purged it, and the edits it made
+/// stay.
+pub(crate) fn edits_are_history(conn: &Connection, ledger: &Ledger, change: &Op) -> anyhow::Result<bool> {
+    if change.kind != "remap.create" {
+        return Ok(false);
+    }
+    if let Ok(id) = Uuid::parse_str(&change.id) {
+        for part in [EDITS, TRASH] {
+            if closed(conn, &marker_id(&id, part))? {
+                return Ok(true);
+            }
+        }
+    }
+    edits_released(conn, ledger, &change.id)
 }
 
 /// Unpack what `ledger` makes due for `account`, in the caller's transaction, and return the ops made,
