@@ -80,7 +80,8 @@ pub struct Replica {
     /// The held view must be recomputed: evidence was adopted, or an op it depends on changed.
     held_dirty: bool,
     /// The last [`Replica::held_answer`], and whether the account scope was being pulled then: until the held view
-    /// is folded again, or a remap with a plan or the server's record of one changes.
+    /// is folded again. All it shows is of ops the view depends on ([`held::concerns`]), what the server made of a plan
+    /// too.
     held_screen: Option<(bool, String)>,
 }
 
@@ -972,9 +973,6 @@ impl Replica {
                 && touched.iter().any(|id| store.readable(id, Read::Status).is_none_or(|o| held::concerns(store, o)))
             {
                 self.held_dirty = true;
-            }
-            if touched.iter().any(|id| store.planned.contains(id)) {
-                self.held_screen = None;
             }
             touched.extend(self.refresh_held());
         }
