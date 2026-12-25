@@ -862,6 +862,16 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
     }
 }
 
+/// [`validate`] for an op pushed back in a restore window, which may be older than today's value rules
+/// and may be a tombstone: the marker of a change deleted for good only where an erase reaches
+/// ([`crate::identity::held::erase_reaches`], D-553). No server ever stored one anywhere else.
+pub fn validate_restored(op: &Op) -> Result<Known, OpError> {
+    if is_held_erased(&op.payload) && !crate::identity::held::erase_reaches(op, None) {
+        return Err(OpError::BadPayload(format!("a {} can't have been deleted for good", op.kind)));
+    }
+    validate(op)
+}
+
 fn validate_inner(op: &Op) -> Result<Known, OpError> {
     if !is_valid_id(&op.id) {
         return Err(OpError::BadId(op.id.clone()));

@@ -322,6 +322,55 @@ fn restore_window_preserves_stamps_only_while_open() {
     assert_eq!(r.account_id.as_deref(), Some(a.as_str()));
 }
 
+/// D-553: the marker of a change deleted for good belongs to an account's own ledger ops. Pushed for
+/// anything else, in the restore window too, it is refused: nothing was ever stored that way, so nothing
+/// is lost, and a member of a space can't put one under somebody's message (step 6 review M1).
+#[test]
+fn a_held_erase_marker_is_refused_where_no_erase_reaches() {
+    let (c, a, b) = setup();
+    let shared = format!("space:{}", new_id(1, [9; 10]));
+    for acct in [&a, &b] {
+        chorus_server::access::scope::grant(&c, acct, &shared).unwrap();
+    }
+    let own = format!("account:{a}");
+    let marked = chorus_core::op::held_erased_payload();
+    let restored = |n: u8, kind: &str, v: u32, scope: &str, author: &str, payload: &Value| Op {
+        v,
+        account_id: Some(author.into()),
+        device_id: Some("old-phone".into()),
+        occurred_at: Some(NOW - 999),
+        received_at: Some(NOW - 998),
+        ..op(n, kind, scope, payload.clone(), NOW - 1000)
+    };
+    let push = |o: &Op| ingest::accept(&c, &session(&a, 0), o.clone(), NOW, true).unwrap().0;
+    // the window closed: no device writes a tombstone at all
+    let mine = restored(20, "front.switch", 1, &own, &a, &marked);
+    assert_eq!(push(&mine).error.unwrap().code, "bad_request");
+    chorus_server::reconcile::start(&c, NOW).unwrap();
+    for (n, kind, v, scope, author) in [
+        (21, "message.send", 1, shared.as_str(), b.as_str()),
+        (22, "message.send", 1, &shared, &a),
+        (23, "front.switch", 1, &shared, &a),
+        (24, "member.set", 1, &own, &a),
+        // a kind whose malformed later versions are kept opaque
+        (25, "reltype.set", 2, &own, &a),
+        (26, "pref.set", 1, &own, &a),
+    ] {
+        let o = restored(n, kind, v, scope, author, &marked);
+        let error = push(&o).error.unwrap_or_else(|| panic!("{kind} in {scope}: stored"));
+        assert_eq!((error.code.as_str(), error.retry), ("bad_request", false), "{kind} in {scope}");
+        assert!(oplog::by_id(&c, &o.id).unwrap().is_none(), "{kind} in {scope}");
+    }
+    // the real op goes in after it, under the same id
+    let text = json!({"channel_id": "c", "authors": [], "text": "hi", "entities": []});
+    assert!(push(&restored(21, "message.send", 1, &shared, &b, &text)).error.is_none());
+    // an operator's tombstone, and the marker on an own ledger op, come back as copies (step 9 asks the
+    // server's own record about the second)
+    assert!(push(&restored(27, "message.send", 1, &shared, &b, &json!({"purged": true}))).error.is_none());
+    assert!(push(&mine).error.is_none());
+    assert_eq!(oplog::by_id(&c, &mine.id).unwrap().unwrap().payload, marked);
+}
+
 #[test]
 fn enrolment_ops_are_readable_through_the_log() {
     let mut c = db::open_memory().unwrap();
