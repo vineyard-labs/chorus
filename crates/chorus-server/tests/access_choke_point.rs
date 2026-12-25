@@ -924,6 +924,11 @@ const RULES: &[Rule] = &[
                 reason: "wasm/UniFFI JSON API bridge",
             },
             FnAllow {
+                file: "crates/chorus-core/src/replica/held.rs",
+                func: "answer",
+                reason: "core's one answer for the held screens (S0): who a change that waits may be about now",
+            },
+            FnAllow {
                 file: "crates/chorus-core/src/access/reference/notify.rs",
                 func: "poll_nudge_payload",
                 reason: "reference evaluator: nudged members read through lineage",
