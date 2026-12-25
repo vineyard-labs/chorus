@@ -3,7 +3,8 @@
 //! `api::held_answer` (`replica::held`). The scan fails when a shipped source
 //! 1. reads `never_applied` anywhere else;
 //! 2. makes an `Admitted`, which is what the purge takes, or calls the purge, or the admission, elsewhere;
-//! 3. writes the marked tombstone on the server outside the purge.
+//! 3. writes the marked tombstone on the server outside that one function of the purge, or uses the registry's
+//!    kind for it (`TargetKind::NeverAppliedHeldOp`) elsewhere.
 //!
 //! The matrix over every caller is `app/sync/tests/held_erase.rs`.
 
@@ -14,7 +15,8 @@ use std::path::{Path, PathBuf};
 
 const ERASE: &str = "crates/chorus-server/src/ingest/erase.rs";
 const INGEST: &str = "crates/chorus-server/src/ingest.rs";
-const PURGE: &str = "crates/chorus-server/src/purge.rs";
+const PURGE: &str = "crates/chorus-server/src/purge/held_change.rs";
+const REGISTRY: &str = "crates/chorus-server/src/data_locations.rs";
 const FOLD: &str = "crates/chorus-core/src/identity/held.rs";
 const DEVICE: &str = "crates/chorus-core/src/replica/held.rs";
 
@@ -39,7 +41,17 @@ const RULES: &[Rule] = &[
         ],
     ),
     ("admit_erase_group", &[(ERASE, "admit_erase_group"), (INGEST, ""), (INGEST, "judge")]),
-    ("erase_never_applied_held_op", &[(PURGE, "erase_never_applied_held_op"), (INGEST, "judge")]),
+    (
+        "erase_never_applied_held_op",
+        &[
+            (PURGE, "erase_never_applied_held_op"),
+            ("crates/chorus-server/src/purge.rs", ""), // the re-export
+            (INGEST, "judge"),
+        ],
+    ),
+    // the registry's rules for it, and what is run by them
+    ("NeverAppliedHeldOp", &[(REGISTRY, ""), (REGISTRY, "erase_table"), (PURGE, "erase_never_applied_held_op")]),
+    ("select_held", &[(REGISTRY, "select_held"), (PURGE, "erase_never_applied_held_op")]),
 ];
 
 fn repo() -> PathBuf {
@@ -102,7 +114,8 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
         }
     }
     let server = rel.starts_with("crates/chorus-server/");
-    if server && rel != PURGE && !uses(&code, "held_erased_payload").is_empty() {
+    let eraser = |f: &String| rel == PURGE && f == "erase_never_applied_held_op";
+    if server && !uses(&code, "held_erased_payload").iter().all(eraser) {
         out.push(format!("{rel} writes a held change's tombstone"));
     }
     // `Admitted { .. }` as an expression; the type's own item and its `impl` are no maker
@@ -170,6 +183,8 @@ fn a_held_erase_is_admitted_in_one_place() {
 fn planted_bypass() {
     let erase = std::fs::read_to_string(repo().join(ERASE)).unwrap();
     assert_eq!(violations(ERASE, &erase), Vec::<String>::new());
+    let purge = std::fs::read_to_string(repo().join(PURGE)).unwrap();
+    assert_eq!(violations(PURGE, &purge), Vec::<String>::new());
     let again = "fn f() -> Admitted { let it = Admitted { account, op_id }; it }";
     for (rel, planted) in [
         ("crates/chorus-server/src/purge.rs", "fn may(l: &Ledger, op: &str) -> bool { l.never_applied.contains(op) }"),
@@ -187,6 +202,13 @@ fn planted_bypass() {
         ("crates/chorus-server/src/app/sync.rs", "fn push() { ingest::admit_erase_group(conn, &o, None, false); }"),
         ("crates/chorus-server/src/ingest.rs", again),
         ("crates/chorus-server/src/import.rs", "fn f(o: &mut Op) { o.payload = op::held_erased_payload(); }"),
+        (PURGE, "fn finish(c: &Connection) { write(c, chorus_core::op::held_erased_payload()); }"),
+        ("crates/chorus-server/src/purge.rs", "fn run(c: &Connection) { write(c, op::held_erased_payload()); }"),
+        (
+            "crates/chorus-server/src/purge.rs",
+            "fn kind(&self) -> TargetKind { match self { Target::Op(_) => TargetKind::NeverAppliedHeldOp } }",
+        ),
+        ("crates/chorus-server/src/app/http.rs", "fn erase(c: &Connection) { data_locations::select_held(c, op, a); }"),
         ("web/src/lib/held.ts", "if (ledger.never_applied.has(op)) erase(op)"),
         ("android/app/src/main/kotlin/X.kt", "ledger.neverApplied.contains(op)"),
     ] {

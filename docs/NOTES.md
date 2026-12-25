@@ -1099,6 +1099,19 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   out with every switch: `held/evidence.rs` (`purged_ops`) reads it each time and keeps nothing, so no
   code that writes a tombstone has to tell it. The query must repeat the index's `WHERE` word for word
   (`held::purged_where`), or SQLite reads the scope's whole log; a test looks at the plan.
+- **An erase must not shrink what an account needs** (`sync::needs_for`): the live column only grows, and a
+  rebuild derives it from the log, so if the only `remap.create` of an account is deleted for good and a
+  tombstone needs nothing, the two differ and **no backup of the whole server verifies**
+  (`backup::compare_rebuild`). A marked tombstone therefore counts by its kind and version, live and in
+  `project::rebuild`. `ident4m` (I3m) is to be derived from a payload field, which a tombstone doesn't have:
+  settle that there. (An operator's purge rebuilds and recomputes, so it has no such trap.)
+- **An erase is judged twice.** When its ops are stored O has no marker yet, so they count for nothing; a replay
+  of the log sees the marker from the start and counts them (`ever_won`). `held::sign_after_erase` therefore
+  puts `through_seq` back to before the group and lets the fold judge them again (replay seed 7 found it).
+- **A line in `purge.log` must not outlive its commit.** The server runs WAL with `synchronous=NORMAL`: a power
+  cut can take back a commit that was already acted on, and the seqs in the line would then belong to
+  other ops, which a restore would refuse to bring back. So the record is confirmed by a commit with
+  `synchronous=FULL` first (`purge::Unlogged::take`). A torn last line is closed and written again.
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.

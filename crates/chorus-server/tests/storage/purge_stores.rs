@@ -9,6 +9,7 @@
 //! - `zqxm…` belongs to the message target (M, its edit, its attachment, a reaction to it);
 //! - `zqxo…` belongs to the op target (the post.create of P, and P's legacy revision);
 //! - `zqxa…` is the rest of account A (members, devices, fronts, notifications about it);
+//! - `zqxh…` is a held change of A's that never applied, which A deletes for good in the app;
 //! - `zqxb…` is account B's and must survive every purge of A's content.
 
 use std::fs;
@@ -48,12 +49,14 @@ const P: &str = "0192f8c2-0000-7000-8000-000000000501";
 /// The purge targets the matrix runs, each with the marker strings its target's content carries.
 /// Two of them are op targets: a post (`zqxp…`) and a member whose name followers see snapshotted
 /// (`zqxo…`, round 2 H1).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Post,
     Member,
     Message,
     Account,
+    /// not an operator's purge: [`held_world`], [`every_store_is_clean_after_a_held_change_is_deleted`]
+    Held,
 }
 
 impl Kind {
@@ -62,6 +65,7 @@ impl Kind {
             Kind::Post | Kind::Member => TargetKind::Op,
             Kind::Message => TargetKind::Message,
             Kind::Account => TargetKind::Account,
+            Kind::Held => TargetKind::NeverAppliedHeldOp,
         }
     }
 
@@ -71,6 +75,7 @@ impl Kind {
             Kind::Member => &["zqxomember", "zqxofront"],
             Kind::Message => &["zqxm"],
             Kind::Account => &["zqxm", "zqxo", "zqxa"],
+            Kind::Held => &["zqxh"],
         }
     }
 
@@ -81,6 +86,7 @@ impl Kind {
             Kind::Member => &["zqxbkeep", "zqxopost", "zqxamember"],
             Kind::Message => &["zqxbkeep", "zqxopost", "zqxamember", "zqxomember"],
             Kind::Account => &["zqxbkeep", "zqxbmember"],
+            Kind::Held => &["zqxbkeep", "zqxmtwo", "zqxopost", "zqxamember", "zqxomember"],
         }
     }
 
@@ -92,6 +98,7 @@ impl Kind {
             Kind::Member => &["zqxomember", "zqxofront"],
             Kind::Message => &["zqxm"],
             Kind::Account => &["zqxm", "zqxo", "zqxa"],
+            Kind::Held => &["zqxh"],
         }
     }
 
@@ -111,6 +118,8 @@ impl Kind {
         match self {
             Kind::Post => fronts.contains(&table),
             Kind::Member => table == "post_revision",
+            // the rows of what applied: such a change has none, and the rule is there in case
+            Kind::Held => table == "identity_ledger_win",
             _ => false,
         }
     }
@@ -131,6 +140,8 @@ struct World {
     /// A's finished bundle, copied outside the data directory before any purge
     a_bundle_copy: PathBuf,
     a_job: (String, String),
+    /// A's held switch ([`held_world`])
+    held: Option<Op>,
 }
 
 fn op(n: u8, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
@@ -259,6 +270,7 @@ fn world() -> World {
         member: op(0, "x", "x", "x", json!({})),
         a_bundle_copy: PathBuf::new(),
         a_job: (String::new(), String::new()),
+        held: None,
     };
     let (sa, sb) = (format!("account:{A}"), format!("account:{B}"));
     let (shared, home) = (format!("space:{SHARED}"), format!("space:{HOME_A}"));
@@ -518,12 +530,58 @@ fn world() -> World {
     w
 }
 
+/// [`world`] with held review on in A's account, KAI split in two and a switch to KAI after it: held, and what
+/// it says is in every kind of file A exported since.
+fn held_world() -> World {
+    let mut w = world();
+    exec(&w.c, "DELETE FROM front_held", []);
+    exec(&w.c, "DELETE FROM identity_ledger_win", []);
+    exec(&w.c, "DELETE FROM identity_ledger_checkpoint", []);
+    let at = |n: i64| NOW + 200_000 + n * 1000;
+    let entries = json!([{"subject_type": "member", "subject_id": KAI, "layer_id": "front"}]);
+    let remap = json!({"effective_at": at(0), "scope": "partial", "entries":
+        [{"id": "e1", "from": [KAI], "to": [KAI2, PRIVATE], "mode": "recreated", "past": "heirs"}]});
+    for (n, kind, entity, payload) in [
+        (200, "pref.set", None, json!({"device": "", "key": chorus_core::identity::held::HOLDS_ON, "value": true})),
+        (201, "remap.create", Some(new_id(1, [7; 10])), remap),
+        (
+            202,
+            "front.change",
+            Some(A.to_string()),
+            json!({"action": "switch", "effective_at": at(3), "entries": entries, "note": "zqxhnote"}),
+        ),
+    ] {
+        let mut o = op(n, kind, &format!("account:{A}"), A, payload);
+        o.entity_id = entity;
+        o.seen_seq = i64::MAX;
+        let now = at(i64::from(n));
+        let (r, new) = ingest::accept(&w.c, &held_session(now), o, now, false).unwrap();
+        assert!(r.error.is_none(), "{kind}: {:?}", r.error);
+        w.held = new.map(|a| a.op);
+    }
+    let ledger = chorus_server::held::load_whole_ledger(&w.c, A).unwrap().unwrap();
+    let held = w.held.as_ref().unwrap();
+    assert!(ledger.never_applied.contains(&held.id), "precondition: {ledger:?}");
+    bundle(&w.cfg, &w.c, A);
+    let cli = export_job::dir(&w.cfg).join(format!("{A}-{NOW}-0000abce"));
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join("ops.jsonl"), exports::ops_jsonl(&w.c, A).unwrap()).unwrap();
+    w
+}
+
+/// A device of A's that knows held review.
+fn held_session(at: i64) -> ingest::Session {
+    let caps = [chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT3, chorus_core::sync::CAP_IDENT4];
+    ingest::Session { caps: caps.map(String::from).to_vec(), ..session(A, at) }
+}
+
 fn target(kind: Kind, w: &World) -> purge::Target {
     match kind {
         Kind::Post => purge::Target::Op(w.post_op.clone()),
         Kind::Member => purge::Target::Op(w.member_op.clone()),
         Kind::Message => purge::Target::Message(M.into()),
         Kind::Account => purge::Target::Account(A.into()),
+        Kind::Held => unreachable!("no operator's purge has this kind"),
     }
 }
 
@@ -2025,12 +2083,10 @@ fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {
 /// Before a purge: every registered store the purge erases holds something of its target in
 /// this world, so the matrix below proves each rule, not just an empty table.
 fn assert_seeded(w: &World, kind: Kind) {
-    let t = target(kind, w);
     let account = match kind {
         Kind::Account => Some(A),
         _ => None,
     };
-    let ids = purge::ops_for(&w.c, &t).unwrap();
     // A content table must hold the target's content, not merely change a row: a table with no
     // rule for this kind cannot pass by accident (round 2, H1). A hash column is a digest of bytes
     // whose markers the file scan checks, so it is not text to look for. Checked before the probe
@@ -2059,7 +2115,10 @@ fn assert_seeded(w: &World, kind: Kind) {
         }
     }
     w.c.execute_batch("SAVEPOINT probe").unwrap();
-    data_locations::select(&w.c, &ids, account).unwrap();
+    match (&w.held, kind) {
+        (Some(held), Kind::Held) => data_locations::select_held(&w.c, &held.id, A).unwrap(),
+        _ => data_locations::select(&w.c, &purge::ops_for(&w.c, &target(kind, w)).unwrap(), account).unwrap(),
+    }
     for table in data_locations::TABLES.iter().filter(|t| data_locations::applies(t, kind.target_kind())) {
         if kind.not_reached(table.name) {
             continue;
@@ -2074,9 +2133,11 @@ fn assert_seeded(w: &World, kind: Kind) {
     for loc in data_locations::FILES {
         let Some(at) = loc.path.map(|f| f(&w.cfg)) else { continue };
         let erased = match loc.erase {
-            FileErase::Scrub | FileErase::Bundles | FileErase::CliExports | FileErase::Scratch => true,
-            // neither op target names a file
-            FileErase::Elsewhere(_) => !matches!(kind, Kind::Post | Kind::Member),
+            // on a running server a scratch copy is an export's at work, which removes it itself
+            FileErase::Scratch => kind != Kind::Held,
+            FileErase::Scrub | FileErase::Bundles | FileErase::CliExports => true,
+            // no op target names a file
+            FileErase::Elsewhere(_) => !matches!(kind, Kind::Post | Kind::Member | Kind::Held),
             _ => false,
         };
         if !erased {
@@ -2098,6 +2159,7 @@ fn assert_seeded(w: &World, kind: Kind) {
             ("attachment", "zqxmfile"),
         ],
         Kind::Account => &[("member", "zqxamember"), ("message", "zqxaprivate"), ("post", "zqxopost")],
+        Kind::Held => &[],
     };
     for (name, marker) in projections {
         if !rows_with(&w.c, marker).iter().any(|r| r.starts_with(&format!("{name}."))) {
@@ -2141,7 +2203,7 @@ fn every_store_is_clean_after_every_purge_kind() {
             Kind::Post => Some(("post_fts", "zqxopost")),
             Kind::Message => Some(("message_fts", "zqxmtwo")),
             Kind::Account => Some(("message_fts", "zqxaprivate")),
-            Kind::Member => None,
+            Kind::Member | Kind::Held => None,
         };
         if let Some((fts, term)) = search {
             let found: i64 =
@@ -2177,8 +2239,48 @@ fn every_store_is_clean_after_every_purge_kind() {
                 assert!(refused.to_string().contains("already on this server"), "{refused}");
                 assert!(rows_with(&w.c, "zqxaprivate").is_empty());
             }
+            Kind::Held => unreachable!(),
         }
     }
+}
+
+/// The row of the matrix for "Delete forever": the decision comes in as any op does, and after the next backup
+/// no store has a byte of the change; before it, only the database file itself (its free pages and its WAL).
+#[test]
+fn every_store_is_clean_after_a_held_change_is_deleted() {
+    let _ident3 = chorus_server::held::enable_ident3_for_test();
+    let w = held_world();
+    let held = w.held.clone().unwrap();
+    assert_seeded(&w, Kind::Held);
+    let item = chorus_core::identity::held::item_id(&held.id, &chorus_core::identity::held::Part::Lineage);
+    let mut erase = op(210, "front.review_resolve", &held.scope, A, json!({"review_id": item, "resolution": "erase"}));
+    (erase.v, erase.entity_id) = (2, None);
+    let at = NOW + 500_000;
+    let (r, _) = ingest::accept(&w.c, &held_session(at), erase, at, false).unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    purge::finish_held_erases(&w.cfg, &w.c).unwrap();
+
+    let marker = Kind::Held.gone()[0];
+    assert_eq!(rows_with(&w.c, marker), Vec::<String>::new());
+    let database = w.cfg.db_path();
+    let only_there = files_with(&w.data(), marker);
+    assert!(only_there.iter().all(|p| p.to_string_lossy().starts_with(&*database.to_string_lossy())), "{only_there:?}");
+    let snapshot = backup::create(&w.cfg, Some(&w.scratch().join("b-held"))).unwrap();
+    assert_eq!(files_with(&w.data(), marker), Vec::<PathBuf>::new());
+    assert_eq!(files_with(snapshot.parent().unwrap(), marker), Vec::<PathBuf>::new());
+    for marker in Kind::Held.kept() {
+        assert!(!rows_with(&w.c, marker).is_empty(), "{marker} should have stayed");
+    }
+
+    // it can't come back: a device that sends it again is told it is stored
+    let mut again = held.clone();
+    (again.seq, again.account_id, again.device_id, again.occurred_at, again.received_at) =
+        (None, None, None, None, None);
+    let (r, new) = ingest::accept(&w.c, &held_session(at), again, at, false).unwrap();
+    assert!(r.error.is_none() && new.is_none(), "{:?}", r.error);
+    let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&held.id], |r| r.get(0)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), chorus_core::op::held_erased_payload());
+    assert_eq!(rows_with(&w.c, marker), Vec::<String>::new());
 }
 
 // ─── finding 2 (round 3): a purged parent never opens its thread ─────────────────────────────

@@ -16,6 +16,9 @@
 //! the CLI and the next start all call: a purge that dies after its commit leaves work a rerun
 //! completes, never a target whose files live on for good (D-462). Each purge is appended to
 //! `<data_dir>/purge.log` (JSON lines: when, what was asked, which op ids), once.
+//!
+//! The one purge a person can ask for in the app, of a held change that never applied, is [`held_change`]'s
+//! (D-262): it runs in the transaction of the decision and rebuilds nothing.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -26,6 +29,10 @@ use serde_json::{Value, json};
 
 use crate::data_locations::{self, TargetKind};
 use crate::{config::Config, project};
+
+mod held_change;
+pub use held_change::{HeldErase, finish as finish_held_erases, unlogged as held_erases_unlogged};
+pub(crate) use held_change::{Unlogged, erase_never_applied_held_op};
 
 const PURGED: &str = crate::data_locations::PURGED_PAYLOAD;
 /// What to erase.
@@ -228,6 +235,11 @@ pub fn crashes_after(n: usize) {
 /// is gone by then.
 pub const CRASH_STEPS: &[usize] = &[1, 2, 3, 4, 5];
 
+/// The same for the deletion of a held change ([`held_change`]): inside its transaction, after the op was read,
+/// its rows erased, the ledger signed and the record written; and after its commit, once the commit is on
+/// the disk, the export files gone and the line in `purge.log`.
+pub const HELD_ERASE_STEPS: [&[usize]; 2] = [&[11, 12, 13, 14], &[21, 22, 23]];
+
 fn step(n: usize) -> anyhow::Result<()> {
     let armed = CRASH_AFTER_STEP.with(std::cell::Cell::get);
     if armed == n {
@@ -257,43 +269,6 @@ impl Target {
             Target::Account(_) => TargetKind::Account,
         }
     }
-}
-
-/// This server admits a "Delete forever" and cannot carry it out: the op it came with is refused whole.
-#[derive(Debug, thiserror::Error)]
-#[error("this server can't delete a held change for good yet")]
-pub struct NoHeldErase;
-
-/// Erase a held change that was never applied, inside the transaction that stores the decision to
-/// (D-262, IDENTITY §8.7). Only `ingest::admit_erase_group` makes an [`Admitted`], so nothing a client
-/// sends gets here another way, and nothing else on the server writes the marked tombstone.
-///
-/// **Not built yet** (I2a2c step 8): it always fails with [`NoHeldErase`], so an admitted erase is refused
-/// and rolled back. A test gives what stands in for it ([`stand_in_for_held_erase`]).
-///
-/// [`Admitted`]: crate::ingest::Admitted
-pub(crate) fn erase_never_applied_held_op(conn: &Connection, change: &crate::ingest::Admitted) -> anyhow::Result<()> {
-    #[cfg(test)]
-    if let Some(stand_in) = HELD_ERASE_FOR_TEST.with(std::cell::Cell::get) {
-        return stand_in(conn, change);
-    }
-    tracing::warn!(change = change.op_id(), account = change.account(), "a held change can't be deleted for good yet");
-    let _ = conn;
-    Err(NoHeldErase.into())
-}
-
-#[cfg(test)]
-type HeldErase = fn(&Connection, &crate::ingest::Admitted) -> anyhow::Result<()>;
-
-#[cfg(test)]
-thread_local! {
-    static HELD_ERASE_FOR_TEST: std::cell::Cell<Option<HeldErase>> = const { std::cell::Cell::new(None) };
-}
-
-/// Tests only: what this thread does with an admitted erase until step 8 has the real one.
-#[cfg(test)]
-pub(crate) fn stand_in_for_held_erase(with: Option<HeldErase>) {
-    HELD_ERASE_FOR_TEST.with(|c| c.set(with));
 }
 
 /// Rewrite the target's ops as purged, erase it from every store [`crate::data_locations`]
@@ -367,10 +342,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
         data_locations::clear_statistics(&tx)?;
         // a nightly backup that overlapped this purge can tell its copy predates it (M1)
-        let generation = crate::backup::generation(&tx)?
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("purge generation exhausted"))?;
-        crate::db::set_meta(&tx, "purge_generation", &generation.to_string())?;
+        let generation = bump_generation(&tx)?;
         // ACCESS-0 (D-448): the rebuild below rotates it too; naming it here keeps every purge path
         // (a rebuild, an interrupted run finished later) starting a fresh identity cache generation.
         crate::db::rotate_generation(&tx)?;
@@ -378,7 +350,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         // every step after the commit, recorded here so nothing of the target can outlive a crash
         // or a failure in them (D-462). Files are `blob_cleanup`'s, as D1's sweep retries those.
         let pending = Pending {
-            run: format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()),
+            run: new_run(),
             at: crate::now_ms(),
             asked: asked.into(),
             ids: ids.clone(),
@@ -417,10 +389,23 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     Ok(ids)
 }
 
+/// Count one more purge, and say which it is.
+fn bump_generation(conn: &Connection) -> anyhow::Result<i64> {
+    let generation =
+        crate::backup::generation(conn)?.checked_add(1).ok_or_else(|| anyhow::anyhow!("purge generation exhausted"))?;
+    crate::db::set_meta(conn, "purge_generation", &generation.to_string())?;
+    Ok(generation)
+}
+
+fn new_run() -> String {
+    format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>())
+}
+
 /// Finish what [`PENDING`] records (D-462): an earlier run's files, blobs, audit line and scrub.
 /// Every step is idempotent, so a run that stops in the middle is finished by the next one; the
-/// key goes last. `None` when there was nothing pending.
+/// key goes last. `None` when there was nothing pending. What deleted held changes left is finished first.
 pub fn finish_pending(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<Pending>> {
+    held_change::finish(cfg, conn)?;
     let recorded = read_pending(conn)?;
     let finished = match recorded {
         Some(pending) => {
@@ -547,18 +532,44 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
 /// Append this purge's audit line unless it is already there. The line's run id is what makes the
 /// write idempotent: a crash between the append and the key's removal must not write it twice.
 fn log_once(cfg: &Config, pending: &Pending) -> anyhow::Result<()> {
-    let path = cfg.server.data_dir.join("purge.log");
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && text.lines().any(|l| l.contains(&format!("\"run\":\"{}\"", pending.run)))
-    {
-        return Ok(());
-    }
     let line = json!({
         "run": pending.run, "at": pending.at, "asked": pending.asked, "ops": pending.ids,
         "blobs_deleted": pending.deleted,
     });
+    append_once(cfg, &[(pending.run.as_str(), line.to_string())])
+}
+
+/// Append the lines `purge.log` does not have, each known by its run id, and wait for the disk: what is
+/// recorded in the database for them is dropped next. A line that a crash cut short is no line: it is
+/// closed, and the whole one follows it.
+fn append_once(cfg: &Config, lines: &[(&str, String)]) -> anyhow::Result<()> {
+    let path = cfg.server.data_dir.join("purge.log");
+    let known = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let have = String::from_utf8_lossy(known.as_deref().unwrap_or_default());
+    let runs: BTreeSet<String> = have
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|l| l["run"].as_str().map(String::from))
+        .collect();
+    let mut text = String::new();
+    for (run, line) in lines.iter().filter(|(run, _)| !runs.contains(*run)) {
+        tracing::debug!(run, "purge.log");
+        text.push_str(line);
+        text.push('\n');
+    }
+    if !text.is_empty() && !have.is_empty() && !have.ends_with('\n') {
+        text.insert(0, '\n');
+    }
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-    writeln!(log, "{line}")?;
+    log.write_all(text.as_bytes())?;
+    log.sync_all()?;
+    if known.is_none() {
+        crate::private_fs::sync_dir(&cfg.server.data_dir)?;
+    }
     Ok(())
 }
 
@@ -641,6 +652,17 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
     scrub_database(cfg, conn, marker.as_deref())
 }
 
+/// [`scrub`] if a committed purge or a deleted held change still waits for one, and nothing is left to do
+/// before it. A backup asks this first: the deletions of a day are scrubbed once.
+pub fn scrub_if_owed(cfg: &Config, conn: &Connection) -> anyhow::Result<()> {
+    if let Some(marker) = ready_scrub_marker(conn)?
+        && !scrub_database(cfg, conn, Some(&marker))?
+    {
+        tracing::warn!("the database file is not scrubbed yet: a reader kept old pages in use");
+    }
+    Ok(())
+}
+
 fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyhow::Result<bool> {
     // The VACUUM builds the new file in a temporary database: on disk, never in RAM (D-462), and
     // it needs about the database's own size free. Both were the OOM kill that left a purge
@@ -715,6 +737,7 @@ fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyh
 /// (round 2 H3 - a systemd restart loop over a nearly full disk is not an answer).
 pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
     let outcome = (|| -> anyhow::Result<()> {
+        held_change::finish(cfg, conn)?;
         if pending(conn)? {
             tracing::warn!(
                 "finishing a purge that a stop, a crash or a failure cut short after its commit (this may rewrite the whole database)"
@@ -749,6 +772,7 @@ pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
 pub fn state(conn: &Connection) -> anyhow::Result<Value> {
     Ok(json!({
         "scrub_pending": crate::db::meta(conn, SCRUB)?.is_some(),
+        "held_erases_unlogged": held_change::unlogged(conn)?.len(),
         "pending": read_pending(conn)?.map(|p| json!({
             "asked": p.asked, "at": p.at, "ops": p.ids.len(),
             "files": p.blobs.len(), "uploads": p.uploads.len(),

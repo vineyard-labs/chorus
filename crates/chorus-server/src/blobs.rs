@@ -1868,6 +1868,16 @@ impl PurgeFinishGuard {
         file.lock()?;
         Ok(Self { _file: file })
     }
+
+    /// [`PurgeFinishGuard::exclusive`] without waiting; `None`: another finisher is at work.
+    pub(crate) fn try_exclusive(cfg: &crate::config::Config) -> std::io::Result<Option<Self>> {
+        let file = UploadPurgeGuard::open_named(cfg, Self::FILE)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
 }
 
 /// One request per (blob hash, account) from its first writer phase to its last (D-167 finding 3):

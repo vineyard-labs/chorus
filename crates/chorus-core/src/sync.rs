@@ -506,7 +506,9 @@ pub const ALL_CAPS: &[&str] =
 /// Callers pass the candidate/applied ops together with any relevant prefix ops for the same
 /// entities (so sparse `relationship.set` overrides without `type_id` or split `reltype.set`
 /// Contains patches evaluate identically across live projection, rebuilds, backfills, the access
-/// reference evaluator, and device upgrade warnings). Purged ops are ignored.
+/// reference evaluator, and device upgrade warnings). Purged ops are ignored, but for a held change that
+/// was deleted for good (`op::is_held_erased`): what an account needs never shrinks in the app, so its kind and
+/// version still count. (Its fields are gone: `ident4m`, which reads one, has to settle this with I3m.)
 pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_caps: &[&str]) -> Vec<String> {
     if enabled_caps.is_empty() {
         return Vec::new();
@@ -523,7 +525,7 @@ fn needs_of(mut ops: Vec<&Op>, enabled_caps: &[&str]) -> Vec<String> {
         !matches!(o.kind.as_str(), "relationship.set" | "reltype.set" | "system.set")
             || matches!(op::validate(o), Ok(op::Known::Yes(_)))
     };
-    ops.retain(|o| !op::is_purged(&o.payload) && recognised(o));
+    ops.retain(|o| (!op::is_purged(&o.payload) || op::is_held_erased(&o.payload)) && recognised(o));
     if ops.is_empty() {
         return Vec::new();
     }

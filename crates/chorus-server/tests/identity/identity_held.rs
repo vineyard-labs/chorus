@@ -2864,3 +2864,97 @@ fn the_publication_row_is_checked_exported_and_purged_like_its_ops() {
     let file = fs::read(env.cfg.db_path()).unwrap();
     assert!(!file.windows(name.len()).any(|w| w == name.as_bytes()), "the name is still in the database file");
 }
+
+/// I2a2c step 8 (M1, the plan's M3): "Delete forever" under the write lock on a long log, with 200 changes
+/// waiting. `cargo test --release -p chorus-server --test identity -- held_erase_long_history --ignored
+/// --nocapture`. One erase reads the account's log once, so its time grows with the log; a refused one, the
+/// evidence that goes out with every switch, and a switch after all of it must not.
+#[test]
+#[ignore = "release-mode held erase cost"]
+fn held_erase_long_history_budget() {
+    let base = 1_795_000_000_000i64;
+    let ms = |t: std::time::Duration| t.as_micros() as f64 / 1000.0;
+    let mut flat = Vec::new();
+    for history in [1_000u64, 10_000, 100_000] {
+        let _g = held::enable_ident3_for_test();
+        let env = Env::new(&format!("bench-erase-{history}"));
+        let (_l, conn) = env.open_server();
+        let acct = uid(1);
+        let (s1, _) = make_account(&conn, &acct, "alice");
+        let [kit, rin, kb, kc] = [10, 11, 12, 13].map(uid);
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin"), (&kb, "Kb"), (&kc, "Kc")], 20);
+        let mut plain = Vec::new();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..history {
+                let t = base + (i as i64) * 1000;
+                let mut o = switch_op(&s1, 100 + i, &rin, t);
+                o.account_id = Some(acct.clone());
+                o.occurred_at = Some(t);
+                o.received_at = Some(t);
+                chorus_server::oplog::insert_with_unproven(&tx, &o, false, false, false).unwrap();
+                plain.push(o.id);
+            }
+            tx.commit().unwrap();
+        }
+        chorus_server::fronts::rebuild_account(&conn, &acct).unwrap();
+        project::account_front(&conn, &format!("account:{acct}")).unwrap();
+        let t = base + 200_000_000;
+        push(&conn, &s1, holds_on_op(&s1, 200_000), t, false);
+        push(&conn, &s1, split_op(&s1, 200_001, &uid(40), &kit, &kb, &kc, i64::MAX), t, false);
+        let waiting: Vec<String> =
+            (0..200).map(|i| push(&conn, &s1, switch_op(&s1, 200_100 + i, &kit, t + 1000), t, false).id).collect();
+
+        let mut n = 300_000;
+        let mut erase = |op: &str, part: &core_held::Part| {
+            n += 1;
+            resolve_op(&s1, n, &core_held::item_id(op, part), "erase")
+        };
+        // as the server's push does: the whole batch in one transaction
+        let batch = |ops: Vec<Op>, code: Option<&str>| {
+            let started = std::time::Instant::now();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            for o in ops {
+                let (r, _) = ingest::accept(&conn, &s1, o, t + 5000, false).unwrap();
+                assert_eq!(r.error.map(|e| e.code).as_deref(), code);
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            started.elapsed()
+        };
+        let evidence = || {
+            let started = std::time::Instant::now();
+            let s = held::evidence::snapshot(&conn, &acct, "e").unwrap();
+            (started.elapsed(), s.erased.len())
+        };
+        let (before, _) = evidence();
+        let one = batch(vec![erase(&waiting[0], &core_held::Part::Lineage)], None);
+        let (after, erased) = evidence();
+        assert_eq!(erased, 1);
+        let fifty = batch(waiting[1..51].iter().map(|op| erase(op, &core_held::Part::Lineage)).collect(), None);
+        let refused = batch(
+            plain.iter().take(200).map(|op| erase(op, &core_held::Part::Whole)).collect(),
+            Some(core_held::ALREADY_APPLIED),
+        );
+        let started = std::time::Instant::now();
+        push(&conn, &s1, switch_op(&s1, 400_000, &rin, t + 9000), t + 9000, false);
+        let switch = started.elapsed();
+        let started = std::time::Instant::now();
+        chorus_server::purge::finish_held_erases(&env.cfg, &conn).unwrap();
+        println!(
+            "{history} switches, 200 waiting: evidence {:.1} ms, after an erase {:.1}; one erase {:.1}; 50 in a push \
+             {:.1}; 200 refused in a push {:.1}; a switch after {:.1}; log and files of 51 {:.1}",
+            ms(before),
+            ms(after),
+            ms(one),
+            ms(fifty),
+            ms(refused),
+            ms(switch),
+            ms(started.elapsed()),
+        );
+        flat.push([ms(after), ms(refused) / 200.0]);
+    }
+    let [small, .., long] = &flat[..] else { unreachable!() };
+    for (name, s, l) in [("evidence", small[0], long[0]), ("a refused erase", small[1], long[1])] {
+        assert!(l < s * 5.0 + 5.0, "{name} grows with the log: {s:.2} ms at 1,000, {l:.2} at 100,000");
+    }
+}

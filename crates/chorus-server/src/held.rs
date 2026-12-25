@@ -1200,6 +1200,68 @@ pub fn pre_purge_validate(
     Ok(out)
 }
 
+/// An account's evidence before one of its held changes is deleted for good, and the ledger under it.
+pub(crate) struct BeforeErase {
+    evidence: Box<Evidence>,
+    rules: i64,
+    stored: Box<Stored>,
+    ledger: Ledger,
+}
+
+/// [`pre_purge_validate`] for "Delete forever" of `change` (§8.7): of the one account, and refused if its
+/// evidence is not to be trusted, or says that the change is not held or is part of the history. Who may delete
+/// was asked before (`ingest::admit_erase_group`); this only keeps a mistake there from costing anybody history.
+pub(crate) fn before_erase(conn: &Connection, account: &str, change: &Op) -> anyhow::Result<BeforeErase> {
+    let AccountState::Valid { evidence, rules, stored } = inspect_account(conn, account, None, None, true)? else {
+        anyhow::bail!("the held changes of {account} are not to be trusted");
+    };
+    let ledger = fold_frontier_now(conn, account, &evidence)?.0;
+    let held = ledger.items.iter().any(|i| i.op_id == change.id);
+    anyhow::ensure!(held && !ledger.was_applied(change), "{} is not held, or it is history", change.id);
+    Ok(BeforeErase { evidence, rules, stored, ledger })
+}
+
+/// The account's ledger as its log is now, under `evidence`, with the frontier it was folded over.
+fn fold_frontier_now(conn: &Connection, account: &str, evidence: &Evidence) -> anyhow::Result<(Ledger, Vec<Op>)> {
+    let (frontier, unproven) = load_frontier(conn, account, evidence)?;
+    match fold_stored(conn, account, evidence, (&frontier, &unproven), None)? {
+        Ok(ledger) => Ok((ledger, frontier)),
+        Err(why) => anyhow::bail!("the held changes of {account} can't be folded: {why}"),
+    }
+}
+
+/// `erased` is a marked tombstone now: sign the account's rows without it and derive again what is folded
+/// from its log. It never counted, so nothing else may count differently; if anything would, this fails
+/// and the deletion with it.
+///
+/// `decision` is the seq of the first op of the decision that deletes it. Those ops were judged when they
+/// were stored, while the change had no marker and an `erase` counts for nothing. They are judged again, or a
+/// replay of the log, which has the marker from the start, would say of them what this ledger does not.
+pub(crate) fn sign_after_erase(
+    conn: &Connection,
+    account: &str,
+    erased: &Op,
+    decision: i64,
+    mut before: BeforeErase,
+) -> anyhow::Result<()> {
+    before.evidence.through_seq = before.evidence.through_seq.map(|through| through.min(decision - 1));
+    let (ledger, frontier) = fold_frontier_now(conn, account, &before.evidence)?;
+    let (mut was, mut is) = (before.ledger, ledger.clone());
+    // what the ledger said of the change itself, by the remap it is about
+    if let Some(remap) = erased.entity().filter(|_| erased.kind.starts_with("remap.")) {
+        if erased.kind == "remap.create" {
+            was.remap_out.remove(remap);
+        } else {
+            was.reversed_overrides.remove(remap);
+            is.reversed_overrides.remove(remap);
+        }
+    }
+    anyhow::ensure!(!is.shifts(&was, erased), "without {} other changes would count differently", erased.id);
+    write_rows(conn, account, &ledger, &frontier, before.rules, &before.stored.provenance, Some(&before.stored))?;
+    refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
+    crate::access::identity::after_held_shift(conn, account, erased)
+}
+
 fn ledger_to_rows(account: &str, ledger: &Ledger, ops: &[Op]) -> (Vec<HeldRow>, Vec<String>) {
     let hlcs: HashMap<&str, String> = ops.iter().map(|o| (o.id.as_str(), o.hlc.to_string())).collect();
     let mut held_rows = Vec::with_capacity(ledger.items.len());

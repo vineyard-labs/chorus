@@ -2516,26 +2516,48 @@ erase fence (`Ledger::never_applied`, 1–3 above): the group must name **exactl
 | O was applied, or something in its place | `already_applied` |
 | O is not the account's (one text for another account's and for none); a part is missing or too much; O has companions, is named by another op, or came back from a backup; its edits were made without it (`companion_action: "release"`, D-548), or are still to be; the ledger is quarantined | `forbidden` |
 | a restore copy of an erase whose O is not marked here, in the window or after it (a copy is no decision, D-544) | `forbidden` |
-| held review is off on the server, or it can't carry the erase out yet (I2a2c step 8) | `upgrade_required`: the device keeps it for a later welcome |
+| held review is off on the server | `upgrade_required`: the device keeps it for a later welcome |
 | a `front.change` v2 whose `replaces` names a marked op (live only; the `replaced` that came with it is `unit_refused`) | `already_erased` |
 
 An erase of an O that is marked already is stored as an ordinary op with no effect, whoever sends it and
-however: a second device's decision, or the first's after a lost ack. If eligible, the server runs a **scoped never-applied erase rule**
-(`purge::erase_never_applied_held_op` / `data_locations::PurgeTarget::NeverAppliedHeldOp`) in the
-same transaction that accepts the resolutions: it rewrites **only** O's payload to the marked
-tombstone `{"purged":true,"held_erase":true}` (keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
-`identity_ledger_checkpoint`, so `T_held` and unrelated pins stay intact and the checkpoint digest
-advances cleanly), clears `scope_digest`, and starts a new `server_meta.generation`, as every purge
-does; it **never touches** follower
-history, space views, notifications, or any applied state. Audit logging (`data/purge.log` with
-account, op id and "held erase"), derived export artifact deletion, and free-page scrubbing
-(`VACUUM`) run in resumable D-462 after-commit work. A purged op is opaque everywhere
-(`op::is_purged`): it leaves `front_held` on the next fold, and its item and card are gone. The
-resolutions stay in the log as ordinary applied ops naming an op that is no longer there. `erase`
-takes precedence over every other resolution of O's items (§8.1's combination never sees O again).
-Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It amends D-053 only
-for proven never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in
-a follower surface.
+however: a second device's decision, or the first's after a lost ack.
+
+**The purge** (`purge::erase_never_applied_held_op`, `data_locations::TargetKind::NeverAppliedHeldOp`) runs in the
+transaction that accepts the group, and is all or nothing with it. It takes an `Admitted`, and asks again
+what it relies on: O is the account's own ledger op, no tombstone, names no file, and the account's evidence
+is valid. It
+
+1. rewrites O's payload, and no other op's, to the marked tombstone `{"purged":true,"held_erase":true}` (its id
+   stays, with the rest of its row);
+2. erases what the data-location registry names for this kind: O's rows in `front_held` and `identity_ledger_win`,
+   and the account's finished exports. A store that can hold nothing of O says why (`unreached`): what
+   followers and spaces were shown, notifications. If O is a remap, its `remap`, `remap_entry` and
+   `remap_member` rows go too;
+3. folds the ledger again, with the group's own ops judged anew now that O is marked (before, an `erase`
+   counts for nothing), and **compares**: if anything else would count differently without O, the whole
+   decision is refused. Then the account's rows are signed again; `T_held`, the fence and every other pin
+   stay. What is folded from the account's log is derived again, and its `scope_digest` rows are dropped;
+4. counts `server_meta.purge_generation` up, so that a backup under way is taken again, and marks a scrub as
+   owed (`purge_scrub`). `server_meta.generation` stays: nothing any other account has cached changes,
+   and nobody's log is read again;
+5. adds an **audit record** to `server_meta.held_erase_audit`: account, O, O's seq, the seqs of the group's ops,
+   `instance_id`, `branch_id`. Ids and seqs, never content.
+
+If any of it fails, nothing is stored and the group is refused (`unprocessable`; a busy database: the push is
+tried again). **After the commit** (`purge::finish_held_erases`; the push does it at once, or else the next
+erase, purge, backup or start) the account's export files are removed, the record is written to
+`data/purge.log`, once, and then taken out of the database. The commit is on the disk before the line is
+written, so the log never names an op that a power cut gave back. Any number of records may wait: one erase
+never keeps another from being admitted, and `purge::pending` doesn't count them. The database file is
+rewritten (`VACUUM`, so that free pages and the WAL keep nothing) by the next backup, before it takes its copy,
+once for all erases since the last.
+
+Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It amends D-053 only for proven
+never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in a follower
+surface. A purged op is opaque everywhere (`op::is_purged`), with one exception: what an account needs of its
+devices (`sync::needs_for`) never shrinks in the app, so the kind and version of a marked op still count. The
+resolutions stay in the log as ordinary applied ops naming an op that is no longer there. `erase` takes
+precedence over every other resolution of O's items (§8.1's combination never sees O again).
 
 **The marker (D-553, I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
 exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is

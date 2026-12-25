@@ -715,7 +715,7 @@ async fn e2e_crash_after_commit_and_stale_device_purge() {
 async fn held_erase_reaches_offline_device_through_evidence() {
     let dir = common::TestDir::new("held-e2e-erase");
     let cfg = config(dir.join("data"), &dir.join("backups"));
-    let mut s = serve(cfg, true).await;
+    let s = serve(cfg, true).await;
     let sys = enrol(&s, auth::InviteKind::System, 61, "stars").await;
     let lap = link(&s, &sys, 62).await;
     let mut phone = Dev::new("phone", &sys, 1);
@@ -730,27 +730,27 @@ async fn held_erase_reaches_offline_device_through_evidence() {
     caught_up(&s, &mut laptop, std::slice::from_ref(&held_switch)).await;
     assert_eq!(held_items(&s, &phone.account()).len(), 1);
     laptop.drop_socket();
-    phone.drop_socket();
-    // the server's side of the erase is I2a2c step 8: a purge that leaves the marked tombstone
-    let cfg = s.stop().await;
-    {
-        let _g = held::enable_ident3_for_test();
-        let lock = ServerLock::hold(&cfg).unwrap();
-        let mut conn = chorus_server::open_for_server(&cfg, &lock).unwrap();
-        chorus_server::purge::run(&cfg, &mut conn, &chorus_server::purge::Target::Op(held_switch.clone()), "test")
-            .unwrap();
-        let marked = chorus_core::op::held_erased_payload().to_string();
-        conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", [&held_switch, &marked]).unwrap();
+    assert!(laptop.rows[&held_switch].payload.to_string().contains(&zed), "the laptop has it, offline");
+
+    // the person deletes it for good on the phone
+    let item = held_items(&s, &phone.account())[0].item_id.clone();
+    let scope = phone.own_scope();
+    let erase =
+        phone.write("front.review_resolve", &scope, None, json!({"review_id": item, "resolution": "erase"})).await;
+    // (the evidence follows the ack: until it is here the phone still has the change)
+    phone.drain().await;
+    own_view_holds(&s, &mut phone, "after the erase");
+    assert!(!phone.replica.refusals().contains_key(&erase));
+    assert!(held_items(&s, &phone.account()).is_empty());
+    let log = std::fs::read_to_string(s.cfg.server.data_dir.join("purge.log")).unwrap();
+    assert!(log.lines().count() == 1 && log.contains(&held_switch) && !log.contains(&zed), "{log}");
+
+    laptop.connect(&s).await;
+    while laptop.step(Q).await.is_some() {
+        own_view_holds(&s, &mut laptop, "back after the erase");
     }
-    s = serve(cfg, true).await;
     for d in [&mut laptop, &mut phone] {
-        d.reload();
-        assert!(d.rows[&held_switch].payload.to_string().contains(&zed), "{} has it, offline", d.name);
-        d.connect(&s).await;
-        while d.step(Q).await.is_some() {
-            own_view_holds(&s, d, "back after the erase");
-        }
-        agree(&s, d, "back after the erase");
+        agree(&s, d, "after the erase");
         assert_eq!(d.rows[&held_switch].payload, chorus_core::op::held_erased_payload(), "{} saved it", d.name);
         d.reload();
         assert!(chorus_core::op::is_held_erased(&d.replica.store.ops[&held_switch].payload));

@@ -537,6 +537,12 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     for attempt in 0..2 {
         // Neon H1: a backup never captures a purge's generation while its live files still exist.
         crate::purge::finish_pending(cfg, &live)?;
+        // What held changes deleted in the app left in free pages goes now, once for all of them (IDENTITY
+        // §8.7). The snapshot is a VACUUM of its own and copies no free page, so a scrub that can't
+        // run (no space, a long reader) does not cost the backup.
+        if let Err(error) = crate::purge::scrub_if_owed(cfg, &live) {
+            tracing::error!(error = %format!("{error:#}"), "the database file could not be scrubbed before the backup");
+        }
         if let Some(snapshot) = take(cfg, &dir, &live)? {
             return Ok(snapshot);
         }
@@ -1450,7 +1456,7 @@ pub fn branch(conn: &Connection) -> anyhow::Result<String> {
     Ok(db::meta(conn, BRANCH_ID)?.unwrap_or_else(|| LEGACY_BRANCH.to_string()))
 }
 
-fn instance(conn: &Connection) -> anyhow::Result<Option<String>> {
+pub(crate) fn instance(conn: &Connection) -> anyhow::Result<Option<String>> {
     Ok(db::meta(conn, INSTANCE_ID)?.filter(|id| !id.trim().is_empty()))
 }
 

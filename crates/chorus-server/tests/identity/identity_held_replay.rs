@@ -721,6 +721,33 @@ impl Run {
         ids
     }
 
+    /// "Delete forever" of a change the ledger says never applied, as a device asks for it (§8.7); `None` when
+    /// there is none to delete, or the ledger's answer is not all there is to ask (its remap's edits are made).
+    fn erase_one(&mut self, r: &mut Rng, s: &Session, n: u64, now: i64) -> Option<String> {
+        let l = held::load_whole_ledger(&self.conn, &self.acct).unwrap()?;
+        let may: Vec<&String> = l.never_applied.iter().collect();
+        if may.is_empty() {
+            return None;
+        }
+        let victim = (*r.pick(&may)).clone();
+        let items: Vec<&str> = l.items.iter().filter(|i| i.op_id == victim).map(|i| i.item_id.as_str()).collect();
+        assert_eq!(items.len(), 1, "seed {}: no op waits for two reasons and never applied", self.seed);
+        let before = self.log().0;
+        let mut erase = resolve_op(s, n, items[0], "erase");
+        erase.id = uid(9700 + n);
+        erase.hlc = Hlc::new(now as u64, 9, 1);
+        self.store(s, erase.clone(), now, false)?;
+        let after = self.log().0;
+        assert_eq!(after.len(), before.len() + 1, "seed {}", self.seed);
+        for o in &before {
+            let is = after.iter().find(|a| a.id == o.id).unwrap();
+            let want = if o.id == victim { &chorus_core::op::held_erased_payload() } else { &o.payload };
+            assert_eq!(&is.payload, want, "seed {}: {} after {victim} was deleted", self.seed, o.id);
+        }
+        purge::finish_held_erases(&self.cfg, &self.conn).unwrap();
+        Some(victim)
+    }
+
     /// Feed the device; remember what the server stored from its pushes.
     fn feed(&mut self, device: &mut Device, fed: &mut Rng, now: i64, tag: &str) {
         let held_active = held::has_checkpoint(&self.conn, &self.acct).unwrap();
@@ -825,6 +852,20 @@ fn history(seed: u64, verbose: bool) -> BTreeMap<String, usize> {
             run.remember(&o, quarantined);
             if restore {
                 *seen.entry("restored".into()).or_default() += 1;
+            }
+        }
+        // delete a held change for good, drawn apart so the rest of the history stays
+        let mut gone = Rng(seed.rotate_left(41) ^ (i + 1).wrapping_mul(0xa076_1d64_78bd_642f));
+        if gone.one_in(6) {
+            let shown = notifier::published_for_test(&run.conn, &run.acct).unwrap();
+            if run.erase_one(&mut gone, &s, i, now).is_some() {
+                assert_eq!(notifier::published_for_test(&run.conn, &run.acct).unwrap(), shown, "seed {seed} step {i}");
+                run.check(&format!("step {i}, deleted for good"));
+                run.check_shown(now + 86_400_000, &format!("step {i}, deleted for good"));
+                if gone.one_in(2) {
+                    run.check_rebuild(&format!("step {i}, deleted for good"));
+                }
+                *seen.entry("deleted for good".into()).or_default() += 1;
             }
         }
         // place a waiting lineage item through its latest replacement
@@ -1035,6 +1076,7 @@ fn live_answers_match_the_whole_fold_over_random_histories() {
         "placed",
         "rebuilt",
         "purged",
+        "deleted for good",
         "imported",
         "erase fence",
         "repaired",

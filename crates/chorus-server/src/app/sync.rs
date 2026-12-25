@@ -1643,6 +1643,18 @@ fn push(
         results.extend(rs);
         fresh.extend(new);
     }
+    // a change that was deleted for good in the batch it came with: nobody is sent what it said
+    let deleted: BTreeSet<String> = fresh
+        .iter()
+        .filter(|a| chorus_core::identity::held::is_erase(&a.op))
+        .filter_map(|a| chorus_core::identity::held::parse_item(a.op.payload["review_id"].as_str()?))
+        .map(|item| item.op_id.to_string())
+        .collect();
+    for a in fresh.iter_mut().filter(|a| deleted.contains(&a.op.id)) {
+        if let Some(stored) = crate::oplog::by_id(&t, &a.op.id)? {
+            a.op.payload = stored.payload;
+        }
+    }
     t.commit()?;
     crate::metrics::get().ingest_batch_seconds.since(batch_started);
     send(queue, Frame::Ack { batch, results });
@@ -1654,8 +1666,28 @@ fn push(
     for account in sealed {
         close_below_gate(s, account, &crate::accounts::needs(&conn, account)?);
     }
+    drop(conn);
+    if !deleted.is_empty() {
+        finish_held_erases(s);
+    }
     fanned?;
     Ok(SocketStep::Continue)
+}
+
+/// What "Delete forever" leaves to do once it is committed and the devices are told (IDENTITY §8.7): export
+/// files, `purge.log`. The writer is free while files are written. Nothing is lost if it fails or if another
+/// finisher is at work: the record stays in the database for the next deletion, purge, backup or start.
+fn finish_held_erases(s: &AppState) {
+    let finished = (|| -> anyhow::Result<()> {
+        let Some(work) = crate::purge::Unlogged::take(&s.cfg, &s.db.write(Class::Ingest), false)? else {
+            return Ok(());
+        };
+        work.write(&s.cfg, &s.db.read(Class::Ingest))?;
+        work.clear(&s.db.write(Class::Ingest))
+    })();
+    if let Err(error) = finished {
+        tracing::error!(error = %format!("{error:#}"), "a deleted held change is not in purge.log yet; it is tried again");
+    }
 }
 
 /// Creating ops a batch has answered `later` (not stored): `(table, entity id, code, retry ms)`.

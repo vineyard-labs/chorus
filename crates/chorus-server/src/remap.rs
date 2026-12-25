@@ -96,6 +96,25 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     crate::accounts::sync_needs(conn, account, std::iter::once(o))
 }
 
+/// Take what [`project`] made of the held remap `op_id`, which is being deleted for good (IDENTITY §8.7). No
+/// other op names its remap, so there is no reversal that needs the row; if there is one after all, the row
+/// is made again from it (`held::sign_after_erase`).
+pub(crate) fn erase_create(conn: &Connection, account: &str, op_id: &str) -> anyhow::Result<()> {
+    let remap: Option<String> = conn
+        .prepare_cached("SELECT id FROM remap WHERE account_id = ?1 AND op_id = ?2")?
+        .query_row([account, op_id], |r| r.get(0))
+        .optional()?;
+    let Some(remap) = remap else { return Ok(()) };
+    for sql in [
+        "DELETE FROM remap_member WHERE remap_id = ?1",
+        "DELETE FROM remap_entry WHERE remap_id = ?1",
+        "DELETE FROM remap WHERE id = ?1",
+    ] {
+        conn.execute(sql, [&remap])?;
+    }
+    Ok(())
+}
+
 const REMAPS: &str = "SELECT id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids,
                reversed_at, hlc
              FROM remap WHERE account_id = ?1 AND op_id IS NOT NULL";

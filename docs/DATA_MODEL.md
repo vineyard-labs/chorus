@@ -95,15 +95,17 @@ Rules:
   Apps cannot purge applied history (D-053). The one narrow in-app exception is **D-262** (`IDENTITY.md`
   §8.7), which covers **only** proven **never-applied** held ops: an indivisible `front.review_resolve`
   v2 `erase` group triggers a scoped registry rule (`purge::erase_never_applied_held_op` /
-  `data_locations::PurgeTarget::NeverAppliedHeldOp`) that rewrites only the target op's payload to
+  `data_locations::TargetKind::NeverAppliedHeldOp`) that rewrites only the target op's payload to
   the marked tombstone `{"purged":true,"held_erase":true}` (keeping its id; `op::is_held_erased` is the
-  one check), clears only held-ledger/derived caches (`front_held`, `identity_ledger_checkpoint`,
-  `scope_digest`), and **never touches** follower history, space views, notifications,
-  or any applied state; it is refused for any op that was ever applied or replaced by a folded op.
+  one check), removes what is derived from it (its `front_held`, `identity_ledger_win` and `remap*` rows), signs
+  the account's `identity_ledger_checkpoint` again and drops its `scope_digest` rows, and **never touches**
+  follower history, space views, notifications, or any applied state; it is refused for any op that was
+  ever applied or replaced by a folded op.
   The account's devices drop their copy of a marked op, and of no other purged one, when the held
   evidence lists it (`IDENTITY.md` §8.7).
-  Audit logging (`data/purge.log`), derived export artifact cleanup, and free-page scrubbing (`VACUUM`)
-  run in resumable D-462 after-commit work rather than inside the SQLite write transaction.
+  Its audit record is written in the same transaction (`server_meta.held_erase_audit`) and moved to
+  `data/purge.log` after the commit, when the account's export files are removed too; free pages are
+  scrubbed (`VACUUM`) by the next backup, before it copies. All of it survives a crash and is finished later.
   For CLI purges, everything else that can hold the target's content is declared in `data_locations.rs`
   (D-443, D-457) and cleared transactionally, with free pages scrubbed afterward.
 - A new table, or a new text/blob column on a table that is not a projection, must be declared in

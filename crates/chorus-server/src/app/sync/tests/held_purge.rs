@@ -1,0 +1,519 @@
+//! I2a2c step 8: what "Delete forever" of a held change does (`purge::held_change`; D-262, IDENTITY §8.7),
+//! through the real push and on a database file: what is gone and what stays, a stop at every step, and what
+//! is still done after the commit. Who may delete is `held_erase.rs`'s.
+use super::held_erase::*;
+use super::*;
+use crate::config::Config;
+use crate::purge::{HELD_ERASE_STEPS, crashes_after, held_erases_unlogged};
+use std::path::{Path, PathBuf};
+
+/// Only the change that is deleted says it.
+const SAID: &str = "zqxhsaid";
+
+/// The account of [`Account::new`], in a file.
+fn on_disk() -> Account {
+    let a = Account::bare(true);
+    a.take(2, a.remap(70, 1, &[2, 3], json!({})));
+    a
+}
+
+/// A held switch with a note.
+fn noted(a: &Account) -> Op {
+    let mut o = a.switch(1);
+    o.payload["note"] = json!(SAID);
+    let o = a.take(2, o);
+    assert!(a.ledger().never_applied.contains(&o.id), "precondition: it may be erased");
+    o
+}
+
+fn meta(a: &Account, key: &str) -> Option<String> {
+    crate::db::meta(&a.f.s.db.read(Class::Other), key).unwrap()
+}
+
+fn unlogged(a: &Account) -> usize {
+    held_erases_unlogged(&a.f.s.db.read(Class::Other)).unwrap().len()
+}
+
+/// Every table's rows, by table.
+fn everything(conn: &Connection) -> BTreeMap<String, BTreeSet<String>> {
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    tables
+        .into_iter()
+        .map(|t| {
+            let text = crate::held::table_text_for_test(conn, &t).unwrap();
+            (t, text.lines().map(String::from).collect())
+        })
+        .collect()
+}
+
+/// The files under `dir` that have `marker` in them.
+fn files_with(dir: &Path, marker: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_with(&p, marker));
+        } else if std::fs::read(&p).is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker.as_bytes())) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// What another process finds if this one is gone now: the database as it is on the disk, with its WAL, and
+/// the log. Opened as a starting server opens it.
+fn after_a_crash(a: &Account) -> (Dir, Config, Connection) {
+    let dir = Dir::new();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.0.join("data");
+    std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
+    for name in ["chorus.db", "chorus.db-wal", "purge.log"] {
+        let from = a.f.s.cfg.server.data_dir.join(name);
+        if from.exists() {
+            std::fs::copy(from, cfg.server.data_dir.join(name)).unwrap();
+        }
+    }
+    let lock = crate::server_lock::ServerLock::hold(&cfg).unwrap();
+    let conn = crate::open_for_server(&cfg, &lock).unwrap();
+    (dir, cfg, conn)
+}
+
+fn is_deleted(conn: &Connection, op: &str) -> bool {
+    chorus_core::op::is_held_erased(&crate::oplog::by_id(conn, op).unwrap().unwrap().payload)
+}
+
+/// Another account follows this one and is told at once.
+fn follower(a: &Account) {
+    let now = BASE;
+    let follow = crate::follows::ask(&a.f.s.db.write(Class::Other), &id(9), &id(1), now).unwrap().id;
+    let ceiling = json!({
+        "share_current_front": true, "switch_notifications": true, "delay": {"min_s": 0, "max_s": 0},
+        "allow_now": true, "levels": ["front", "cocon", "present"], "layers": ["front"], "fronts": [],
+    });
+    a.take(2, a.op("follow.accept", 1, Some(follow.clone()), json!({})));
+    a.take(2, a.op("follow.set_ceiling", 1, Some(follow), json!({"ceiling": ceiling})));
+}
+
+/// Of everything the server keeps, only what is the change's own goes: the account's history, what others
+/// were shown and told, the other held changes, another account's log and rows are byte for byte what they
+/// were.
+#[test]
+fn held_erase_preserves_applied_history_and_notifications() {
+    let a = on_disk();
+    follower(&a);
+    let applied = a.take(2, a.switch(4));
+    crate::notifier::process_due(&a.f.s.db.write(Class::Other), 2 * BASE).unwrap();
+    let held = noted(&a);
+    let other = a.held_switch();
+    let mut theirs = a.op("member.create", 1, Some(member(9)), json!({"name": "theirs"}));
+    theirs.scope = format!("account:{}", id(9));
+    let caps = [chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT3, chorus_core::sync::CAP_IDENT4];
+    assert_eq!(codes(&a.push_as(9, 4, &caps, vec![theirs], false)), ["ok"]);
+
+    for n in [1, 9] {
+        let conn = a.f.s.db.write(Class::Other);
+        let (account, scope) = (id(n), format!("account:{}", id(n)));
+        let digest = crate::digests::digest_in(&conn, &account, &scope, None).unwrap();
+        let reader = crate::access::read::Reader { account: &account, gated: false };
+        crate::digests::remember(&conn, reader, &scope, None, digest).unwrap();
+    }
+
+    let views = |a: &Account| {
+        let conn = a.f.s.db.read(Class::Other);
+        let account = id(1);
+        let front = crate::fronts::current(&conn, &account).unwrap().unwrap();
+        let lineage = crate::remap::load(&conn, &account).unwrap();
+        let published = crate::notifier::published_for_test(&conn, &account).unwrap().unwrap();
+        format!("{front:?} {lineage:?} {published:?}")
+    };
+    let (rows, seen) = (everything(&a.f.s.db.read(Class::Other)), views(&a));
+    assert!(rows["notification"].iter().any(|n| n.contains(&member(4))), "precondition: the follower was told");
+    assert!(rows["front_held"].iter().any(|r| r.contains(&held.id)));
+
+    let erase = a.erase(&lineage(&held));
+    assert_eq!(a.codes(2, vec![erase.clone()]), ["ok"]);
+    crate::notifier::process_due(&a.f.s.db.write(Class::Other), 2 * BASE).unwrap();
+    let after = everything(&a.f.s.db.read(Class::Other));
+    assert_eq!(views(&a), seen, "what the account, its followers and its spaces read is the same");
+    assert_eq!(a.stored(&applied.id).unwrap().payload, applied.payload);
+    for (table, was) in &rows {
+        let is = &after[table];
+        let gone: Vec<&String> = was.difference(is).collect();
+        let new: Vec<&String> = is.difference(was).collect();
+        match table.as_str() {
+            "op" => {
+                assert!(gone.len() == 1 && gone[0].contains(SAID) && gone[0].contains(&held.id), "{gone:?}");
+                assert_eq!(new.len(), 2);
+                assert!(new.iter().any(|r| r.contains(&erase.id)), "the decision");
+                assert!(new.iter().any(|r| r.contains(&held.id) && r.contains("held_erase")), "the tombstone");
+            }
+            "front_held" => {
+                assert!(gone.len() == 1 && gone[0].contains(&held.id) && new.is_empty(), "{gone:?} {new:?}");
+                assert!(is.iter().any(|r| r.contains(&other.id)));
+            }
+            // the decision has won: it counts, now that the change is marked
+            "identity_ledger_win" => {
+                assert!(gone.is_empty() && new.len() == 1 && new[0].contains(&erase.id), "{gone:?} {new:?}");
+            }
+            // made again from the same history (`views` reads them), without a word of what is left out of it
+            "front_system_cache" | "front_publication_cache" => {
+                assert_eq!(gone.len(), new.len(), "{table}");
+                assert!(!is.iter().any(|r| r.contains(&held.id)), "{table}");
+            }
+            // the account's own cache of who may see what is folded anew
+            "identity_cache" => {
+                assert!(gone.len() == 1 && gone[0].contains(&id(1)) && new.len() == 1, "{gone:?} {new:?}");
+                assert!(!new[0].contains(SAID) && !new[0].contains(&held.id));
+            }
+            // signed again; the counter and the scrub's marker
+            "identity_ledger_checkpoint" | "server_meta" => {}
+            "scope_digest" => {
+                assert!(gone.len() == 1 && gone[0].contains(&id(1)) && new.is_empty(), "{gone:?} {new:?}");
+                assert!(is.iter().any(|r| r.contains(&id(9))), "another account's stays");
+            }
+            _ => assert!(gone.is_empty() && new.is_empty(), "{table}: gone {gone:?}, new {new:?}"),
+        }
+    }
+    let changed: Vec<&str> = after["server_meta"]
+        .symmetric_difference(&rows["server_meta"])
+        .map(|r| r.split('|').next().unwrap())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(changed, ["op_applied_count", "purge_generation", "purge_scrub"], "nobody's cache or log starts anew");
+}
+
+/// The server starts on what an erase leaves, a rebuild derives the same, and a backup, which compares the
+/// two, is taken. Also when the change was the only one that needed what the account now needs of a device.
+#[test]
+fn held_erase_then_reopen_validates_and_verify_rebuild_passes() {
+    for what in ["a switch", "a remap", "a remap whose edits the server makes"] {
+        let a = if what == "a switch" { on_disk() } else { Account::bare(true) };
+        let held = match what {
+            "a switch" => noted(&a),
+            _ => {
+                let mut more = if what == "a remap" { json!({}) } else { plan() };
+                more["entries"] = json!([{"id": SAID, "from": [member(4)], "to": [member(5)], "mode": "recreated",
+                    "past": "heirs"}]);
+                a.held_remap(more)
+            }
+        };
+        let item = if what == "a switch" { lineage(&held) } else { whole(&held) };
+        let needs = crate::accounts::needs(&a.f.s.db.read(Class::Other), &id(1)).unwrap();
+        assert_eq!(a.codes(2, vec![a.erase(&item)]), ["ok"], "{what}");
+        assert!(a.erased(&held.id));
+        let conn = a.f.s.db.read(Class::Other);
+        for (table, rows) in everything(&conn) {
+            assert!(!rows.iter().any(|r| r.contains(SAID)), "{what}: {table} keeps it");
+            let names = rows.iter().filter(|r| r.contains(&held.id)).count();
+            // its tombstone and the decision about it
+            assert_eq!(names, if table == "op" { 2 } else { 0 }, "{what}: {table}");
+        }
+        drop(conn);
+        let snapshot = crate::backup::create(&a.f.s.cfg, Some(&a.dir.0.join("backups"))).unwrap();
+        assert!(files_with(&snapshot, SAID).is_empty());
+        assert_eq!(crate::accounts::needs(&a.f.s.db.read(Class::Other), &id(1)).unwrap(), needs, "{what}");
+
+        // after a restart, live and rebuilt
+        let (_dir, _, mut conn) = after_a_crash(&a);
+        for rebuilt in [false, true] {
+            if rebuilt {
+                crate::project::rebuild(&mut conn).unwrap();
+            }
+            let ledger = crate::held::load_whole_ledger(&conn, &id(1)).unwrap().unwrap();
+            assert!(!ledger.quarantined && !ledger.items.iter().any(|i| i.op_id == held.id), "{what} {rebuilt}");
+            assert!(is_deleted(&conn, &held.id));
+            assert_eq!(crate::accounts::needs(&conn, &id(1)).unwrap(), needs, "{what} {rebuilt}");
+        }
+    }
+}
+
+/// Deletions wait for nothing of each other: not for the log, not for the scrub.
+#[test]
+fn two_held_erases_before_backup_both_admitted() {
+    let a = on_disk();
+    let changes = [noted(&a), noted(&a), noted(&a)];
+    for (n, held) in changes.iter().enumerate() {
+        crashes_after(21);
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(held))]), ["ok"]);
+        crashes_after(0);
+        assert_eq!(unlogged(&a), n + 1);
+        assert!(!crate::purge::pending(&a.f.s.db.read(Class::Other)).unwrap(), "no purge is under way");
+    }
+    assert_eq!(a.log(), Vec::<String>::new());
+    crate::backup::create(&a.f.s.cfg, Some(&a.dir.0.join("backups"))).unwrap();
+    assert_eq!((a.log().len(), unlogged(&a)), (3, 0));
+    let ids: Vec<String> = changes.into_iter().map(|o| o.id).collect();
+    assert_eq!(a.admitted(), ids, "in their order");
+    assert_eq!(meta(&a, "purge_scrub"), None);
+}
+
+/// Admission, deletion, marker and audit are one transaction: stopped at any point of it, the decision is
+/// refused, nothing of it is there, and it can be made again. Nor is anything there for whoever opens the
+/// database while it runs.
+#[test]
+fn a_stop_before_the_commit_leaves_everything_as_it_was() {
+    let steps = HELD_ERASE_STEPS[0];
+    assert_eq!(steps.len(), 4);
+    for step in steps {
+        for remap in [false, true] {
+            let a = if remap { Account::bare(true) } else { on_disk() };
+            let held = if remap { a.held_remap(plan()) } else { noted(&a) };
+            let item = if remap { whole(&held) } else { lineage(&held) };
+            let before = everything(&a.f.s.db.read(Class::Other));
+            let erase = a.erase(&item);
+            crashes_after(*step);
+            let answer = a.push(2, vec![erase.clone()]).remove(0).error.expect("refused");
+            crashes_after(0);
+            assert_eq!((answer.code.as_str(), answer.retry), ("unprocessable", false), "{step}: {answer:?}");
+            assert_eq!(everything(&a.f.s.db.read(Class::Other)), before, "{step}");
+            assert!(a.stored(&erase.id).is_none() && a.log().is_empty());
+            assert_eq!(a.codes(2, vec![a.erase(&item)]), ["ok"], "{step}: again");
+            assert_eq!(a.admitted(), std::slice::from_ref(&held.id));
+        }
+    }
+
+    // a process that dies with the whole of it written and not committed
+    let a = on_disk();
+    let held = noted(&a);
+    let erase = a.erase(&lineage(&held));
+    {
+        let conn = a.f.s.db.write(Class::Other);
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let ack = ingest::op_as(
+            &conn,
+            &id(1),
+            ingest::SERVER_DEVICE,
+            &erase.kind,
+            &erase.scope,
+            None,
+            erase.payload.clone(),
+            BASE + 90_000,
+            None,
+        );
+        assert_eq!(codes(&[ack.unwrap().0]), ["ok"]);
+        assert!(is_deleted(&conn, &held.id) && held_erases_unlogged(&conn).unwrap().len() == 1);
+        conn.cache_flush().unwrap();
+        let (_dir, cfg, found) = after_a_crash(&a);
+        assert!(!is_deleted(&found, &held.id));
+        assert_eq!(crate::oplog::by_id(&found, &held.id).unwrap().unwrap().payload, held.payload);
+        assert_eq!(held_erases_unlogged(&found).unwrap(), []);
+        assert!(!cfg.server.data_dir.join("purge.log").exists());
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+    assert!(!a.erased(&held.id));
+}
+
+/// Stopped anywhere after the commit, the deletion stands and its audit record is not lost: the server that
+/// starts next writes it into `purge.log`, once. A line the stop cut in the middle is not taken for one.
+#[test]
+fn held_erase_crash_after_commit_keeps_audit() {
+    let steps = HELD_ERASE_STEPS[1];
+    assert_eq!(steps.len(), 3);
+    for step in steps {
+        for torn in [false, true] {
+            let a = on_disk();
+            let held = noted(&a);
+            crashes_after(*step);
+            assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"], "it is committed");
+            crashes_after(0);
+            assert_eq!(unlogged(&a), 1, "{step}");
+            assert_eq!(a.log().len(), usize::from(*step == 23));
+            if torn {
+                let path = a.f.s.cfg.server.data_dir.join("purge.log");
+                let run = held_erases_unlogged(&a.f.s.db.read(Class::Other)).unwrap()[0].run.clone();
+                std::fs::write(path, format!("{{\"run\":\"old\",\"ops\":[]}}\n{{\"run\":\"{run}\",\"at\":12")).unwrap();
+            }
+            let (_dir, cfg, conn) = after_a_crash(&a);
+            assert!(is_deleted(&conn, &held.id));
+            assert_eq!(held_erases_unlogged(&conn).unwrap(), []);
+            let text = std::fs::read_to_string(cfg.server.data_dir.join("purge.log")).unwrap();
+            let lines: Vec<serde_json::Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            assert!(text.ends_with('\n'));
+            assert_eq!(lines.len(), if torn { 2 } else { 1 }, "{step} {torn}: {text}");
+            let it = lines.last().unwrap();
+            assert_eq!(it["ops"], json!([held.id]));
+            assert_eq!(it["held_change"]["account"], json!(id(1)));
+            assert_eq!(it["held_change"]["seq"], json!(held.seq.unwrap()));
+            for key in ["instance_id", "branch_id"] {
+                assert!(it["held_change"][key].as_str().is_some_and(|v| !v.is_empty()), "{key}: {it}");
+            }
+            assert!(!text.contains(SAID) && !text.contains(&member(1)), "ids of the change, and nothing it said");
+        }
+    }
+}
+
+/// What was deleted is in the file's free pages and its WAL until the file is written anew, which is too much
+/// for each deletion: the next backup does it before it takes its copy, once.
+#[test]
+fn backup_after_held_erase_scrubs_first() {
+    let a = on_disk();
+    for held in [noted(&a), noted(&a)] {
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+    }
+    let data = a.f.s.cfg.server.data_dir.clone();
+    assert!(!files_with(&data, SAID).is_empty(), "precondition: it is still in the file");
+    let state = crate::purge::state(&a.f.s.db.read(Class::Other)).unwrap();
+    assert_eq!((&state["scrub_pending"], &state["pending"]), (&json!(true), &json!(null)));
+    // (a reader that keeps an old page in use would keep the WAL)
+    let backups = a.dir.0.join("backups");
+    crate::backup::create(&a.f.s.cfg, Some(&backups)).unwrap();
+    assert_eq!(files_with(&data, SAID), Vec::<PathBuf>::new());
+    assert_eq!(files_with(&backups, SAID), Vec::<PathBuf>::new());
+    assert_eq!(meta(&a, "purge_scrub"), None);
+    assert_eq!(crate::purge::state(&a.f.s.db.read(Class::Other)).unwrap()["scrub_pending"], json!(false));
+}
+
+/// The files an account exported before go with the change, whoever finishes the deletion; other accounts'
+/// stay, and so does a copy that a running export works on, which has nobody's name on it.
+#[test]
+fn a_held_erase_takes_the_exports_of_its_account_alone() {
+    let a = on_disk();
+    let held = noted(&a);
+    let cfg = a.f.s.cfg.clone();
+    let exports = crate::export_job::dir(&cfg);
+    std::fs::create_dir_all(&exports).unwrap();
+    let file = |name: &str| {
+        let path = exports.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, SAID).unwrap();
+        path
+    };
+    let cli = [1, 9].map(|n| file(&format!("{}-123-0a/ops.jsonl", id(n))));
+    let zips = [1u8, 9].map(|n| {
+        a.f.s
+            .db
+            .write(Class::Other)
+            .execute(
+                "INSERT INTO export_job(id, account_id, kind, status, download_key, file_name, created_at, expires_at)
+                 VALUES (?1, ?2, 'full', 'done', 'k', 'x.zip', 1, ?3)",
+                rusqlite::params![format!("job{n}"), id(n), i64::MAX],
+            )
+            .unwrap();
+        file(&format!("job{n}.zip"))
+    });
+    let work = cfg.server.data_dir.join("export-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let running = work.join("export-00000000000000aa.sqlite");
+    std::fs::write(&running, "somebody's").unwrap();
+
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+    assert_eq!(cli.map(|p| p.exists()), [false, true]);
+    assert_eq!(zips.map(|p| p.exists()), [false, true]);
+    assert!(running.exists());
+    let status = |n: u8| -> String {
+        let conn = a.f.s.db.read(Class::Other);
+        conn.query_row("SELECT status FROM export_job WHERE account_id = ?1", [id(n)], |r| r.get(0)).unwrap()
+    };
+    assert_eq!([status(1), status(9)], ["expired", "done"]);
+}
+
+/// `purge.log` can't be written: the deletion stands, its record waits, `/admin/health` counts it, and the server
+/// starts. It is written once that is possible again.
+#[test]
+fn a_held_erase_whose_line_cannot_be_written_keeps_its_record() {
+    let a = on_disk();
+    let held = noted(&a);
+    let path = a.f.s.cfg.server.data_dir.join("purge.log");
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+    assert!(a.erased(&held.id));
+    let state = || crate::purge::state(&a.f.s.db.read(Class::Other)).unwrap()["held_erases_unlogged"].clone();
+    assert_eq!(state(), json!(1));
+    assert!(crate::purge::finish_held_erases(&a.f.s.cfg, &a.f.s.db.write(Class::Other)).is_err());
+    crate::purge::finish_if_pending(&a.f.s.cfg, &a.f.s.db.write(Class::Other));
+    assert_eq!(state(), json!(1), "a start goes on without it");
+    std::fs::remove_dir(&path).unwrap();
+    crate::purge::finish_if_pending(&a.f.s.cfg, &a.f.s.db.write(Class::Other));
+    assert_eq!((a.log().len(), state()), (1, json!(0)));
+    assert_eq!(a.admitted(), [held.id]);
+}
+
+/// While one finisher writes, an erase neither waits for it nor loses its own record; and the finisher takes
+/// away only the records it wrote.
+#[test]
+fn an_erase_does_not_wait_for_another_finisher() {
+    let a = on_disk();
+    let (one, two) = (noted(&a), noted(&a));
+    crashes_after(21);
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&one))]), ["ok"]);
+    crashes_after(0);
+    let cfg = a.f.s.cfg.clone();
+    let work = crate::purge::Unlogged::take(&cfg, &a.f.s.db.write(Class::Other), true).unwrap().unwrap();
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&two))]), ["ok"]);
+    assert_eq!((a.log().len(), unlogged(&a)), (0, 2));
+    work.write(&cfg, &a.f.s.db.read(Class::Other)).unwrap();
+    work.clear(&a.f.s.db.write(Class::Other)).unwrap();
+    assert_eq!((a.log().len(), unlogged(&a)), (1, 1));
+    // the next one takes what is left with its own
+    let three = noted(&a);
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&three))]), ["ok"]);
+    assert_eq!((a.log().len(), unlogged(&a)), (3, 0));
+    assert_eq!(a.admitted(), [one.id, two.id, three.id]);
+}
+
+/// A change and its deletion in one push: the other devices are sent the tombstone, not what it said.
+#[test]
+fn a_change_deleted_in_the_push_it_came_with_is_shown_to_nobody() {
+    let mut a = on_disk();
+    let mut held = a.switch(1);
+    held.payload["note"] = json!(SAID);
+    let after = a.switch(4);
+    a.f.frames();
+    let erase = a.erase(&lineage(&held));
+    assert_eq!(a.codes(2, vec![held.clone(), erase.clone(), after.clone()]), ["ok", "ok", "ok"]);
+    let sent = serde_json::to_string(&a.f.frames()).unwrap();
+    assert!(sent.contains(&erase.id) && sent.contains(&after.id) && sent.contains(&held.id), "{sent}");
+    assert!(!sent.contains(SAID), "{sent}");
+}
+
+/// The purge is only ever handed what was admitted, and asks again all the same: an op of another account, one
+/// that applied, one that is no held change, one that is deleted, and any at all outside the decision's own
+/// transaction or without a decision stay as they are.
+#[test]
+fn the_purge_deletes_nothing_but_a_held_change_of_the_account() {
+    let a = on_disk();
+    let applied = a.take(2, a.switch(2));
+    let split = a.take(2, a.remap(71, 5, &[4], json!({})));
+    let named = a.take(2, a.op("member.set", 1, Some(member(2)), json!({"name": SAID})));
+    let held = noted(&a);
+    let purged = a.held_switch();
+    let placed = a.held_switch();
+    let rep = a.placement(2, &lineage(&placed));
+    let mut by = a.resolve(&lineage(&placed), "replaced");
+    by.payload["by"] = json!([rep.id]);
+    assert_eq!(a.codes(3, unit(vec![rep.clone(), by.clone()])), ["ok", "ok"]);
+    let conn = a.f.s.db.write(Class::Other);
+    conn.execute("UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&purged.id]).unwrap();
+    let decision = by.id.as_str();
+    let before = everything(&conn);
+    let attempt = |account: u8, op: &str, group: &[&str]| {
+        let change = ingest::admitted_for_test(&id(account), op, group);
+        crate::db::savepoint(&conn, "attempt", || crate::purge::erase_never_applied_held_op(&conn, &change))
+    };
+    for (what, account, op) in [
+        ("another account's", 9, &held.id),
+        ("applied", 1, &applied.id),
+        ("an applied split", 1, &split.id),
+        ("no ledger op", 1, &named.id),
+        ("purged by the operator", 1, &purged.id),
+        ("placed", 1, &placed.id),
+        ("what was put in its place", 1, &rep.id),
+        ("a decision", 1, &by.id),
+        ("unknown", 1, &id(77)),
+    ] {
+        assert!(attempt(account, op, &[decision]).is_err(), "{what}");
+        assert_eq!(everything(&conn), before, "{what}");
+    }
+    assert!(attempt(1, &held.id, &[]).is_err(), "no decision");
+    assert!(attempt(1, &held.id, &["nowhere"]).is_err(), "a decision that is not stored");
+    let change = ingest::admitted_for_test(&id(1), &held.id, &[decision]);
+    assert!(crate::purge::erase_never_applied_held_op(&conn, &change).is_err(), "outside a transaction");
+    assert_eq!(everything(&conn), before);
+}

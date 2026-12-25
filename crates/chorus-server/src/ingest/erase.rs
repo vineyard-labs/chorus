@@ -50,6 +50,7 @@ fn erased_item(o: &Op) -> Option<&str> {
 pub(crate) struct Admitted {
     account: String,
     op_id: String,
+    group: Vec<String>,
 }
 
 impl Admitted {
@@ -60,6 +61,10 @@ impl Admitted {
     /// The change.
     pub(crate) fn op_id(&self) -> &str {
         &self.op_id
+    }
+    /// The ops of the decision that deletes it, each stored by now.
+    pub(crate) fn group(&self) -> &[String] {
+        &self.group
     }
 }
 
@@ -151,7 +156,8 @@ pub(crate) fn admit_erase_group(
         if items != held {
             return no("this change waits for more than one reason, or for another one: look at it again");
         }
-        return Ok(Ok(Erase::Admitted(Admitted { account: account.into(), op_id: change.id })));
+        let decision = group.ops.iter().map(|(id, _)| id.clone()).collect();
+        return Ok(Ok(Erase::Admitted(Admitted { account: account.into(), op_id: change.id, group: decision })));
     }
     if ledger.was_applied(&change) {
         let text = "this change is already part of your history";
@@ -168,4 +174,13 @@ pub(super) fn replaces_erased(conn: &Connection, o: &Op) -> anyhow::Result<bool>
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    /// What [`super::admit_erase_group`] would make for a change it admits, for a test of what the purge asks itself.
+    pub(crate) fn admitted(account: &str, op_id: &str, group: &[&str]) -> super::Admitted {
+        let group = group.iter().map(|id| id.to_string()).collect();
+        super::Admitted { account: account.into(), op_id: op_id.into(), group }
+    }
 }

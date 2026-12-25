@@ -13,6 +13,8 @@ use crate::{db, oplog, project};
 
 mod erase;
 pub use erase::EraseGroup;
+#[cfg(test)]
+pub(crate) use erase::tests::admitted as admitted_for_test;
 pub(crate) use erase::{Admitted, Erase, admit_erase_group};
 
 /// Stored v1 target for sparse writes.
@@ -380,10 +382,6 @@ fn judge(
     });
     match stored {
         Ok(derived) => Ok((AckResult::ok(&o), Some(Accepted { op: o, derived }))),
-        // nothing of it is stored, and the device keeps it for a server that can
-        Err(e) if e.is::<crate::purge::NoHeldErase>() && !is_transient(&e) => {
-            Ok(refused(&o, crate::perms::WriteDenial::not_on_this_server_yet(e.to_string())))
-        }
         Err(e) if !is_transient(&e) => {
             tracing::warn!(op = %o.id, kind = %o.kind, error = %format!("{e:#}"), "ingest: op refused, the projection can't apply it");
             Ok((unprocessable(&o, &e), None))

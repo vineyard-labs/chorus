@@ -5,6 +5,7 @@ use chorus_core::time::TimeSource;
 
 mod held;
 mod held_erase;
+mod held_purge;
 
 fn id(n: u8) -> String {
     new_id(1, [n; 10])
@@ -33,10 +34,14 @@ impl Fixture {
     fn new(accounts: &[u8], devices: &[(u8, u8)]) -> Self {
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
+        Fixture::on(conn, Config::default(), accounts, devices)
+    }
+
+    fn on(conn: rusqlite::Connection, cfg: Config, accounts: &[u8], devices: &[(u8, u8)]) -> Self {
         for a in accounts {
             conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(*a)]).unwrap();
         }
-        let s = Shared::new(conn, Config::default()).unwrap();
+        let s = Shared::new(conn, cfg).unwrap();
         let mut fixture = Fixture { s, devices: Vec::new() };
         {
             let conn = fixture.s.db.write(Class::Ingest);
