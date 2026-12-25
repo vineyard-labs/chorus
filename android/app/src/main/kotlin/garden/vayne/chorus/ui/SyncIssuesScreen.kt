@@ -27,6 +27,7 @@ import garden.vayne.chorus.data.SyncIssues
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 
@@ -46,11 +47,38 @@ internal fun SyncIssuesScreen(chorus: Chorus, model: Model, onBack: () -> Unit) 
         val status = fixedRows.associate { it.opId to chorus.opStatus(it.opId) }
         value = SyncIssues.shownFixed(fixedRows, now) { status[it] ?: "unknown" }
     }
+    // a remap's card names its changes and edits, which core knows; the others are there at once
+    val known by produceState<Known?>(null, model, issues) {
+        value = if (issues.none(SyncIssues::needsRemaps)) Known() else try {
+            chorus.remapContext().let { Known(it.history, chorus.heldView(), it.goneNames) }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { Known() }
+    }
+    val cards = remember(issues, model, known) {
+        val k = known
+        SyncIssues.cards(if (k == null) issues.filterNot(SyncIssues::needsRemaps) else issues, model, k?.remaps.orEmpty(), k?.held, k?.gone.orEmpty())
+    }
+    var asking by remember { mutableStateOf<SyncIssues.Card?>(null) }
+    fun letGo(card: SyncIssues.Card) {
+        busy[card.id] = true; error = null
+        scope.launch {
+            try { card.issues.forEach { chorus.dismissIssue(it.id) } }
+            catch (e: Exception) { error = e.message ?: "Could not discard this." }
+            finally { busy.remove(card.id) }
+        }
+    }
+    asking?.let { card ->
+        val (title, line) = card.confirm ?: return@let
+        Drawer({ asking = null }, title, footer = {
+            DrawerButton("Discard", { asking = null; letGo(card) }, ButtonKind.Danger)
+            DrawerButton("Cancel", { asking = null }, ButtonKind.Quiet)
+        }) { Text(line, color = p.ink, fontSize = 15.sp, lineHeight = 21.sp) }
+    }
     Column(Modifier.fillMaxSize().background(p.bg)) {
-        SubpageBar("Sync issues", when (issues.size) {
+        val count = if (known == null) issues.size else cards.size
+        SubpageBar("Sync issues", when (count) {
             0 -> null
             1 -> "1 change couldn’t be saved"
-            else -> "${issues.size} changes couldn’t be saved"
+            else -> "$count changes couldn’t be saved"
         }, onBack)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (issues.isNotEmpty()) item(key = "note") {
@@ -59,9 +87,10 @@ internal fun SyncIssuesScreen(chorus: Chorus, model: Model, onBack: () -> Unit) 
             if (issues.isEmpty() && fixed.isEmpty()) item(key = "empty") {
                 EmptyState(R.drawable.ic_check, "Everything is saved", Modifier.padding(top = 32.dp))
             }
-            items(issues, key = { it.id }) { issue ->
-                val title = SyncIssues.title(issue, model)
-                IssueCard(issue, title, model, busy[issue.id] == true,
+            items(cards, key = { it.id }) { card ->
+                val issue = card.issues.first()
+                val title = card.title
+                IssueCard(issue, card, model, busy[issue.id] == true,
                     onRetry = {
                         busy[issue.id] = true; error = null
                         scope.launch {
@@ -73,14 +102,7 @@ internal fun SyncIssuesScreen(chorus: Chorus, model: Model, onBack: () -> Unit) 
                     onCopy = {
                         ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Chorus text", SyncIssues.text(issue)))
                     },
-                    onDiscard = {
-                        busy[issue.id] = true; error = null
-                        scope.launch {
-                            try { chorus.dismissIssue(issue.id) }
-                            catch (e: Exception) { error = e.message ?: "Could not discard this." }
-                            finally { busy.remove(issue.id) }
-                        }
-                    })
+                    onDiscard = { if (card.confirm != null) asking = card else letGo(card) })
             }
             error?.let { e -> item(key = "error") { Text(e, color = p.danger, fontSize = 14.sp) } }
             if (fixed.isNotEmpty()) {
@@ -92,8 +114,9 @@ internal fun SyncIssuesScreen(chorus: Chorus, model: Model, onBack: () -> Unit) 
 }
 
 @Composable
-private fun IssueCard(issue: SyncIssue, title: String, model: Model, busy: Boolean, onRetry: () -> Unit, onCopy: () -> Unit, onDiscard: () -> Unit) {
+private fun IssueCard(issue: SyncIssue, card: SyncIssues.Card, model: Model, busy: Boolean, onRetry: () -> Unit, onCopy: () -> Unit, onDiscard: () -> Unit) {
     val p = LocalChorusPalette.current
+    var all by remember { mutableStateOf(false) }
     val text = SyncIssues.text(issue)
     FormCard {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -102,10 +125,14 @@ private fun IssueCard(issue: SyncIssue, title: String, model: Model, busy: Boole
                     Glyph(R.drawable.ic_alert, p.danger, 20.dp)
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(title, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 2,
+                    Text(card.title, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)
-                    Text(SyncIssues.reason(issue), color = p.danger, fontSize = 13.sp, lineHeight = 17.sp)
+                    if (card.text.isNotEmpty()) Text(card.text, color = p.danger, fontSize = 13.sp, lineHeight = 17.sp)
                 }
+            }
+            if (card.more.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                card.more.take(if (all) card.more.size else SHORT).forEach { Text(it, color = p.ink, fontSize = 14.sp, lineHeight = 19.sp) }
+                if (!all && card.more.size > SHORT) PillButton("Show all ${card.more.size}", null, true, { all = true })
             }
             if (text.isNotEmpty()) {
                 val author = SyncIssues.author(issue)?.let { model.member(it) }
@@ -122,14 +149,21 @@ private fun IssueCard(issue: SyncIssue, title: String, model: Model, busy: Boole
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillButton("Retry", R.drawable.ic_restore, !busy, onRetry)
+                if (card.retry) PillButton("Retry", R.drawable.ic_restore, !busy, onRetry)
                 if (text.isNotEmpty()) PillButton("Copy text", R.drawable.ic_copy, true, onCopy)
                 Spacer(Modifier.weight(1f))
-                PillButton("Discard", null, !busy, onDiscard, danger = true)
+                if (card.dismiss) PillButton("Dismiss", null, !busy, onDiscard)
+                else PillButton("Discard", null, !busy, onDiscard, danger = true)
             }
         }
     }
 }
+
+/** What a remap's card needs beside the issue: the remap list, the held view, and who was deleted. */
+private class Known(val remaps: List<JSONObject> = emptyList(), val held: JSONObject? = null, val gone: Map<String, String> = emptyMap())
+
+/** A card's list shows this many, then "Show all". */
+private const val SHORT = 4
 
 /** F10.4's small rounded buttons under an issue (Retry, Copy text, Discard). */
 @Composable
