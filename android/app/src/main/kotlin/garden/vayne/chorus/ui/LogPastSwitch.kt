@@ -218,11 +218,11 @@ private fun PastRow(icon: Int, label: String, value: String, onClick: () -> Unit
 
 /** Pick one own member, subsystem or state (null when dismissed). */
 @Composable
-fun PickSubjects(model: Model, account: String, taken: Set<Pair<String, String>>, onPick: (Subject?) -> Unit) {
+fun PickSubjects(model: Model, account: String, taken: Set<Pair<String, String>>, membersOnly: Boolean = false, onPick: (Subject?) -> Unit) {
     val p = LocalChorusPalette.current
     var query by remember { mutableStateOf("") }
     val all = model.active.filter { it.createdByAccountId == null || it.createdByAccountId == account }
-        .map { Subject("member", it.id, it.shownName, it.color, it.glyph, it.avatarBlob) } +
+        .map { Subject("member", it.id, it.shownName, it.color, it.glyph, it.avatarBlob) } + if (membersOnly) emptyList() else
         model.groups.filter { it.isSubsystem }.map { Subject("group", it.id, it.name, it.color ?: "#A09184", "◌") } +
         model.states.map { Subject("state", it.id, it.name, it.color ?: "#A39E92", it.icon ?: "?") }
     val shown = all.filter { (it.type to it.id) !in taken }.mapNotNull { s -> fuzzy(query, s.name)?.let { s to it } }.sortedBy { it.second }.map { it.first }

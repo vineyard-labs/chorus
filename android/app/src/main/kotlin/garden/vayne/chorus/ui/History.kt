@@ -310,7 +310,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
-        WaitingSaid(waiting, Modifier.align(Alignment.BottomCenter).padding(16.dp))
+        HeldSaid(waiting.page, waiting.appears, Modifier.align(Alignment.BottomCenter).padding(16.dp))
         }
     }
 }

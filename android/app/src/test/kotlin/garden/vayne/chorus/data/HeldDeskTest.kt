@@ -14,6 +14,7 @@ class HeldDeskTest {
         val devices = HashMap<String, String?>()
         val flags = JSONObject().put("on", true)
         override var live = true
+        override val account = "acct"
         var now = Model.Empty
         val written = ArrayList<List<RemapOp>>()
         val units = ArrayList<List<RemapOp>>()

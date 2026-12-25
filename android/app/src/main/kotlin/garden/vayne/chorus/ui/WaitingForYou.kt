@@ -55,6 +55,7 @@ import garden.vayne.chorus.data.HeldApp
 import garden.vayne.chorus.data.HeldAsk
 import garden.vayne.chorus.data.HeldCard
 import garden.vayne.chorus.data.HeldDesk
+import garden.vayne.chorus.data.HeldErases
 import garden.vayne.chorus.data.HeldKnown
 import garden.vayne.chorus.data.HeldQuestion
 import garden.vayne.chorus.data.HeldScreen
@@ -94,6 +95,7 @@ internal fun WaitingBadge(count: Int, content: @Composable () -> Unit) {
 private class ChorusHeld(private val chorus: Chorus) : HeldApp {
     private val owner = chorus.editorOwner
     override val live get() = chorus.status.value == Status.Live
+    override val account get() = chorus.device?.accountId.orEmpty()
     override fun model() = chorus.model.value
     override suspend fun view() = chorus.heldView()
     override suspend fun known() = chorus.remapContext().let { HeldKnown(it.history, it.goneNames) }
@@ -108,15 +110,23 @@ private class ChorusHeld(private val chorus: Chorus) : HeldApp {
     override suspend fun keep(key: String, value: String) = chorus.putSetting(key, value)
 }
 
-/** Keeps the desk over a rotation. In memory only: it holds members' names. */
+/** Keeps the desks over a rotation. In memory only: they hold members' names. */
 internal class HeldSession : androidx.lifecycle.ViewModel() {
-    private var desk: Pair<String, HeldDesk>? = null
-    fun desk(owner: String, make: () -> HeldDesk): HeldDesk = desk?.takeIf { it.first == owner }?.second ?: make().also { desk = owner to it }
+    private var desks: Pair<String, List<HeldDesk>>? = null
+    /** The one of "Waiting for you", or of the [trash]. */
+    fun desk(owner: String, app: () -> HeldApp, trash: Boolean): HeldDesk {
+        val both = desks?.takeIf { it.first == owner }?.second ?: app().let { a -> HeldErases(a).let { listOf(HeldDesk(a, it), HeldDesk(a, it, trash = true)) } }
+            .also { desks = owner to it }
+        return both[if (trash) 1 else 0]
+    }
 }
 
-/** "Waiting for you" on Front history: what its desk shows, where the focus can go, and what a press does. */
-internal class WaitingForYou(val appears: Boolean, val screen: HeldScreen, val canPlace: Boolean, val heading: FocusTargetHandle,
-    val card: (String) -> FocusTargetHandle, val press: (String, HeldCard?, List<HeldCard>) -> Unit, val leave: () -> Unit)
+/** A list of held changes: what its desk shows, where the focus can go, and what a press does. */
+internal class HeldPage(val screen: HeldScreen, val heading: FocusTargetHandle, val card: (String) -> FocusTargetHandle,
+    val press: (String, HeldCard?, List<HeldCard>) -> Unit, val leave: () -> Unit)
+
+/** "Waiting for you" on Front history. [leave]: back to the history alone. */
+internal class WaitingForYou(val appears: Boolean, val page: HeldPage, val leave: () -> Unit)
 
 /**
  * [link]: when a banner or a row in Notifications led here (0: nothing did), so the section is there even with nothing in
@@ -124,16 +134,25 @@ internal class WaitingForYou(val appears: Boolean, val screen: HeldScreen, val c
  */
 @Composable
 internal fun rememberWaiting(chorus: Chorus, model: Model, link: Long, list: LazyListState, leave: () -> Unit): WaitingForYou {
+    val page = rememberHeld(chorus, model, trash = false, list, link)
+    return WaitingForYou(page.screen.section?.appears(link != 0L || page.screen.acted) == true, page) { page.leave(); leave() }
+}
+
+/** The desk of one of the two lists, with everything it asks. [list]: what the focus scrolls. */
+@Composable
+internal fun rememberHeld(chorus: Chorus, model: Model, trash: Boolean, list: LazyListState, link: Long = 0): HeldPage {
     val view = LocalHeldView.current
     val context = LocalContext.current
     val host = remember(context) {
         generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }.filterIsInstance<androidx.activity.ComponentActivity>().first()
     }
     val session = remember(host) { androidx.lifecycle.ViewModelProvider(host)[HeldSession::class.java] }
-    val desk = remember(session, chorus.editorOwner) { session.desk(chorus.editorOwner) { HeldDesk(ChorusHeld(chorus)) } }
+    val desk = remember(session, chorus.editorOwner) { session.desk(chorus.editorOwner, { ChorusHeld(chorus) }, trash) }
     DisposableEffect(desk) { onDispose { if (!host.isChangingConfigurations) desk.leave() } }
     val screen by desk.screen.collectAsState()
-    LaunchedEffect(desk, view, model) {
+    // the connection says why something can't be deleted
+    val status by chorus.status.collectAsState()
+    LaunchedEffect(desk, view, model, status) {
         if (view != null) try { desk.show(view, model) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
     }
     LaunchedEffect(desk, link) { desk.linked(link) }
@@ -161,6 +180,7 @@ internal fun rememberWaiting(chorus: Chorus, model: Model, link: Long, list: Laz
 
     when (val a = screen.ask) {
         null -> {}
+        is HeldAsk.Place -> PlaceHeldDrawer(a, desk.words(model), model, chorus.device?.accountId.orEmpty(), desk::choose, desk::close) { act(desk::confirm) }
         is HeldAsk.More -> MenuDrawer(true, desk::close, a.card.title, a.card.meta) {
             if (a.card.planAll.isNotEmpty()) Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 a.card.planAll.forEach { RemapText(it.replaceFirstChar(Char::uppercase)) }
@@ -169,6 +189,7 @@ internal fun rememberWaiting(chorus: Chorus, model: Model, link: Long, list: Laz
             if (a.card.erase.isNotEmpty()) MenuRow(HeldUi.ERASE, R.drawable.ic_delete, danger = true, enabled = !a.card.eraseOff && !screen.off(a.card)) {
                 act { desk.press(HeldUi.ERASE, a.card, emptyList()) }
             }
+            a.card.whyNot?.let { Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) { RemapText(it) } }
         }
         is HeldAsk.Aside -> HeldConfirm(a.question.copy(lines = if (a.question.choices.isEmpty()) a.question.lines else emptyList()), HeldUi.SET_ASIDE, false,
             desk::close, { act(desk::confirm) }) {
@@ -178,8 +199,7 @@ internal fun rememberWaiting(chorus: Chorus, model: Model, link: Long, list: Laz
         is HeldAsk.Erase -> HeldConfirm(HeldUi.ERASE_ASK, HeldUi.ERASE, true, desk::close, { act(desk::confirm) })
         is HeldAsk.DiscardAll -> HeldConfirm(HeldUi.DISCARD_ASK, HeldUi.DISCARD_ALL, true, desk::close, { act(desk::confirm) })
     }
-    return WaitingForYou(screen.section?.appears(link != 0L || screen.acted) == true, screen, false, heading, ::handle,
-        { label, card, cards -> act { desk.press(label, card, cards) } }) { desk.leave(); leave() }
+    return HeldPage(screen, heading, ::handle, { label, card, cards -> act { desk.press(label, card, cards) } }, desk::leave)
 }
 
 @Composable
@@ -195,12 +215,12 @@ private fun HeldConfirm(question: HeldQuestion, button: String, danger: Boolean,
 
 /** The section at the top of Front history (IDENTITY §8.5): banners, the buttons for all of them, then the cards by device. */
 internal fun LazyListScope.waitingForYou(w: WaitingForYou) {
-    val section = w.screen.section?.takeIf { w.appears } ?: return
+    val page = w.page
+    val section = page.screen.section?.takeIf { w.appears } ?: return
     item(key = "waiting") {
         val p = LocalChorusPalette.current
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(HeldUi.TITLE, color = p.ink, fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.semantics { heading() }.focusReturnTarget(w.heading).focusable().padding(horizontal = 4.dp))
+            HeldHeading(HeldUi.TITLE, page)
             section.banners.forEach { FormNote(it) }
             section.empty?.let {
                 Text(it, color = p.ink2, fontSize = 15.sp, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp))
@@ -208,8 +228,8 @@ internal fun LazyListScope.waitingForYou(w: WaitingForYou) {
             }
             section.bulk?.let { bulk ->
                 HeldButtons {
-                    if (bulk.applyAll) HeldButton(HeldUi.APPLY_ALL, !w.screen.busy, primary = true) { w.press(HeldUi.APPLY_ALL, null, section.cards) }
-                    HeldButton(HeldUi.DISCARD_ALL, !w.screen.busy, danger = true) { w.press(HeldUi.DISCARD_ALL, null, section.cards) }
+                    if (bulk.applyAll) HeldButton(HeldUi.APPLY_ALL, !page.screen.busy, primary = true) { page.press(HeldUi.APPLY_ALL, null, section.cards) }
+                    HeldButton(HeldUi.DISCARD_ALL, !page.screen.busy, danger = true) { page.press(HeldUi.DISCARD_ALL, null, section.cards) }
                 }
                 bulk.note?.let { Text(it, color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 4.dp)) }
             }
@@ -221,29 +241,48 @@ internal fun LazyListScope.waitingForYou(w: WaitingForYou) {
             Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(group.device, color = p.accent, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.semantics { heading() }.padding(horizontal = 4.dp))
-                group.apply?.let { HeldButtons { HeldButton(it, !w.screen.busy, group.device) { w.press(it, null, group.cards) } } }
+                group.apply?.let { HeldButtons { HeldButton(it, !page.screen.busy, group.device) { page.press(it, null, group.cards) } } }
             }
         }
-        items(group.cards, key = { "held:${it.opId}" }) { WaitingCard(it, w) }
+        items(group.cards, key = { "held:${it.opId}" }) { HeldRow(it, page) }
     }
     item(key = "waiting-end") { FormDivider() }
+}
+
+@Composable
+private fun HeldHeading(text: String, page: HeldPage) = Text(text, color = LocalChorusPalette.current.ink, fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold,
+    modifier = Modifier.semantics { heading() }.focusReturnTarget(page.heading).focusable().padding(horizontal = 4.dp))
+
+/** Trash's "Set-aside changes" (IDENTITY §8.5): [rows], those a search found. The heading stays after a press, for the focus. */
+internal fun LazyListScope.setAside(page: HeldPage, rows: List<HeldCard>) {
+    val section = page.screen.section ?: return
+    if (rows.isEmpty() && !page.screen.acted) return
+    fun Modifier.inset() = padding(horizontal = 16.dp).padding(bottom = 10.dp)
+    item(key = "aside") {
+        Column(Modifier.fillMaxWidth().inset().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            HeldHeading(HeldUi.ASIDE, page)
+            section.banners.forEach { FormNote(it) }
+            section.empty?.let { Text(it, color = LocalChorusPalette.current.ink2, fontSize = 15.sp, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp)) }
+        }
+    }
+    items(rows, key = { "aside:${it.opId}" }) { Box(Modifier.inset()) { HeldRow(it, page) } }
 }
 
 /** What the last press did, over the list: seen and read out wherever in it one is. The box is there before the words, or
  * a screen reader would not hear them come. */
 @Composable
-internal fun WaitingSaid(w: WaitingForYou, modifier: Modifier = Modifier) {
+internal fun HeldSaid(page: HeldPage, appears: Boolean, modifier: Modifier = Modifier) {
     val p = LocalChorusPalette.current
-    if (w.appears) Box(modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
-        (w.screen.error ?: w.screen.said)?.let {
-            Text(it, color = if (w.screen.error == null) p.ink else p.danger, fontSize = 14.sp, lineHeight = 19.sp,
+    if (appears) Box(modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        (page.screen.error ?: page.screen.said)?.let {
+            Text(it, color = if (page.screen.error == null) p.ink else p.danger, fontSize = 14.sp, lineHeight = 19.sp,
                 modifier = Modifier.widthIn(max = 420.dp).clip(RoundedCornerShape(19.dp)).background(p.surface3).padding(horizontal = 16.dp, vertical = 10.dp))
         }
     }
 }
 
 @Composable
-private fun WaitingCard(card: HeldCard, w: WaitingForYou) {
+private fun HeldRow(card: HeldCard, w: HeldPage) {
     val p = LocalChorusPalette.current
     var all by rememberSaveable { mutableStateOf(false) }
     FormCard {
@@ -262,12 +301,9 @@ private fun WaitingCard(card: HeldCard, w: WaitingForYou) {
             if (!all && card.changes.size > SHORT) HeldButton("Show all ${card.changes.size}", true, card.title) { all = true }
             HeldButtons {
                 card.actions.forEachIndexed { i, label ->
-                    // a change to place waits for the sheet that asks who it was
-                    HeldButton(label, !w.screen.off(card) && (label != HeldUi.PLACE || w.canPlace), card.title, primary = i == 0) {
-                        w.press(label, card, listOf(card))
-                    }
+                    HeldButton(label, !w.screen.off(card), card.title, primary = i == 0 && !card.trash) { w.press(label, card, listOf(card)) }
                 }
-                if (card.more.isNotEmpty() || card.planAll.isNotEmpty()) HeldButton(HeldUi.MORE, !w.screen.shut(card), card.title) { w.press(HeldUi.MORE, card, emptyList()) }
+                if (card.more.isNotEmpty() || card.planAll.isNotEmpty() || card.whyNot != null) HeldButton(HeldUi.MORE, !w.screen.shut(card), card.title) { w.press(HeldUi.MORE, card, emptyList()) }
             }
         }
     }

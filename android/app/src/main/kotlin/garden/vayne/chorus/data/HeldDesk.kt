@@ -12,6 +12,7 @@ import org.json.JSONObject
 /** What the held-changes screens need of the app: core's answers, and the ways to write. */
 internal interface HeldApp {
     val live: Boolean
+    val account: String
     fun model(): Model
     suspend fun view(): JSONObject?
     /** `remaps()` and the names of who was deleted. */
@@ -36,6 +37,8 @@ internal class HeldKnown(val remaps: List<JSONObject> = emptyList(), val gone: M
 internal sealed interface HeldAsk {
     data class Aside(val card: HeldCard, val question: HeldQuestion, val release: Boolean = false) : HeldAsk
     data class UpTo(val card: HeldCard) : HeldAsk
+    /** Who each of them was: [picks] by the member asked about. */
+    data class Place(val card: HeldCard, val picks: Map<String, List<HeldPick>>) : HeldAsk
     data class Erase(val card: HeldCard) : HeldAsk
     data class More(val card: HeldCard) : HeldAsk
     data class DiscardAll(val cards: List<HeldCard>) : HeldAsk
@@ -61,10 +64,33 @@ internal data class HeldScreen(
 }
 
 /**
- * The state of "Waiting for you" and what a press on it does, without a screen: it outlives a rotation, and the tests
- * press it. Used from one thread.
+ * The changes "Delete forever" was pressed for, with the ops of it: kept, since core lists a change until the server has
+ * deleted it and doesn't say that it was asked to. Where those ops stand, core says. One for every page that shows them.
  */
-internal class HeldDesk(private val app: HeldApp) {
+internal class HeldErases(private val app: HeldApp) {
+    private var kept: Map<String, List<String>>? = null
+
+    suspend fun all(): Map<String, List<String>> = kept ?: runCatching {
+        JSONObject(app.kept(KEY) ?: "{}").let { o -> o.keys().asSequence().associateWith { o.idsOf(it) } }
+    }.getOrDefault(emptyMap()).also { kept = it }
+
+    suspend fun add(id: String, ops: List<String>) = keep(all() + (id to ops))
+
+    suspend fun drop(ids: Set<String>) = keep(all() - ids)
+
+    private suspend fun keep(next: Map<String, List<String>>) {
+        kept = next
+        app.keep(KEY, JSONObject(next.mapValues { JSONArray(it.value) }).toString())
+    }
+
+    private companion object { const val KEY = "held:erases" }
+}
+
+/**
+ * The state of "Waiting for you", or of the [trash]'s "Set-aside changes", and what a press on it does, without a screen:
+ * it outlives a rotation, and the tests press it. Used from one thread.
+ */
+internal class HeldDesk(private val app: HeldApp, private val erases: HeldErases = HeldErases(app), private val trash: Boolean = false) {
     private val state = MutableStateFlow(HeldScreen())
     val screen: StateFlow<HeldScreen> = state
 
@@ -79,9 +105,6 @@ internal class HeldDesk(private val app: HeldApp) {
     private var sent: Sent? = null
     /** The cards before a press, and which of them it was about. */
     private var left: Pair<List<String>, Set<String>>? = null
-    /** The changes "Delete forever" was pressed for, with the ops of it: kept, since core lists a change until the server
-     * has deleted it and doesn't say that it was asked to. Where those ops stand, core says. */
-    private var erases: Map<String, List<String>>? = null
     /** Those seen here as being deleted. */
     private val going = HashSet<String>()
     private var link = 0L
@@ -100,7 +123,7 @@ internal class HeldDesk(private val app: HeldApp) {
         // put back by a refusal, core's answer can be word for word the one before the press, and isn't handed in again
         if (sent?.ops?.any { app.status(it) == "refused" } == true) app.view()?.let { newest = it }
         val view = newest ?: return
-        val pressed = erasing().filterKeys { view.isHere(it) }.mapNotNull { (id, ops) -> stand(ops)?.let { id to it } }.toMap()
+        val pressed = erases.all().filterKeys { view.isHere(it) }.mapNotNull { (id, ops) -> stand(ops)?.let { id to it } }.toMap()
         val section = read(view, model, pressed)
         val tell = sent?.let { said(it, view) }
         if (mine != turn) return
@@ -151,7 +174,8 @@ internal class HeldDesk(private val app: HeldApp) {
         if (now.busy || card != null && (!here(card) || if (label == HeldUi.MORE) now.shut(card) else now.off(card))) return
         fun ask(a: HeldAsk) = state.update { it.copy(ask = a) }
         when (label) {
-            HeldUi.PLACE -> {}
+            HeldUi.PLACE -> card?.placing?.let { ask(HeldAsk.Place(card, HeldPlace.start(it))) }
+            HeldUi.RESTORE -> card?.let { c -> write(label, listOf(c), { l, n -> HeldUi.restore(l.single(), n) }) }
             HeldUi.SET_ASIDE -> card?.let { c -> c.aside?.let { ask(HeldAsk.Aside(c, it)) } ?: write(label, listOf(c), { l, n -> HeldUi.setAside(l, n) }) }
             HeldUi.DISCARD_ALL -> ask(HeldAsk.DiscardAll(open))
             HeldUi.MORE -> card?.let { ask(HeldAsk.More(it)) }
@@ -161,6 +185,9 @@ internal class HeldDesk(private val app: HeldApp) {
         }
     }
 
+    /** As the cards were made: also with the names of who was deleted. */
+    fun words(model: Model): HeldWords = app.words(model, seen?.known?.gone.orEmpty())
+
     fun choose(ask: HeldAsk) = state.update { it.copy(ask = ask) }
 
     /** The question goes, and the focus back to what it was asked about. */
@@ -169,6 +196,7 @@ internal class HeldDesk(private val app: HeldApp) {
     private fun back(ask: HeldAsk?) = HeldFocus(when (ask) {
         is HeldAsk.Aside -> ask.card.opId
         is HeldAsk.UpTo -> ask.card.opId
+        is HeldAsk.Place -> ask.card.opId
         is HeldAsk.Erase -> ask.card.opId
         is HeldAsk.More -> ask.card.opId
         is HeldAsk.DiscardAll, null -> null
@@ -176,10 +204,14 @@ internal class HeldDesk(private val app: HeldApp) {
 
     suspend fun confirm() {
         val ask = state.value.ask ?: return
+        if (ask is HeldAsk.Place && HeldPlace.problem(ask.card.placing!!, ask.picks) != null) return
         state.update { it.copy(ask = null) }
         when (ask) {
             is HeldAsk.Aside -> write(HeldUi.SET_ASIDE, listOf(ask.card), { l, n -> HeldUi.setAside(l, n, ask.release) }, back(ask))
             is HeldAsk.UpTo -> write(HeldUi.UP_TO, listOf(ask.card), { l, n -> HeldUi.applyUpTo(l.single(), n) }, back(ask))
+            is HeldAsk.Place -> write(HeldUi.PLACE, listOf(ask.card), { l, n ->
+                HeldPlace.ops(l.single().placing!!, ask.picks, app.account, app.model().namedFronts != null, n)
+            }, back(ask))
             is HeldAsk.DiscardAll -> write(HeldUi.DISCARD_ALL, ask.cards, { l, n -> HeldUi.setAside(l, n) }, back(ask))
             is HeldAsk.Erase -> erase(ask.card)
             is HeldAsk.More -> {}
@@ -213,7 +245,7 @@ internal class HeldDesk(private val app: HeldApp) {
         check(able) { HeldUi.notErased(view, card.opId, app.live) ?: RemapDraft.CHANGED }
         val ops = HeldUi.erase(card, app::newId)
         // before the ops, so that no stop in between can leave them unknown; core knows no op that was never written
-        keep(erasing() + (card.opId to ops.map { it.id }))
+        erases.add(card.opId, ops.map { it.id })
         app.unit(ops)
         state.update { it.copy(said = HeldUi.DELETING, focus = HeldFocus(card.opId)) }
     }
@@ -237,16 +269,21 @@ internal class HeldDesk(private val app: HeldApp) {
         } finally { state.update { it.copy(busy = false, acted = true) } }
     }
 
-    private suspend fun read(view: JSONObject, model: Model, erases: Map<String, HeldErase>? = null): HeldSection {
-        val ids = HeldUi.waiting(view).toHashSet()
+    private suspend fun read(view: JSONObject, model: Model, pressed: Map<String, HeldErase>? = null): HeldSection {
+        val ids = (if (trash) HeldUi.trashed(view) else HeldUi.waiting(view)).toHashSet()
         val people = model.members.mapTo(HashSet()) { it.id }
         val s = seen?.takeIf { it.view === view && it.people == people } ?: Seen(view, people,
             if (ids.isEmpty()) HeldKnown() else app.known(),
-            // each is a question to core about the whole log: only of what waits, only for a new answer, and not to compare cards
-            if (erases == null) emptySet() else view.rowsOf("items").filter { it.optString("op_id") in ids }.map { it.optString("item_id") }
+            // each is a question to core about the whole log: only of what is listed, only for a new answer, and not to compare cards
+            if (pressed == null) emptySet() else view.rowsOf("items").filter { it.optString("op_id") in ids }.map { it.optString("item_id") }
                 .filterTo(HashSet()) { app.canErase(it) })
-        if (erases != null) seen = s
-        return withContext(Dispatchers.Default) { HeldUi.section(view, app.words(model, s.known.gone), s.erasable, s.known.remaps, erases.orEmpty()) }
+        if (pressed != null) seen = s
+        val live = app.live
+        return withContext(Dispatchers.Default) {
+            val words = app.words(model, s.known.gone)
+            if (trash) HeldUi.trash(view, words, s.erasable, live, s.known.remaps, pressed.orEmpty())
+            else HeldUi.section(view, words, s.erasable, s.known.remaps, pressed.orEmpty())
+        }
     }
 
     /** What to say of the last press; the server's answer to it ends it. */
@@ -254,7 +291,7 @@ internal class HeldDesk(private val app: HeldApp) {
         val at = s.ops.map { app.status(it) }
         if ("refused" in at) return {
             sent = null; left = null
-            state.update { it.copy(error = HeldUi.REFUSED, said = null) }
+            state.update { it.copy(error = if (trash) HeldUi.STILL_ASIDE else HeldUi.REFUSED, said = null) }
         }
         val taken = "pending" !in at
         return {
@@ -279,25 +316,14 @@ internal class HeldDesk(private val app: HeldApp) {
     /** Those that are here no more were deleted, or something else came first. While core can't tell, neither can this. */
     private suspend fun gone(view: JSONObject) {
         if (!view.optBoolean("on") || view.optBoolean("checking") || view.optBoolean("quarantined") || state.value.busy) return
-        val done = erasing().keys.filter { !view.isHere(it) }
+        val done = erases.all().keys.filter { !view.isHere(it) }
         if (done.isEmpty()) return
         for (id in done) if (going.remove(id)) when (view.optJSONObject("outcomes")?.optJSONObject(id)?.optString("state")) {
             null, "erased" -> state.update { it.copy(said = HeldUi.DELETED, error = null, acted = true) }
             "applied" -> state.update { it.copy(said = null, error = HeldUi.NOT_ERASED, acted = true) }
         }
-        keep(erasing() - done.toSet())
+        erases.drop(done.toSet())
     }
 
     private fun JSONObject.isHere(op: String) = optJSONObject("outcomes")?.optJSONObject(op)?.optString("state") in setOf("waiting", "trash")
-
-    private suspend fun erasing(): Map<String, List<String>> = erases ?: runCatching {
-        JSONObject(app.kept(ERASES) ?: "{}").let { o -> o.keys().asSequence().associateWith { o.idsOf(it) } }
-    }.getOrDefault(emptyMap()).also { erases = it }
-
-    private suspend fun keep(next: Map<String, List<String>>) {
-        app.keep(ERASES, JSONObject(next.mapValues { JSONArray(it.value) }).toString())
-        erases = next
-    }
-
-    private companion object { const val ERASES = "held:erases" }
 }

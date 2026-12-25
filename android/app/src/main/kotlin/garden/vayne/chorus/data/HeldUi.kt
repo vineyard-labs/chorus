@@ -36,7 +36,7 @@ internal data class HeldCard(
     val meta: String,
     val reasons: List<String>, val items: List<String>,
     /** It can't just be applied: someone has to say who this was. */
-    val place: Boolean,
+    val placing: HeldPlacing?,
     /** The switches "Apply up to this remap" moves to Trash, with the front of each (null: an old switch, without one). */
     val upTo: List<Pair<String, String?>>,
     /** Every item of it, when core lets it be deleted for good; else empty. */
@@ -48,12 +48,21 @@ internal data class HeldCard(
     val deleting: Boolean = false,
     /** Why it couldn't be deleted. */
     val problem: String? = null,
+    /** It was set aside: a row in Trash. */
+    val trash: Boolean = false,
+    /** In Trash: what "More" says where it can't be deleted for good. */
+    val whyNot: String? = null,
 ) {
-    /** What the card says of the change itself. Whether it can be deleted goes by the connection, and says nothing about it. */
-    val change get() = copy(erase = emptyList(), eraseOff = false, deleting = false, problem = null)
+    val place get() = placing != null
 
-    val actions get() = listOf(if (place) HeldUi.PLACE else HeldUi.APPLY, HeldUi.SET_ASIDE)
+    /** What the card says of the change itself. Whether it can be deleted goes by the connection, and says nothing about it. */
+    val change get() = copy(erase = emptyList(), eraseOff = false, deleting = false, problem = null, whyNot = null)
+
+    val actions get() = if (trash) listOf(HeldUi.RESTORE) else listOf(if (place) HeldUi.PLACE else HeldUi.APPLY, HeldUi.SET_ASIDE)
     val more get() = listOfNotNull(HeldUi.UP_TO.takeIf { upTo.isNotEmpty() }, HeldUi.ERASE.takeIf { erase.isNotEmpty() })
+
+    /** For Trash's search: [needle] in lower case. */
+    fun matches(needle: String) = (listOf(title, meta) + changes + reasons).any { needle in it.lowercase() }
 }
 
 /** What a press asks first: a [title], and either [choices] (each with its line) or [lines] alone. */
@@ -86,6 +95,11 @@ internal object HeldUi {
     const val APPLY_ALL = "Apply all"
     const val DISCARD_ALL = "Discard all"
     const val MORE = "More"
+    const val RESTORE = "Restore"
+    const val ASIDE = "Set-aside changes"
+    const val ASIDE_EMPTY = "Nothing set aside."
+    private const val RETURNS = "Returns to Waiting for you in Front history."
+    const val STILL_ASIDE = "Not saved. It's still in Trash."
     const val TITLE = "Waiting for you"
     const val QUARANTINED = "Held changes need a repair on your server. Ask whoever runs it. Your own front history still works here."
     const val PAUSED = "Held changes are paused on your server. What you chose here is saved and sent when it goes on."
@@ -124,8 +138,13 @@ internal object HeldUi {
     private fun JSONObject.state(id: String): String? = optJSONObject("outcomes")?.optJSONObject(id)?.optString("state")
 
     /** The changes that wait, as core says; none without held review. */
-    fun waiting(view: JSONObject?): List<String> = if (!view.says("on")) emptyList() else
-        view?.optJSONObject("outcomes")?.keys()?.asSequence()?.filter { view.state(it) == "waiting" }?.sorted()?.toList().orEmpty()
+    fun waiting(view: JSONObject?): List<String> = within(view, "waiting")
+
+    /** Those that were set aside. */
+    fun trashed(view: JSONObject?): List<String> = within(view, "trash")
+
+    private fun within(view: JSONObject?, state: String): List<String> = if (!view.says("on")) emptyList() else
+        view?.optJSONObject("outcomes")?.keys()?.asSequence()?.filter { view.state(it) == state }?.sorted()?.toList().orEmpty()
 
     fun badge(n: Int): String? = if (n <= 0) null else if (n > 99) "99+" else "$n"
 
@@ -186,17 +205,46 @@ internal object HeldUi {
             quarantined)
     }
 
+    /** Trash's "Set-aside changes", the newest first: what core says was set aside. [live]: connected to the server. */
+    fun trash(view: JSONObject?, words: HeldWords, erasable: Set<String> = emptySet(), live: Boolean = true, remaps: List<JSONObject> = emptyList(),
+        erases: Map<String, HeldErase> = emptyMap()): HeldSection {
+        if (view == null || !view.says("on")) return HeldSection(emptyList(), null, null, emptyList(), false)
+        val items = view.rowsOf("items").groupBy { it.optString("op_id") }
+        val rows = trashed(view).map { id ->
+            val c = card(view, id, items[id].orEmpty(), words, erasable, remaps, erases[id], trash = true)
+            c.copy(reasons = c.reasons + RETURNS, whyNot = if (c.erase.isEmpty() && !c.disabled) whyNot(view, id, live) else null)
+        }.sortedWith(compareByDescending<HeldCard> { it.at }.thenBy { it.opId })
+        val quarantined = view.says("quarantined")
+        return HeldSection(if (rows.isEmpty()) emptyList() else listOfNotNull(QUARANTINED.takeIf { quarantined }, PAUSED.takeIf { view.says("paused") && !quarantined }),
+            ASIDE_EMPTY.takeIf { rows.isEmpty() && !view.says("checking") }, null, if (rows.isEmpty()) emptyList() else listOf(HeldGroup(ASIDE, null, rows)), quarantined)
+    }
+
+    private fun whyNot(view: JSONObject, id: String, live: Boolean): String? {
+        val op = view.op(id)
+        return when {
+            !live -> CONNECT
+            view.says("checking") -> CHECKING
+            op?.rowsOf("unpacked").orEmpty().isNotEmpty() -> "Can't be deleted forever: its edits were already handled."
+            op?.optJSONObject("payload")?.idsOf("companion_ids").orEmpty().isNotEmpty() -> "Can't be deleted forever: it created members."
+            else -> null
+        }
+    }
+
     /** Every item of it is answered, whichever of them core still waits for: it doesn't say which, and answering one again
-     * changes nothing. Only who it was isn't asked twice. */
+     * changes nothing. Only who it was isn't asked twice. Out of [trash] come only those that were set aside. */
     private fun card(view: JSONObject, id: String, all: List<JSONObject>, words: HeldWords, erasable: Set<String>, remaps: List<JSONObject>,
-        erase: HeldErase?): HeldCard {
+        erase: HeldErase?, trash: Boolean = false): HeldCard {
         val op = view.op(id)
         val payload = op?.optJSONObject("payload") ?: JSONObject()
-        val items = all.filter { it.optString("resolution") != "replaced" }
+        val items = if (trash) all.filter { it.optString("resolution") == "discard" } else all.filter { it.optString("resolution") != "replaced" }
         val lineage = items.firstOrNull { it.optString("reason") == "lineage" }
         // a correction is in the item's change, never in the op's own payload
         val change = lineage?.optJSONObject("change") ?: op?.optJSONObject("change")
         val at = op?.optLong("at") ?: 0
+        val placing = lineage?.let { l ->
+            HeldPlacing(l.optString("item_id"), items.filter { it !== l }.map { it.optString("item_id") }, if (l.isNull("front_id")) null else l.optString("front_id"),
+                l.optLong("at", at), (l.optJSONObject("change") ?: JSONObject()).toString(), HeldPlace.asked(change, l.optJSONObject("heirs") ?: JSONObject()))
+        }
         val remap = op?.optString("kind") == "remap.create"
         val clashes = items.filter { it.optString("reason") == "late" }.flatMap { it.idsOf("detail") }.mapNotNull { view.op(it) }
         val switches = clashes.filter { it.optString("kind").startsWith("front.") && !it.optBoolean("retracted") && view.state(it.optString("id")) != "trash" }
@@ -206,16 +254,16 @@ internal object HeldUi {
             planLine(payload, plan), plan.takeIf { it.size > PLAN_SHORT }.orEmpty(),
             listOfNotNull(words.device(op?.device()), op?.takeIf { it.optString("kind").startsWith("front.") && !it.isNull("entity_id") }
                 ?.let { words.front(it.optString("entity_id")) }, words.time(at).takeIf { op != null }).joinToString(" · "),
-            reasons(items, payload, clashes.filter { it.optString("kind") == "remap.create" }, switches, change, words),
-            items.map { it.optString("item_id") }, lineage != null,
-            switches.map { it.optString("id") to if (it.optString("kind") == "front.change") it.optString("entity_id") else null },
+            reasons(items, payload, clashes.filter { it.optString("kind") == "remap.create" }, switches, placing, words),
+            items.map { it.optString("item_id") }, placing,
+            if (trash) emptyList() else switches.map { it.optString("id") to if (it.optString("kind") == "front.change") it.optString("entity_id") else null },
             all.map { it.optString("item_id") }.takeIf { it.isNotEmpty() && erasable.containsAll(it) }.orEmpty(),
-            if (remap && items.any { it.optString("reason") == "late" }) aside(payload, op?.rowsOf("unpacked").orEmpty()) else null,
+            if (!trash && remap && items.any { it.optString("reason") == "late" }) aside(payload, op?.rowsOf("unpacked").orEmpty()) else null,
             disabled = view.says("quarantined"), eraseOff = view.says("quarantined") || view.says("paused"),
-            deleting = erase != null && erase.refused == null, problem = erase?.refused)
+            deleting = erase != null && erase.refused == null, problem = erase?.refused, trash = trash)
     }
 
-    private fun reasons(items: List<JSONObject>, remap: JSONObject, remaps: List<JSONObject>, switches: List<JSONObject>, change: JSONObject?,
+    private fun reasons(items: List<JSONObject>, remap: JSONObject, remaps: List<JSONObject>, switches: List<JSONObject>, placing: HeldPlacing?,
         words: HeldWords): List<String> {
         val lines = items.flatMap { item ->
             when (item.optString("reason")) {
@@ -223,10 +271,7 @@ internal object HeldUi {
                     if (remaps.isEmpty()) null else "Sent offline at the same time as another remap touching ${touched(remap, remaps, words)}.",
                     if (switches.isEmpty()) null else "Sent offline for ${words.date(remap.optLong("effective_at"))}, before ${switches.size} " +
                         "${if (switches.size == 1) "switch" else "switches"} naming ${named(remap, switches, words)}.")
-                "lineage" -> {
-                    val heirs = item.optJSONObject("heirs") ?: JSONObject()
-                    members(change).filter { heirs.has(it) }.map { id -> recorded(words.name(id), heirs.getJSONObject(id), words) }
-                }
+                "lineage" -> placing?.ask.orEmpty().map { recorded(it, words) }
                 "restored" -> listOf(RESTORED)
                 else -> emptyList()
             }.ifEmpty { listOf(GENERAL) }
@@ -234,11 +279,11 @@ internal object HeldUi {
         return lines.ifEmpty { listOf(GENERAL) }
     }
 
-    private fun recorded(who: String, heirs: JSONObject, words: HeldWords): String {
-        val ids = heirs.idsOf("ids")
+    fun recorded(asked: HeldAsked, words: HeldWords): String {
+        val who = words.name(asked.member)
         return when {
-            heirs.optBoolean("ended") -> "Recorded as $who after $who's lineage ended."
-            ids.size > 1 -> "Recorded as $who after $who became ${namesOf(ids.map(words.name))}."
+            asked.ended -> "Recorded as $who after $who's lineage ended."
+            asked.ids.size > 1 -> "Recorded as $who after $who became ${namesOf(asked.ids.map(words.name))}."
             else -> "Recorded as $who. Check who this was."
         }
     }
@@ -260,14 +305,7 @@ internal object HeldUi {
         return namesOf(mine.filter { it in hit }.map(words.name))
     }
 
-    private fun subjects(change: JSONObject?): List<Pair<String, String>> = when (change?.optString("action")) {
-        "switch" -> change.rowsOf("entries")
-        "add" -> listOfNotNull(change.optJSONObject("entry"))
-        "remove", "update" -> listOf(change)
-        else -> emptyList()
-    }.map { it.optString("subject_type") to it.optString("subject_id") }
-
-    private fun members(change: JSONObject?) = subjects(change).filter { it.first == "member" }.map { it.second }.distinct()
+    private fun members(change: JSONObject?) = HeldPlace.subjects(change).filter { it.first == "member" }.map { it.second }.distinct()
 
     private fun title(op: JSONObject?, change: JSONObject?, words: HeldWords, view: JSONObject, remaps: List<JSONObject>): String {
         val payload = op?.optJSONObject("payload") ?: JSONObject()
@@ -353,6 +391,9 @@ internal object HeldUi {
     fun setAside(cards: List<HeldCard>, next: () -> String, release: Boolean = false): List<RemapOp> =
         cards.flatMap { c -> c.items.map { answer(it, "discard", next, "release".takeIf { _ -> release && '#' !in it }) } }
 
+    /** Back to waiting: every item that was set aside. */
+    fun restore(card: HeldCard, next: () -> String): List<RemapOp> = card.items.map { answer(it, "hold", next) }
+
     fun applyUpTo(card: HeldCard, next: () -> String): List<RemapOp> = apply(listOf(card), next) + card.upTo.map { (id, front) ->
         val op = next()
         if (front == null) RemapOp(op, "front.retract", op, JSONObject().put("target_op_id", id))
@@ -365,6 +406,7 @@ internal object HeldUi {
     /** Said of a press that is saved. [taken]: the server has it; until then nothing claims that it is done. */
     fun said(press: String, live: Boolean, paused: Boolean = false, taken: Boolean = false): String = when {
         taken && (press == SET_ASIDE || press == DISCARD_ALL) -> "Set aside in Trash."
+        taken && press == RESTORE -> "Back in Waiting for you."
         taken -> "Applied."
         !live -> SAVED
         paused -> PAUSED
