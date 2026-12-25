@@ -375,8 +375,11 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
     let Replay { restoring, preserved, .. } = mode;
     // a refusal here is only its ack: nothing was stored
     let refused = |o: &Op, denial: crate::perms::WriteDenial| Some(denial_ack(o, denial));
-    let checked =
-        if restoring && (preserved || o.kind != "reltype.delete") { op::validate(o) } else { op::validate_new(o) };
+    let checked = if restoring && (preserved || o.kind != "reltype.delete") {
+        op::validate_restored(o)
+    } else {
+        op::validate_new(o)
+    };
     if let Err(e) = checked {
         return Ok(refused(
             o,

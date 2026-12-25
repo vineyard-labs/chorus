@@ -46,6 +46,13 @@ rows. A new cache generation or local op sequence leaves the signing lineage unc
 A receipt's purpose is immutable. Only **purge** can attest to a newly purged tombstone. Its
 payload is the boolean **purged: true**, optionally the existing structural reference IDs from
 **op::TOMBSTONE_KEYS**, and optionally **visibility** restricted to **{"mode": "<stored mode>"}**.
+For a held change its owner deleted for good (D-553), the payload is exactly
+**{"purged": true, "held_erase": true}** and nothing more, and the receipt is valid only for an op an
+erase reaches: **identity::held::erase_reaches**, asked with the op's author as the account, so a
+**front.*** or **remap.*** op in the account scope of its own author. (That function compares the scope
+with the account it is given, and with none it takes any account's scope; whose op it is, the caller
+must say.) Under any other op, **held_erase** fails the payload check. The scoped erase
+(IDENTITY §8.7) issues that receipt in its own transaction, as the purge does.
 Structural IDs must have their reference types. Ordinary historical validation and purge's existing
 visibility semantics still apply. A legacy bare or supported structural tombstone can carry
 **baseline** evidence and retains its semantics. Receipt issuance and replay must separately check

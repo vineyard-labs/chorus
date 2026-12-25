@@ -23,6 +23,8 @@ entry onto the optional `moment.query` fields, with unrequested query results nu
 | `lineage/current_and_reversed.json` | §4.2 Current through stage 3: a relation end reads as its heir; a reversed remap applies nowhere |
 | `lineage/*.json` (call cases) | §4.2's fold through `lineage_resolve` / `lineage_resolve_many`: D-270's bounded example, chains and `recorded_as`, `past: both`, swaps, ended |
 | `remap_preview/*.json` | §4.6's preview, step 1's subset (§4.11): one entry per mode, a past date with switches after it, a bounded remap, a swap, a local remap inside a shared subsystem group, conflicts |
+| `held/ledger.json` | §8's ledger, op by op (`tests/suite/identity_held.rs`) |
+| `held/ui_cards.json`, `place_trash.json`, `sync_issues.json` | what the held-changes screens say and write, for both apps; each file says its own format (`tests/suite/remap_batch.rs` checks them against core) |
 
 ## A call case
 

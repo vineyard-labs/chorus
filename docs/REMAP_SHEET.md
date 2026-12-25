@@ -342,7 +342,8 @@ Only when a remap in force (or one that has ended) touches them. Oldest first. E
 
 ## 10. Remaps with a plan: what core gives, for the sheets of I2b and I2c (D-551)
 
-Not built in the apps yet. Core gives codes and entries; the words live here and in both apps.
+Not built in the apps yet. Core gives codes and entries; the words live here and in both apps. What the sheet writes
+with a plan is `fixtures/remap_batch_v2/plan_v2.json`; `fixtures/remap_batch/` stays what it writes without one.
 
 - `Replica.remaps(account)` adds `plan` (as written: `{edits, trash}`) and `unpacked`
   (`[{part, outcomes: [{result, why?, indexes}]}]`, empty until the server has made the plan) to a remap that has a plan.
@@ -352,10 +353,11 @@ Not built in the apps yet. Core gives codes and entries; the words live here and
     of what the sheet wrote only the new members were sent, as ordinary private members. They are there to pick in the
     remap made again; its archives, handles, groups and moves to Trash are not made.
     One case differs: the connection was lost halfway through sending the batch before the update (or it had over 500
-    ops), and the server has some of it. The rule: if any of the header's `companion_ids` that is not a `member.create`
-    is `confirmed` (core's `op_status`), "Members it created or archived stay that way." is added after all.
-    **Follow-up for I2b (web) and I2c (Android):** neither app does this yet. They can't tell a new member's op id
-    from the others by `op_status` alone, so core should answer it in the issue's payload.
+    ops), and the server has some of it. Core says so in the issue's payload: `partial_sent` is true when it has anything
+    of the batch but new members (an archive, a handle list, a group, a move to Trash), and then "Members it created or
+    archived stay that way." is added after all. `new_members` is how many new members the batch made.
+    **For I2b (web) and I2c (Android):** neither app reads them yet. The cases both must pass are in
+    `fixtures/identity/held/sync_issues.json`.
   - kind `remap.unpacked`, code `remap_unpacked`, `entity_id` the remap, payload `{unpacked}` as the list has it: name
     the entries by their `indexes` in the list row's `plan[part]` (`edits`: `{kind, entity_id?, payload}`; `trash`: op ids of
     switches), the `refused` outcomes only; `superseded` ones say nothing. One issue for a remap, on each device; Dismiss

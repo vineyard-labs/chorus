@@ -1,0 +1,705 @@
+{
+  "description": "Sync issues about remaps and held changes (D-551, REMAP_SHEET §10; slices I2b and I2c): the words, what is one card, and what can be tried again. Web and Android run every case.",
+  "format": {
+    "input.issues": "core's syncIssues()",
+    "input.remaps": "of core's remaps(): id, plan and unpacked",
+    "input.held_ops": "heldView().ops, where a remap that is not in the list is looked for next",
+    "expect.cards": "`ids`: the issues it stands for, all let go of by Dismiss. `lines` in order; a remap's changes (up to 4, then Show all) as the remap list words them. `confirm`: asked before Dismiss. `retry`: Try again is offered"
+  },
+  "cases": [
+    {
+      "name": "made before the update, nothing of it sent",
+      "why": "D-551c",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.create",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": [],
+              "partial_sent": false,
+              "new_members": 0
+            },
+            "at": 2000,
+            "code": "made_before_update",
+            "message": "Made before the update: make this remap again."
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Remap not recorded",
+            "lines": ["Made before the update: make this remap again.", "Kit → Kb and Kc · Replaced by someone new"],
+            "confirm": ["Discard this remap?", "It is removed from this device. Any new members stay."],
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "made before the update, its new members are there",
+      "why": "M5: they can be picked",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.create",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": [],
+              "partial_sent": false,
+              "new_members": 2
+            },
+            "at": 2000,
+            "code": "made_before_update",
+            "message": "Made before the update: make this remap again."
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Remap not recorded",
+            "lines": [
+              "Made before the update: make this remap again.",
+              "New members it created are already saved and ready to pick.",
+              "Kit → Kb and Kc · Replaced by someone new"
+            ],
+            "confirm": ["Discard this remap?", "It is removed from this device. Any new members stay."],
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "made before the update, part of it sent",
+      "why": "REMAP_SHEET §10: an archive went before the connection was lost",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.create",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": [],
+              "partial_sent": true,
+              "new_members": 1
+            },
+            "at": 2000,
+            "code": "made_before_update",
+            "message": "Made before the update: make this remap again."
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Remap not recorded",
+            "lines": [
+              "Made before the update: make this remap again.",
+              "Members it created or archived stay that way.",
+              "Kit → Kb and Kc · Replaced by someone new"
+            ],
+            "confirm": ["Discard this remap?", "It is removed from this device. Any new members stay."],
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "a remap with a plan refused",
+      "why": "M5: no archive was an op of its own",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.create",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": [],
+              "plan": {"edits": [{"kind": "member.archive", "entity_id": "kit", "payload": {}}], "trash": []}
+            },
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {"cards": [{"ids": ["i-1"], "title": "Remap not recorded", "lines": ["Nobody reads as anyone else."], "confirm": null, "retry": false}]}
+    },
+    {
+      "name": "a remap with a plan and a new member refused",
+      "why": "the member stays",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.create",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": ["c-1"],
+              "plan": {"edits": [{"kind": "member.archive", "entity_id": "kit", "payload": {}}], "trash": []}
+            },
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Remap not recorded",
+            "lines": ["Nobody reads as anyone else. New members it created stay."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "a remap without a plan refused",
+      "why": "as before",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.create",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": ["c-1"]
+            },
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Remap not recorded",
+            "lines": ["Nobody reads as anyone else. Members it created or archived stay that way."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "each thing a plan can miss",
+      "why": "every code, on every kind it comes with",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.unpacked",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "unpacked": [
+                {
+                  "part": "edits",
+                  "outcomes": [
+                    {"result": "refused", "why": "taken", "indexes": [0]},
+                    {"result": "refused", "why": "gone", "indexes": [1]},
+                    {"result": "refused", "why": "deleted", "indexes": [2]},
+                    {"result": "refused", "why": "gone", "indexes": [3]},
+                    {"result": "refused", "why": "deleted", "indexes": [4]},
+                    {"result": "refused", "why": "gone", "indexes": [5]},
+                    {"result": "refused", "why": "unprocessable", "indexes": [6]},
+                    {"result": "refused", "why": "id_taken", "indexes": [7]}
+                  ]
+                },
+                {"part": "trash", "outcomes": [{"result": "refused", "why": "gone", "indexes": [0]}]}
+              ]
+            },
+            "at": 2000,
+            "code": "remap_unpacked",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [
+          {
+            "id": "r1",
+            "plan": {
+              "edits": [
+                {"kind": "handle.move", "payload": {"handle": "kit", "from": "kit", "to": "kb"}},
+                {"kind": "handle.move", "payload": {"handle": "kitty", "from": "kit", "to": "kb"}},
+                {"kind": "member.archive", "entity_id": "kit", "payload": {}},
+                {"kind": "member.archive", "entity_id": "kai", "payload": {}},
+                {"kind": "group.add_member", "entity_id": "g1", "payload": {"member_id": "kb"}},
+                {"kind": "group.add_member", "entity_id": "g1", "payload": {"member_id": "kc"}},
+                {"kind": "member.archive", "entity_id": "fern", "payload": {}},
+                {"kind": "handle.move", "payload": {"handle": "kk", "from": "kit", "to": "kc"}}
+              ],
+              "trash": ["sw-1", "sw-2", "sw-3"]
+            },
+            "unpacked": [
+              {
+                "part": "edits",
+                "outcomes": [
+                  {"result": "refused", "why": "taken", "indexes": [0]},
+                  {"result": "refused", "why": "gone", "indexes": [1]},
+                  {"result": "refused", "why": "deleted", "indexes": [2]},
+                  {"result": "refused", "why": "gone", "indexes": [3]},
+                  {"result": "refused", "why": "deleted", "indexes": [4]},
+                  {"result": "refused", "why": "gone", "indexes": [5]},
+                  {"result": "refused", "why": "unprocessable", "indexes": [6]},
+                  {"result": "refused", "why": "id_taken", "indexes": [7]}
+                ]
+              },
+              {"part": "trash", "outcomes": [{"result": "refused", "why": "gone", "indexes": [0]}]}
+            ]
+          }
+        ],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Some remap edits weren't made",
+            "lines": [
+              "Couldn't move @kit to Kb: @kit is taken.",
+              "Couldn't move @kitty to Kb: Kb is no longer here.",
+              "Couldn't archive Kit: Kit was deleted.",
+              "Couldn't archive Kai: Kai is no longer here.",
+              "Couldn't add Kb to Cats: Kb was deleted.",
+              "Couldn't add Kc to Cats: Kc is no longer here.",
+              "Couldn't apply archiving Fern: it can't be made as things are now.",
+              "Couldn't apply moving @kk to Kc: it can't be made as things are now.",
+              "Couldn't move a switch to Trash: it's no longer here."
+            ],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "changed since, and a code from later",
+      "why": "superseded ones are not mentioned; an unknown code reads as one that can't be made",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.unpacked",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {
+              "unpacked": [
+                {
+                  "part": "edits",
+                  "outcomes": [{"result": "superseded", "indexes": [0]}, {"result": "refused", "why": "a_later_code", "indexes": [2]}]
+                },
+                {"part": "trash", "outcomes": [{"result": "refused", "why": "gone", "indexes": [0, 2]}, {"result": "superseded", "indexes": [1]}]}
+              ]
+            },
+            "at": 2000,
+            "code": "remap_unpacked",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [
+          {
+            "id": "r1",
+            "plan": {
+              "edits": [
+                {"kind": "handle.move", "payload": {"handle": "kit", "from": "kit", "to": "kb"}},
+                {"kind": "handle.move", "payload": {"handle": "kitty", "from": "kit", "to": "kb"}},
+                {"kind": "member.archive", "entity_id": "kit", "payload": {}},
+                {"kind": "member.archive", "entity_id": "kai", "payload": {}},
+                {"kind": "group.add_member", "entity_id": "g1", "payload": {"member_id": "kb"}},
+                {"kind": "group.add_member", "entity_id": "g1", "payload": {"member_id": "kc"}},
+                {"kind": "member.archive", "entity_id": "fern", "payload": {}},
+                {"kind": "handle.move", "payload": {"handle": "kk", "from": "kit", "to": "kc"}}
+              ],
+              "trash": ["sw-1", "sw-2", "sw-3"]
+            },
+            "unpacked": [
+              {"part": "edits", "outcomes": [{"result": "superseded", "indexes": [0]}, {"result": "refused", "why": "a_later_code", "indexes": [2]}]},
+              {"part": "trash", "outcomes": [{"result": "refused", "why": "gone", "indexes": [0, 2]}, {"result": "superseded", "indexes": [1]}]}
+            ]
+          }
+        ],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Some remap edits weren't made",
+            "lines": ["Couldn't apply archiving Kit: it can't be made as things are now.", "Couldn't move 2 switches to Trash: they're no longer here."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "the remap waits or is in Trash",
+      "why": "M8: its plan is in the held view",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.unpacked",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {"unpacked": [{"part": "edits", "outcomes": [{"result": "refused", "why": "taken", "indexes": [0]}]}]},
+            "at": 2000,
+            "code": "remap_unpacked",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {
+          "rm-1": {
+            "id": "rm-1",
+            "kind": "remap.create",
+            "entity_id": "r1",
+            "device_id": "phone",
+            "at": 3000,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": [],
+              "plan": {
+                "edits": [
+                  {"kind": "handle.move", "payload": {"handle": "kit", "from": "kit", "to": "kb"}},
+                  {"kind": "handle.move", "payload": {"handle": "kitty", "from": "kit", "to": "kb"}},
+                  {"kind": "member.archive", "entity_id": "kit", "payload": {}},
+                  {"kind": "member.archive", "entity_id": "kai", "payload": {}},
+                  {"kind": "group.add_member", "entity_id": "g1", "payload": {"member_id": "kb"}},
+                  {"kind": "group.add_member", "entity_id": "g1", "payload": {"member_id": "kc"}},
+                  {"kind": "member.archive", "entity_id": "fern", "payload": {}},
+                  {"kind": "handle.move", "payload": {"handle": "kk", "from": "kit", "to": "kc"}}
+                ],
+                "trash": ["sw-1", "sw-2", "sw-3"]
+              }
+            },
+            "unpacked": []
+          }
+        }
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Some remap edits weren't made",
+            "lines": ["Couldn't move @kit to Kb: @kit is taken."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "the remap is nowhere",
+      "why": "M8",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "remap.unpacked",
+            "scope": "account:acct",
+            "entity_id": "r1",
+            "member_id": null,
+            "payload": {"unpacked": [{"part": "edits", "outcomes": [{"result": "refused", "why": "taken", "indexes": [0]}]}]},
+            "at": 2000,
+            "code": "remap_unpacked",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Some remap edits weren't made",
+            "lines": ["Some edits of a remap weren't made."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "an answer to a held change refused, in two parts",
+      "why": "M6: one card for the change",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "front.review_resolve",
+            "scope": "account:acct",
+            "entity_id": null,
+            "member_id": null,
+            "payload": {"review_id": "held:sw-9#lineage", "resolution": "discard"},
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          },
+          {
+            "id": "i-2",
+            "kind": "front.review_resolve",
+            "scope": "account:acct",
+            "entity_id": null,
+            "member_id": null,
+            "payload": {"review_id": "held:sw-9#restored", "resolution": "discard"},
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1", "i-2"],
+            "title": "Change not saved",
+            "lines": ["Not saved. Look at it again in Waiting for you."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "answers to two held changes refused",
+      "why": "a card each",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "front.review_resolve",
+            "scope": "account:acct",
+            "entity_id": null,
+            "member_id": null,
+            "payload": {"review_id": "held:sw-9#lineage", "resolution": "discard"},
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          },
+          {
+            "id": "i-2",
+            "kind": "front.review_resolve",
+            "scope": "account:acct",
+            "entity_id": null,
+            "member_id": null,
+            "payload": {"review_id": "held:sw-8#restored", "resolution": "apply"},
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {"ids": ["i-1"], "title": "Change not saved", "lines": ["Not saved. Look at it again in Waiting for you."], "confirm": null, "retry": false},
+          {"ids": ["i-2"], "title": "Change not saved", "lines": ["Not saved. Look at it again in Waiting for you."], "confirm": null, "retry": false}
+        ]
+      }
+    },
+    {
+      "name": "deleting what was applied meanwhile",
+      "why": "I2a2c step 7's code; until the server has it the general words are used",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "front.review_resolve",
+            "scope": "account:acct",
+            "entity_id": null,
+            "member_id": null,
+            "payload": {"review_id": "held:rm-1", "resolution": "erase"},
+            "at": 2000,
+            "code": "already_applied",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Change not deleted",
+            "lines": ["It became part of your history on another device."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "placing what was deleted meanwhile",
+      "why": "the code of I2a2c step 7: named `target_erased` here until that step fixes it",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "front.change",
+            "scope": "account:acct",
+            "entity_id": "acct",
+            "member_id": null,
+            "payload": {
+              "action": "switch",
+              "entries": [{"subject_type": "member", "subject_id": "kb", "layer_id": "front", "is_primary": true}],
+              "based_on": null,
+              "note": null,
+              "notify": "default",
+              "effective_at": 2000,
+              "history_only": true,
+              "replaces": ["held:sw-9#lineage"]
+            },
+            "at": 2000,
+            "code": "target_erased",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": ["i-1"],
+            "title": "Change not placed",
+            "lines": ["This change was deleted forever on another device."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "a replacement refused otherwise",
+      "why": "no Try again: it is placed again from its card",
+      "input": {
+        "issues": [
+          {
+            "id": "i-1",
+            "kind": "front.change",
+            "scope": "account:acct",
+            "entity_id": "acct",
+            "member_id": null,
+            "payload": {
+              "action": "switch",
+              "entries": [{"subject_type": "member", "subject_id": "kb", "layer_id": "front", "is_primary": true}],
+              "effective_at": 2000,
+              "history_only": true,
+              "replaces": ["held:sw-9#lineage"]
+            },
+            "at": 2000,
+            "code": "forbidden",
+            "message": ""
+          }
+        ],
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "groups": {"g1": "Cats"},
+        "remaps": [],
+        "held_ops": {}
+      },
+      "expect": {
+        "cards": [{"ids": ["i-1"], "title": "Change not saved", "lines": ["Not saved. Look at it again in Waiting for you."], "confirm": null, "retry": false}]
+      }
+    }
+  ]
+}

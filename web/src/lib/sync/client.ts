@@ -39,6 +39,53 @@ export interface SyncIssue {
   message: string;
 }
 
+/** A switch as it counts (after its corrections), as core gives it: the fields of `front.change`. */
+export type HeldChange = Record<string, unknown> & { action: 'switch' | 'add' | 'remove' | 'update' };
+
+/** One reason an op is held (IDENTITY §8.1). On an open `lineage` one, what placing it needs. */
+export interface HeldItem {
+  item_id: string;
+  op_id: string;
+  kind: string;
+  front_id: string | null;
+  reason: 'late' | 'locked' | 'unsettled' | 'lineage' | 'restored';
+  detail: string[];
+  decided_by: string;
+  at_ingest: boolean;
+  resolution: 'apply' | 'discard' | 'hold' | 'replaced' | 'erase' | null;
+  resolution_op: string | null;
+  by: string[];
+  at?: number;
+  change?: HeldChange;
+  heirs?: Record<string, { ids: string[]; ended: boolean }>;
+}
+
+/** An op that waits or is in Trash, or one it clashed with. */
+export interface HeldOp {
+  id: string;
+  kind: string;
+  entity_id: string | null;
+  device_id: string | null;
+  at: number;
+  payload: Record<string, unknown>;
+  change?: HeldChange;
+  retracted?: boolean;
+  unpacked?: { part: string; outcomes: Record<string, unknown>[] }[];
+}
+
+/** Core's `heldView`: all the held-changes screens show. `checking`: some may not be listed yet. */
+export interface HeldView {
+  on: boolean;
+  checking: boolean;
+  settling: boolean;
+  quarantined: boolean;
+  paused: boolean;
+  waiting_remaps: number;
+  items: HeldItem[];
+  outcomes: Record<string, { state: 'waiting' | 'trash' | 'applied' | 'replaced' | 'erased'; by?: string[] }>;
+  ops: Record<string, HeldOp>;
+}
+
 /** One version of a message's or post's text (SPEC §5.3 edit history). */
 export interface Revision {
   rev: number;
@@ -1285,6 +1332,26 @@ export class SyncClient {
     const now = { now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() };
     const out = JSON.parse(this.replica.createUnit(JSON.stringify(ops), JSON.stringify(now))) as { frames: string[] };
     this.changed(out.frames);
+  }
+
+  /** Whether this tab does the syncing: only it can be told that a held change may be deleted for good. */
+  get isLeader(): boolean {
+    return this.leader;
+  }
+
+  /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null while opening. */
+  heldView(): HeldView | null {
+    return this.replica && !this.opening ? (JSON.parse(this.replica.heldView()) as HeldView) : null;
+  }
+
+  /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
+  canEraseHeld(itemId: string): boolean {
+    return !!this.replica && !this.opening && this.leader && this.replica.canEraseHeld(itemId);
+  }
+
+  /** How many unsent ops wait for a later time or another connection. */
+  get deferredCount(): number {
+    return this.replica?.deferredCount() ?? 0;
   }
 
   /** Our remaps in order, each with its companion ops (IDENTITY §4.7); [] while opening. */

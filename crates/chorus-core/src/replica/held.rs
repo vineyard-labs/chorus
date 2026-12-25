@@ -24,13 +24,20 @@
 //!   ledger-moving op is still on its way or above what that snapshot covers;
 //! - evidence the device's log cannot bind (an op it lacks) folds fail-closed, as the server folds a
 //!   quarantined account;
+//! - **what the server purged** ([`Snapshot::erased`], [`Snapshot::purged`]) is folded as the server
+//!   folds it, a tombstone ([`Snapshot::tombstone`]), and is out of the view: with its item gone from
+//!   the evidence, a held change an operator purged would otherwise show as applied. An op deleted
+//!   for good loses its content on this device once the evidence is adopted
+//!   ([`MemStore::drop_erased`]); of any other the device keeps its copy (D-463);
 //! - without `ident3` on both sides there is no [`HeldSync`] at all: frames, saved data and every
 //!   fold are exactly as before.
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::identity::held::{self, Evidence, Ledger};
+use crate::identity::held::{self, Evidence, Ledger, Outcome, Reason};
 use crate::identity::held_wire::{self, Assembly, Snapshot};
+use crate::identity::lineage::{self, Lineage, Reading};
 use crate::map::Set as BTreeSet;
 use crate::op::Op;
 use crate::sync::{CAP_IDENT3, ClientEngine, ClientStore, Frame, MemStore};
@@ -58,6 +65,22 @@ pub struct HeldSync {
     pub assembling: Option<Assembly>,
 }
 
+impl HeldSync {
+    /// Whether the adopted evidence says `o` was deleted for good.
+    pub(crate) fn erases(&self, o: &Op) -> bool {
+        self.adopted.as_ref().is_some_and(|s| s.erases(o))
+    }
+
+    /// The ops the evidence says are purged on the server, for good or by an operator: they are out of
+    /// the view as if they were not in the log. Until evidence of a new epoch is adopted, the last one's too: what
+    /// that held out still is ([`HeldSync::stale`]).
+    fn purged_there(&self) -> BTreeSet<String> {
+        let last = self.stale.iter().filter(|_| self.adopted.is_none()).flat_map(|s| &s.purged);
+        let newest = [&self.adopted, &self.staged].into_iter().flatten();
+        newest.flat_map(|s| s.purged.iter().chain(&s.erased)).chain(last).cloned().collect()
+    }
+}
+
 /// The ops a device's projection leaves out, and the replacements it takes in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overlay {
@@ -65,6 +88,9 @@ pub struct Overlay {
     pub hidden: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub selected: BTreeSet<String>,
+    /// Which of the ops left out are purged on the server ([`HeldSync::purged_there`]): no held changes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub purged: BTreeSet<String>,
 }
 
 impl Overlay {
@@ -184,6 +210,7 @@ pub fn try_adopt(store: &mut MemStore, engine: &ClientEngine) -> bool {
         if held_to >= covered {
             let hs = store.held_sync.as_mut().expect("checked above");
             hs.adopted = hs.staged.take();
+            store.drop_erased();
             changed = true;
         }
     }
@@ -281,6 +308,8 @@ fn kept_out(store: &MemStore, hs: &HeldSync, device: &str, turn_on: Option<Optio
 thread_local! {
     /// How many times this thread asked for a held view (the cap-off test: never).
     pub(crate) static VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times it put together what the screens show.
+    pub(crate) static ANSWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The device's held view now; `None` when nothing is held out (and nothing could be).
@@ -312,8 +341,10 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     }
     let settling = hs.stale.is_some() || hs.staged.is_some() || restoring || !withheld.is_empty();
     let mut v = View { settling, ..View::default() };
+    v.overlay.purged = hs.purged_there();
     if let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) {
-        let (ledger, whole) = fold(account, &ops, &snap.evidence);
+        let (ledger, whole) = fold(account, &ops, snap);
+        v.overlay.hidden.extend(snap.purged.iter().chain(&snap.erased).cloned());
         v.never_applied = whole.then(|| ledger.never_applied.clone());
         v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
         v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
@@ -330,7 +361,8 @@ pub fn view(store: &MemStore, device: &str) -> Option<View> {
     // and so does what a fold of it holds out; no replacement is taken.
     if let Some(snap) = staged {
         v.overlay.hidden.extend(snap.evidence.items.values().map(|p| p.op_id.clone()));
-        let (ledger, _) = fold(account, &ops, &snap.evidence);
+        let (ledger, _) = fold(account, &ops, snap);
+        v.overlay.hidden.extend(snap.purged.iter().chain(&snap.erased).cloned());
         v.overlay.hidden.extend(ledger.mask.out.iter().cloned());
         v.overlay.hidden.extend(ledger.excluded_reversals.iter().cloned());
         v.overlay.selected.clear();
@@ -372,13 +404,36 @@ fn fold_input<'a>(
 /// ([`held::restore_evidence_refs`]). Evidence the log cannot bind folds as the server folds a
 /// quarantined account (fail closed). True when the whole log was folded (`never_applied` is then
 /// the erase answer; a frontier fold leaves it empty).
-fn fold(account: &str, ops: &[&Op], evidence: &Evidence) -> (Ledger, bool) {
-    let none = BTreeSet::new();
+fn fold(account: &str, ops: &[&Op], snap: &Snapshot) -> (Ledger, bool) {
+    let (none, evidence) = (BTreeSet::new(), &snap.evidence);
+    let gone = tombstones(ops, snap);
+    let ops = &as_purged(ops, &gone)[..];
     match held::restore_frontier_refs(account, &held::frontier_of(ops, evidence, &none), evidence, &none) {
         Ok(Ok(ledger)) => (ledger, false),
         Ok(Err(held::NeedsWhole)) => (whole(account, ops, evidence), true),
         Err(_) => (closed(account, ops, evidence), true),
     }
+}
+
+/// The ops `snap` names as purged of which this device holds a copy that is not, as tombstones.
+fn tombstones(ops: &[&Op], snap: &Snapshot) -> Vec<Op> {
+    if snap.purged.is_empty() && snap.erased.is_empty() {
+        return Vec::new();
+    }
+    ops.iter().filter_map(|o| snap.tombstone(o)).collect()
+}
+
+/// `ops` with `gone` ([`tombstones`] of them, so in their order) in the place of the copies they stand for.
+fn as_purged<'a>(ops: &[&'a Op], gone: &'a [Op]) -> Vec<&'a Op> {
+    let (mut out, mut gone) = (ops.to_vec(), gone.iter());
+    let mut next = gone.next();
+    for o in &mut out {
+        if let Some(t) = next.filter(|t| t.id == o.id) {
+            *o = t;
+            next = gone.next();
+        }
+    }
+    out
 }
 
 fn whole(account: &str, ops: &[&Op], evidence: &Evidence) -> Ledger {
@@ -402,18 +457,111 @@ pub fn complete(store: &MemStore, device: &str, view: &mut View) {
     if view.never_applied.is_some() || view.ledger.is_none() {
         return;
     }
-    let (Some(hs), Some(scope), Some(account)) = (store.held_sync.as_ref(), own_scope(store), store.account.as_deref())
-    else {
-        return;
-    };
-    let Some(snap) = hs.adopted.as_ref().filter(|s| s.active()) else { return };
-    let turn_on = None; // an active snapshot decides alone
-    let (ops, ..) = fold_input(store, hs, device, &scope, turn_on);
-    view.never_applied = Some(whole(account, &ops, &snap.evidence).never_applied);
+    view.never_applied = folded(store, device, |account, ops, snap| whole(account, ops, &snap.evidence).never_applied);
 }
 
-/// `{items, settling}` for the held review screen, and whether one item may be erased: the one
-/// reader of a device's held answer ([`crate::api`]'s `heldItems` and `canEraseHeld`).
+/// `read` of the account's ops as the adopted, active snapshot folds them ([`view`]); `None` without one.
+fn folded<T>(store: &MemStore, device: &str, read: impl FnOnce(&str, &[&Op], &Snapshot) -> T) -> Option<T> {
+    let hs = store.held_sync.as_ref()?;
+    let snap = hs.adopted.as_ref().filter(|s| s.active())?;
+    let turn_on = None; // an active snapshot decides alone
+    let (ops, ..) = fold_input(store, hs, device, &own_scope(store)?, turn_on);
+    let gone = tombstones(&ops, snap);
+    Some(read(store.account.as_deref()?, &as_purged(&ops, &gone), snap))
+}
+
+/// All a held-changes screen shows (I2b), `heldView` on the hosts; `lineage`: the account's remaps as this
+/// device shows them.
+/// - `on`: this device has the account's held review (saved, so also offline). Without it nothing is folded and
+///   the rest is empty;
+/// - `checking`: something is held out that `items` does not list, or no evidence of this epoch came yet, so an
+///   empty list does not mean that nothing waits;
+/// - `settling`: nothing can be erased for now; `quarantined`: nothing can be decided (D-546);
+/// - `waiting_remaps`: how many remaps wait;
+/// - `items`: every [`held::HeldItem`], and on an open `lineage` one what placing it needs: `at` and `change`, the
+///   switch as it counts ([`held::counted`]), and `heirs`, whom each member of `detail` is read as then;
+/// - `outcomes`: what each op's items combine to;
+/// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id. A switch has `at` and `change` as
+///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan.
+pub(super) fn answer(
+    store: &MemStore,
+    device: &str,
+    view: Option<&View>,
+    lineage: &Lineage,
+    pulling: bool,
+) -> serde_json::Value {
+    #[cfg(test)]
+    ANSWERS.with(|n| n.set(n.get() + 1));
+    let hs = store.held_sync.as_ref();
+    let none = Ledger::default();
+    let ledger = view.and_then(|v| v.ledger.as_ref()).unwrap_or(&none);
+    let no_evidence = hs.is_some_and(|h| h.adopted.is_none());
+    let settling = view.is_some_and(|v| v.settling);
+    let unlisted = view
+        .is_some_and(|v| v.overlay.hidden.difference(&v.overlay.purged).any(|id| !ledger.outcomes.contains_key(id)));
+    let newest = hs.and_then(|h| h.staged.as_ref().or(h.adopted.as_ref()));
+
+    let mut named = BTreeSet::new();
+    let mut waiting_remaps = 0;
+    for (id, outcome) in &ledger.outcomes {
+        if matches!(outcome, Outcome::Waiting | Outcome::Trash) {
+            named.insert(id.clone());
+            let remap = store.shown(id).is_some_and(|o| o.kind == "remap.create");
+            waiting_remaps += usize::from(remap && *outcome == Outcome::Waiting);
+        }
+    }
+    for i in &ledger.items {
+        if i.reason == Reason::Late && named.contains(&i.op_id) {
+            named.extend(i.detail.iter().cloned());
+        }
+    }
+    let counted = folded(store, device, |account, ops, _| held::counted(account, ops, &named)).unwrap_or_default();
+    let mut items = Vec::new();
+    for i in &ledger.items {
+        let mut item = json!(i);
+        if i.reason == Reason::Lineage
+            && let Some(c) = counted.get(&i.op_id)
+        {
+            let mut heirs = json!({});
+            for id in &i.detail {
+                let h = lineage::resolve(lineage, id, c.at, c.at, Reading::Current);
+                heirs[id] = json!({"ids": h.ids, "ended": h.ended});
+            }
+            item["at"] = json!(c.at);
+            item["change"] = json!(c.change);
+            item["heirs"] = heirs;
+        }
+        items.push(item);
+    }
+    let mut ops = json!({});
+    for o in named.iter().filter_map(|id| store.shown(id)) {
+        let mut op = json!({"id": o.id, "kind": o.kind, "entity_id": o.entity_id, "device_id": o.device_id,
+            "at": o.time(), "payload": o.payload});
+        if let Some(c) = counted.get(&o.id) {
+            op["at"] = json!(c.at);
+            op["change"] = json!(c.change);
+            op["retracted"] = json!(c.retracted);
+        }
+        if o.kind == "remap.create" {
+            op["unpacked"] = json!(store.unpacked(&o.id));
+        }
+        ops[&o.id] = op;
+    }
+    json!({
+        "on": hs.is_some(),
+        "checking": no_evidence || (settling && unlisted),
+        "settling": hs.is_some() && (no_evidence || settling || pulling),
+        "quarantined": ledger.quarantined || newest.is_some_and(|s| s.evidence.quarantined),
+        // the server says so from I2a2c step 10 on
+        "paused": false,
+        "waiting_remaps": waiting_remaps,
+        "items": items,
+        "outcomes": ledger.outcomes,
+        "ops": ops,
+    })
+}
+
+/// The held items this device knows, as the ledger has them.
 pub fn items(view: Option<&View>) -> Vec<held::HeldItem> {
     view.and_then(|v| v.ledger.as_ref()).map(|l| l.items.clone()).unwrap_or_default()
 }

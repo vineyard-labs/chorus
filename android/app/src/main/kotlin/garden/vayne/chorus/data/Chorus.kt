@@ -425,11 +425,26 @@ class Chorus private constructor(private val ctx: Context) {
             commitEditorBatch(plan(::newId))
         }
 
-    private fun commitEditorBatch(ops: List<RemapOp>) {
+    /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null before the replica is open. */
+    suspend fun heldView(): JSONObject? = withContext(dispatcher) { replica?.let { JSONObject(it.heldView()) } }
+
+    /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
+    suspend fun canEraseHeld(itemId: String): Boolean = withContext(dispatcher) { replica?.canEraseHeld(itemId) == true }
+
+    /** How many unsent ops wait for a later time or another connection. */
+    suspend fun deferredCount(): Long = withContext(dispatcher) { replica?.deferredCount()?.toLong() ?: 0L }
+
+    /** Ops that must also arrive together (SYNC §6.5, D-547): the server takes all of them or none. */
+    internal suspend fun createUnit(ops: List<RemapOp>) = withContext(dispatcher) {
+        check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
+        commitEditorBatch(ops, unit = true)
+    }
+
+    private fun commitEditorBatch(ops: List<RemapOp>, unit: Boolean = false) {
         val account = checkNotNull(device).accountId
         val live = checkNotNull(replica)
-        val json = JSONArray(ops.map { it.json(account) })
-        val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
+        val json = JSONArray(ops.map { it.json(account) }).toString()
+        val out = JSONObject(if (unit) live.createUnit(json, deviceNow()) else live.createBatch(json, deviceNow()))
         try {
             store.save(live.takeRecordChanges())
         } catch (e: Exception) {
@@ -542,13 +557,13 @@ class Chorus private constructor(private val ctx: Context) {
     }
 
     private fun refreshHeld(r: CoreReplica) {
-        val held = HeldMessages.parse(r.held())
-        _heldMessages.value = held.associateBy { it.messageId }
+        val held = r.held()
+        _heldMessages.value = HeldMessages.parse(held).associateBy { it.messageId }
         heldTimer?.cancel()
         heldTimer = null
-        val next = held.firstOrNull() ?: return
+        val next = HeldMessages.nextWakeAt(held) ?: return
         heldTimer = scope.launch {
-            delay((next.until - System.currentTimeMillis()).coerceAtLeast(0L) + 50L)
+            delay((next - System.currentTimeMillis()).coerceAtLeast(0L) + 50L)
             heldTimer = null
             if (_status.value == Status.Live) {
                 val frames = JSONArray(r.tickRecords(System.currentTimeMillis()))
@@ -642,7 +657,7 @@ class Chorus private constructor(private val ctx: Context) {
         val frames = JSONArray(r.tickRecords(System.currentTimeMillis()))
         changed(r)
         if (_status.value != Status.StorageError) sendAll(frames)
-        setSyncReady(null, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
+        setSyncReady(null, HeldMessages.caughtUp(r.settled(), r.pendingCount(), r.deferredCount()))
         true
     }
 
@@ -1224,7 +1239,7 @@ class Chorus private constructor(private val ctx: Context) {
                     if (kind == "caught") recheckWatch?.invoke(frame?.optString("scope").orEmpty())
                     // core counts what it still waits for (catch-up, checks, repairs, restore copies):
                     // a check the last restore ack asks for keeps the lease until its answer (D-467)
-                    setSyncReady(n, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
+                    setSyncReady(n, HeldMessages.caughtUp(r.settled(), r.pendingCount(), r.deferredCount()))
                 }
             }
 

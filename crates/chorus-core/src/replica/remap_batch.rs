@@ -58,6 +58,30 @@ impl MemStore {
         self.rejected.get(id).is_some_and(|e| e.code == MADE_BEFORE_UPDATE)
     }
 
+    /// The payload of `o`'s issue. For a remap kept back at the update, also what the server has of its batch
+    /// all the same: `partial_sent`, anything but a new member (an archive, a handle list, a group, a move to
+    /// Trash), and `new_members`, how many new members it made.
+    pub(super) fn issue_payload(&self, o: &Op, e: &AckError) -> Value {
+        let mut payload = o.payload.clone();
+        if e.code == MADE_BEFORE_UPDATE && o.kind == "remap.create" {
+            let there = |c: &Op| c.seq.is_some() && !self.is_awaiting(&c.id);
+            // (its moves to Trash are not named, and one that was taken left the outbox: by their instant)
+            let moved = |c: &Op| is_retract(c) && c.device_at == o.device_at && c.hlc.node == o.hlc.node && there(c);
+            let (mut partial, mut members) = (self.ops.values().any(|c| moved(c)), 0);
+            for id in o.payload["companion_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let Some(c) = self.ops.get(id).filter(|_| !self.rejected.contains_key(id)) else { continue };
+                if c.kind == "member.create" {
+                    members += 1;
+                } else {
+                    partial |= there(c);
+                }
+            }
+            payload["partial_sent"] = json!(partial);
+            payload["new_members"] = json!(members);
+        }
+        payload
+    }
+
     /// The other ops kept back with the remap `id`; none unless it is one that was.
     pub(super) fn kept_with(&self, id: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -113,7 +137,7 @@ impl MemStore {
 
     /// What the server recorded of each part it has unpacked of the plan of `header` (an op id), its edits
     /// first: `[{part, outcomes}]`.
-    fn unpacked(&self, header: &str) -> Vec<Value> {
+    pub(super) fn unpacked(&self, header: &str) -> Vec<Value> {
         let mut out = Vec::new();
         for id in &self.planned {
             let Some(o) = self.shown(id).filter(|o| record_of(o) == Some(header)) else { continue };

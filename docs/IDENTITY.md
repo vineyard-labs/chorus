@@ -771,16 +771,26 @@ discarded, reversed), not by every switch.
   counter with the server's node. That is after the header and before the device's next write, also when
   the device's clock is ahead and it only counts up, so anything the person changed after confirming
   wins and is recorded `superseded`. Entries need no order among themselves: no two write one field.
-- `handle.move` reads both members' lists as they are now, takes the handle off one and puts it on the
-  other, both or neither. If a handle edit of either is at or above the stamp (another move of the plan
-  is), both ops are stamped just after it. It is superseded only when `from` no longer has the handle.
-- An entry stands alone: judged as a pushed op (`ingest::refusal_of`) and stored in a savepoint of its
-  own before the next is judged. What can't be made is recorded by code: `gone` (no such member or group
-  in this account, or a deleted group), `deleted` (a deleted member archived or added to a group),
-  `taken`, `id_taken` (another op has the derived id), else `unprocessable`. Only a lock or a full disk
-  fails the push, which is sent again.
+  Handle moves are the exception to both, below.
+- `handle.move` entries of `edits` are judged together on their end state (D-552) so handle swaps and
+  cycles at the 5-handle limit succeed whole: (1) each entry is judged alone first (`id_taken`,
+  `superseded` when `from` no longer holds the handle, `gone`, and `taken` by `handles::taken_unless`, not
+  counting a holder giving the handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
+  member exceeds 5 the last entry in plan order adding to an over-limit member is dropped
+  (`unprocessable`) and the counts are made again; (3) in one savepoint all removals are
+  written and then all additions, in plan order, each op judged by `ingest::refusal_of` and stamped
+  strictly above its own member's fresh `handles` clock and never below `at`; (4) a non-transient write
+  refusal or failure rolls back the savepoint, records that entry's code and restarts without it (a
+  transient error still fails the push); (5) a half lost in a restore rebases on its member's current
+  list and stamps strictly above that member's clock, never taking the other half's stamp.
+- Every other entry (`member.archive`, `group.add_member`, Trash) stands alone: judged as a pushed op
+  (`ingest::refusal_of`) and stored in a savepoint of its own before the next is judged. What can't be
+  made is recorded by code: `gone` (no such member or group in this account, or a deleted group),
+  `deleted` (a deleted member archived or added to a group), `taken`, `id_taken` (another op has the
+  derived id), else `unprocessable`. Only a lock or a full disk fails the push, which is sent again.
 - After a restore, the server's own ops that a device pushed back are passed over, and only what is
-  missing is made, with the ids and stamps it had.
+  missing is made, with the ids it had (handle-move halves rebased and stamped strictly above their
+  member's fresh `handles` clock, D-552).
 - The Trash part is made on a fold only, never by a release, after the edits. Each switch is moved as by
   hand: `gone` when the account has no such switch, `superseded` when the person moved it to Trash, took
   it out or amended it later (the amendment by the orchestrator's default of 2026-12-24, which the owner
@@ -2390,6 +2400,13 @@ compares every surface of two other accounts before, while a remap with a plan w
 - **Where**: "Waiting for you" on Fronting › History, with a badge on Fronting and one own-account
   notification ("2 switches from Phone are waiting for you"), which replaces the review-card row of
   NOTIFICATIONS §7 for accounts past T. Items are grouped by device and time.
+- **One answer for every screen** (I2b/I2c S0): the badge, the cards, Trash and the remap list read core's `heldView`
+  (`{on, checking, settling, quarantined, paused, waiting_remaps, items, outcomes, ops}`, `replica/held.rs`
+  `answer`) and nothing else: held ops are out of the projection and of `remaps()`. It has the switch as it counts
+  (after its corrections) with its time and today's heirs, so no app reads a held op's own payload to place it.
+  `checking` says that some may not be listed yet: an empty list then means nothing. Whether a change may be
+  deleted for good is asked at the press (`canEraseHeld`). What both apps say and write for it is
+  `fixtures/identity/held/{ui_cards,place_trash,sync_issues}.json`.
 - **Actions** (owner): **Apply all**, **Apply <device>'s** (one per device), **Discard all** ("Keep
   the last online switch and set these aside?", confirmed), and per item; on a card whose op was
   never applied, also **Delete forever** (§8.7).
@@ -2497,11 +2514,11 @@ and each of its `#lineage`, `#unsettled` items); if O is not eligible, or an ite
 whole batch is refused `forbidden` ("already part of history", or "erase every part of this
 change"), and nothing changes. If eligible, the server runs a **scoped never-applied erase rule**
 (`purge::erase_never_applied_held_op` / `data_locations::PurgeTarget::NeverAppliedHeldOp`) in the
-same transaction that accepts the resolutions: it rewrites **only** O's payload to `{"purged":true}`
-(keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
+same transaction that accepts the resolutions: it rewrites **only** O's payload to the marked
+tombstone `{"purged":true,"held_erase":true}` (keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
 `identity_ledger_checkpoint`, so `T_held` and unrelated pins stay intact and the checkpoint digest
-advances cleanly), clears `scope_digest`, and advances the tombstone watermark (D-463) so
-replicas already holding O and restores invalidate O together; it **never touches** follower
+advances cleanly), clears `scope_digest`, and starts a new `server_meta.generation`, as every purge
+does; it **never touches** follower
 history, space views, notifications, or any applied state. Audit logging (`data/purge.log` with
 account, op id and "held erase"), derived export artifact deletion, and free-page scrubbing
 (`VACUUM`) run in resumable D-462 after-commit work. A purged op is opaque everywhere
@@ -2511,6 +2528,27 @@ takes precedence over every other resolution of O's items (§8.1's combination n
 Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It amends D-053 only
 for proven never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in
 a follower surface.
+
+**The marker (D-553, I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
+exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is
+never taken for it. The held fold counts an `erase` register only on a marked O; on any other op, a
+decision from an old client included, it has no effect. **The person's devices** learn of it from the
+held evidence (§8.3; no digest changes with a purge), whose snapshot lists the account's own purged
+ledger-moving ops:
+
+- `erased`, the marked ones: once a device adopts that evidence it replaces its copy with the marked
+  tombstone, in what it saved too. This is the only word on which it drops content, and it is final:
+  no copy from anywhere (the server, the disk, another tab, a restore) puts the content back.
+- `purged`, the others: the device folds them as purged and leaves them out of its view, as the server
+  does, and **keeps its copy** (D-463). That holds for a switch that had come into effect too (Q75).
+  It needs held review: a device folds no evidence while the account has it off, so such a switch
+  stays visible there until the turn-on, and leaves the view then.
+
+The marker is final only on the ops an erase can reach, the account's own ledger ops
+(`held::erase_reaches`). On any other op it is a tombstone like an operator's: a device takes the
+server's content over it, and a server refuses one that a device sends back in a restore window.
+
+Older evidence without the lists parses as none, and an older client reads past them.
 
 ---
 

@@ -10,6 +10,8 @@
 //! The held item id grammar (`held:<op id>[#part]`, §8.1) lives here and nowhere else (D-443):
 //! `op::validate_new` and `front::review_resolution` ask [`parse_item`].
 
+use std::borrow::Cow;
+
 use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -530,6 +532,82 @@ struct Correction<T> {
     value: T,
 }
 
+/// The corrections of the account's switches that count, by the front and the write they correct.
+#[derive(Default)]
+struct Corrections {
+    retracted: BTreeMap<(String, String), Correction<bool>>,
+    amended: BTreeMap<(String, String), Correction<Change>>,
+}
+
+impl Corrections {
+    fn take(&mut self, e: &Event) {
+        fn put<T>(all: &mut BTreeMap<(String, String), Correction<T>>, e: &Event, target: &str, value: T) {
+            let key = (e.front_id.clone(), target.to_string());
+            if all.get(&key).is_none_or(|r| front_history::supersedes((e.hlc, &e.id), (r.hlc, &r.op_id))) {
+                all.insert(key, Correction { hlc: e.hlc, op_id: e.id.clone(), value });
+            }
+        }
+        match &e.action {
+            Action::Change(Change::Retract { target_op_id }) => put(&mut self.retracted, e, target_op_id, true),
+            Action::Change(Change::Unretract { target_op_id }) => put(&mut self.retracted, e, target_op_id, false),
+            Action::Change(c @ Change::Amend { target_op_id, .. }) => {
+                put(&mut self.amended, e, target_op_id, c.clone())
+            }
+            _ => {}
+        }
+    }
+
+    fn is_retracted(&self, front: &str, id: &str) -> bool {
+        self.retracted.get(&(front.to_string(), id.to_string())).is_some_and(|r| r.value)
+    }
+
+    /// The write `id` as the history fold reads it: after its winning amendment (Astra r2 H3), and the time it
+    /// counts at.
+    fn read<'a>(&self, front: &str, id: &str, change: &'a Change, at: i64) -> (Cow<'a, Change>, i64) {
+        let amend = self.amended.get(&(front.to_string(), id.to_string())).map(|a| &a.value);
+        front_history::amended(change, at, amend)
+    }
+}
+
+/// A switch as it counts (§4.10, §8.5): what a card for it says and what placing it starts from, never the op's
+/// own payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Counted {
+    pub at: i64,
+    pub change: Change,
+    /// It is in Trash.
+    pub retracted: bool,
+}
+
+/// Those of `ids` that are switches among `ops`, the account's ops as its ledger folds them, read as the ledger
+/// reads them ([`Corrections`]).
+pub fn counted(account: &str, ops: &[&Op], ids: &BTreeSet<String>) -> BTreeMap<String, Counted> {
+    let mut corrections = Corrections::default();
+    let mut writes = Vec::new();
+    for o in ops {
+        let named = ids.contains(&o.id);
+        let corrects = || o.payload["target_op_id"].as_str().is_some_and(|t| ids.contains(t));
+        if crate::op::is_purged(&o.payload) || !(o.kind.starts_with("front.") && (named || corrects())) {
+            continue;
+        }
+        let Ok(Some(e)) = Event::from_op(account, o) else { continue };
+        corrections.take(&e);
+        if named {
+            writes.push(e);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for e in writes {
+        let Action::Change(change) = &e.action else { continue };
+        if change.is_presence() {
+            let (change, at) = corrections.read(&e.front_id, &e.id, change, e.occurred_at);
+            let retracted = corrections.is_retracted(&e.front_id, &e.id);
+            out.insert(e.id.clone(), Counted { at, change: change.into_owned(), retracted });
+        }
+    }
+    out
+}
+
 struct RemapOp {
     op_id: String,
     seq: Option<i64>,
@@ -568,8 +646,7 @@ struct State<'a> {
     reverse_ops: Vec<ReverseOp>,
     reverse_at: BTreeMap<String, usize>,
     reversed: BTreeMap<String, (Hlc, String, bool)>,
-    retracted: BTreeMap<(String, String), Correction<bool>>,
-    amended: BTreeMap<(String, String), Correction<Change>>,
+    corrections: Corrections,
     regs: BTreeMap<String, Reg>,
     items: BTreeMap<String, HeldItem>,
     by_op: BTreeMap<String, Vec<String>>,
@@ -602,6 +679,9 @@ struct State<'a> {
     unproven_restricting_regs: Vec<(String, Hlc, String, Resolution, Vec<String>)>,
     /// Op ids that already had a persisted item in `evidence.items` before this fold.
     pinned_item_ops: BTreeSet<String>,
+    /// Op ids in this fold carrying the D-262 held-erase marker (`op::is_held_erased`, E1).
+    /// An `erase` register counts only when its target is in this set.
+    held_erased: BTreeSet<String>,
     evidence: Option<&'a Evidence>,
     /// The ops are the account's frontier ([`fold_frontier`]), not its whole log.
     frontier: bool,
@@ -670,7 +750,7 @@ impl State<'_> {
     }
 
     fn front_participates(&self, f: &Front) -> bool {
-        if self.retracted.get(&(f.front.clone(), f.id.clone())).is_some_and(|r| r.value) {
+        if self.corrections.is_retracted(&f.front, &f.id) {
             return false;
         }
         if !f.replaces.is_empty() {
@@ -705,11 +785,9 @@ impl State<'_> {
         }
     }
 
-    /// A write as the history fold reads it: the member ids it names after its winning amendment
-    /// on its own front (Astra r2 H3), and the time it counts at.
+    /// The member ids `f` names as it counts, and the time it counts at ([`Corrections::read`]).
     fn read(&self, f: &Front) -> (Vec<String>, i64) {
-        let amend = self.amended.get(&(f.front.clone(), f.id.clone())).map(|a| &a.value);
-        let (change, at) = front_history::amended(&f.change, f.at, amend);
+        let (change, at) = self.corrections.read(&f.front, &f.id, &f.change, f.at);
         (members(&change), at)
     }
 
@@ -1081,6 +1159,15 @@ pub fn waits_for_turn_on(o: &Op) -> bool {
     is_deciding_kind(&o.kind) && o.scope.starts_with("account:")
 }
 
+/// Whether "Delete forever" (§8.7) can have reached `o` on a device of `account`: a ledger op in that
+/// account's own scope. The one answer (D-443, D-553) to where the marked tombstone
+/// ([`crate::op::is_held_erased`]) is final: anywhere else, a space's messages above all, it is a tombstone
+/// like any other. `None`: the account is not known yet (no Welcome); a device is only ever given the
+/// account scope of its own account.
+pub fn erase_reaches(o: &Op, account: Option<&str>) -> bool {
+    waits_for_turn_on(o) && account.is_none_or(|a| o.scope.strip_prefix("account:") == Some(a))
+}
+
 fn is_holds_on_pref(o: &Op) -> bool {
     !crate::op::is_purged(&o.payload)
         && o.kind == "pref.set"
@@ -1360,6 +1447,9 @@ fn fold_inner(
     st.ever_won = evidence.ever_won.clone();
 
     for o in &ops {
+        if crate::op::is_held_erased(&o.payload) {
+            st.held_erased.insert(o.id.clone());
+        }
         if let Some(s) = o.seq {
             st.op_seq.insert(o.id.clone(), s);
         }
@@ -1514,29 +1604,11 @@ fn front_op(st: &mut State, o: &Op) {
     if st.is_quarantined_unproven(&o.id, o.seq) {
         st.unproven_front_ops.insert(o.id.clone());
     }
+    st.corrections.take(&e);
     let Action::Change(change) = &e.action else { return };
     match change {
-        Change::Retract { target_op_id } | Change::Unretract { target_op_id } => {
-            let value = matches!(change, Change::Retract { .. });
-            let key = (e.front_id.clone(), target_op_id.clone());
-            let old = st.retracted.get(&key);
-            if old.is_none_or(|r| front_history::supersedes((e.hlc, &e.id), (r.hlc, &r.op_id))) {
-                let c = Correction { hlc: e.hlc, op_id: e.id.clone(), value };
-                st.retracted.insert(key, c);
-            }
-            if value {
-                st.consider(&e.id, o.seq);
-            } else {
-                st.recheck(target_op_id, &e.front_id, &e.id, o.seq);
-            }
-        }
-        Change::Amend { target_op_id, .. } => {
-            let key = (e.front_id.clone(), target_op_id.clone());
-            let old = st.amended.get(&key);
-            if old.is_none_or(|r| front_history::supersedes((e.hlc, &e.id), (r.hlc, &r.op_id))) {
-                let c = Correction { hlc: e.hlc, op_id: e.id.clone(), value: change.clone() };
-                st.amended.insert(key, c);
-            }
+        Change::Retract { .. } => st.consider(&e.id, o.seq),
+        Change::Unretract { target_op_id } | Change::Amend { target_op_id, .. } => {
             st.recheck(target_op_id, &e.front_id, &e.id, o.seq);
         }
         c if c.is_presence() => presence(st, o, &e, c),
@@ -1591,6 +1663,11 @@ fn resolve(st: &mut State, o: &Op) {
     let Some(parsed) = parse_item(item) else { return };
     let target = parsed.op_id.to_string();
     let Some(resolution) = o.payload["resolution"].as_str().and_then(Resolution::parse) else { return };
+    // E1: an `erase` register counts only on an op carrying the held-erase marker
+    // (`op::is_held_erased`); on any unmarked op (live, CLI-purged, or absent) it has no effect.
+    if resolution == Resolution::Erase && !st.held_erased.contains(&target) {
+        return;
+    }
 
     // D-544 Rule 5: unproven `front.review_resolve` v2 is excluded from the own LWW register,
     // except restricting unproven `front.*` ops (Rule 2, regardless of arrival order) and hiding

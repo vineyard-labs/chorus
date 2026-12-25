@@ -297,7 +297,7 @@ fn g0_write_shape(
     _now: i64,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
-    let checked = if preserved { op::validate(op) } else { op::validate_new(op) };
+    let checked = if preserved { op::validate_restored(op) } else { op::validate_new(op) };
     if let Err(e) = checked {
         return record_write_fail(trace, Gate::G0Shape, "validate", e.code(), e.to_string());
     }

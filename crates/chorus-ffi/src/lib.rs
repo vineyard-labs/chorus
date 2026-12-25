@@ -835,10 +835,10 @@ impl CoreReplica {
         self.lock().last_leaves(&account_id)
     }
 
-    /// The account's held review items this device knows (JSON array; I2a2a step 4): empty unless
-    /// the server sent held evidence.
-    pub fn held_items(&self) -> Result<String, CoreError> {
-        wrap(self.lock().held_answer(r#"{"items":true}"#))
+    /// All the held-changes screens show (JSON `{on, checking, settling, quarantined, paused, waiting_remaps,
+    /// items, outcomes, ops}`; I2b): `on` is false, and the rest empty, unless the server sent held evidence.
+    pub fn held_view(&self) -> Result<String, CoreError> {
+        wrap(self.lock().held_answer(r#"{"view":true}"#))
     }
 
     /// Whether the held item `item_id` may be erased (D-262 as this device can tell; I2a2a step 4).
@@ -874,8 +874,14 @@ impl CoreReplica {
         self.lock().pending_count()
     }
 
+    /// How many of `pending_count` nothing on this connection can move now: they wait for a later time, or for
+    /// another connection.
+    pub fn deferred_count(&self) -> u64 {
+        self.lock().deferred_count()
+    }
+
     /// Nothing left before a background socket may close: no catch-up, check or repair due and no
-    /// restore copy pending (D-467). The worker also waits for only held ops in the outbox.
+    /// restore copy pending (D-467). The worker also waits for the outbox to hold only what is deferred.
     pub fn settled(&self) -> bool {
         self.lock().settled()
     }

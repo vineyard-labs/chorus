@@ -6,7 +6,8 @@
 //! the device sometimes saved and opened again in the middle. It writes ops of its own, which reach
 //! the server through `ingest` with their acks somewhere among the frames; it reconciles (a new epoch,
 //! every op it holds a restore copy, sometimes one the server never had); a purge reaches it as a
-//! repair's tombstones; every catch-up ends with a `caught`.
+//! repair's tombstones half of the time, and otherwise only through the evidence, as from a real server:
+//! it then keeps its full copy and must fold a tombstone (D-463); every catch-up ends with a `caught`.
 //!
 //! After every frame (step 4 fixes, item 5) it never shows as applied an op the server holds out by
 //! the newest evidence sent to it, apart from its own writes not yet acked, and never offers to
@@ -247,7 +248,10 @@ impl Device {
                 .into_iter()
                 .filter(|o| purged.contains(&o.id) && o.seq.is_some_and(|s| s <= self.sent))
                 .collect();
-            if !again.is_empty() {
+            // no digest changes with a purge, so no server sends these unless a device happens to repair
+            if !again.is_empty() && below(2) == 0 {
+                *self.seen.entry("device kept its copy".into()).or_default() += 1;
+            } else if !again.is_empty() {
                 *self.seen.entry("device took a purge".into()).or_default() += 1;
                 frames.push(Frame::Ops { scope: scope.clone(), ops: again, to: self.sent });
             }

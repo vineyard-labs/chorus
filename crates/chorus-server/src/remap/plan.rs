@@ -13,11 +13,16 @@
 //!   is in the log, so a rebuild, a backup and every device have it, and it is the only state.
 //! - **What**: ids `UUIDv5(header id, "<part>:<index>")` (a handle move's second op adds `:to`, a part's
 //!   record is `<part>:marker`), device `server`, the header's times, and the header's stamp with the
-//!   server's node, so that anything the person wrote after confirming wins.
-//! - **Each entry stands alone** ([`Unpack::entry`]): judged by the checks a pushed op gets
-//!   (`ingest::refusal_of`) and stored in its own savepoint, one after the other. An entry that can't be
-//!   made is recorded by code and nothing else is lost; only a failure that says nothing about the entry
-//!   (a full disk, a lock) fails the push, which is then sent again.
+//!   server's node, so that anything the person wrote after confirming wins (a handle move's op goes above
+//!   its member's last edit of the list instead, below).
+//! - **Each entry stands alone** ([`Unpack::edit`], [`Unpack::trash`]): judged by the checks a pushed op
+//!   gets (`ingest::refusal_of`) and stored in its own savepoint, one after the other. An entry that can't
+//!   be made is recorded by code and nothing else is lost; only a failure that says nothing about the entry
+//!   (a full disk, a lock) fails the push, which is then sent again. Handle moves of one remap are judged
+//!   together on their end state (D-552, [`Unpack::move_handles`]): each entry is judged alone first, net
+//!   counts are trimmed to the 5-handle limit, removals are written before additions in one savepoint with
+//!   each op stamped strictly above its own member's fresh `handles` clock, and a write failure rolls back
+//!   and restarts without that entry.
 //! - **One pass**: what a part changes as a whole (the ledger, the fronts, what followers see) is worked
 //!   out once, when its record is stored (`ingest::close_unpacked`): 5,000 corrections of a long history
 //!   can't each fold it again.
@@ -25,10 +30,11 @@
 //! Every row an entry is about is read with the header's account: an id of another account answers as an
 //! id that does not exist.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use chorus_core::front_history::{Action, Event};
+use chorus_core::handles::MAX_CLAIMS;
 use chorus_core::hlc::{Hlc, HlcClock};
 use chorus_core::identity::held::{self as core_held, Ledger, Outcome, Part, Resolution};
 use chorus_core::identity::plan::plan_problem;
@@ -40,7 +46,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ingest::{self, Replay, SERVER_DEVICE, SERVER_NODE, Session};
-use crate::{db, held, oplog};
+use crate::{db, handles, held, oplog};
 
 /// The two parts of a plan, by the names their entries, records and ids go by.
 const EDITS: &str = "edits";
@@ -249,13 +255,23 @@ fn unpack(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result
         seen_seq: oplog::max_seq(conn, &header.scope)?,
         now,
     };
-    let entries = |part: &str| plan[part].as_array().map(Vec::as_slice).unwrap_or_default();
+    let list = plan[part].as_array().map(Vec::as_slice).unwrap_or_default();
     // One stamp for all: above the header by its node, and below whatever the device writes next, which counts
     // one up at least. Entries need no order among themselves: no two write one field, but for handle moves.
     let at = Hlc { node: SERVER_NODE, ..header.hlc };
     let mut made = Vec::new();
-    let mut not_made: BTreeMap<NotMade, Vec<usize>> = BTreeMap::new();
-    for (index, entry) in entries(part).iter().enumerate() {
+    let mut not_made: BTreeMap<NotMade, BTreeSet<usize>> = BTreeMap::new();
+    let mut handles_done = false;
+    for (index, entry) in list.iter().enumerate() {
+        if part == EDITS && entry["kind"].as_str() == Some("handle.move") {
+            if !handles_done {
+                handles_done = true;
+                let moves: Vec<(usize, &Value)> =
+                    list.iter().enumerate().filter(|(_, e)| e["kind"].as_str() == Some("handle.move")).collect();
+                made.extend(u.move_handles(&moves, at, &mut not_made)?);
+            }
+            continue;
+        }
         let make = || if part == EDITS { u.edit(index, entry, at) } else { u.trash(index, entry, at) };
         match db::savepoint(conn, "unpack_entry", make) {
             Ok(ops) => made.extend(ops),
@@ -265,11 +281,17 @@ fn unpack(conn: &Connection, h: &Header, part: &str, now: i64) -> anyhow::Result
                     tracing::warn!(header = %header.id, index, error = %format!("{e:#}"), "a remap's planned change can't be applied");
                     NotMade::UNPROCESSABLE
                 });
-                not_made.entry(why).or_default().push(index);
+                not_made.entry(why).or_default().insert(index);
             }
         }
     }
-    let outcomes: Vec<Value> = not_made.iter().map(|(why, indexes)| why.outcome(indexes)).collect();
+    let outcomes: Vec<Value> = not_made
+        .iter()
+        .map(|(why, indexes)| {
+            let indexes: Vec<usize> = indexes.iter().copied().collect();
+            why.outcome(&indexes)
+        })
+        .collect();
     let record = json!({"remap_op_id": header.id, "part": part, "outcomes": outcomes});
     let mut record = u.judged(marker_id(&id, part), "remap.unpacked", None, record, at)?;
     ingest::close_unpacked(conn, &made, &mut record, now)?;
@@ -317,6 +339,52 @@ impl Member {
     }
 }
 
+/// One `handle.move` entry that passed Step 1 of D-552 and still has at least one half to write.
+#[derive(Clone)]
+struct HandleMove {
+    index: usize,
+    from_op_id: String,
+    to_op_id: String,
+    handle: String,
+    from: String,
+    to: String,
+    off: bool,
+    on: bool,
+    holds: bool,
+    to_has: bool,
+}
+
+impl HandleMove {
+    /// Whether it takes the handle off `from`.
+    fn removes(&self) -> bool {
+        !self.off && self.holds
+    }
+
+    /// Count what it changes: `by` 1 when it is made, -1 when it is dropped again.
+    fn count(&self, counts: &mut BTreeMap<String, isize>, by: isize) {
+        if self.removes() {
+            *counts.entry(self.from.clone()).or_default() -= by;
+        }
+        if self.adds() {
+            *counts.entry(self.to.clone()).or_default() += by;
+        }
+    }
+
+    /// Whether it puts the handle on `to`, where it is not yet.
+    fn adds(&self) -> bool {
+        !self.on && !self.to_has
+    }
+}
+
+/// Strictly above `clock` and never below `at` (D-552 step 3): every op on a member's `handles`
+/// advances that member's clock so rebuild and devices fold the same final list.
+fn stamp_for(clock: Option<Hlc>, at: Hlc) -> Hlc {
+    match clock {
+        Some(edited) if edited >= at => HlcClock::resume(SERVER_NODE, edited).tick(0),
+        _ => at,
+    }
+}
+
 /// One header being unpacked.
 struct Unpack<'a> {
     conn: &'a Connection,
@@ -354,60 +422,152 @@ impl Unpack<'_> {
                 self.not_superseded(self.membership_clock(&entity, &member)?, at)?;
                 Ok(vec![self.write(id, kind, Some(&entity), json!({"member_id": member}), at)?])
             }
-            "handle.move" => self.move_handle(
-                index,
-                id,
-                &text(&payload["handle"]),
-                &text(&payload["from"]),
-                &text(&payload["to"]),
-                at,
-            ),
             _ => Err(NotMade::UNPROCESSABLE.into()),
         }
     }
 
-    /// `handle.move` is intent: both lists are the current ones, less and more the handle, so an edit of
-    /// another handle of either member is kept. A list that was edited at `at` or later is stamped just
-    /// after that edit, or the row's per-field clock would drop it. Both ops have one stamp.
-    fn move_handle(
+    /// Judge and write all `handle.move` entries of `EDITS` on their end state (D-552):
+    /// 1. Judge each entry alone first (`id_taken`, `superseded`, `gone`, `taken`, ignoring a holder that
+    ///    gives the handle up in this same plan). A plan names a handle once (`plan_problem`), so that
+    ///    holder is the entry's own `from`, and dropping one entry can't make another one `taken`.
+    /// 2. Compute each member's net handle count; while any member exceeds [`MAX_CLAIMS`], drop the last
+    ///    entry in plan order adding to an over-limit member (`unprocessable`) and recount.
+    /// 3. In one savepoint write all removals, then all additions, in plan order; each addition is still
+    ///    judged by `ingest::refusal_of`, and each op is stamped strictly above its member's fresh
+    ///    `handles` clock and never below `at`.
+    /// 4. If a write is refused or fails, roll back, record that entry's code, and restart without it
+    ///    (transient errors still fail the push).
+    /// 5. A half lost in a restore rebases on its member's current list and stamps above that member's
+    ///    clock, never taking the other half's stamp.
+    fn move_handles(
         &self,
-        index: usize,
-        id: String,
-        handle: &str,
-        from: &str,
-        to: &str,
+        moves: &[(usize, &Value)],
         at: Hlc,
+        not_made: &mut BTreeMap<NotMade, BTreeSet<usize>>,
     ) -> anyhow::Result<Vec<Op>> {
         const SET: &str = "member.set";
-        let to_id = derived_id(&self.id, &format!("{EDITS}:{index}:to"));
-        let (off, on) = (self.made_before(&id, SET, from)?, self.made_before(&to_id, SET, to)?);
-        let (giver, heir) = (self.member(from)?, self.member(to)?);
-        let holds = giver.as_ref().is_some_and(|m| m.handles.iter().any(|h| h == handle));
-        if !off && !on && !holds {
-            return Err(NotMade::Superseded.into());
-        }
-        // of the lists that are written: a half that is there already has the stamp the other one had, so
-        // what a restore lost comes back with it
-        let half = if off { oplog::by_id(self.conn, &id)? } else { oplog::by_id(self.conn, &to_id)? };
-        let at = half.map_or(at, |o| o.hlc);
-        let written = [(!off, &giver), (!on, &heir)].into_iter().filter_map(|(w, m)| m.as_ref().filter(|_| w));
-        let at = match written.filter_map(|m| m.clock("handles")).max() {
-            Some(edited) if edited >= at => HlcClock::resume(SERVER_NODE, edited).tick(0),
-            _ => at,
-        };
-        let mut made = Vec::new();
-        if let Some(m) = giver.filter(|_| !off && holds) {
-            let left: Vec<_> = m.handles.into_iter().filter(|h| h != handle).collect();
-            made.push(self.write(id, SET, Some(from), json!({"handles": left}), at)?);
-        }
-        if !on {
-            let mut handles = heir.filter(|m| !m.deleted).ok_or(NotMade::GONE)?.handles;
-            if !handles.iter().any(|h| h == handle) {
-                handles.push(handle.into());
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+
+        // Step 1: judge each entry alone.
+        let mut survivors: Vec<HandleMove> = Vec::with_capacity(moves.len());
+        // how many handles each member has now
+        let mut held: BTreeMap<String, isize> = BTreeMap::new();
+        for &(index, entry) in moves {
+            let payload = &entry["payload"];
+            let (handle, from, to) = (text(&payload["handle"]), text(&payload["from"]), text(&payload["to"]));
+            let from_op_id = derived_id(&self.id, &format!("{EDITS}:{index}"));
+            let to_op_id = derived_id(&self.id, &format!("{EDITS}:{index}:to"));
+            let (off, on) = match self
+                .made_before(&from_op_id, SET, &from)
+                .and_then(|off| Ok((off, self.made_before(&to_op_id, SET, &to)?)))
+            {
+                Ok(pair) => pair,
+                Err(e) if ingest::is_transient(&e) => return Err(e),
+                Err(e) => {
+                    let why = e.downcast_ref::<NotMade>().copied().unwrap_or(NotMade::UNPROCESSABLE);
+                    not_made.entry(why).or_default().insert(index);
+                    continue;
+                }
+            };
+            if off && on {
+                continue;
             }
-            made.push(self.write(to_id, SET, Some(to), json!({"handles": handles}), at)?);
+            let (giver, heir) = (self.member(&from)?, self.member(&to)?);
+            let holds = giver.as_ref().is_some_and(|m| m.handles.iter().any(|h| h == &handle));
+            if !off && !on && !holds {
+                not_made.entry(NotMade::Superseded).or_default().insert(index);
+                continue;
+            }
+            if on && !holds {
+                continue;
+            }
+            if !on && heir.as_ref().is_none_or(|m| m.deleted) {
+                not_made.entry(NotMade::GONE).or_default().insert(index);
+                continue;
+            }
+            let to_has = heir.as_ref().is_some_and(|m| m.handles.iter().any(|h| h == &handle));
+            for (id, row) in [(&from, &giver), (&to, &heir)] {
+                held.insert(id.clone(), row.as_ref().map_or(0, |m| m.handles.len()) as isize);
+            }
+            let entry = HandleMove { index, from_op_id, to_op_id, handle, from, to, off, on, holds, to_has };
+            let giving_up = entry.removes().then_some(entry.from.as_str());
+            if !on && handles::taken_unless(self.conn, &entry.handle, self.account, Some(&entry.to), giving_up)? {
+                not_made.entry(NotMade::TAKEN).or_default().insert(index);
+                continue;
+            }
+            survivors.push(entry);
         }
-        Ok(made)
+
+        // Steps 2-4: trim over-limit members, write removals then additions in one savepoint, and on a
+        // non-transient write failure roll back and restart without the failing entry.
+        loop {
+            let mut working = survivors.clone();
+            let mut over_limit: Vec<usize> = Vec::new();
+            let mut counts = held.clone();
+            working.iter().for_each(|m| m.count(&mut counts, 1));
+            while let Some(pos) = working.iter().rposition(|m| m.adds() && counts[&m.to] > MAX_CLAIMS as isize) {
+                let dropped = working.remove(pos);
+                dropped.count(&mut counts, -1);
+                over_limit.push(dropped.index);
+            }
+
+            let mut failed_at: Option<usize> = None;
+            let attempt = db::savepoint(self.conn, "unpack_handles", || {
+                let mut ops = Vec::new();
+                for m in &working {
+                    if !m.removes() {
+                        continue;
+                    }
+                    failed_at = Some(m.index);
+                    let Some(giver) = self.member(&m.from)? else { continue };
+                    if !giver.handles.iter().any(|h| h == &m.handle) {
+                        continue;
+                    }
+                    let stamp = stamp_for(giver.clock("handles"), at);
+                    let left: Vec<_> = giver.handles.into_iter().filter(|h| h != &m.handle).collect();
+                    ops.push(self.write(m.from_op_id.clone(), SET, Some(&m.from), json!({"handles": left}), stamp)?);
+                }
+                for m in &working {
+                    if m.on {
+                        continue;
+                    }
+                    failed_at = Some(m.index);
+                    let heir = self.member(&m.to)?.filter(|row| !row.deleted).ok_or(NotMade::GONE)?;
+                    let stamp = stamp_for(heir.clock("handles"), at);
+                    let mut handles = heir.handles;
+                    if !handles.iter().any(|h| h == &m.handle) {
+                        handles.push(m.handle.clone());
+                    }
+                    ops.push(self.write(m.to_op_id.clone(), SET, Some(&m.to), json!({"handles": handles}), stamp)?);
+                }
+                failed_at = None;
+                Ok(ops)
+            });
+
+            match attempt {
+                Ok(ops) => {
+                    if !over_limit.is_empty() {
+                        not_made.entry(NotMade::UNPROCESSABLE).or_default().extend(over_limit);
+                    }
+                    return Ok(ops);
+                }
+                Err(e) if ingest::is_transient(&e) => return Err(e),
+                Err(e) => {
+                    let Some(idx) = failed_at else { return Err(e) };
+                    let why = e.downcast_ref::<NotMade>().copied().unwrap_or_else(|| {
+                        tracing::warn!(
+                            header = %self.header.id,
+                            index = idx,
+                            error = %format!("{e:#}"),
+                            "a remap's planned change can't be applied"
+                        );
+                        NotMade::UNPROCESSABLE
+                    });
+                    not_made.entry(why).or_default().insert(idx);
+                    survivors.retain(|m| m.index != idx);
+                }
+            }
+        }
     }
 
     /// Move one switch to Trash, as undoing it by hand would: `front.change` on the front it was made on,
