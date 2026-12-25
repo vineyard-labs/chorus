@@ -220,7 +220,7 @@ impl Case {
             there.extend(taken.as_array().into_iter().flatten().map(|id| id.as_str().unwrap().to_string()));
         }
         let stamp = |(n, id): (usize, &String)| {
-            let mut o = json!(self.host.0.store.ops[id].op());
+            let mut o = json!(self.host.0.store.shown(id).unwrap());
             o["seq"] = json!(n + 1);
             for (key, value) in [("account_id", json!(me)), ("device_id", json!("tab"))] {
                 o[key] = value;
