@@ -23,20 +23,24 @@ struct Account {
 
 impl Account {
     fn new() -> Self {
+        Account::of(id(1))
+    }
+
+    fn of(me: String) -> Self {
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
-        conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(1)]).unwrap();
+        conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [&me]).unwrap();
         conn.execute(
             "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
              VALUES (?1,?2,?1,?1,'cli','key',0)",
-            params![id(2), id(1)],
+            params![id(2), &me],
         )
         .unwrap();
-        crate::access::scope::grant(&conn, &id(1), &format!("account:{}", id(1))).unwrap();
+        crate::access::scope::grant(&conn, &me, &format!("account:{me}")).unwrap();
         let caps = [chorus_core::sync::CAP_IDENT2, CAP_IDENT3, chorus_core::sync::CAP_IDENT4];
         let sess = ingest::Session {
             caps: caps.map(Into::into).to_vec(),
-            account_id: id(1),
+            account_id: me,
             device_id: id(2),
             sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
         };
@@ -48,7 +52,7 @@ impl Account {
             id: new_id(n, [7; 10]),
             kind: kind.into(),
             v: 1,
-            scope: format!("account:{}", id(1)),
+            scope: format!("account:{}", self.sess.account_id),
             entity_id: entity,
             hlc: Hlc::new(BASE as u64 + n, 0, 1),
             device_at: BASE + n as i64,
@@ -60,7 +64,7 @@ impl Account {
             member_id: None,
             payload,
             seq: None,
-            account_id: restore.then(|| id(1)),
+            account_id: restore.then(|| self.sess.account_id.clone()),
             device_id: restore.then(|| id(2)),
             occurred_at: None,
             received_at: None,
@@ -74,7 +78,7 @@ impl Account {
     fn switch(&self, n: u64, m: u8, restore: bool) -> Op {
         let entries = json!([{"subject_type": "member", "subject_id": member(m), "layer_id": "front"}]);
         let payload = json!({"action": "switch", "effective_at": BASE + n as i64, "entries": entries});
-        self.take(n, "front.change", Some(id(1)), payload, restore)
+        self.take(n, "front.change", Some(self.sess.account_id.clone()), payload, restore)
     }
 
     /// Three members, held review on, a split of the first, a switch to it (held: lineage), and a
@@ -186,4 +190,76 @@ fn a_chunk_fits_behind_other_frames_in_a_bounded_queue() {
             assert!(b * 4 <= max.max(2048));
         }
     }
+}
+
+/// What a purge does to a stored op, and to what is remembered of the log.
+fn rewrite(conn: &Connection, op: &str, payload: serde_json::Value) {
+    assert_eq!(conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", params![op, payload.to_string()]).unwrap(), 1);
+    crate::db::rotate_generation(conn).unwrap();
+}
+
+fn lists(conn: &Connection) -> (Vec<String>, Vec<String>) {
+    let me: String = conn.query_row("SELECT id FROM account WHERE kind = 'system'", [], |r| r.get(0)).unwrap();
+    let s = snapshot(conn, &me, "e").unwrap();
+    (s.erased.into_iter().collect(), s.purged.into_iter().collect())
+}
+
+/// I2a2c E2: the evidence names the purged ops the held ledger reads, and as deleted for good only one
+/// whose stored tombstone says so. An operator's purge of the same op is the other list.
+#[test]
+fn the_evidence_names_every_purged_ledger_op_by_what_its_tombstone_says() {
+    let _g = enable_ident3_for_test();
+    let a = Account::new();
+    let on = a.take(1, "pref.set", None, json!({"device": "", "key": HOLDS_ON, "value": true}), false).id;
+    let theme = a.take(2, "pref.set", None, json!({"device": "", "key": "theme", "value": "dark"}), false).id;
+    let person = a.take(3, "member.create", Some(member(1)), json!({"name": "m1"}), false).id;
+    let (one, two) = (a.switch(4, 1, false).id, a.switch(5, 1, false).id);
+    assert_eq!(lists(&a.conn), (vec![], vec![]));
+    rewrite(&a.conn, &one, json!({"purged": true}));
+    rewrite(&a.conn, &person, json!({"purged": true}));
+    rewrite(&a.conn, &theme, json!({"purged": true, "key": "theme"}));
+    assert_eq!(lists(&a.conn), (vec![], vec![one.clone()]), "no other kind and no other preference");
+    rewrite(&a.conn, &two, chorus_core::op::held_erased_payload());
+    assert_eq!(lists(&a.conn), (vec![two.clone()], vec![one.clone()]));
+    rewrite(&a.conn, &two, json!({"purged": true, "held_erase": true, "key": "x"}));
+    assert_eq!(lists(&a.conn), (vec![], vec![one.clone(), two.clone()]), "not the exact marker: no word to drop it");
+    rewrite(&a.conn, &on, json!({"purged": true, "key": HOLDS_ON}));
+    assert_eq!(lists(&a.conn).1, [on, one, two], "the turn-on's tombstone, whatever became of the ledger");
+}
+
+/// Between purges only what is new in the log is read, a tombstone a restore brings back included; and
+/// what a rolled back write saw is not remembered.
+#[test]
+fn purged_ops_are_found_without_reading_the_log_again() {
+    let _g = enable_ident3_for_test();
+    // an account of its own: what is remembered is kept by account, for every test of this process
+    let mut a = Account::of(id(201));
+    a.take(1, "pref.set", None, json!({"device": "", "key": HOLDS_ON, "value": true}), false);
+    let old = a.switch(2, 1, false).id;
+    assert_eq!(lists(&a.conn), (vec![], vec![]));
+    // a stored op changed without a new generation: seen only by a read of the whole log
+    let quietly = |conn: &Connection, op: &str| {
+        conn.execute("UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [op]).unwrap();
+    };
+    quietly(&a.conn, &old);
+    assert_eq!(lists(&a.conn), (vec![], vec![]), "the log is not read again");
+    // (as a restore copy of a tombstone comes in)
+    let back = a.switch(3, 1, false).id;
+    quietly(&a.conn, &back);
+    assert_eq!(lists(&a.conn), (vec![], vec![back.clone()]), "only past what was read");
+
+    let tx = a.conn.transaction().unwrap();
+    tx.execute("DELETE FROM op WHERE id = ?1", [&back]).unwrap();
+    assert_eq!(lists(&tx), (vec![], vec![]), "a remembered id is looked up again");
+    drop(tx);
+    a.conn.execute_batch("BEGIN").unwrap();
+    a.switch(4, 1, false);
+    assert_eq!(lists(&a.conn).1, std::slice::from_ref(&back));
+    a.conn.execute_batch("ROLLBACK").unwrap();
+    // the next op takes the seq the rolled back one had
+    let next = a.switch(5, 1, false).id;
+    quietly(&a.conn, &next);
+    assert_eq!(lists(&a.conn).1, [back.clone(), next.clone()]);
+    crate::db::rotate_generation(&a.conn).unwrap();
+    assert_eq!(lists(&a.conn).1, [old, back, next], "another generation: the whole log");
 }

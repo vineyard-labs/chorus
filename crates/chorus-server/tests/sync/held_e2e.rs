@@ -685,6 +685,11 @@ async fn e2e_crash_after_commit_and_stale_device_purge() {
     phone.drain().await;
     laptop.drain().await;
     follower_never_sees(&s, &watch, &held, None, "both back");
+    // an operator's purge leaves the devices their copy (D-463), and they show what the server shows
+    for d in [&mut laptop, &mut phone] {
+        agree(&s, d, "back after the purge");
+        assert!(!chorus_core::op::is_purged(&d.rows[&held_switch].payload), "{} lost its copy", d.name);
+    }
     // the next live switch is what the follower sees again
     let kit = set.id("Kit").to_string();
     switch(&mut phone, &kit).await;
@@ -698,6 +703,60 @@ async fn e2e_crash_after_commit_and_stale_device_purge() {
         let _g = held::enable_ident3_for_test();
         let ledger = held::load_whole_ledger(&s.conn(), &phone.account()).unwrap().unwrap();
         assert!(!ledger.items.iter().any(|i| i.op_id == held_switch), "a purged op holds nothing");
+    }
+    drop((phone, laptop));
+    drop(s);
+}
+
+/// I2a2c E2: a held change deleted for good on one device while another is offline. No op says so to the
+/// other (a purge has no op of its own, and no digest changes with it): the evidence it is sent when it
+/// comes back does, and it drops the content, also from what it saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_erase_reaches_offline_device_through_evidence() {
+    let dir = common::TestDir::new("held-e2e-erase");
+    let cfg = config(dir.join("data"), &dir.join("backups"));
+    let mut s = serve(cfg, true).await;
+    let sys = enrol(&s, auth::InviteKind::System, 61, "stars").await;
+    let lap = link(&s, &sys, 62).await;
+    let mut phone = Dev::new("phone", &sys, 1);
+    let mut laptop = Dev::new("laptop", &lap, 2);
+    phone.connect(&s).await;
+    phone.drain().await;
+    let set = held_account(&mut phone, ["Zed", "Zia", "Zoe", "Kit"]).await;
+    let zed = set.id("Zed").to_string();
+    let held_switch = switch(&mut phone, &zed).await;
+    phone.drain().await;
+    laptop.connect(&s).await;
+    caught_up(&s, &mut laptop, std::slice::from_ref(&held_switch)).await;
+    assert_eq!(held_items(&s, &phone.account()).len(), 1);
+    laptop.drop_socket();
+    phone.drop_socket();
+    // the server's side of the erase is I2a2c step 8: a purge that leaves the marked tombstone
+    let cfg = s.stop().await;
+    {
+        let _g = held::enable_ident3_for_test();
+        let lock = ServerLock::hold(&cfg).unwrap();
+        let mut conn = chorus_server::open_for_server(&cfg, &lock).unwrap();
+        chorus_server::purge::run(&cfg, &mut conn, &chorus_server::purge::Target::Op(held_switch.clone()), "test")
+            .unwrap();
+        let marked = chorus_core::op::held_erased_payload().to_string();
+        conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", [&held_switch, &marked]).unwrap();
+    }
+    s = serve(cfg, true).await;
+    for d in [&mut laptop, &mut phone] {
+        d.reload();
+        assert!(d.rows[&held_switch].payload.to_string().contains(&zed), "{} has it, offline", d.name);
+        d.connect(&s).await;
+        while d.step(Q).await.is_some() {
+            own_view_holds(&s, d, "back after the erase");
+        }
+        agree(&s, d, "back after the erase");
+        assert_eq!(d.rows[&held_switch].payload, chorus_core::op::held_erased_payload(), "{} saved it", d.name);
+        d.reload();
+        assert!(chorus_core::op::is_held_erased(&d.replica.store.ops[&held_switch].payload));
+        d.connect(&s).await;
+        d.drain().await;
+        agree(&s, d, "opened again");
     }
     drop((phone, laptop));
     drop(s);
