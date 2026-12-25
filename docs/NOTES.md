@@ -1095,11 +1095,10 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   tombstone can stand under a message somebody else wrote, and a rule without the scope would keep it there.
 - **The purge lists have a name of their own** (`held_wire::purges_id`, in the head), beside `lists_id`:
   in it, a core from before them would refuse every advance. The queue's slot compares both.
-- **No index finds purged ops**, and evidence goes out with every switch. `held/evidence.rs`
-  (`purged_ops`) reads an account's log for them once per `server_meta` generation and purge counter
-  and then only past the last seq read; every id is looked up again before it is sent. A code path
-  that writes a tombstone must move one of the two in the same transaction, or devices are not told
-  until the server starts again.
+- **Purged ops are found by an index of their own** (`op_purged_ledger`, migration 0051), and evidence goes
+  out with every switch: `held/evidence.rs` (`purged_ops`) reads it each time and keeps nothing, so no
+  code that writes a tombstone has to tell it. The query must repeat the index's `WHERE` word for word
+  (`held::purged_where`), or SQLite reads the scope's whole log; a test looks at the plan.
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.

@@ -8,10 +8,7 @@
 //!
 //! Reading it folds nothing: the evidence is what [`super::inspect_account`] validates, the same the
 //! server's own readers fold with, and a device runs that fold itself (`held::restore_evidence`).
-//! No whole log is read, but for the first question after a start or a purge about which ops are
-//! purged ([`purged_ops`]).
-
-use std::sync::{LazyLock, Mutex};
+//! No whole log is read, not for the account's purged ops either ([`purged_ops`]).
 
 use super::*;
 use chorus_core::identity::held_wire;
@@ -49,59 +46,27 @@ pub fn snapshot(conn: &Connection, account: &str, epoch: &str) -> anyhow::Result
     Ok(Snapshot { account_id: account.into(), epoch: epoch.into(), covered, evidence, erased, purged })
 }
 
-/// The purged ops of an account's log this process has found, up to a seq.
-struct Found {
-    /// `server_meta`'s generation and purge counter then: a purge, a rebuild and a restore move one, and
-    /// nothing else rewrites a stored op.
-    of: (String, i64),
-    through: i64,
-    ids: Vec<String>,
-}
-
-static FOUND: LazyLock<Mutex<HashMap<String, Found>>> = LazyLock::new(Default::default);
-
-/// Every purged op the held ledger reads (the turn-on's tombstone too), as the two lists of a
-/// [`Snapshot`]: deleted for good ([`chorus_core::op::is_held_erased`]), and any other.
-///
-/// Evidence goes out with every switch, and no index finds these in a log of any length, so the log is
-/// read once for each generation and then only past what was read. A code path that writes a tombstone
-/// must therefore rotate the generation, as a purge does. What is remembered is where to look, never the
-/// answer: each op found is read again here, so an `erased` id is always one whose stored payload says
-/// so. Nothing is remembered from inside a write that may still roll back.
-fn purged_ops(conn: &Connection, account: &str, to: i64) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
-    let scope = format!("account:{account}");
-    let of = (crate::db::generation(conn)?, crate::backup::generation(conn)?);
-    let known = || FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    let (through, mut ids) = known().get(account).filter(|f| f.of == of).map_or((0, Vec::new()), |f| {
-        // an older read may ask after a newer one: what it can't see yet, the read below leaves out
-        (f.through, f.ids.clone())
-    });
-    if to > through {
-        let mut st = conn.prepare_cached(&format!(
-            "SELECT id FROM op WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 AND status = 'applied' AND {LEDGER_KINDS}
-             AND {}",
-            crate::data_locations::is_purged_sql("op")
-        ))?;
-        for id in st.query_map(params![&scope, through, to], |r| r.get::<_, String>(0))? {
-            ids.push(id?);
-        }
-        // (a database without a generation cannot say when its rows changed)
-        if !of.0.is_empty() && (conn.is_autocommit() || read_only(conn)?) {
-            let found = Found { of, through: to, ids: ids.clone() };
-            known().insert(account.to_string(), found);
-        }
-    }
+/// Every purged op up to `to` that the held ledger reads (the turn-on's tombstone too), as the two lists of
+/// a [`Snapshot`]: deleted for good ([`chorus_core::op::is_held_erased`]), and any other. Read through an
+/// index of their own (0051), so a purge has nobody's log read again.
+pub(super) fn purged_ops(
+    conn: &Connection,
+    account: &str,
+    to: i64,
+) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let [listed, _] = purged_statements();
     let (mut erased, mut purged) = (BTreeSet::new(), BTreeSet::new());
-    let mut st =
-        conn.prepare_cached("SELECT kind, payload FROM op WHERE id = ?1 AND scope = ?2 AND status = 'applied'")?;
-    for id in ids {
-        let row: Option<(String, String)> =
-            st.query_row(params![&id, &scope], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let Some((kind, payload)) = row.map(|(k, p)| (k, crate::oplog::parse_payload(&p))) else { continue };
-        let ours = kind != "pref.set" || payload[chorus_core::op::PREF_TOMBSTONE_KEY] == core_held::HOLDS_ON;
-        if ours && chorus_core::op::is_held_erased(&payload) {
+    let mut st = conn.prepare_cached(&listed)?;
+    let mut rows = st.query(params![format!("account:{account}"), to])?;
+    while let Some(r) = rows.next()? {
+        let (id, kind) = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+        let payload = crate::oplog::parse_payload(&r.get::<_, String>(2)?);
+        if kind == "pref.set" && payload[chorus_core::op::PREF_TOMBSTONE_KEY] != core_held::HOLDS_ON {
+            continue;
+        }
+        if chorus_core::op::is_held_erased(&payload) {
             erased.insert(id);
-        } else if ours && chorus_core::op::is_purged(&payload) {
+        } else if chorus_core::op::is_purged(&payload) {
             purged.insert(id);
         }
     }

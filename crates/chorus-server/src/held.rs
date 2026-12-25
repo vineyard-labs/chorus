@@ -554,6 +554,24 @@ pub(crate) const FRONT_TARGET_WHERE: &str =
 const HOLDS_ON_WHERE: &str = "status = 'applied' AND kind = 'pref.set'
            AND json_valid(payload) AND json_extract(payload, '$.key') = 'identity.holds_on'";
 
+/// The purged ops among them, as the partial index `op_purged_ledger` (0051) states them.
+fn purged_where() -> String {
+    format!("status = 'applied' AND {LEDGER_KINDS} AND {}", crate::data_locations::is_purged_sql("op"))
+}
+
+/// The two questions about them: which there are up to a seq ([`evidence`]), and whether there is any that
+/// counts for the account's evidence ([`account_has_purged_held_op`]).
+fn purged_statements() -> [String; 2] {
+    let purged = purged_where();
+    [
+        format!("SELECT id, kind, payload FROM op WHERE scope = ?1 AND seq <= ?2 AND {purged}"),
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM op WHERE scope = ?1 AND {purged}
+               AND (kind GLOB 'front.*' OR kind GLOB 'remap.*' OR id = ?2))"
+        ),
+    ]
+}
+
 thread_local! {
     static WHOLE_LOADS: Cell<u64> = const { Cell::new(0) };
 }
@@ -1580,21 +1598,8 @@ pub fn own_mask(conn: &Connection, account: &str) -> anyhow::Result<chorus_core:
 }
 
 fn account_has_purged_held_op(conn: &Connection, account: &str, t_held_op: Option<&str>) -> anyhow::Result<bool> {
-    let scope = format!("account:{account}");
-    let purged_sql = crate::data_locations::is_purged_sql("op");
-    let found: bool = conn.query_row(
-        &format!(
-            "SELECT EXISTS(
-                SELECT 1 FROM op
-                WHERE scope = ?1 AND status = 'applied'
-                  AND (kind LIKE 'front.%' OR kind LIKE 'remap.%' OR (?2 IS NOT NULL AND id = ?2))
-                  AND {purged_sql}
-             )"
-        ),
-        params![scope, t_held_op],
-        |r| r.get(0),
-    )?;
-    Ok(found)
+    let [_, any] = purged_statements();
+    Ok(conn.prepare_cached(&any)?.query_row(params![format!("account:{account}"), t_held_op], |r| r.get(0))?)
 }
 
 /// Why one unmarked account's stored ledger cannot be backed up; `None`: it can. This is the whole

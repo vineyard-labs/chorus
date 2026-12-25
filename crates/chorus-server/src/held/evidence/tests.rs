@@ -192,10 +192,9 @@ fn a_chunk_fits_behind_other_frames_in_a_bounded_queue() {
     }
 }
 
-/// What a purge does to a stored op, and to what is remembered of the log.
+/// What a purge does to a stored op.
 fn rewrite(conn: &Connection, op: &str, payload: serde_json::Value) {
     assert_eq!(conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", params![op, payload.to_string()]).unwrap(), 1);
-    crate::db::rotate_generation(conn).unwrap();
 }
 
 fn lists(conn: &Connection) -> (Vec<String>, Vec<String>) {
@@ -227,39 +226,36 @@ fn the_evidence_names_every_purged_ledger_op_by_what_its_tombstone_says() {
     assert_eq!(lists(&a.conn).1, [on, one, two], "the turn-on's tombstone, whatever became of the ledger");
 }
 
-/// Between purges only what is new in the log is read, a tombstone a restore brings back included; and
-/// what a rolled back write saw is not remembered.
+/// Every tombstone is found at once, whoever wrote it and without another generation: an erase, or one a
+/// restore brings back. Nothing is remembered, so a write that is rolled back leaves nothing behind. (That
+/// the log is not read for it is `held/tests.rs`, `purged_ops_are_found_by_their_index`.)
 #[test]
-fn purged_ops_are_found_without_reading_the_log_again() {
+fn a_tombstone_is_found_as_soon_as_it_is_written() {
     let _g = enable_ident3_for_test();
-    // an account of its own: what is remembered is kept by account, for every test of this process
-    let mut a = Account::of(id(201));
+    let mut a = Account::new();
     a.take(1, "pref.set", None, json!({"device": "", "key": HOLDS_ON, "value": true}), false);
     let old = a.switch(2, 1, false).id;
     assert_eq!(lists(&a.conn), (vec![], vec![]));
-    // a stored op changed without a new generation: seen only by a read of the whole log
     let quietly = |conn: &Connection, op: &str| {
         conn.execute("UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [op]).unwrap();
     };
     quietly(&a.conn, &old);
-    assert_eq!(lists(&a.conn), (vec![], vec![]), "the log is not read again");
-    // (as a restore copy of a tombstone comes in)
+    assert_eq!(lists(&a.conn), (vec![], vec![old.clone()]), "with no new generation");
     let back = a.switch(3, 1, false).id;
     quietly(&a.conn, &back);
-    assert_eq!(lists(&a.conn), (vec![], vec![back.clone()]), "only past what was read");
+    assert_eq!(lists(&a.conn).1, [old.clone(), back.clone()]);
 
     let tx = a.conn.transaction().unwrap();
     tx.execute("DELETE FROM op WHERE id = ?1", [&back]).unwrap();
-    assert_eq!(lists(&tx), (vec![], vec![]), "a remembered id is looked up again");
+    assert_eq!(lists(&tx).1, std::slice::from_ref(&old));
     drop(tx);
     a.conn.execute_batch("BEGIN").unwrap();
-    a.switch(4, 1, false);
-    assert_eq!(lists(&a.conn).1, std::slice::from_ref(&back));
+    let undone = a.switch(4, 1, false).id;
+    quietly(&a.conn, &undone);
+    assert_eq!(lists(&a.conn).1.len(), 3);
     a.conn.execute_batch("ROLLBACK").unwrap();
     // the next op takes the seq the rolled back one had
     let next = a.switch(5, 1, false).id;
     quietly(&a.conn, &next);
-    assert_eq!(lists(&a.conn).1, [back.clone(), next.clone()]);
-    crate::db::rotate_generation(&a.conn).unwrap();
-    assert_eq!(lists(&a.conn).1, [old, back, next], "another generation: the whole log");
+    assert_eq!(lists(&a.conn).1, [old, back, next]);
 }

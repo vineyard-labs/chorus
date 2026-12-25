@@ -71,6 +71,44 @@ fn the_frontier_reads_its_indexes_with_and_without_analyze() {
     check("after ANALYZE");
 }
 
+/// What goes out with every switch, and what a backup asks of each account, reads the purged ops alone: both
+/// seek `op_purged_ledger` (0051), with and without statistics, and find what a read of every op finds.
+#[test]
+fn purged_ops_are_found_by_their_index() {
+    let conn = database();
+    let scope = format!("account:{A}");
+    let ops: Vec<(String, String)> = conn
+        .prepare("SELECT id, kind FROM op WHERE scope = ?1 AND seq % 97 = 0")
+        .unwrap()
+        .query_map([&scope], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for (n, (id, _)) in ops.iter().enumerate() {
+        let marked = if n % 2 == 0 { json!({"purged": true}) } else { chorus_core::op::held_erased_payload() };
+        conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", params![id, marked.to_string()]).unwrap();
+    }
+    let want: BTreeSet<&str> = ops.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(want.len() > 5 && ops.iter().all(|(_, k)| k.starts_with("front.")), "{ops:?}");
+    let [listed, any] = purged_statements();
+    let check = |when: &str| {
+        for (sql, p) in [
+            (&listed, plan(&conn, &listed, params![&scope, 5000])),
+            (&any, plan(&conn, &any, params![&scope, None::<String>])),
+        ] {
+            assert!(p.contains("SEARCH op USING INDEX op_purged_ledger (scope=?"), "{when}: {sql}\n{p}");
+        }
+        let (erased, purged) = evidence::purged_ops(&conn, A, 5000).unwrap();
+        assert!(erased.len() > 2 && purged.len() > 2);
+        assert_eq!(erased.iter().chain(&purged).map(String::as_str).collect::<BTreeSet<_>>(), want, "{when}");
+        assert!(account_has_purged_held_op(&conn, A, None).unwrap());
+        assert!(!account_has_purged_held_op(&conn, B, None).unwrap());
+    };
+    check("before ANALYZE");
+    conn.execute_batch("ANALYZE").unwrap();
+    check("after ANALYZE");
+}
+
 /// Evidence that names an op the whole log does not hold (another kind, another account, not applied)
 /// brings nothing into the frontier (S1 review, L2).
 #[test]
