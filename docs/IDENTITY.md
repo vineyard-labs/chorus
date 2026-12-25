@@ -2405,12 +2405,14 @@ compares every surface of two other accounts before, while a remap with a plan w
   `answer`) and nothing else: held ops are out of the projection and of `remaps()`. It has the switch as it counts
   (after its corrections) with its time and today's heirs, so no app reads a held op's own payload to place it.
   `checking` says that some may not be listed yet: an empty list then means nothing. Whether a change may be
-  deleted for good is asked at the press (`canEraseHeld`). What both apps say and write for it is
-  `fixtures/identity/held/{ui_cards,place_trash,sync_issues}.json`.
+  deleted for good is asked at the press (`canEraseHeld`). `outcomes` has only ops with an item: a remap or switch that a
+  held remap clashed with has none. `at` is the time a change counts at, the same on its item and in `ops`.
+  What both apps say and write for it is `fixtures/identity/held/{ui_cards,place_trash,sync_issues}.json`, whose views
+  are core's own answers to the logs beside them (`replica/held/tests/fixtures.rs`).
 - **Actions** (owner): **Apply all**, **Apply <device>'s** (one per device), **Discard all** ("Keep
   the last online switch and set these aside?", confirmed), and per item; on a card whose op was
   never applied, also **Delete forever** (§8.7).
-- **Record**: `front.review_resolve` v2 `{review_id: "held:<item>", resolution}`, one per item, in
+- **Record**: `front.review_resolve` v2 `{review_id: "held:<item>", resolution}` with no `entity_id`, one per item, in
   one batch; LWW per item like v1. One op's items show as one card with every reason ("arrived
   late, and Kit is now Kb and Kc"); "Place this change" on it writes `replaced` with the same `by`
   for each of that op's waiting whole-op items, since the user has seen them together.

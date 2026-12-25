@@ -82,7 +82,8 @@ export interface HeldView {
   paused: boolean;
   waiting_remaps: number;
   items: HeldItem[];
-  outcomes: Record<string, { state: 'waiting' | 'trash' | 'applied' | 'replaced' | 'erased'; by?: string[] }>;
+  /** Only of ops with an item: one a held change clashed with has none. */
+  outcomes: Record<string, { state: 'waiting' | 'trash' | 'applied' | 'replaced' | 'erased'; by?: string[] } | undefined>;
   ops: Record<string, HeldOp>;
 }
 
