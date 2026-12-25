@@ -771,16 +771,25 @@ discarded, reversed), not by every switch.
   counter with the server's node. That is after the header and before the device's next write, also when
   the device's clock is ahead and it only counts up, so anything the person changed after confirming
   wins and is recorded `superseded`. Entries need no order among themselves: no two write one field.
-- `handle.move` reads both members' lists as they are now, takes the handle off one and puts it on the
-  other, both or neither. If a handle edit of either is at or above the stamp (another move of the plan
-  is), both ops are stamped just after it. It is superseded only when `from` no longer has the handle.
-- An entry stands alone: judged as a pushed op (`ingest::refusal_of`) and stored in a savepoint of its
-  own before the next is judged. What can't be made is recorded by code: `gone` (no such member or group
-  in this account, or a deleted group), `deleted` (a deleted member archived or added to a group),
-  `taken`, `id_taken` (another op has the derived id), else `unprocessable`. Only a lock or a full disk
-  fails the push, which is sent again.
+- `handle.move` entries of `edits` are judged together on their end state (D-552) so handle swaps and
+  cycles at the 5-handle limit succeed whole: (1) each entry is judged alone first (`id_taken`,
+  `superseded` when `from` no longer holds the handle, `gone`, and `taken` ignoring a holder giving the
+  handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
+  member exceeds 5 the last entry in plan order adding to an over-limit member is dropped
+  (`unprocessable`), re-running `taken` if any entry was dropped; (3) in one savepoint all removals are
+  written and then all additions, in plan order, each op judged by `ingest::refusal_of` and stamped
+  strictly above its own member's fresh `handles` clock and never below `at`; (4) a non-transient write
+  refusal or failure rolls back the savepoint, records that entry's code and restarts without it (a
+  transient error still fails the push); (5) a half lost in a restore rebases on its member's current
+  list and stamps strictly above that member's clock, never taking the other half's stamp.
+- Every other entry (`member.archive`, `group.add_member`, Trash) stands alone: judged as a pushed op
+  (`ingest::refusal_of`) and stored in a savepoint of its own before the next is judged. What can't be
+  made is recorded by code: `gone` (no such member or group in this account, or a deleted group),
+  `deleted` (a deleted member archived or added to a group), `taken`, `id_taken` (another op has the
+  derived id), else `unprocessable`. Only a lock or a full disk fails the push, which is sent again.
 - After a restore, the server's own ops that a device pushed back are passed over, and only what is
-  missing is made, with the ids and stamps it had.
+  missing is made, with the ids it had (handle-move halves rebased and stamped strictly above their
+  member's fresh `handles` clock, D-552).
 - The Trash part is made on a fold only, never by a release, after the edits. Each switch is moved as by
   hand: `gone` when the account has no such switch, `superseded` when the person moved it to Trash, took
   it out or amended it later (the amendment by the orchestrator's default of 2026-12-24, which the owner
