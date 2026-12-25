@@ -2195,8 +2195,10 @@ fn queue_for_front(
                 }
             }
             let sees = earlier.last().map_or(&shown.view, |r| &r.q.view);
-            // so may who is as an undone switch had them, by one that had nothing to tell then (D-550)
-            let anew = untold((&turned.0, &turned.1), &view, sees);
+            // so may who is as an undone switch had them, by one that had nothing to tell then (D-550); but who may not
+            // be seen any more goes without waiting for that
+            let went = s.narrow(&ctx.id, &turned.1, audience);
+            let anew = untold((&turned.0, &went), &view, sees);
             let gone = base.iter().any(|e| !has(&seen, e) && has(&shown.view, e));
             if anew || gone || seen.iter().any(|e| !has(&base, e) && !has(&shown.view, e)) {
                 last.due = last.due.max(usual(last.q.draws));
