@@ -83,7 +83,7 @@ object SyncIssues {
     private const val BEFORE_UPDATE = "made_before_update"
     private const val NOT_UNPACKED = "remap_unpacked"
     const val APPLIED = "already_applied"
-    private const val ERASED = "already_erased"
+    const val ERASED = "already_erased"
 
     /** The held change an item is of: a held item's id is `held:<op>`, or `held:<op>#<reason>`. */
     private fun heldOp(item: String): String? = item.takeIf { it.startsWith("held:") }?.removePrefix("held:")?.substringBefore('#')
@@ -133,7 +133,7 @@ object SyncIssues {
                 }
                 about(issue) != null -> when {
                     // the change is gone, so it can't be looked at again
-                    group.any { it.code == ERASED } -> Card(group, "Change not placed", listOf("This change was deleted forever on another device."))
+                    group.any { it.code == ERASED } -> Card(group, "Change not placed", listOf(HeldUi.ERASED_ELSEWHERE))
                     group.any { it.code == APPLIED } -> Card(group, "Change not deleted", listOf(HeldUi.NOT_ERASED))
                     else -> Card(group, "Change not saved", listOf(HeldUi.REFUSED))
                 }

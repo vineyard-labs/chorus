@@ -136,6 +136,7 @@ class HeldPlaceTrashTest {
         val entries = change.payload.rowsOf("entries")
         assertEquals("everybody once", listOf("kit", "kb", "kc", "kd"), entries.map { it.getString("subject_id") })
         assertEquals("one primary", listOf(false, true, false, false), entries.map { it.getBoolean("is_primary") })
+        assertEquals("and the sheet marks them", "member" to "kb", HeldPlace.primary(p, start))
         assertEquals("kit's", entries[1].getString("text"))
     }
 
@@ -143,10 +144,17 @@ class HeldPlaceTrashTest {
         val p = one("""{"action":"add","entry":{"subject_type":"member","subject_id":"kit","layer_id":"co","is_primary":true}}""", HeldAsked("kit", listOf("kb", "kc"), false))
         assertTrue(HeldPlace.layered(p))
         var picks = HeldPlace.start(p)
-        picks = HeldPlace.toggle(p, picks, "kit", "kb")
-        picks = HeldPlace.toggle(p, picks, "kit", "kc")
+        val rows = listOf("kb", "kc", "moss")
+        picks = HeldPlace.toggle(p, picks, "kit", "kb", rows)
+        assertEquals("member" to "kc", HeldPlace.primary(p, picks))
+        picks = HeldPlace.toggle(p, picks, "kit", "kb", rows)
+        assertEquals("ticked again, it is as if it never was", HeldPlace.start(p), picks)
+        assertEquals("member" to "kb", HeldPlace.primary(p, picks))
+        picks = HeldPlace.toggle(p, picks, "kit", "kb", rows)
+        picks = HeldPlace.toggle(p, picks, "kit", "kc", rows)
+        assertNull(HeldPlace.primary(p, picks))
         assertEquals("Pick who this was.", HeldPlace.problem(p, picks))
-        picks = HeldPlace.toggle(p, picks, "kit", "moss")
+        picks = HeldPlace.toggle(p, picks, "kit", "moss", rows)
         picks = HeldPlace.onLayer(picks, "kit", "moss", "front")
         assertNull(HeldPlace.problem(p, picks))
         val op = ops(p, picks).first().payload
@@ -292,6 +300,32 @@ class HeldPlaceTrashTest {
         assertTrue(later.cards.single().deleting)
     }
 
+    /** An empty list says nothing while core is checking, on the page as under the heading (IDENTITY §8.5). */
+    @Test fun anEmptyTrashIsSaidToBeEmptyOnlyWhenItIs() {
+        val words = HeldWords({ it }, date = { "" })
+        val checking = "Checking held changes. Some may not be listed yet."
+        fun says(view: String?, any: Boolean = false) = view?.let(::JSONObject).let { v -> HeldUi.trashEmpty(v, v?.let { HeldUi.trash(it, words) }, any) }
+        assertEquals("without held review, as ever", "Trash is empty", says("""{"on":false}"""))
+        assertEquals("Trash is empty", says("""{"on":true,"checking":false}"""))
+        assertEquals(checking, says("""{"on":true,"checking":true}"""))
+        assertEquals("a tab or a search without any of it", "Nothing here", says("""{"on":true,"checking":true}""", any = true))
+        assertNull("not known yet", says(null))
+        assertNull("nor read yet", HeldUi.trashEmpty(JSONObject("""{"on":true}"""), null, false))
+        assertEquals(listOf(checking, "Nothing set aside."), listOf(true, false).map { HeldUi.trash(JSONObject().put("on", true).put("checking", it), words).empty })
+    }
+
+    /** What never changes comes first: connecting doesn't help there. */
+    @Test fun whyItCannotBeDeletedSaysWhatLastsFirst() {
+        fun why(name: String): String? {
+            val input = JSONObject(case(name).getJSONObject("input").toString()).put("can_erase", JSONArray()).put("status", "offline")
+            return aside(input, input.getJSONObject("view").put("checking", true)).cards.single().whyNot
+        }
+        assertEquals("Can't be deleted forever: it created members.", why("a remap that created members"))
+        assertEquals("Can't be deleted forever: its edits were already handled.", why("a remap whose edits were handled"))
+        assertNull("nothing to say, connected or not", why("a restored switch"))
+        assertEquals("Connect to your server to delete forever.", why("a remap that can be deleted"))
+    }
+
     /** Core can't say `paused` yet: these two are made by hand from its answers. */
     @Test fun android_held_place_and_trash_while_paused() {
         val input = JSONObject(case("a remap that can be deleted").getJSONObject("input").toString())
@@ -327,7 +361,7 @@ class HeldPlaceTrashTest {
         val ui = File(requireNotNull(System.getProperty("chorus.manifest"))).parentFile!!.resolve("kotlin/garden/vayne/chorus/ui")
         val trash = ui.resolve("Trash.kt").readText()
         assertTrue("rememberHeld(chorus, model, trash = true" in trash)
-        assertTrue("held.isEmpty() && all.isEmpty()" in trash)
+        assertTrue("HeldUi.trashEmpty(LocalHeldView.current, aside.screen.section, held.isNotEmpty() || all.isNotEmpty())" in trash)
         assertTrue("PlaceHeldDrawer(" in ui.resolve("WaitingForYou.kt").readText())
         assertFalse("who it was is asked by HeldPlace alone", "heirs" in ui.resolve("PlaceHeldDrawer.kt").readText())
     }

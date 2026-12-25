@@ -149,7 +149,10 @@ class HeldDeskTest {
         assertTrue(desk.now.acted)
         assertEquals(HeldUi.CHANGED, desk.now.error)
         desk.quiet()
-        assertNull(desk.now.error)
+        assertEquals("it stands nowhere else, so it stays", HeldUi.CHANGED, desk.now.error)
+        desk.press(HeldUi.DISCARD_ALL, null, desk.now.section!!.cards)
+        assertNull("until the next press", desk.now.error)
+        desk.close()
         assertTrue(app.asked.isNotEmpty())
     }
 
@@ -207,6 +210,50 @@ class HeldDeskTest {
         assertNull("an hour later nobody asks any more", desk.now.said)
     }
 
+    /** The server confirms an answer also when it changes nothing any more. */
+    @Test fun whatIsSaidIsWhatBecameOfTheChange() {
+        fun after(press: String, state: String?, said: String?) = desk("a", "b") { desk, app ->
+            desk.tap(press, "a")
+            app.statuses["op-1"] = "confirmed"
+            if (state == null) app.states.remove("a") else app.states["a"] = state
+            desk.again(app)
+            assertEquals("$press, then $state", said, desk.now.said)
+            assertNull(desk.now.error)
+        }
+        after(HeldUi.APPLY, "applied", "Applied.")
+        after(HeldUi.SET_ASIDE, "trash", "Set aside in Trash.")
+        // deleted for good on another device, answered later there, or waiting for its other reason
+        for (press in listOf(HeldUi.APPLY, HeldUi.SET_ASIDE)) {
+            after(press, null, "This change was deleted forever on another device.")
+            after(press, "erased", "This change was deleted forever on another device.")
+            after(press, "waiting", null)
+        }
+        after(HeldUi.APPLY, "trash", null)
+        after(HeldUi.SET_ASIDE, "applied", null)
+        // several: only what is true of all of them
+        val view = JSONObject("""{"outcomes":{"a":{"state":"applied"},"b":{"state":"trash"}}}""")
+        assertEquals("Applied.", HeldUi.became(HeldUi.APPLY_ALL, view, setOf("a")))
+        assertNull(HeldUi.became(HeldUi.APPLY_ALL, view, setOf("a", "b")))
+        assertNull(HeldUi.became(HeldUi.APPLY_ALL, view, setOf("a", "gone")))
+        assertNull("a list that may be short can't say it is gone", HeldUi.became(HeldUi.APPLY, JSONObject("""{"checking":true}"""), setOf("a")))
+        val placed = JSONObject("""{"outcomes":{"a":{"state":"replaced"},"b":{"state":"waiting"}}}""")
+        assertEquals("Applied.", HeldUi.became(HeldUi.PLACE, placed, setOf("a")))
+        assertNull(HeldUi.became(HeldUi.PLACE, placed, setOf("b")))
+        assertEquals("Back in Waiting for you.", HeldUi.became(HeldUi.RESTORE, placed, setOf("b")))
+        assertNull(HeldUi.became(HeldUi.RESTORE, placed, setOf("a")))
+    }
+
+    @Test fun anAnswerToWhatWasDeletedMeanwhileSaysSo() = desk("a") { desk, app ->
+        desk.tap(HeldUi.APPLY, "a")
+        app.refuse("op-1", "already_erased", "the change this was placed for is deleted for good"); app.states.remove("a")
+        desk.again(app)
+        assertEquals("This change was deleted forever on another device.", desk.now.error)
+        desk.quiet()
+        assertNotNull(desk.now.error)
+        desk.leave()
+        assertNull("gone with the page", desk.now.error)
+    }
+
     @Test fun aRefusalPutsTheCardBackThoughCoresAnswerReadsAsBefore() = desk("a") { desk, app ->
         val before = app.answer()
         desk.show(before, app.now)
@@ -255,6 +302,16 @@ class HeldDeskTest {
         assertNull(fresh.now.said)
     }
 
+    @Test fun appliedOrPlacedElsewhereWhileItWasBeingDeleted() {
+        for (state in listOf("applied", "replaced")) desk("a", "b") { desk, app ->
+            desk.press(HeldUi.ERASE, desk.card("a"), emptyList()); desk.confirm()
+            app.states["a"] = state
+            desk.again(app)
+            assertEquals(state, "It became part of your history on another device.", desk.now.error)
+            assertNull(desk.now.said)
+        }
+    }
+
     @Test fun aRefusedDeletionGivesTheButtonsBackWithTheReason() = desk("a", "b") { desk, app ->
         for (id in listOf("a", "b")) { desk.press(HeldUi.ERASE, desk.card(id), emptyList()); desk.confirm() }
         app.refuse("op-1", "forbidden", "Another change leans on this one.")
@@ -277,6 +334,7 @@ class HeldDeskTest {
         app.states["a"] = "applied"; app.erasable = false
         desk.confirm()
         assertEquals("It became part of your history on another device.", desk.now.error)
+        assertEquals("placed there, too", HeldUi.NOT_ERASED, HeldUi.notErased(JSONObject("""{"outcomes":{"a":{"state":"replaced"}}}"""), "a", live = false))
         app.cannotSave = "The disk is full."; app.erasable = true
         desk.press(HeldUi.ERASE, desk.card("b"), emptyList()); desk.confirm()
         assertEquals("Nothing was changed. The disk is full.", desk.now.error)

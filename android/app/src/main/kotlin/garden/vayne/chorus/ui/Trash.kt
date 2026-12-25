@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.ChatOrganize
 import garden.vayne.chorus.data.Chorus
+import garden.vayne.chorus.data.HeldUi
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.Trash
 import garden.vayne.chorus.data.TrashItem
@@ -75,7 +76,7 @@ internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
         }
         error?.let { Text(it, color = p.danger, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
         if (rows.isEmpty() && !heldShown) {
-            EmptyState(R.drawable.ic_delete, if (held.isEmpty() && all.isEmpty()) "Trash is empty" else "Nothing here", Modifier.padding(top = 48.dp))
+            HeldUi.trashEmpty(LocalHeldView.current, aside.screen.section, held.isNotEmpty() || all.isNotEmpty())?.let { EmptyState(R.drawable.ic_delete, it, Modifier.padding(top = 48.dp)) }
         } else {
         val (week, earlier) = rows.partition { Trash.thisWeek(it, now) }
         LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 24.dp)) {

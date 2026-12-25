@@ -70,7 +70,7 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
     val screen: StateFlow<HeldScreen> = state
 
     private class Seen(val view: JSONObject, val people: Set<String>, val known: HeldKnown, val erasable: Set<String>)
-    private class Sent(val press: String, val ops: List<String>)
+    private class Sent(val press: String, val ops: List<String>, val changes: Set<String>)
 
     private var seen: Seen? = null
     /** The last answer that was handed in, and the newest one: after a press it is read here at once, and until the next
@@ -127,11 +127,12 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
 
     fun focused() = state.update { it.copy(focus = null) }
 
-    /** What was said has been there long enough. */
+    /** What was said has been there long enough. Why something was not done stays until the next press, or until the page
+     * is left: it stands nowhere else. */
     fun quiet() {
         if (state.value.said == HeldUi.SAVING) return
         sent = null
-        state.update { it.copy(said = null, error = null) }
+        state.update { it.copy(said = null) }
     }
 
     /** The page is left. */
@@ -146,7 +147,7 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         fun here(c: HeldCard) = now.section?.cards?.any { it.opId == c.opId } == true
         val open = cards.filter { !now.off(it) && here(it) }
         if (now.busy || card != null && (!here(card) || if (label == HeldUi.MORE) now.shut(card) else now.off(card))) return
-        fun ask(a: HeldAsk) = state.update { it.copy(ask = a) }
+        fun ask(a: HeldAsk) = state.update { it.copy(ask = a, error = null) }
         when (label) {
             HeldUi.PLACE -> card?.placing?.let { ask(HeldAsk.Place(card, HeldPlace.start(it))) }
             HeldUi.RESTORE -> card?.let { c -> write(label, listOf(c), { l, n -> HeldUi.restore(l.single(), n) }) }
@@ -208,8 +209,9 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
                 catch (e: IllegalStateException) { if (last > 0 && e.message == RemapDraft.CHANGED && model !== app.model()) continue else throw e }
                 break
             }
-            sent = Sent(press, written)
-            left = state.value.section?.cards.orEmpty().map { it.opId } to cards.mapTo(HashSet()) { it.opId }
+            val about = cards.mapTo(HashSet()) { it.opId }
+            sent = Sent(press, written, about)
+            left = state.value.section?.cards.orEmpty().map { it.opId } to about
         }
     }
 
@@ -263,14 +265,19 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
     /** What to say of the last press; the server's answer to it ends it. */
     private suspend fun said(s: Sent, view: JSONObject): () -> Unit {
         val at = s.ops.map { app.status(it) }
+        val why = when {
+            s.ops.any { app.issue(it)?.code == SyncIssues.ERASED } -> HeldUi.ERASED_ELSEWHERE
+            trash -> HeldUi.STILL_ASIDE
+            else -> HeldUi.REFUSED
+        }
         if ("refused" in at) return {
             sent = null; left = null
-            state.update { it.copy(error = if (trash) HeldUi.STILL_ASIDE else HeldUi.REFUSED, said = null) }
+            state.update { it.copy(error = why, said = null) }
         }
         val taken = "pending" !in at
         return {
             if (taken) sent = null
-            state.update { it.copy(said = HeldUi.said(s.press, app.live, view.optBoolean("paused"), taken)) }
+            state.update { it.copy(said = if (taken) HeldUi.became(s.press, view, s.changes) else HeldUi.said(s.press, app.live, view.optBoolean("paused"))) }
         }
     }
 
@@ -280,7 +287,7 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         if (!view.optBoolean("on") || view.optBoolean("checking") || view.optBoolean("quarantined") || state.value.busy) return
         for (id in going.filter { !view.isHere(it) }) if (going.remove(id)) when (view.optJSONObject("outcomes")?.optJSONObject(id)?.optString("state")) {
             null, "erased" -> state.update { it.copy(said = HeldUi.DELETED, error = null, acted = true) }
-            "applied" -> state.update { it.copy(said = null, error = HeldUi.NOT_ERASED, acted = true) }
+            "applied", "replaced" -> state.update { it.copy(said = null, error = HeldUi.NOT_ERASED, acted = true) }
         }
     }
 

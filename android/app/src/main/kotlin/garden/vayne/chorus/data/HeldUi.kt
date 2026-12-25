@@ -113,6 +113,9 @@ internal object HeldUi {
     const val CHANGED = "Something changed while you were looking. Nothing was changed; check it over again."
     const val ASIDE_TITLE = "Set this remap aside?"
     const val NOT_ERASED = "It became part of your history on another device."
+    const val ERASED_ELSEWHERE = "This change was deleted forever on another device."
+    const val NOTHING_HERE = "Nothing here"
+    const val PRIMARY = "Primary"
     val DISCARD_ASK = HeldQuestion("Discard all waiting changes?", listOf("Keep the last online state and set these aside in Trash?"))
     val ERASE_ASK = HeldQuestion("Delete this unsaved change forever?", listOf("This can't be undone. It was never part of your history."))
     private const val GENERAL = "Waiting for your review before applying."
@@ -206,22 +209,34 @@ internal object HeldUi {
         val items = view.rowsOf("items").groupBy { it.optString("op_id") }
         val rows = trashed(view).map { id ->
             val c = card(view, id, items[id].orEmpty(), words, erasable, remaps, trash = true)
-            c.copy(reasons = c.reasons + RETURNS, whyNot = if (c.erase.isEmpty() && !c.disabled) whyNot(view, id, live) else null)
+            c.copy(reasons = c.reasons + RETURNS, whyNot = if (c.erase.isEmpty() && !c.disabled) whyNot(view, id, items[id].orEmpty(), live) else null)
         }.sortedWith(compareByDescending<HeldCard> { it.at }.thenBy { it.opId })
         val quarantined = view.says("quarantined")
         return HeldSection(if (rows.isEmpty()) emptyList() else listOfNotNull(QUARANTINED.takeIf { quarantined }, PAUSED.takeIf { view.says("paused") && !quarantined }),
-            ASIDE_EMPTY.takeIf { rows.isEmpty() && !view.says("checking") }, null, if (rows.isEmpty()) emptyList() else listOf(HeldGroup(ASIDE, null, rows)), quarantined)
+            if (rows.isNotEmpty()) null else if (view.says("checking")) CHECKING_HELD else ASIDE_EMPTY, null, if (rows.isEmpty()) emptyList() else listOf(HeldGroup(ASIDE, null, rows)), quarantined)
     }
 
-    private fun whyNot(view: JSONObject, id: String, live: Boolean): String? {
+    /** What will never change comes first: connecting doesn't help there. */
+    private fun whyNot(view: JSONObject, id: String, items: List<JSONObject>, live: Boolean): String? {
         val op = view.op(id)
         return when {
-            !live -> CONNECT
-            view.says("checking") -> CHECKING
             op?.rowsOf("unpacked").orEmpty().isNotEmpty() -> "Can't be deleted forever: its edits were already handled."
             op?.optJSONObject("payload")?.idsOf("companion_ids").orEmpty().isNotEmpty() -> "Can't be deleted forever: it created members."
+            // whether it ever counted isn't known any more: nothing to say about it
+            items.any { it.optString("reason") == "restored" } -> null
+            !live -> CONNECT
+            view.says("checking") -> CHECKING
             else -> null
         }
+    }
+
+    /** What Trash says with nothing to list: [heldView] is core's answer, [section] what was made of it, [any] whether
+     * something is there that isn't shown. Null: nothing yet, for the moment until both are here. */
+    fun trashEmpty(heldView: JSONObject?, section: HeldSection?, any: Boolean): String? = when {
+        any -> NOTHING_HERE
+        heldView == null || heldView.says("on") && section == null -> null
+        heldView.says("on") && heldView.says("checking") -> CHECKING_HELD
+        else -> "Trash is empty"
     }
 
     /** Every item of it is answered, whichever of them core still waits for: it doesn't say which, and answering one again
@@ -390,14 +405,24 @@ internal object HeldUi {
     /** All of them or none: they go as one unit when there are more than one (D-547). */
     fun erase(card: HeldCard, next: () -> String): List<RemapOp> = card.erase.map { answer(it, "erase", next) }
 
-    /** Said of a press that is saved. [taken]: the server has it; until then nothing claims that it is done. */
-    fun said(press: String, live: Boolean, paused: Boolean = false, taken: Boolean = false): String = when {
-        taken && (press == SET_ASIDE || press == DISCARD_ALL) -> "Set aside in Trash."
-        taken && press == RESTORE -> "Back in Waiting for you."
-        taken -> "Applied."
-        !live -> SAVED
-        paused -> PAUSED
-        else -> SAVING
+    /** Said of a press that is saved here; nothing claims that it is done before the server has it. */
+    fun said(press: String, live: Boolean, paused: Boolean = false): String = if (!live) SAVED else if (paused) PAUSED else SAVING
+
+    /** Said once the server has the answer: what became of the [changes] it was about, since another device's answer can
+     * have come first or later. Null: something else became of them, which the lists show. */
+    fun became(press: String, view: JSONObject, changes: Set<String>): String? {
+        val states = changes.map { view.state(it) }
+        val (fits, words) = when (press) {
+            SET_ASIDE, DISCARD_ALL -> "trash" to "Set aside in Trash."
+            RESTORE -> "waiting" to "Back in Waiting for you."
+            PLACE -> "replaced" to "Applied."
+            else -> "applied" to "Applied."
+        }
+        return when {
+            states.all { it == fits } -> words
+            !view.says("checking") && states.all { it == null || it == "erased" } -> ERASED_ELSEWHERE
+            else -> null
+        }
     }
 
     /** What the card says when the server refused to delete it. */
@@ -406,7 +431,7 @@ internal object HeldUi {
 
     /** Why a change can't be deleted for good after all, asked at the press; null: it only changed. */
     fun notErased(view: JSONObject?, id: String, live: Boolean): String? = when {
-        view?.state(id) == "applied" -> NOT_ERASED
+        view?.state(id) in setOf("applied", "replaced") -> NOT_ERASED
         !live -> CONNECT
         view.says("checking") -> CHECKING
         else -> null

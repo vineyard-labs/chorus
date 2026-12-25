@@ -55,10 +55,17 @@ internal object HeldPlace {
     private fun pick(p: HeldPlacing, member: String, id: String) = HeldPick(id, JSONObject(p.change).let(::named)
         .firstOrNull { it.optString("subject_type") == "member" && it.optString("subject_id") == member }?.optString("layer_id").orEmpty().ifEmpty { "front" })
 
-    fun toggle(p: HeldPlacing, picks: Map<String, List<HeldPick>>, member: String, id: String): Map<String, List<HeldPick>> {
+    /** [rows]: those the sheet lists for [member], from the top. Who is picked stays in that order, however they were
+     * ticked: the first may become primary. */
+    fun toggle(p: HeldPlacing, picks: Map<String, List<HeldPick>>, member: String, id: String, rows: List<String>): Map<String, List<HeldPick>> {
         val now = picks[member].orEmpty()
-        return picks + (member to if (now.any { it.member == id }) now.filter { it.member != id } else now + pick(p, member, id))
+        val next = if (now.any { it.member == id }) now.filter { it.member != id } else now + pick(p, member, id)
+        return picks + (member to next.sortedBy { rows.indexOf(it.member).takeIf { at -> at >= 0 } ?: rows.size })
     }
+
+    /** Who will be primary, by type and id, as it will be written; null when nobody is. */
+    fun primary(p: HeldPlacing, picks: Map<String, List<HeldPick>>): Pair<String, String>? = replacements(p, picks)
+        .flatMap(::named).firstOrNull { it.optBoolean("is_primary") }?.let { it.optString("subject_type") to it.optString("subject_id") }
 
     fun onLayer(picks: Map<String, List<HeldPick>>, member: String, id: String, layer: String): Map<String, List<HeldPick>> =
         picks + (member to picks[member].orEmpty().map { if (it.member == id) it.copy(layer = layer) else it })

@@ -96,7 +96,7 @@ class HeldUiTest {
         }
         val written = JSONArray(ops.map { it.json("acct") })
         assertTrue("$at: $written", press.getJSONArray("ops").similar(written))
-        press.optional("toast").let { if (it != null) assertEquals(at, it, HeldUi.said(label, live = input.getString("status") == "live", taken = false)) }
+        press.optional("toast").let { if (it != null) assertEquals(at, it, HeldUi.said(label, live = input.getString("status") == "live")) }
     }
 
     @Test fun android_held_badge_and_notification() {
@@ -196,7 +196,7 @@ class HeldUiTest {
         assertEquals(1, HeldUi.badge(HeldUi.waiting(paused).size)!!.toInt())
         assertFalse(section(input).cards.single().eraseOff)
         assertEquals("what was chosen is not applied yet", section.banners.single(), HeldUi.said(HeldUi.APPLY, live = true, paused = true))
-        assertEquals("the server had it before it paused", "Applied.", HeldUi.said(HeldUi.APPLY, live = true, paused = true, taken = true))
+        assertEquals("the server had it before it paused", "Applied.", HeldUi.became(HeldUi.APPLY, JSONObject("""{"paused":true,"outcomes":{"a":{"state":"applied"}}}"""), setOf("a")))
         // with the server's own evidence broken nothing can be chosen, so nothing is promised about it
         val both = HeldUi.section(view(input).put("paused", true).put("quarantined", true), words(input))
         assertEquals(listOf("Held changes need a repair on your server. Ask whoever runs it. Your own front history still works here."), both.banners)
@@ -220,8 +220,8 @@ class HeldUiTest {
         assertEquals("c", HeldUi.focusAfter(listOf("a", "b", "c"), setOf("b"), listOf("a", "c")))
         assertNull(HeldUi.focusAfter(listOf("a", "b"), setOf("b"), listOf("a")))
         assertNull(HeldUi.focusAfter(listOf("a", "b"), setOf("a", "b"), emptyList()))
-        assertEquals("Applied.", HeldUi.said(HeldUi.APPLY_ALL, live = true, taken = true))
-        assertEquals("Set aside in Trash.", HeldUi.said(HeldUi.SET_ASIDE, live = true, taken = true))
+        assertEquals("Applied.", HeldUi.became(HeldUi.APPLY_ALL, JSONObject("""{"outcomes":{"a":{"state":"applied"}}}"""), setOf("a")))
+        assertEquals("Set aside in Trash.", HeldUi.became(HeldUi.SET_ASIDE, JSONObject("""{"outcomes":{"a":{"state":"trash"}}}"""), setOf("a")))
         assertEquals("nothing is claimed before the server has it", "Saving…", HeldUi.said(HeldUi.SET_ASIDE, live = true))
         assertEquals("Saved on this device. Your server checks it when you're online.", HeldUi.said(HeldUi.APPLY, live = false))
     }
@@ -232,8 +232,8 @@ class HeldUiTest {
         assertEquals("It became part of your history on another device.", HeldUi.notErased(view("applied"), "x", live = true))
         assertEquals("Connect to your server to delete forever.", HeldUi.notErased(view("waiting", checking = true), "x", live = false))
         assertEquals("Checking with your server.", HeldUi.notErased(view("waiting", checking = true), "x", live = true))
-        assertNull("set aside or placed elsewhere: no claim about their history", HeldUi.notErased(view("trash"), "x", live = true))
-        assertNull(HeldUi.notErased(view("replaced"), "x", live = true))
+        assertNull("set aside elsewhere: no claim about their history", HeldUi.notErased(view("trash"), "x", live = true))
+        assertEquals("placed is part of it too", HeldUi.NOT_ERASED, HeldUi.notErased(view("replaced"), "x", live = true))
         // every item of it, all or none
         val two = JSONObject("""{"on":true,"outcomes":{"x":{"state":"waiting"}},"ops":{"x":{"at":4}},
             "items":[{"item_id":"held:x#lineage","op_id":"x","reason":"lineage"},{"item_id":"held:x#unsettled","op_id":"x","reason":"unsettled"}]}""")

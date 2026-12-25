@@ -153,7 +153,7 @@ internal fun rememberHeld(chorus: Chorus, model: Model, trash: Boolean, list: La
         if (view != null) try { desk.show(view, model) } catch (e: CancellationException) { throw e } catch (_: Exception) {}
     }
     LaunchedEffect(desk, link) { desk.linked(link) }
-    LaunchedEffect(screen.said, screen.error) { if (screen.said != null || screen.error != null) { delay(10_000); desk.quiet() } }
+    LaunchedEffect(screen.said) { if (screen.said != null) { delay(10_000); desk.quiet() } }
 
     val scope = rememberCoroutineScope()
     val heading = remember { FocusTargetHandle() }
@@ -259,7 +259,9 @@ internal fun LazyListScope.setAside(page: HeldPage, rows: List<HeldCard>) {
         Column(Modifier.fillMaxWidth().inset().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             HeldHeading(HeldUi.ASIDE, page)
             section.banners.forEach { FormNote(it) }
-            section.empty?.let { Text(it, color = LocalChorusPalette.current.ink2, fontSize = 15.sp, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp)) }
+            // the heading is never there alone: a search can leave none of them
+            (section.empty ?: HeldUi.NOTHING_HERE.takeIf { rows.isEmpty() })
+                ?.let { Text(it, color = LocalChorusPalette.current.ink2, fontSize = 15.sp, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp)) }
         }
     }
     items(rows, key = { "aside:${it.opId}" }) { Box(Modifier.inset()) { HeldRow(it, page) } }
