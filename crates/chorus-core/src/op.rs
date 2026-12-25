@@ -829,6 +829,23 @@ pub fn is_purged(payload: &serde_json::Value) -> bool {
     payload.as_object().is_some_and(|m| m.get("purged") == Some(&serde_json::Value::Bool(true)))
 }
 
+/// The exact payload written for a D-262 held erase (IDENTITY §8.7, I2a2c E1):
+/// `{"purged": true, "held_erase": true}`. One choke point with [`is_held_erased`] (D-443).
+pub fn held_erased_payload() -> serde_json::Value {
+    serde_json::json!({"purged": true, "held_erase": true})
+}
+
+/// Whether `payload` is a D-262 held-erase tombstone (`{"purged": true, "held_erase": true}`, E1):
+/// the one choke point (D-443). Unmarked CLI purge tombstones (`{"purged": true, ...}`, D-463) and
+/// any payload with other fields answer `false`.
+pub fn is_held_erased(payload: &serde_json::Value) -> bool {
+    payload.as_object().is_some_and(|m| {
+        m.len() == 2
+            && m.get("purged") == Some(&serde_json::Value::Bool(true))
+            && m.get("held_erase") == Some(&serde_json::Value::Bool(true))
+    })
+}
+
 /// Structural validation every op passes before permission checks.
 pub fn validate(op: &Op) -> Result<Known, OpError> {
     // A former core accepted v2 as opaque. Never materialize a malformed
