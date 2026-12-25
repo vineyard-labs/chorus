@@ -145,7 +145,7 @@ class Chorus private constructor(private val ctx: Context) {
     private val rebuildPending = AtomicBoolean(false)
     /** Core is settled and only held messages are left (D-467): what a background lease waits for. */
     private val syncReady = MutableStateFlow(false)
-    private var foreground = false // main thread only
+    @Volatile private var foreground = false // written on the main thread only
     private var workLeases = 0 // main thread only
 
     val accountScope: String get() = "account:${device?.accountId.orEmpty()}"
@@ -561,7 +561,7 @@ class Chorus private constructor(private val ctx: Context) {
         _heldMessages.value = HeldMessages.parse(held).associateBy { it.messageId }
         heldTimer?.cancel()
         heldTimer = null
-        val next = HeldMessages.nextWakeAt(held) ?: return
+        val next = HeldMessages.nextWakeAt(held, foreground) ?: return
         heldTimer = scope.launch {
             delay((next - System.currentTimeMillis()).coerceAtLeast(0L) + 50L)
             heldTimer = null
@@ -570,9 +570,11 @@ class Chorus private constructor(private val ctx: Context) {
                 changed(r) // keep the new queue state on disk before sending
                 if (_status.value != Status.StorageError) sendAll(frames)
                 syncReady.value = false
-            } else {
+            } else if (HeldMessages.nextWakeAt(held, foreground) == next) {
                 // A background socket lease may have ended; WorkManager reconnects when due.
                 SyncWork.enqueue(ctx)
+            } else {
+                refreshHeld(r) // the app was closed meanwhile (or opened): what is worth a wake is another now
             }
         }
     }
@@ -1048,6 +1050,7 @@ class Chorus private constructor(private val ctx: Context) {
             foreground = active
             if (active) DeviceChatRefresh.resume()
             if (active) scope.launch { maintainSchedule() }
+            if (active) scope.launch { replica?.let(::refreshHeld) } // open, any held op is worth a wake
             if (active && until(_model.value) <= System.currentTimeMillis()) rebuild()
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }

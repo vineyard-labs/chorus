@@ -9,6 +9,7 @@ use crate::replica::{DeviceNow, NewOp, Replica};
 use serde_json::{Value, json};
 
 mod answer;
+mod fixtures;
 
 pub(in crate::replica) fn account() -> String {
     new_id(1, [0xac; 10])
