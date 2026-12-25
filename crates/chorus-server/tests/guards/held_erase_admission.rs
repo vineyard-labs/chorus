@@ -1,0 +1,199 @@
+//! D-443 guard for I2a2c step 7 (IDENTITY §8.7): who may delete a held change for good is answered in one
+//! place, `ingest::admit_erase_group`, from `Ledger::never_applied`; a device's advisory answer is core's
+//! `api::held_answer` (`replica::held`). The scan fails when a shipped source
+//! 1. reads `never_applied` anywhere else;
+//! 2. makes an `Admitted`, which is what the purge takes, or calls the purge, or the admission, elsewhere;
+//! 3. writes the marked tombstone on the server outside the purge.
+//!
+//! The matrix over every caller is `app/sync/tests/held_erase.rs`.
+
+use crate::common;
+
+use common::source_scan::{blank, block_end, collect_prod_rs_files, is_ident, keyword_at, lex, test_module_ranges};
+use std::path::{Path, PathBuf};
+
+const ERASE: &str = "crates/chorus-server/src/ingest/erase.rs";
+const INGEST: &str = "crates/chorus-server/src/ingest.rs";
+const PURGE: &str = "crates/chorus-server/src/purge.rs";
+const FOLD: &str = "crates/chorus-core/src/identity/held.rs";
+const DEVICE: &str = "crates/chorus-core/src/replica/held.rs";
+
+/// A word, and the functions (`""`: outside any) whose bodies or signatures may have it.
+type Rule = (&'static str, &'static [(&'static str, &'static str)]);
+
+const RULES: &[Rule] = &[
+    (
+        "never_applied",
+        &[
+            (ERASE, "admit_erase_group"),
+            // what fills it: the field, and the fold of the whole log
+            (FOLD, ""),
+            (FOLD, "finish"),
+            // the frontier's fold, which must not answer it
+            ("crates/chorus-server/src/held.rs", "fold_stored"),
+            // `held_answer`: its view's field, what fills it and the one question
+            (DEVICE, ""),
+            (DEVICE, "view"),
+            (DEVICE, "complete"),
+            (DEVICE, "can_erase"),
+        ],
+    ),
+    ("admit_erase_group", &[(ERASE, "admit_erase_group"), (INGEST, ""), (INGEST, "judge")]),
+    ("erase_never_applied_held_op", &[(PURGE, "erase_never_applied_held_op"), (INGEST, "judge")]),
+];
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A shipped source without comments, strings and inline test modules.
+fn code(text: &str) -> Vec<char> {
+    let mut out = lex(text).code;
+    for (from, to) in test_module_ranges(&out.clone()) {
+        blank(&mut out, from, to);
+    }
+    out
+}
+
+/// Every function of `code`: its name, and from its `fn` to the end of its body.
+fn functions(code: &[char]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for at in keyword_at(code, "fn") {
+        let name: String =
+            code[at + 2..].iter().skip_while(|c| c.is_whitespace()).take_while(|c| is_ident(**c)).collect();
+        let Some(open) = (at..code.len()).find(|&i| matches!(code[i], '{' | ';')) else { continue };
+        if code[open] == '{' && !name.is_empty() {
+            out.push((name, at, block_end(code, open)));
+        }
+    }
+    out
+}
+
+/// Where `word` stands as a whole word, and in which function (the innermost; `""` outside any).
+fn uses(code: &[char], word: &str) -> Vec<String> {
+    let word: Vec<char> = word.chars().collect();
+    let fns = functions(code);
+    (0..code.len().saturating_sub(word.len()))
+        .filter(|&i| {
+            code[i..].starts_with(&word)
+                && !(i > 0 && is_ident(code[i - 1]))
+                && !code.get(i + word.len()).copied().is_some_and(is_ident)
+        })
+        .map(|i| {
+            let inner =
+                fns.iter().filter(|(_, from, to)| (*from..*to).contains(&i)).min_by_key(|(_, from, to)| to - from);
+            inner.map(|(name, ..)| name.clone()).unwrap_or_default()
+        })
+        .collect()
+}
+
+fn violations(rel: &str, text: &str) -> Vec<String> {
+    if !rel.ends_with(".rs") {
+        let asks = text.contains("never_applied") || text.contains("neverApplied");
+        return if asks { vec![format!("{rel} reads `never_applied`")] } else { Vec::new() };
+    }
+    let code = code(text);
+    let mut out = Vec::new();
+    for (word, allowed) in RULES {
+        for f in uses(&code, word) {
+            if !allowed.contains(&(rel, f.as_str())) {
+                out.push(format!("{rel}: `{word}` in fn `{f}`"));
+            }
+        }
+    }
+    let server = rel.starts_with("crates/chorus-server/");
+    if server && rel != PURGE && !uses(&code, "held_erased_payload").is_empty() {
+        out.push(format!("{rel} writes a held change's tombstone"));
+    }
+    // `Admitted { .. }` as an expression; the type's own item and its `impl` are no maker
+    let tight: String = code.iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let made = tight.matches("Admitted {").count()
+        - tight.matches("struct Admitted {").count()
+        - tight.matches("impl Admitted {").count();
+    if server && made != usize::from(rel == ERASE) {
+        out.push(format!("{rel} makes an `Admitted` {made} times"));
+    }
+    out
+}
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            collect(&path, out);
+        } else if [".ts", ".js", ".svelte", ".kt"].iter().any(|x| name.ends_with(x)) && !name.contains(".test.") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn a_held_erase_is_admitted_in_one_place() {
+    let mut files = Vec::new();
+    for krate in ["chorus-core", "chorus-server", "chorus-wasm", "chorus-ffi"] {
+        collect_prod_rs_files(&repo().join("crates").join(krate).join("src"), &mut files);
+    }
+    let rust = files.len();
+    collect(&repo().join("web/src"), &mut files);
+    collect(&repo().join("android/app/src/main"), &mut files);
+    assert!(rust > 100 && files.len() > rust + 70, "{rust} {}", files.len());
+    let (mut found, mut seen) = (Vec::new(), Vec::new());
+    for path in files {
+        let rel = path.strip_prefix(repo()).unwrap().to_string_lossy().replace('\\', "/");
+        if rel.split('/').any(|part| part == "tests") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        found.extend(violations(&rel, &text));
+        if rel.ends_with(".rs") {
+            let code = code(&text);
+            for (word, _) in RULES {
+                seen.extend(uses(&code, word).into_iter().map(|f| (*word, rel.clone(), f)));
+            }
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    // each place the rules name is still there, so none is a door left open; each is asked once
+    for (word, allowed) in RULES {
+        for (file, f) in *allowed {
+            assert!(seen.iter().any(|(w, r, g)| w == word && r == file && g == f), "no `{word}` in {file} `{f}`");
+        }
+    }
+    for word in ["admit_erase_group", "erase_never_applied_held_op"] {
+        let calls = seen.iter().filter(|(w, r, f)| *w == word && r == INGEST && f == "judge").count();
+        assert_eq!(calls, 1, "`judge` asks `{word}` once");
+    }
+}
+
+#[test]
+fn planted_bypass() {
+    let erase = std::fs::read_to_string(repo().join(ERASE)).unwrap();
+    assert_eq!(violations(ERASE, &erase), Vec::<String>::new());
+    let again = "fn f() -> Admitted { let it = Admitted { account, op_id }; it }";
+    for (rel, planted) in [
+        ("crates/chorus-server/src/purge.rs", "fn may(l: &Ledger, op: &str) -> bool { l.never_applied.contains(op) }"),
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn judge(l: &Ledger) -> bool { l\n    .never_applied\n    .is_empty() }",
+        ),
+        (ERASE, "fn other(l: &Ledger) -> bool { l.never_applied.is_empty() }"),
+        ("crates/chorus-core/src/api.rs", "fn f(l: Ledger) { let Ledger { never_applied, .. } = l; }"),
+        (
+            "crates/chorus-server/src/app/http.rs",
+            "fn erase(c: &Connection) { purge::erase_never_applied_held_op(c, &a); }",
+        ),
+        ("crates/chorus-server/src/ingest.rs", "fn store() { crate::purge::erase_never_applied_held_op(conn, &a); }"),
+        ("crates/chorus-server/src/app/sync.rs", "fn push() { ingest::admit_erase_group(conn, &o, None, false); }"),
+        ("crates/chorus-server/src/ingest.rs", again),
+        ("crates/chorus-server/src/import.rs", "fn f(o: &mut Op) { o.payload = op::held_erased_payload(); }"),
+        ("web/src/lib/held.ts", "if (ledger.never_applied.has(op)) erase(op)"),
+        ("android/app/src/main/kotlin/X.kt", "ledger.neverApplied.contains(op)"),
+    ] {
+        assert!(!violations(rel, planted).is_empty(), "accepted in {rel}: {planted}");
+    }
+    assert!(!violations(ERASE, &format!("{erase}\n{again}\n")).is_empty(), "a second maker beside the first");
+    // comments, strings, tests and longer names ask nothing
+    let quiet = "// never_applied\nfn f() { let s = \"never_applied\"; my_never_applied(); }\n#[cfg(test)]\nmod tests { fn f(l: Ledger) { l.never_applied; } }\n";
+    assert_eq!(violations("crates/chorus-server/src/purge.rs", quiet), Vec::<String>::new());
+}

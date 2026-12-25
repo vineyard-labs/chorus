@@ -259,6 +259,43 @@ impl Target {
     }
 }
 
+/// This server admits a "Delete forever" and cannot carry it out: the op it came with is refused whole.
+#[derive(Debug, thiserror::Error)]
+#[error("this server can't delete a held change for good yet")]
+pub struct NoHeldErase;
+
+/// Erase a held change that was never applied, inside the transaction that stores the decision to
+/// (D-262, IDENTITY §8.7). Only `ingest::admit_erase_group` makes an [`Admitted`], so nothing a client
+/// sends gets here another way, and nothing else on the server writes the marked tombstone.
+///
+/// **Not built yet** (I2a2c step 8): it always fails with [`NoHeldErase`], so an admitted erase is refused
+/// and rolled back. A test gives what stands in for it ([`stand_in_for_held_erase`]).
+///
+/// [`Admitted`]: crate::ingest::Admitted
+pub(crate) fn erase_never_applied_held_op(conn: &Connection, change: &crate::ingest::Admitted) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Some(stand_in) = HELD_ERASE_FOR_TEST.with(std::cell::Cell::get) {
+        return stand_in(conn, change);
+    }
+    tracing::warn!(change = change.op_id(), account = change.account(), "a held change can't be deleted for good yet");
+    let _ = conn;
+    Err(NoHeldErase.into())
+}
+
+#[cfg(test)]
+type HeldErase = fn(&Connection, &crate::ingest::Admitted) -> anyhow::Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static HELD_ERASE_FOR_TEST: std::cell::Cell<Option<HeldErase>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: what this thread does with an admitted erase until step 8 has the real one.
+#[cfg(test)]
+pub(crate) fn stand_in_for_held_erase(with: Option<HeldErase>) {
+    HELD_ERASE_FOR_TEST.with(|c| c.set(with));
+}
+
 /// Rewrite the target's ops as purged, erase it from every store [`crate::data_locations`]
 /// declares and rebuild every projection, all in one transaction (D-457): until it commits
 /// every reader sees the target as it was, after it nobody does, and a failure changes nothing.

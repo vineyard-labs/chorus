@@ -513,6 +513,16 @@ fn g1_write_standing(
             "a remap's plan is unpacked by the server".into(),
         );
     }
+    // IDENTITY §8.7: so is a held change's tombstone, whoever wrote the op
+    if op::is_held_erased(&op.payload) {
+        return record_write_fail(
+            trace,
+            Gate::G1Standing,
+            "server_only_marker",
+            "forbidden",
+            crate::identity::held::MARKER_IS_THE_SERVERS.into(),
+        );
+    }
     trace.push(TraceStep {
         gate: Gate::G1Standing,
         passed: true,
@@ -1748,6 +1758,13 @@ fn g5_ownership(
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
     g5_replay_checks(w, author, op, false, trace)?;
+    if crate::identity::held::replaced_ops(op)
+        .filter_map(|id| w.seen_ops.get(id))
+        .any(|c| c.scope == op.scope && op::is_held_erased(&c.payload))
+    {
+        use crate::identity::held::{ALREADY_ERASED, REPLACES_ERASED};
+        return record_write_fail(trace, Gate::G5Ownership, "replaces_erased", ALREADY_ERASED, REPLACES_ERASED.into());
+    }
     let k = op.kind.as_str();
     let p = &op.payload;
 
@@ -1946,6 +1963,21 @@ fn g5_replay_checks(
                 "forbidden",
                 "message is private to another account".into(),
             );
+        }
+    }
+    // IDENTITY §8.7, the part that needs no ledger: a "Delete forever" names a change of the account's, and a
+    // restore copy of one a change that is deleted here (`ingest::admit_erase_group` has the rest)
+    if crate::identity::held::is_erase(op) {
+        use crate::identity::held::{NO_SUCH_CHANGE, NOT_DELETED_HERE, parse_item};
+        let id = op.payload["review_id"].as_str().and_then(parse_item).map(|i| i.op_id);
+        let change = id.and_then(|id| w.seen_ops.get(id)).filter(|c| c.scope == op.scope);
+        let why = match change {
+            None => Some(NO_SUCH_CHANGE),
+            Some(c) if replay && !op::is_held_erased(&c.payload) => Some(NOT_DELETED_HERE),
+            Some(_) => None,
+        };
+        if let Some(why) = why {
+            return record_write_fail(trace, Gate::G5Ownership, "delete_forever", "forbidden", why.into());
         }
     }
     Ok(())

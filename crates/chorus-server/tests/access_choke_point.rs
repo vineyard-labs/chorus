@@ -2156,8 +2156,8 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         (HELD, "replay_mismatch"),
         (REPAIR, "refold"),
     ];
-    /// Who asks for the ledger with `never_applied` (I2a2c's erase admission adds itself here).
-    const WHOLE_LEDGER: &[(&str, &str)] = &[];
+    /// Who asks for the ledger with `never_applied`: the admission of "Delete forever" (IDENTITY §8.7).
+    const WHOLE_LEDGER: &[(&str, &str)] = &[("crates/chorus-server/src/ingest/erase.rs", "admit_erase_group")];
     const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load")];
     /// Who folds the ledger's ops (core's `held::fold`, `fold_with_unproven`, `restore_*`, `fold_frontier`).
     const LEDGER_FOLDS: &[(&str, &str)] = &[

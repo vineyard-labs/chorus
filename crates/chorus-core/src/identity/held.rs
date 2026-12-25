@@ -157,6 +157,31 @@ pub fn resolution_problem(payload: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// An `erase` refused because its op was applied, once at least: it is part of the history (§8.7).
+pub const ALREADY_APPLIED: &str = "already_applied";
+/// A replacement refused because the change it is for was deleted for good meanwhile (§8.7).
+pub const ALREADY_ERASED: &str = "already_erased";
+/// Why an erase of an op this account doesn't have is refused, whoever has it.
+pub const NO_SUCH_CHANGE: &str = "no such held change";
+/// Why a restore copy of an erase is refused where its op was not erased (D-544).
+pub const NOT_DELETED_HERE: &str = "that change is not deleted on this server";
+/// Why a placement for an erased op is refused.
+pub const REPLACES_ERASED: &str = "the change this was placed for is deleted for good";
+/// Why a pushed held-erase marker (`op::is_held_erased`) is refused: only the server's own erase writes it.
+pub const MARKER_IS_THE_SERVERS: &str = "a change is deleted for good by the server only";
+
+/// Whether `o` is a "Delete forever": a `front.review_resolve` v2 with `resolution: "erase"` (§8.7).
+/// The held op it is about is its [`parse_item`]'s.
+pub fn is_erase(o: &Op) -> bool {
+    o.kind == "front.review_resolve" && o.v == 2 && o.payload["resolution"] == "erase"
+}
+
+/// The held ops whose items `o` was placed for: `front.change` v2's `replaces`, else none.
+pub fn replaced_ops(o: &Op) -> impl Iterator<Item = &str> {
+    let items = if o.kind == "front.change" { o.payload["replaces"].as_array() } else { None };
+    items.into_iter().flatten().filter_map(|i| parse_item(i.as_str()?).map(|r| r.op_id))
+}
+
 /// `front.change` v2's `replaces` (§3.2): a non-empty list of at most [`MAX_IDS`] different held
 /// item ids. The first problem, or `None`.
 pub fn replaces_problem(replaces: &serde_json::Value) -> Option<String> {
@@ -399,6 +424,23 @@ impl Ledger {
             || self.remap_out != before.remap_out
             || others(&self.excluded_reversals, &before.excluded_reversals)
             || self.reversed_overrides != before.reversed_overrides
+    }
+
+    /// Whether `o`, a stored op of this account, is or was part of the history: let in or placed, or folded
+    /// at its own ingest and held only later, if at all (§8.7's condition 2). A quarantined ledger can't say.
+    pub fn was_applied(&self, o: &Op) -> bool {
+        if crate::op::is_purged(&o.payload)
+            || !is_relevant(o)
+            || is_holds_on_pref(o)
+            || o.kind == "front.review_resolve"
+        {
+            return false;
+        }
+        let mut items = self.items.iter().filter(|i| i.op_id == o.id).peekable();
+        if items.peek().is_none() && o.payload.get("replaces").is_some() {
+            return self.mask.selected.contains(&o.id);
+        }
+        self.evidence.applied.contains(&o.id) || items.all(|i| !i.at_ingest && i.reason != Reason::Restored)
     }
 
     /// [`Lineage`] with every remap this ledger keeps out (held, discarded, erased) removed and

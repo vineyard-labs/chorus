@@ -157,17 +157,20 @@ fn parts_due<'h>(conn: &Connection, ledger: &Ledger, h: &'h Header) -> anyhow::R
         None | Some(Outcome::Applied) => !ledger.reversed_overrides.get(&h.remap).copied().unwrap_or(h.reversed),
         _ => false,
     };
-    let released = || -> anyhow::Result<bool> {
-        if ledger.outcomes.get(&h.op_id) != Some(&Outcome::Trash) {
-            return Ok(false);
-        }
-        let whole = core_held::item_id(&h.op_id, &Part::Whole);
-        let discard = ledger.items.iter().find(|i| i.item_id == whole && i.resolution == Some(Resolution::Discard));
-        let Some(by) = discard.and_then(|i| i.resolution_op.as_deref()) else { return Ok(false) };
-        Ok(oplog::by_id(conn, by)?.is_some_and(|o| o.payload["companion_action"] == "release"))
-    };
-    let edits = folds || released()?;
+    let edits = folds || edits_released(conn, ledger, &h.op_id)?;
     Ok(h.open.iter().filter(|(part, _)| if *part == EDITS { edits } else { folds }).collect())
+}
+
+/// Whether the decision that stands on the held remap `op_id` is to make its edits without it (`discard`
+/// with `companion_action: "release"`), made by now or not.
+pub(crate) fn edits_released(conn: &Connection, ledger: &Ledger, op_id: &str) -> anyhow::Result<bool> {
+    if ledger.outcomes.get(op_id) != Some(&Outcome::Trash) {
+        return Ok(false);
+    }
+    let whole = core_held::item_id(op_id, &Part::Whole);
+    let discard = ledger.items.iter().find(|i| i.item_id == whole && i.resolution == Some(Resolution::Discard));
+    let Some(by) = discard.and_then(|i| i.resolution_op.as_deref()) else { return Ok(false) };
+    Ok(oplog::by_id(conn, by)?.is_some_and(|o| o.payload["companion_action"] == "release"))
 }
 
 /// Unpack what `ledger` makes due for `account`, in the caller's transaction, and return the ops made,

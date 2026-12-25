@@ -426,6 +426,7 @@ mod denial {
             // A server-only poll tally pushed by a device (`message.poll_tally`, `post.poll_tally`).
             ServerOnlyTally => G1,
             // A remap's unpacking record pushed by a device (`remap.unpacked`, D-548).
+            // So is a held change's tombstone, whatever the kind (`op::is_held_erased`; IDENTITY §8.7).
             ServerOnlyMarker => G1,
             // The version gate (ENCRYPTION §9.1, D-487): a device below what its sealed account
             // needs writes nothing, plain spaces included; standing, so a restore replay is refused
@@ -449,6 +450,10 @@ mod denial {
             KeyStale => G5,
             // A root epoch another root took first, or a recovery rid already used (`conflict`).
             KeyConflict => G5,
+            // "Delete forever" (`front.review_resolve` v2 `erase`) of a held change that may not be: none of
+            // the account's, a restore copy where it was not deleted, or what only a live push gets to,
+            // applied or built on (`ingest::admit_erase_group`; IDENTITY §8.7).
+            HeldErase => G5,
         }
         live {
             // ── live-only: a rule §2.2 skips in a restore replay ──
@@ -482,6 +487,9 @@ mod denial {
             // A custom emoji name another live emoji has: G8. A restored collision is stored and
             // renamed to the first free `name_2` (D-485, `project::emoji_name_in_force`).
             EmojiName,
+            // A placement for a held change that was deleted for good meanwhile (`ingest::erase`; IDENTITY
+            // §8.7): G5, but a restore copy of an old placement is kept.
+            ReplacesErased,
         }
     }
 
@@ -503,6 +511,12 @@ mod denial {
         pub fn standing_with_code(site: StandingSite, code: &'static str, message: impl Into<String>) -> Self {
             let _ = site;
             Self { code, message: message.into(), retry_after_ms: None, sealed: Seal }
+        }
+        /// This server can't take the write yet: refused as `upgrade_required`, so the device keeps the op
+        /// and sends it again when a later welcome lets it (D-528). Held review's "Delete forever" while
+        /// the server has it off, or can't carry it out (IDENTITY §8.7).
+        pub fn not_on_this_server_yet(message: impl Into<String>) -> Self {
+            Self::live(LiveSite::LevelGate, "upgrade_required", message)
         }
         /// A key record core refused (ENCRYPTION §4.8; `keys`), from the site of its class.
         pub fn key_record(r: chorus_core::keys::records::Refusal) -> Self {

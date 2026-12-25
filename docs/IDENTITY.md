@@ -2497,14 +2497,22 @@ never erased by this: Trash only. Ops without a `seq` are an unsent outbox, not 
 
 **Record and effect.** "Delete forever" (in "Waiting for you" or Trash, confirmed: "This can't be
 undone") writes `front.review_resolve` v2 `{review_id, resolution: erase}` for each of O's whole-op
-items as one **indivisible erase group** (never split across the 500-op sync push chunk limit;
-admitted or refused atomically by `ingest::admit_erase_group`). Ingest preflights the entire erase
-group inside one `BEGIN IMMEDIATE` SQLite transaction: it rechecks 1–3 over the complete account
-prefix (as §8.5's validation), verifies every `by`/`replaces` binding matches the same account,
-item and placement, and verifies that the batch erases **every** whole-op item O has (`held:<O>`
-and each of its `#lineage`, `#unsettled` items); if O is not eligible, or an item is missing, the
-whole batch is refused `forbidden` ("already part of history", or "erase every part of this
-change"), and nothing changes. If eligible, the server runs a **scoped never-applied erase rule**
+items as one **indivisible erase group**: the ops of one unit (D-547, never split across the 500-op push), and
+nothing else in it; an op sent alone is a group of one. `ingest::admit_erase_group` judges it, inside
+the unit's savepoint, at the op that finds all the others stored, over the account's whole ledger and the
+erase fence (`Ledger::never_applied`, 1–3 above): the group must name **exactly** the items O is held by
+(`held:<O>`, its `#lineage`, its `#unsettled`). Refused, nothing of the unit is stored:
+
+| Refused | Code |
+| --- | --- |
+| O was applied, or something in its place | `already_applied` |
+| O is not the account's (one text for another account's and for none); a part is missing or too much; O has companions, is named by another op, or came back from a backup; its edits were made without it (`companion_action: "release"`, D-548), or are still to be; the ledger is quarantined | `forbidden` |
+| a restore copy of an erase whose O is not marked here, in the window or after it (a copy is no decision, D-544) | `forbidden` |
+| held review is off on the server, or it can't carry the erase out yet (I2a2c step 8) | `upgrade_required`: the device keeps it for a later welcome |
+| a `front.change` v2 whose `replaces` names a marked op (live only; the `replaced` that came with it is `unit_refused`) | `already_erased` |
+
+An erase of an O that is marked already is stored as an ordinary op with no effect, whoever sends it and
+however: a second device's decision, or the first's after a lost ack. If eligible, the server runs a **scoped never-applied erase rule**
 (`purge::erase_never_applied_held_op` / `data_locations::PurgeTarget::NeverAppliedHeldOp`) in the
 same transaction that accepts the resolutions: it rewrites **only** O's payload to the marked
 tombstone `{"purged":true,"held_erase":true}` (keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
@@ -2523,7 +2531,11 @@ a follower surface.
 
 **The marker (I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
 exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is
-never taken for it. The held fold counts an `erase` register only on a marked O; on any other op, a
+never taken for it. **Only an admitted erase writes it**: `purge::erase_never_applied_held_op` takes an
+`Admitted`, which only `admit_erase_group` makes. A pushed marker is refused whatever the kind and whoever
+wrote the op (`ServerOnlyMarker`; a restore copy too, so another device's full copy can still come in),
+the log takes no new row with one (`oplog::insert_with_unproven`), and an import stores it as a plain
+`{"purged":true}`. The held fold counts an `erase` register only on a marked O; on any other op, a
 decision from an old client included, it has no effect. **The person's devices** learn of it from the
 held evidence (§8.3; no digest changes with a purge), whose snapshot lists the account's own purged
 ledger-moving ops:

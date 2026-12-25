@@ -104,6 +104,8 @@ pub fn insert_with_unproven(
     restored: bool,
     unproven: bool,
 ) -> anyhow::Result<i64> {
+    // a held change's tombstone replaces the row it was (IDENTITY §8.7): nobody brings one
+    anyhow::ensure!(!chorus_core::op::is_held_erased(&o.payload), "op {} is a held change's tombstone", o.id);
     let payload = serde_json::to_string(&o.payload)?;
     let hlc = o.hlc.to_string();
     let ts = if o.time_source == TimeSource::User { "user" } else { "auto" };

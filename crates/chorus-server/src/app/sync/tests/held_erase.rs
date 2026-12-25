@@ -1,0 +1,734 @@
+//! I2a2c step 7: who may delete a held change for good (`ingest::admit_erase_group`; D-262, IDENTITY §8.7),
+//! through the real push: one account, two of its devices and another account. What an admitted erase then
+//! does is step 8's; here a stand-in writes the marker and nothing else, and one test runs without it.
+use super::*;
+use chorus_core::identity::held::{ALREADY_APPLIED, ALREADY_ERASED, HOLDS_ON, Part, item_id};
+use chorus_core::sync::{AckResult, CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, UPGRADE_REQUIRED};
+use std::cell::{Cell, RefCell};
+
+const BASE: i64 = 1_795_000_000_000;
+
+thread_local! {
+    /// The changes this thread's stand-in was told to delete.
+    static ADMITTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn admitted() -> Vec<String> {
+    ADMITTED.with_borrow(Clone::clone)
+}
+
+/// The marked tombstone alone, which is what makes a second erase a repeat.
+fn mark(conn: &Connection, change: &ingest::Admitted) -> anyhow::Result<()> {
+    ADMITTED.with_borrow_mut(|a| a.push(change.op_id().to_string()));
+    let marked = chorus_core::op::held_erased_payload().to_string();
+    let n = conn.execute(
+        "UPDATE op SET payload = ?2 WHERE id = ?1 AND scope = ?3",
+        rusqlite::params![change.op_id(), marked, format!("account:{}", change.account())],
+    )?;
+    anyhow::ensure!(n == 1, "the change is in the account's log");
+    crate::db::rotate_generation(conn).map(drop)
+}
+
+fn member(n: u8) -> String {
+    new_id(3, [n; 10])
+}
+
+fn whole(o: &Op) -> String {
+    item_id(&o.id, &Part::Whole)
+}
+
+fn lineage(o: &Op) -> String {
+    item_id(&o.id, &Part::Lineage)
+}
+
+/// The ops as one unit (D-547).
+fn unit(mut ops: Vec<Op>) -> Vec<Op> {
+    let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+    for o in &mut ops {
+        o.unit = ids.clone();
+    }
+    ops
+}
+
+struct Account {
+    f: Fixture,
+    next: Cell<u64>,
+    _ident3: Option<crate::held::Ident3Guard>,
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        crate::purge::stand_in_for_held_erase(None);
+    }
+}
+
+impl Account {
+    /// Account 1 (devices 2 and 3) with members 1 to 5, held review on, and 1 split into 2 and 3, so that a
+    /// switch naming 1 is held (`lineage`).
+    fn new() -> Account {
+        ADMITTED.with_borrow_mut(Vec::clear);
+        crate::purge::stand_in_for_held_erase(Some(mark));
+        let _ident3 = Some(crate::held::enable_ident3_for_test());
+        let f = Fixture::new(&[1, 9], &[(1, 2), (1, 3), (9, 4)]);
+        let a = Account { f, next: Cell::new(100), _ident3 };
+        for n in 1..=5 {
+            a.take(2, a.op("member.create", 1, Some(member(n)), json!({"name": format!("m{n}")})));
+        }
+        a.take(2, a.op("pref.set", 1, None, json!({"device": "", "key": HOLDS_ON, "value": true})));
+        a.take(2, a.remap(70, 1, &[2, 3], json!({})));
+        a
+    }
+
+    fn op(&self, kind: &str, v: u32, entity: Option<String>, payload: serde_json::Value) -> Op {
+        let n = self.next.replace(self.next.get() + 1);
+        Op {
+            id: new_id(n, [7; 10]),
+            kind: kind.into(),
+            v,
+            scope: format!("account:{}", id(1)),
+            entity_id: entity,
+            hlc: Hlc::new(BASE as u64 + n, 0, 1),
+            device_at: BASE + n as i64,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            // as if every other device's ops up to here had reached it, unless a test says otherwise
+            seen_seq: i64::MAX,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+            unit: Vec::new(),
+        }
+    }
+
+    /// `from` becomes `to`, with `more` in the payload.
+    fn remap(&self, entity: u8, from: u8, to: &[u8], more: serde_json::Value) -> Op {
+        let to: Vec<String> = to.iter().map(|n| member(*n)).collect();
+        let entry = json!({"id": "e1", "from": [member(from)], "to": to, "mode": "recreated", "past": "heirs"});
+        let mut payload = json!({"effective_at": BASE, "scope": "partial", "entries": [entry]});
+        payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let v = if payload.get("plan").is_some() { 2 } else { 1 };
+        self.op("remap.create", v, Some(id(entity)), payload)
+    }
+
+    fn switch(&self, m: u8) -> Op {
+        let at = BASE + self.next.get() as i64;
+        self.op("front.change", 1, Some(id(1)), json!({"action": "switch", "effective_at": at, "entries": entries(m)}))
+    }
+
+    /// A placement of `item` as member `m`.
+    fn placement(&self, m: u8, item: &str) -> Op {
+        let at = BASE + self.next.get() as i64;
+        let payload = json!({"action": "switch", "history_only": true, "effective_at": at, "entries": entries(m),
+            "replaces": [item]});
+        self.op("front.change", 2, Some(id(1)), payload)
+    }
+
+    fn resolve(&self, item: &str, resolution: &str) -> Op {
+        self.op("front.review_resolve", 2, None, json!({"review_id": item, "resolution": resolution}))
+    }
+
+    fn erase(&self, item: &str) -> Op {
+        self.resolve(item, "erase")
+    }
+
+    fn push_as(&self, account: u8, device: u8, caps: &[&str], ops: Vec<Op>, restore: bool) -> Vec<AckResult> {
+        let sess = ingest::Session {
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+            account_id: id(account),
+            device_id: id(device),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let (queue, mut rx) = queue::Queue::new(0, 0);
+        push(&self.f.s, &queue, &sess, "b".into(), ops, restore, None).unwrap();
+        let counters = queue.counters();
+        let (item, written) = rx.try_recv().expect("one ack").take(&counters);
+        written();
+        let Outgoing::Sync(frame) = item else { panic!("an ack frame") };
+        let Frame::Ack { results, .. } = *frame else { panic!("an ack frame") };
+        results
+    }
+
+    fn push(&self, device: u8, ops: Vec<Op>) -> Vec<AckResult> {
+        self.push_as(1, device, &[CAP_IDENT2, CAP_IDENT3, CAP_IDENT4], ops, false)
+    }
+
+    /// The copies a device pushes back to a restored server.
+    fn push_back(&self, mut ops: Vec<Op>) -> Vec<AckResult> {
+        for o in &mut ops {
+            o.account_id = Some(id(1));
+            o.device_id = Some(id(2));
+            o.occurred_at = Some(o.device_at);
+            o.received_at = Some(o.device_at);
+        }
+        self.push_as(1, 2, &[CAP_IDENT2, CAP_IDENT3, CAP_IDENT4], ops, true)
+    }
+
+    /// Push `o`, which is taken, and return it as stored.
+    fn take(&self, device: u8, o: Op) -> Op {
+        let results = self.push(device, vec![o.clone()]);
+        assert_eq!(results[0].error, None, "{} {}", o.kind, o.payload);
+        self.stored(&o.id).unwrap()
+    }
+
+    /// What each op was answered: `ok`, or the code it was refused with.
+    fn codes(&self, device: u8, ops: Vec<Op>) -> Vec<String> {
+        codes(&self.push(device, ops))
+    }
+
+    fn stored(&self, op: &str) -> Option<Op> {
+        crate::oplog::by_id(&self.f.s.db.read(Class::Other), op).unwrap()
+    }
+
+    fn erased(&self, op: &str) -> bool {
+        chorus_core::op::is_held_erased(&self.stored(op).unwrap().payload)
+    }
+
+    /// Everything a refused push must leave as it was.
+    fn state(&self) -> Vec<String> {
+        let conn = self.f.s.db.read(Class::Other);
+        ["op", "front_held", "identity_ledger_win", "identity_ledger_checkpoint", "front_system_cache", "remap"]
+            .iter()
+            .map(|t| crate::held::table_text_for_test(&conn, t).unwrap())
+            .collect()
+    }
+
+    fn ledger(&self) -> chorus_core::identity::held::Ledger {
+        crate::held::load_whole_ledger(&self.f.s.db.read(Class::Other), &id(1)).unwrap().unwrap()
+    }
+
+    /// A switch to member 1, held for its two heirs.
+    fn held_switch(&self) -> Op {
+        let o = self.take(2, self.switch(1));
+        assert!(self.ledger().never_applied.contains(&o.id), "precondition: it may be erased");
+        o
+    }
+
+    /// `o` held for another reason too. Today no op has two items that may both be erased (a remap is only
+    /// ever `late`, a switch only `lineage`), so the second is put into the stored evidence and signed. The
+    /// next op that is stored folds it away: call this last.
+    fn held_twice(&self) -> Op {
+        let o = self.held_switch();
+        let conn = self.f.s.db.write(Class::Other);
+        conn.execute(
+            "INSERT INTO front_held(account_id, item_id, op_id, kind, front_id, reason, detail, decided_by, at_ingest)
+             SELECT account_id, ?2, op_id, kind, front_id, 'late', '[]', op_id, 1 FROM front_held WHERE item_id = ?1",
+            [lineage(&o), whole(&o)],
+        )
+        .unwrap();
+        let hash = crate::held::compute_integrity_hash_for_test(&conn, &id(1)).unwrap();
+        conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = ?1", [hash]).unwrap();
+        drop(conn);
+        let ledger = self.ledger();
+        assert!(!ledger.quarantined && ledger.never_applied.contains(&o.id), "precondition: it may be erased");
+        assert_eq!(ledger.items.iter().filter(|i| i.op_id == o.id).count(), 2);
+        o
+    }
+
+    /// A remap of member 4 that device 3 made without knowing of device 2's switch to 4: held `late`.
+    fn held_remap(&self, more: serde_json::Value) -> Op {
+        let mut o = self.remap(80, 4, &[5], more);
+        let seen = crate::oplog::max_seq(&self.f.s.db.read(Class::Other), &o.scope).unwrap();
+        self.take(2, self.switch(4));
+        o.seen_seq = seen;
+        let o = self.take(3, o);
+        assert!(self.ledger().items.iter().any(|i| i.item_id == whole(&o)), "precondition: it is held");
+        o
+    }
+}
+
+fn entries(m: u8) -> serde_json::Value {
+    json!([{"subject_type": "member", "subject_id": member(m), "layer_id": "front"}])
+}
+
+fn codes(results: &[AckResult]) -> Vec<String> {
+    results.iter().map(|r| r.error.as_ref().map_or("ok".into(), |e| e.code.clone())).collect()
+}
+
+fn plan() -> serde_json::Value {
+    json!({"plan": {"edits": [{"kind": "member.archive", "entity_id": member(4), "payload": {}}], "trash": []}})
+}
+
+/// The person deletes a change with 499 others waiting to be sent, so the last place of a push of 500 is
+/// where its erase would be cut in two. The device sends it whole in the next one; and half of it, from
+/// whatever sends one, deletes nothing and is not kept.
+#[test]
+fn held_erase_indivisible_at_slot_500() {
+    let a = Account::new();
+    let held = a.held_twice();
+    let mut r = chorus_core::api::JsonReplica::new(&id(2), 7);
+    r.connect(&json!({"wall": BASE, "mono": null, "boot_id": null}).to_string(), "token").unwrap();
+    let now = json!({"now": BASE + 5_000, "tz_offset_min": 0, "mono": null, "boot_id": null}).to_string();
+    let scope = format!("account:{}", id(1));
+    for n in 0..499u32 {
+        let new =
+            json!({"kind": "member.set", "scope": scope, "entity_id": member(2), "payload": {"name": format!("n{n}")}});
+        let mut random = [9u8; 10];
+        random[..4].copy_from_slice(&n.to_be_bytes());
+        r.create(&new.to_string(), &now, &random).unwrap();
+    }
+    let erase = |n: u8, item: String| {
+        json!({"id": new_id(BASE as u64 + 6_000, [n; 10]), "kind": "front.review_resolve", "scope": scope,
+            "entity_id": null, "payload": {"review_id": item, "resolution": "erase"}})
+    };
+    r.create_unit(&json!([erase(1, whole(&held)), erase(2, lineage(&held))]).to_string(), &now).unwrap();
+    let welcome = Frame::Welcome {
+        server_time: BASE,
+        epoch: "e".into(),
+        account_id: id(1),
+        offset_ms: 0,
+        scopes: vec![scope.clone()],
+        max_seq: Default::default(),
+        reconcile: false,
+        core_min: String::new(),
+        read_only: None,
+        enabled_caps: Vec::new(),
+    };
+    let mut out: Vec<Frame> =
+        serde_json::from_str(&r.on_frame(&serde_json::to_string(&welcome).unwrap(), BASE).unwrap()).unwrap();
+    let mut sizes = Vec::new();
+    while let Some(at) = out.iter().position(|f| matches!(f, Frame::Push { .. })) {
+        let Frame::Push { batch, ops, .. } = out.swap_remove(at) else { unreachable!() };
+        assert_eq!(a.erased(&held.id), false, "before its own push");
+        sizes.push(ops.len());
+        let ack = Frame::Ack { batch, results: a.push(2, ops) };
+        out.extend(
+            serde_json::from_str::<Vec<Frame>>(&r.on_frame(&serde_json::to_string(&ack).unwrap(), BASE).unwrap())
+                .unwrap(),
+        );
+    }
+    assert_eq!(sizes, [499, 2], "the erase is not cut at the 500th place");
+    assert!(a.erased(&held.id));
+    assert_eq!(admitted(), std::slice::from_ref(&held.id), "judged once, for the whole of it");
+
+    // a push cut there all the same: the half that came first is refused, and so is the other after it
+    let a = Account::new();
+    let held = a.held_twice();
+    let mut first: Vec<Op> =
+        (0..499).map(|n| a.op("member.set", 1, Some(member(2)), json!({"name": format!("n{n}")}))).collect();
+    let mut halves = unit(vec![a.erase(&whole(&held)), a.erase(&lineage(&held))]);
+    let last = halves.pop().unwrap();
+    let ids = [halves[0].id.clone(), last.id.clone()];
+    first.extend(halves);
+    let answers = a.codes(2, first);
+    assert!(answers[..499].iter().all(|c| c == "ok"), "what came before it is taken");
+    assert_eq!(answers[499], "incomplete_unit");
+    assert_eq!(a.codes(2, vec![last]), ["incomplete_unit"]);
+    assert!(!a.erased(&held.id) && ids.iter().all(|i| a.stored(i).is_none()));
+    assert_eq!(admitted(), Vec::<String>::new());
+}
+
+/// The ack was lost: the device sends the same again, and it is answered as before. Another device that had
+/// decided the same, without knowing, is told that it is done.
+#[test]
+fn held_erase_lost_ack_idempotent() {
+    for twice in [false, true] {
+        let a = Account::new();
+        let held = if twice { a.held_twice() } else { a.held_switch() };
+        let again = |a: &Account| {
+            if twice {
+                unit(vec![a.erase(&whole(&held)), a.erase(&lineage(&held))])
+            } else {
+                vec![a.erase(&lineage(&held))]
+            }
+        };
+        let ops = again(&a);
+        let first = a.push(2, ops.clone());
+        assert!(first.iter().all(|r| r.error.is_none() && r.seq.is_some()), "{first:?}");
+        assert!(a.erased(&held.id));
+        let state = a.state();
+        assert_eq!(a.push(2, ops.clone()), first, "the same answer");
+        assert_eq!(a.push_back(ops), first, "as a restore copy too");
+        assert_eq!(a.state(), state, "and nothing else happened");
+
+        let other = again(&a);
+        let ids: Vec<String> = other.iter().map(|o| o.id.clone()).collect();
+        assert!(codes(&a.push(3, other)).iter().all(|c| c == "ok"));
+        assert!(ids.iter().all(|i| a.stored(i).is_some()), "kept as a decision about what is gone");
+        // one item of it is enough: nothing is left to delete
+        assert_eq!(a.codes(3, vec![a.erase(&whole(&held))]), ["ok"]);
+        assert!(a.erased(&held.id));
+        assert_eq!(admitted(), std::slice::from_ref(&held.id), "deleted once");
+        let ledger = a.ledger();
+        assert!(!ledger.quarantined && !ledger.items.iter().any(|i| i.op_id == held.id));
+    }
+}
+
+/// Another device let the change in, or placed it, first: it is history, and the answer says so. So does one
+/// about a change that was never held, or was held only after it had counted; setting it aside again doesn't
+/// undo that.
+#[test]
+fn erase_refused_when_applied_first() {
+    let a = Account::new();
+    let refused = |what: &str, item: &str| {
+        let state = a.state();
+        assert_eq!(a.codes(2, vec![a.erase(item)]), [ALREADY_APPLIED], "{what}");
+        assert_eq!(a.state(), state, "{what}: nothing is kept of it");
+    };
+    let placed = a.held_switch();
+    let rep = a.placement(2, &lineage(&placed));
+    let mut by = a.resolve(&lineage(&placed), "replaced");
+    by.payload["by"] = json!([rep.id]);
+    let rep_id = rep.id.clone();
+    assert_eq!(a.codes(3, unit(vec![rep, by])), ["ok", "ok"]);
+    refused("placed", &lineage(&placed));
+    refused("the switch in its place", &whole(&a.stored(&rep_id).unwrap()));
+    a.take(3, a.resolve(&lineage(&placed), "discard"));
+    refused("placed, then set aside", &lineage(&placed));
+
+    let plain = a.take(2, a.switch(2));
+    refused("never held", &whole(&plain));
+    refused("never held, by an item it doesn't have", &lineage(&plain));
+
+    let folded = a.take(2, a.switch(4));
+    let remap = a.held_remap(json!({}));
+    assert!(a.ledger().never_applied.contains(&remap.id));
+    a.take(3, a.resolve(&whole(&remap), "apply"));
+    refused("let in on another device", &whole(&remap));
+    a.take(3, a.resolve(&whole(&remap), "hold"));
+    refused("let in, then on hold", &whole(&remap));
+    assert!(a.stored(&folded.id).is_some());
+
+    // member 4 becomes two people with a remap that is let in later: the switch to 4 folded until then
+    let split = {
+        let mut o = a.remap(81, 5, &[2, 3], json!({}));
+        let seen = crate::oplog::max_seq(&a.f.s.db.read(Class::Other), &o.scope).unwrap();
+        let folded = a.take(2, a.switch(5));
+        o.seen_seq = seen;
+        let o = a.take(3, o);
+        a.take(3, a.resolve(&whole(&o), "apply"));
+        assert!(a.ledger().items.iter().any(|i| i.item_id == lineage(&folded)), "precondition: held afterwards");
+        folded
+    };
+    refused("counted before it was held", &lineage(&split));
+    assert_eq!(admitted(), Vec::<String>::new());
+}
+
+/// The device knew of one reason the change waits, and there are two: what the person confirmed was not all
+/// of it. Nor is it an erase of one change if anything else is in the unit.
+#[test]
+fn erase_missing_late_lineage_item_refused() {
+    let a = Account::new();
+    let other = a.held_switch();
+    let held = a.held_twice();
+    let (w, l) = (whole(&held), lineage(&held));
+    let mixed = |ops: Vec<Op>| {
+        let state = a.state();
+        let answers = a.codes(2, ops);
+        assert_eq!(a.state(), state, "{answers:?}: nothing is kept of it");
+        assert!(!answers.iter().any(|c| c == "ok" || c == ALREADY_APPLIED), "{answers:?}");
+        answers
+    };
+    assert_eq!(mixed(vec![a.erase(&w)]), ["forbidden"]);
+    assert_eq!(mixed(vec![a.erase(&l)]), ["forbidden"]);
+    assert_eq!(mixed(vec![a.erase(&w), a.erase(&l)]), ["forbidden", "forbidden"], "together, but not as a unit");
+    mixed(unit(vec![a.erase(&w), a.erase(&w)]));
+    mixed(unit(vec![a.erase(&w), a.erase(&item_id(&held.id, &Part::Unsettled))]));
+    mixed(unit(vec![a.erase(&w), a.erase(&l), a.erase(&item_id(&held.id, &Part::Unsettled))]));
+    mixed(unit(vec![a.erase(&w), a.erase(&l), a.erase(&lineage(&other))]));
+    mixed(unit(vec![a.erase(&lineage(&other)), a.erase(&w)]));
+    // the last op is no erase, or decides otherwise: no erase of it may be left waiting to be judged
+    mixed(unit(vec![a.erase(&w), a.erase(&l), a.op("member.set", 1, Some(member(2)), json!({"name": "x"}))]));
+    mixed(unit(vec![a.erase(&w), a.resolve(&l, "discard")]));
+    mixed(unit(vec![a.resolve(&w, "hold"), a.erase(&w), a.erase(&l)]));
+    // an op of the unit that is stored already is no part of it: a unit may name one and leave it out
+    let mut one = a.erase(&lineage(&other));
+    one.unit = vec![one.id.clone(), held.id.clone()];
+    mixed(vec![one]);
+    // nor does a stored op stand for the erase that is sent under its id
+    let mut posing = a.erase(&l);
+    posing.id = other.id.clone();
+    for order in [[0, 1], [1, 0]] {
+        let pair = [posing.clone(), a.erase(&w)];
+        let ops = unit(order.iter().map(|n| pair[*n].clone()).collect());
+        let state = a.state();
+        assert!(a.codes(2, ops).contains(&"forbidden".into()));
+        assert_eq!(a.state(), state);
+    }
+    assert_eq!(admitted(), Vec::<String>::new());
+
+    let both = unit(vec![a.erase(&l), a.erase(&w)]);
+    assert_eq!(a.codes(2, both), ["ok", "ok"], "all of it, in any order");
+    assert_eq!(admitted(), [held.id]);
+}
+
+/// The new members of a remap are ordinary ops that name it: it can be set aside, not deleted.
+#[test]
+fn erase_of_remap_with_heirs_refused() {
+    let a = Account::new();
+    let heir = a.take(3, a.op("member.create", 1, Some(member(6)), json!({"name": "m6"})));
+    let remap = a.held_remap(json!({"companion_ids": [heir.id]}));
+    let state = a.state();
+    assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), ["forbidden"]);
+    assert_eq!(a.state(), state);
+    a.take(2, a.resolve(&whole(&remap), "discard"));
+    assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), ["forbidden"], "set aside");
+    // the same remap without them can
+    let a = Account::new();
+    let remap = a.held_remap(json!({}));
+    assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), ["ok"]);
+    assert_eq!(admitted(), [remap.id]);
+}
+
+/// A remap whose edits the server makes can be deleted until they are made. They are made when it is
+/// applied, and when it is set aside but its edits kept; also if making them failed and is still to be done.
+#[test]
+fn erase_of_plan_only_remap_refused_after_release() {
+    let a = Account::new();
+    let remap = a.held_remap(plan());
+    a.take(2, a.resolve(&whole(&remap), "discard"));
+    assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), ["ok"], "set aside with its edits");
+    assert_eq!(admitted(), [remap.id]);
+
+    for fails in [false, true] {
+        let a = Account::new();
+        let remap = a.held_remap(plan());
+        if fails {
+            let conn = a.f.s.db.write(Class::Other);
+            conn.execute_batch(
+                "CREATE TRIGGER no_records BEFORE INSERT ON op WHEN NEW.kind = 'remap.unpacked'
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+            )
+            .unwrap();
+        }
+        let mut release = a.resolve(&whole(&remap), "discard");
+        release.payload["companion_action"] = json!("release");
+        a.take(2, release);
+        let made: i64 =
+            a.f.s
+                .db
+                .read(Class::Other)
+                .query_row("SELECT count(*) FROM op WHERE kind = 'remap.unpacked'", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(made == 0, fails);
+        let state = a.state();
+        assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), ["forbidden"], "its edits are history: {fails}");
+        assert_eq!(a.state(), state);
+        assert_eq!(admitted(), Vec::<String>::new());
+    }
+
+    let a = Account::new();
+    let remap = a.held_remap(plan());
+    a.take(2, a.resolve(&whole(&remap), "apply"));
+    assert_eq!(a.codes(2, vec![a.erase(&whole(&remap))]), [ALREADY_APPLIED]);
+}
+
+/// Without held review on this server nothing judges an erase, so none is stored, as an ordinary push or as a
+/// restore copy. And until the server can carry one out (step 8), one that it admits is refused the same
+/// way: no success, no marker, no decision left behind. The device keeps it and sends it again later.
+#[test]
+fn unadmitted_erase_refused_cap_off() {
+    for cap_off in [true, false] {
+        let mut a = Account::new();
+        let (one, two) = (a.held_switch(), a.held_twice());
+        if cap_off {
+            a._ident3 = None;
+        } else {
+            crate::purge::stand_in_for_held_erase(None);
+        }
+        let state = a.state();
+        let answers = a.push(2, vec![a.erase(&lineage(&one))]);
+        assert_eq!(codes(&answers), [UPGRADE_REQUIRED]);
+        assert!(!answers[0].error.as_ref().unwrap().retry, "kept on the device until a later welcome");
+        let both = unit(vec![a.erase(&whole(&two)), a.erase(&lineage(&two))]);
+        assert_eq!(a.codes(2, both), [UPGRADE_REQUIRED, UPGRADE_REQUIRED]);
+        assert_ne!(codes(&a.push_back(vec![a.erase(&lineage(&one))])), ["ok"]);
+        assert_eq!(a.state(), state, "cap off: {cap_off}");
+        assert_eq!(admitted(), Vec::<String>::new());
+    }
+}
+
+/// After a restore a device pushes back the erase it once made. On this branch the change was not deleted:
+/// a copy is no decision (D-544), in the window or after it. If the change is deleted here too, all is well.
+#[test]
+fn restore_push_erase_of_unmarked_op_refused() {
+    for open in [true, false] {
+        let a = Account::new();
+        let (held, two) = (a.held_switch(), a.held_twice());
+        if open {
+            crate::reconcile::start(&a.f.s.db.write(Class::Other), crate::now_ms()).unwrap();
+        }
+        let state = a.state();
+        assert_eq!(codes(&a.push_back(vec![a.erase(&lineage(&held))])), ["forbidden"], "{open}");
+        let both = unit(vec![a.erase(&whole(&two)), a.erase(&lineage(&two))]);
+        assert_eq!(codes(&a.push_back(both)), ["forbidden", "forbidden"], "{open}");
+        assert_eq!(a.state(), state);
+        assert_eq!(admitted(), Vec::<String>::new());
+
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+        let copy = a.erase(&lineage(&held));
+        assert_eq!(codes(&a.push_back(vec![copy.clone()])), ["ok"], "{open}: it is deleted here");
+        assert!(a.stored(&copy.id).is_some());
+        assert_eq!(admitted(), [held.id]);
+    }
+}
+
+/// A placement made offline for a change that was deleted for good meanwhile: refused by a code of its own,
+/// with the decision it came with. One for a change an operator purged is not told that, and a restore
+/// copy of an old placement is kept, as every op that was taken once.
+#[test]
+fn replacement_naming_erased_op_refused() {
+    let a = Account::new();
+    let (held, purged) = (a.held_switch(), a.held_switch());
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+    let state = a.state();
+    let rep = a.placement(2, &lineage(&held));
+    let mut by = a.resolve(&lineage(&held), "replaced");
+    by.payload["by"] = json!([rep.id]);
+    let copy = rep.clone();
+    let answers = a.push(3, unit(vec![rep.clone(), by.clone()]));
+    assert_eq!(codes(&answers), [ALREADY_ERASED, "unit_refused"]);
+    assert_eq!(a.codes(3, unit(vec![by, rep])), ["unit_refused", ALREADY_ERASED]);
+    // named among others, and by whichever of its items
+    let mut both = a.placement(2, &whole(&held));
+    both.payload["replaces"] = json!([lineage(&purged), whole(&held)]);
+    assert_eq!(a.codes(3, vec![both]), [ALREADY_ERASED]);
+    assert_eq!(a.state(), state);
+
+    a.f.s
+        .db
+        .write(Class::Other)
+        .execute("UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&purged.id])
+        .unwrap();
+    assert_eq!(a.codes(3, vec![a.placement(2, &lineage(&purged))]), ["ok"]);
+    crate::reconcile::start(&a.f.s.db.write(Class::Other), crate::now_ms()).unwrap();
+    assert_eq!(codes(&a.push_back(vec![copy])), ["ok"]);
+}
+
+/// The marker is only ever written by the server's own erase. A device that pushes a marked tombstone back
+/// to a restored server is refused: for an op the server lacks, so that the content another device has can
+/// still come, and of any kind, since every device would drop its copy on the marker's word.
+#[test]
+fn a_pushed_marker_is_never_stored() {
+    for open in [true, false] {
+        let a = Account::new();
+        if open {
+            crate::reconcile::start(&a.f.s.db.write(Class::Other), crate::now_ms()).unwrap();
+        }
+        let held = a.held_switch();
+        let content = a.switch(1);
+        for mut o in [content.clone(), a.remap(82, 2, &[4], json!({})), a.resolve(&lineage(&held), "hold")] {
+            o.payload = chorus_core::op::held_erased_payload();
+            let state = a.state();
+            assert_ne!(codes(&a.push_back(vec![o.clone()])), ["ok"], "{} {open}", o.kind);
+            assert_ne!(a.codes(2, vec![o]), ["ok"]);
+            assert_eq!(a.state(), state);
+        }
+        // for an op the server has, it is a copy like any other: the content stays
+        let mut o = held.clone();
+        o.payload = chorus_core::op::held_erased_payload();
+        assert_eq!(codes(&a.push_back(vec![o])), ["ok"]);
+        assert_eq!(a.stored(&held.id).unwrap().payload, held.payload);
+        assert_eq!(codes(&a.push_back(vec![content.clone()])), ["ok"]);
+        assert_eq!(a.stored(&content.id).unwrap().payload, content.payload);
+    }
+    // whoever writes a new row
+    let a = Account::new();
+    let mut o = a.held_switch();
+    o.id = new_id(9_999, [1; 10]);
+    o.payload = chorus_core::op::held_erased_payload();
+    let conn = a.f.s.db.write(Class::Other);
+    for restored in [false, true] {
+        assert!(crate::oplog::insert(&conn, &o, false, restored).is_err());
+    }
+}
+
+/// Every way an erase can arrive, against every state its change can be in: one answer, from one place.
+#[test]
+fn every_caller_gets_the_one_answer_about_every_change() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum By {
+        /// One op on its own, from either device.
+        Alone,
+        /// In a unit with an erase of another item the change does not have.
+        Unit,
+        /// A restore copy, the window open or closed.
+        CopyOpen,
+        CopyClosed,
+        /// The server acting for the account (`ingest::op_as`, what the REST handlers call).
+        Server,
+        /// A device below the account's identity level.
+        Below,
+        CapOff,
+    }
+    use By::*;
+    const F: &str = "forbidden";
+    let callers = [Alone, Unit, CopyOpen, CopyClosed, Server, Below, CapOff];
+    let rows: [(&str, [&str; 7]); 8] = [
+        ("waiting", ["ok", F, F, F, "ok", UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
+        ("set aside", ["ok", F, F, F, "ok", UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
+        ("applied", [ALREADY_APPLIED, ALREADY_APPLIED, F, F, ALREADY_APPLIED, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
+        ("named by a placement", [F, F, F, F, F, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
+        ("erased", ["ok", "ok", "ok", "ok", "ok", UPGRADE_REQUIRED, "ok"]),
+        ("purged by the operator", [F, F, F, F, F, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
+        ("unknown", [F, F, F, F, F, UPGRADE_REQUIRED, F]),
+        ("another account's", [F, F, F, F, F, UPGRADE_REQUIRED, F]),
+    ];
+    for (what, want) in rows {
+        for (by, want) in callers.into_iter().zip(want) {
+            let mut a = Account::new();
+            let held = a.held_switch();
+            let mut item = lineage(&held);
+            let write = |sql: &str, op: &str| {
+                a.f.s.db.write(Class::Other).execute(sql, [op]).unwrap();
+            };
+            match what {
+                "waiting" => {}
+                "set aside" => drop(a.take(3, a.resolve(&item, "discard"))),
+                "applied" => item = whole(&a.take(3, a.switch(2))),
+                "named by a placement" => drop(a.take(3, a.placement(2, &item))),
+                "erased" => assert_eq!(a.codes(3, vec![a.erase(&item)]), ["ok"]),
+                "purged by the operator" => {
+                    write("UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", &held.id)
+                }
+                "unknown" => item = item_id(&new_id(5, [5; 10]), &Part::Lineage),
+                "another account's" => write("UPDATE op SET scope = 'account:other' WHERE id = ?1", &held.id),
+                _ => unreachable!(),
+            }
+            ADMITTED.with_borrow_mut(Vec::clear);
+            if by == CopyOpen {
+                crate::reconcile::start(&a.f.s.db.write(Class::Other), crate::now_ms()).unwrap();
+            }
+            if by == CapOff {
+                a._ident3 = None;
+            }
+            let state = a.state();
+            let erase = a.erase(&item);
+            let got = match by {
+                Alone | CapOff => a.codes(3, vec![erase]),
+                Unit => {
+                    let more = format!("{}#unsettled", item.split('#').next().unwrap());
+                    a.codes(3, unit(vec![erase, a.erase(&more)]))
+                }
+                CopyOpen | CopyClosed => codes(&a.push_back(vec![erase])),
+                Below => codes(&a.push_as(1, 3, &[], vec![erase], false)),
+                Server => {
+                    let conn = a.f.s.db.write(Class::Other);
+                    let account = id(1);
+                    let ack = ingest::op_as(
+                        &conn,
+                        &account,
+                        ingest::SERVER_DEVICE,
+                        "front.review_resolve",
+                        &format!("account:{account}"),
+                        None,
+                        erase.payload,
+                        BASE + 90_000,
+                        None,
+                    );
+                    codes(&[ack.unwrap().0])
+                }
+            };
+            assert!(got.iter().any(|c| c == want), "{what}, {by:?}: {got:?}, not {want}");
+            assert_eq!(got.iter().any(|c| c == "ok"), want == "ok", "{what}, {by:?}: {got:?}");
+            let may = want == "ok" && what != "erased";
+            assert_eq!(admitted().len(), usize::from(may), "{what}, {by:?}");
+            assert_eq!(a.state() == state, want != "ok", "{what}, {by:?}: a refused erase leaves nothing");
+        }
+    }
+}

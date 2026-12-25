@@ -1625,7 +1625,7 @@ fn push(
     let mut ops = ops.into_iter().peekable();
     while let Some(o) = ops.next() {
         if restore || o.unit.is_empty() {
-            let (r, new) = accept_held(&t, sess, o, now, restore, &mut held, true)?;
+            let (r, new) = accept_held(&t, sess, o, now, restore, &mut held, None)?;
             results.push(r);
             fresh.extend(new);
             continue;
@@ -1662,6 +1662,7 @@ fn push(
 type Held = Vec<(&'static str, String, String, i64)>;
 
 /// One op of a push, held when it names what an earlier op of the batch was held on (SYNC §6.5).
+/// `unit`: the op is of a unit (D-547), which deletes this for good; it is not counted yet.
 fn accept_held(
     t: &Connection,
     sess: &ingest::Session,
@@ -1669,7 +1670,7 @@ fn accept_held(
     now: i64,
     restore: bool,
     held: &mut Held,
-    count: bool,
+    unit: Option<&ingest::EraseGroup>,
 ) -> anyhow::Result<(chorus_core::sync::AckResult, Option<ingest::Accepted>)> {
     // a unit (D-547) is how a device sent it: never stored or sent on, a restore re-push included
     // (Helium r2 H2)
@@ -1696,10 +1697,9 @@ fn accept_held(
         }
     }
     let held_info = held_entity(&o);
-    let (r, new) = if count {
-        ingest::accept(t, sess, o, now, restore)?
-    } else {
-        ingest::accept_uncounted(t, sess, o, now, restore)?
+    let (r, new) = match unit {
+        None => ingest::accept(t, sess, o, now, restore)?,
+        Some(erases) => ingest::accept_uncounted(t, sess, o, now, restore, erases)?,
     };
     if let Some(error) = &r.error
         && error.retry
@@ -1752,6 +1752,7 @@ fn accept_unit(
         return Ok((refused, Vec::new(), outcomes));
     }
     let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
+    let erases = ingest::EraseGroup::of(&run);
     let held_before = held.len();
     // one savepoint for the whole unit, through the one place a write transaction begins (D-519):
     // a refused unit leaves as an error, so `db::savepoint` rolls all of it back
@@ -1763,7 +1764,7 @@ fn accept_unit(
         let mut before = BTreeSet::new();
         for o in run {
             // counted once, by the final answer, below
-            let (r, new) = accept_held(t, sess, o, now, false, held, false)?;
+            let (r, new) = accept_held(t, sess, o, now, false, held, Some(&erases))?;
             if r.error.is_none() && new.is_none() {
                 before.insert(r.id.clone());
             }

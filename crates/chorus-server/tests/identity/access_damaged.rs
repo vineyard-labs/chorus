@@ -2032,6 +2032,11 @@ fn refusal_table(label: &str) -> RefusalTable {
     let order_ids: Vec<String> = (0..12).map(|_| w.next_id(970)).collect();
     // D-548's marker, after those
     let (e_marker, e_marker_remap) = (w.next_id(990), w.next_id(991));
+    // IDENTITY §8.7's two rows: an op nobody has, and one of Alpha's deleted for good
+    let (e_erase, e_nothing, e_placed) = (w.next_id(992), w.next_id(993), w.next_id(994));
+    let front = json!({"action": "switch", "effective_at": now - 60, "entries": []});
+    let gone = w.must_op(&a, "front.change", &sc_a, Some(&a), front.clone()).id;
+    held_erased(&mut w, &gone);
 
     assert!(w.world().relationship_types.contains_key(&rt_b), "the reference sees Bravo's relationship type");
     // the replay window both sides judge `preserved` by
@@ -2543,6 +2548,37 @@ fn refusal_table(label: &str) -> RefusalTable {
                 ("conflict".into(), "epoch 2 is not the next root of the account (first wins)".into(), false),
                 None,
             ),
+            RefusalSite::HeldErase => one(
+                "held_erase: deleting for good what the account doesn't have",
+                "alpha",
+                Op {
+                    v: 2,
+                    ..make_op(
+                        e_erase.clone(),
+                        "front.review_resolve",
+                        &sc_a,
+                        None,
+                        now,
+                        1,
+                        45,
+                        json!({"review_id": format!("held:{e_nothing}"), "resolution": "erase"}),
+                    )
+                },
+                forbidden("no such held change"),
+                None,
+            ),
+            RefusalSite::ReplacesErased => {
+                let mut payload = front.clone();
+                payload["history_only"] = json!(true);
+                payload["replaces"] = json!([format!("held:{gone}#lineage")]);
+                one(
+                    "replaces_erased: placing a change that was deleted for good",
+                    "alpha",
+                    Op { v: 2, ..make_op(e_placed.clone(), "front.change", &sc_a, Some(&a), now, 1, 46, payload) },
+                    ("already_erased".into(), "the change this was placed for is deleted for good".into(), false),
+                    None,
+                )
+            }
             RefusalSite::EmojiName => vec![RefusalRow {
                 label: "emoji_name: a restored create whose name a live emoji has (D-485)",
                 who: "alpha",
@@ -2573,9 +2609,9 @@ fn refusal_table(label: &str) -> RefusalTable {
             rows.push((*site, row));
         }
     }
-    assert_eq!(RefusalSite::ALL.len(), 32, "the classified sites changed; update this count and §2.2's report");
+    assert_eq!(RefusalSite::ALL.len(), 34, "the classified sites changed; update this count and §2.2's report");
     assert!(
-        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 19,
+        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 20,
         "the standing/live split changed; update ACCESS.md §2.2 and the report"
     );
 
@@ -2887,6 +2923,63 @@ fn remap_unpacked_refused_from_devices() {
     // the server writes one
     let own = marker(w.next_id(984));
     assert_eq!(live_answer_as(&w, &a, ingest::SERVER_DEVICE, &own, now).0, "ok", "the server's own marker");
+}
+
+/// `op` deleted for good, in the server's log and the reference's: what its owner's "Delete forever" leaves.
+fn held_erased(w: &mut FixtureWorld, op: &str) {
+    let payload = chorus_core::op::held_erased_payload();
+    db_op(&w.env, |conn| {
+        assert_eq!(conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", [op, &payload.to_string()]).unwrap(), 1);
+        chorus_server::db::rotate_generation(conn).unwrap();
+    });
+    w.reflog.ops.iter_mut().find(|o| o.id == op).expect("a stored op").payload = payload;
+}
+
+/// IDENTITY §8.7: what a restore copy may say of a change deleted for good, on the server and in the
+/// reference alike. A copy of "Delete forever" is kept where the change is deleted, and refused where it is
+/// not or was never the account's; a copy of the tombstone itself is refused whoever wrote the op.
+#[test]
+fn restore_copies_of_a_held_erase_match_the_reference() {
+    let mut w = FixtureWorld::new("herase");
+    let (a, b) = (w.alpha.clone(), w.bravo.clone());
+    let (sc_a, sc_b) = (format!("account:{a}"), format!("account:{b}"));
+    let front = |at: i64| json!({"action": "switch", "effective_at": at, "entries": []});
+    let at = w.now;
+    let gone = w.must_op(&a, "front.change", &sc_a, Some(&a), front(at)).id;
+    let kept = w.must_op(&a, "front.change", &sc_a, Some(&a), front(at + 1)).id;
+    let theirs = w.must_op(&b, "front.change", &sc_b, Some(&b), front(at)).id;
+    held_erased(&mut w, &gone);
+    let now = w.now + 400;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let dev = w.dev_for(&a).to_string();
+    let copy = |mut op: Op, device: &str| {
+        op.account_id = Some(a.clone());
+        op.device_id = Some(device.into());
+        (op.occurred_at, op.received_at) = (Some(now - 10), Some(now - 5));
+        op
+    };
+    let no = |text: &str| ("forbidden".to_string(), text.to_string(), false);
+    let ok = ("ok".to_string(), String::new(), false);
+    let nothing = w.next_id(981);
+    for (target, want) in [
+        (&gone, &ok),
+        (&kept, &no("that change is not deleted on this server")),
+        (&theirs, &no("no such held change")),
+        (&nothing, &no("no such held change")),
+    ] {
+        let payload = json!({"review_id": format!("held:{target}#lineage"), "resolution": "erase"});
+        let op = make_op(w.next_id(980), "front.review_resolve", &sc_a, None, now, 1, 1, payload);
+        let (server, reference, stored) = replay_answer_as(&w, &a, &dev, &copy(Op { v: 2, ..op }, &dev), now);
+        assert_eq!((&server, &reference, stored), (want, want, want == &ok), "{target}");
+    }
+    for device in [dev.as_str(), ingest::SERVER_DEVICE] {
+        let marker = chorus_core::op::held_erased_payload();
+        let op = make_op(w.next_id(980), "front.change", &sc_a, Some(&a), now, 1, 1, marker);
+        let (server, reference, stored) = replay_answer_as(&w, &a, &dev, &copy(op, device), now);
+        let want = no("a change is deleted for good by the server only");
+        assert_eq!((&server, &reference, stored), (&want, &want, false), "written by {device}");
+    }
 }
 
 /// Review r9 (Kimi) high 1, `ACCESS.md` §2.2: replay's G5 same-space and foreign-scope checks are
