@@ -28,13 +28,12 @@ impl EraseGroup {
         }
     }
 
-    /// The items this unit erases, when it is nothing but one erase for each of several items of `target`,
-    /// and names no other op.
-    fn items_of(&self, target: &str) -> Option<BTreeSet<&str>> {
+    /// The items this unit erases, when it is nothing but one erase for each of them and names no other op.
+    fn items(&self) -> Option<BTreeSet<&str>> {
         let mut items = BTreeSet::new();
         for (_, item) in &self.ops {
             let item = item.as_deref()?;
-            if parse_item(item)?.op_id != target || !items.insert(item) {
+            if !items.insert(item) {
                 return None;
             }
         }
@@ -128,7 +127,7 @@ pub(crate) fn admit_erase_group(
     }
     let alone = EraseGroup::of(std::slice::from_ref(o));
     let group = unit.unwrap_or(&alone);
-    let Some(items) = group.items_of(&change.id) else {
+    let Some(items) = group.items() else {
         return no("a change is deleted for good in one unit, with every reason it waits and nothing else");
     };
     for (id, item) in group.ops.iter().filter(|(id, _)| *id != o.id) {

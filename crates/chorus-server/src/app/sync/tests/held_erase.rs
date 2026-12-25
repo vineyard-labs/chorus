@@ -20,6 +20,16 @@ fn admitted() -> Vec<String> {
 /// The marked tombstone alone, which is what makes a second erase a repeat.
 fn mark(conn: &Connection, change: &ingest::Admitted) -> anyhow::Result<()> {
     ADMITTED.with_borrow_mut(|a| a.push(change.op_id().to_string()));
+    // judged at the last op of the unit: every erase of the change is in the log by now
+    let held = crate::held::load_whole_ledger(conn, change.account())?.unwrap_or_default();
+    for item in held.items.iter().filter(|i| i.op_id == change.op_id()) {
+        let stored: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM op WHERE payload ->> 'review_id' = ?1 AND payload ->> 'resolution' = 'erase')",
+            [&item.item_id],
+            |r| r.get(0),
+        )?;
+        assert!(stored, "{} is judged before its erase is stored", item.item_id);
+    }
     let marked = chorus_core::op::held_erased_payload().to_string();
     let n = conn.execute(
         "UPDATE op SET payload = ?2 WHERE id = ?1 AND scope = ?3",
@@ -432,6 +442,7 @@ fn erase_missing_late_lineage_item_refused() {
     mixed(unit(vec![a.erase(&w), a.erase(&l), a.erase(&item_id(&held.id, &Part::Unsettled))]));
     mixed(unit(vec![a.erase(&w), a.erase(&l), a.erase(&lineage(&other))]));
     mixed(unit(vec![a.erase(&lineage(&other)), a.erase(&w)]));
+    mixed(unit(vec![a.erase(&lineage(&other)), a.erase(&lineage(&other))]));
     // the last op is no erase, or decides otherwise: no erase of it may be left waiting to be judged
     mixed(unit(vec![a.erase(&w), a.erase(&l), a.op("member.set", 1, Some(member(2)), json!({"name": "x"}))]));
     mixed(unit(vec![a.erase(&w), a.resolve(&l, "discard")]));
@@ -455,6 +466,21 @@ fn erase_missing_late_lineage_item_refused() {
     let both = unit(vec![a.erase(&l), a.erase(&w)]);
     assert_eq!(a.codes(2, both), ["ok", "ok"], "all of it, in any order");
     assert_eq!(admitted(), [held.id]);
+}
+
+/// A ledger that doesn't match its own seal says nothing about what was applied: no erase is taken on it.
+#[test]
+fn a_quarantined_ledger_admits_no_erase() {
+    let a = Account::new();
+    let held = a.held_switch();
+    let conn = a.f.s.db.write(Class::Other);
+    conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'x'", []).unwrap();
+    drop(conn);
+    let erase = a.erase(&lineage(&held));
+    let answer = a.push(2, vec![erase.clone()]).remove(0).error.expect("refused");
+    assert_eq!((answer.code.as_str(), answer.message.contains("being checked")), ("forbidden", true), "{answer:?}");
+    assert!(a.ledger().quarantined && a.stored(&erase.id).is_none() && !a.erased(&held.id));
+    assert_eq!(admitted(), Vec::<String>::new());
 }
 
 /// The new members of a remap are ordinary ops that name it: it can be set aside, not deleted.
