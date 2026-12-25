@@ -382,6 +382,21 @@ fn what_an_undo_gives_back_counts_once_it_is_news_again() {
     }
 }
 
+/// … also by the undo of a switch that told nothing.
+#[test]
+fn what_an_undo_gives_back_counts_after_an_undo_without_a_reveal() {
+    for named in [false, true] {
+        let mut h = waits(named, "remove", "Rin");
+        let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + MINUTE);
+        h.send("add", &["June"], "default", CAME + 2 * MINUTE);
+        let nothing = h.send("switch", &["Rin", "Lee", "June"], "default", CAME + 3 * MINUTE);
+        h.undo(&mistake, CAME + 4 * MINUTE);
+        assert_eq!(h.due(), [CAME + 2 * MINUTE + USUAL], "named {named}: Rin stays");
+        h.undo(&nothing, CAME + 5 * MINUTE);
+        assert_eq!(h.due(), [CAME + LONG], "named {named}: Rin leaves after all");
+    }
+}
+
 /// Somebody is there only by a switch that had nothing to tell when it came: the usual delay from the undo, also when
 /// another change waits (D-550).
 #[test]
@@ -452,6 +467,11 @@ fn an_older_switch_tells_nobody_sooner_who_was_there() {
         let at = CAME + 13 * MINUTE;
         h.w.accept_from("tablet", older, at);
         let due = h.due();
+        // (one more, newer than that and older than Kai, pulls nothing forward)
+        let next = h.payload("remove", &["Lee"], "default");
+        let next = h.w.body_op(named, "remove", next, CAME - 10 * MINUTE);
+        h.w.accept_from("tablet", next, at + MINUTE);
+        assert!(h.due()[0] >= due[0], "named {named}, {twice}: {:?} after {due:?}", h.due());
         assert!(due == [at + USUAL] || due == [CAME + 12 * MINUTE + USUAL], "named {named}, {twice}: {due:?}");
     }
 }

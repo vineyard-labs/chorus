@@ -2010,7 +2010,7 @@ fn queue_for_front(
 ) -> anyhow::Result<()> {
     let ceiling = audience.ceiling;
     let shown = revealed(conn, &f.follower, &s.account, &ctx.id)?;
-    let Undone { known: undone, waited, turned } = match &ctx.how {
+    let Undone { known: undone, mut waited, turned } = match &ctx.how {
         How::Undo(ops) => undo(conn, f, &ctx.id, ops, now)?,
         _ => Undone::default(),
     };
@@ -2145,6 +2145,7 @@ fn queue_for_front(
                     .any(|e| has(&seen, e) && !has(&base, e) && !has(&shown.view, e))
             {
                 new.due = new.due.max(usual(new.q.draws));
+                new.q.corrected(now, new.due);
             }
             new.due = new.due.max(new.q.keep(waited, &shown.view).unwrap_or(new.due));
             for id in &cancel {
@@ -2186,7 +2187,11 @@ fn queue_for_front(
                 last.q.corrected(now, last.due);
             }
             last.q.view = view;
-            // an extra delay that somebody the undo gives back had, or whose leave it gives back (D-550)
+            // an extra delay that somebody the undo gives back had, or whose leave it gives back (D-550), by this undo
+            // or by one before it
+            if matches!(ctx.how, How::Undo(_)) {
+                waited.extend(last.q.handed.iter().filter(|c| c.due > now).cloned());
+            }
             last.due = last.due.max(last.q.keep(waited, &shown.view).unwrap_or(last.due));
         }
     }
