@@ -494,7 +494,8 @@ fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
 ///   names with no single heir, and of `detail` (fixed when it was held) those it still names. None: it is placed
 ///   as corrected;
 /// - `outcomes`: what each op's items combine to;
-/// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id. A switch has `at` and `change` as
+/// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id; one in a `detail` that the server
+///   purged since isn't here, whatever this device still holds of it (D-463). A switch has `at` and `change` as
 ///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan.
 pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pulling: bool) -> serde_json::Value {
     #[cfg(test)]
@@ -519,7 +520,12 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
             named.extend(i.detail.iter().cloned());
         }
     }
-    let counted = folded(store, device, |account, ops, _| held::counted(account, ops, &named)).unwrap_or_default();
+    if let Some(v) = view {
+        named.retain(|id| !v.overlay.purged.contains(id));
+    }
+    // nothing named, as on almost every ask: the account's ops are not read again
+    let counted = (!named.is_empty()).then(|| folded(store, device, |me, ops, _| held::counted(me, ops, &named)));
+    let counted = counted.flatten().unwrap_or_default();
     let mut items = Vec::new();
     let mut remaps = None;
     for i in &ledger.items {
@@ -542,7 +548,7 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
         items.push(item);
     }
     let mut ops = json!({});
-    for o in named.iter().filter_map(|id| store.shown(id)) {
+    for o in named.iter().filter_map(|id| store.shown(id)).filter(|o| !crate::op::is_purged(&o.payload)) {
         let mut op = json!({"id": o.id, "kind": o.kind, "entity_id": o.entity_id, "device_id": o.device_id,
             "at": o.time(), "payload": o.payload});
         if let Some(c) = counted.get(&o.id) {

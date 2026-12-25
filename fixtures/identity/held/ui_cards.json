@@ -1,7 +1,7 @@
 {
   "description": "Waiting for you, in Front history (IDENTITY §8.5, slices I2b and I2c): the cards of one heldView answer, their words, the badge, the rows that lead there, and the ops a press writes. Web and Android run every case.",
   "format": {
-    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, another tab syncs (`view` is then what the web's SyncClient makes of core's), or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both",
+    "core": "how core comes to the view: `log`, the account's ops in the order the server took them (each on another device that had seen all before it, unless `device_id` and `seen` say otherwise; `restored`: it came back from a restore); `purged`: what an operator purged there; `coming`: ops the server's evidence covers and this device has not got yet; `device`: offline, no evidence yet, another tab syncs (`view` is then what the web's SyncClient makes of core's), or without it (held review was never offered here). The apps don't read it. Core's own test (`replica/held/tests/fixtures.rs`) builds `view` and `can_erase` from it and compares all of both",
     "input.view": "core's heldView answer",
     "input.dates": "milliseconds to the words the app's own short date gives, so that only the sentences are compared",
     "input.status": "the connection: live or offline",
@@ -13,7 +13,7 @@
     "expect.badge … bulk": "null, or false, where it isn't shown. front_banner and remap_banner are followed by · Review",
     "expect.empty": "the line for a link that leads here with nothing in it; never while `checking` or `quarantined`, whose lines are in `banners`",
     "expect.groups": "by device, the newest change's group first; in a group the oldest first. `apply`: the button in the device's heading",
-    "card.reasons": "every line, in the order of the op's items; then the ops it clashed with that are remaps, then the switches",
+    "card.reasons": "every line, in the order of the op's items; then the ops it clashed with that are remaps, then the switches. One in `detail` that is not in `ops` was purged on the server: it is not counted",
     "a lineage item's lines": "one for each member in `heirs`, in the order the change names them; none in it: the general line",
     "card.disabled": "its actions, and those in More, are there and can't be pressed",
     "presses": "`press` on `op_id` (or on the section), with the `choice` or the confirmation it asks for; `ops` is what it writes, in one batch",
@@ -782,6 +782,160 @@
           }
         ],
         "presses": []
+      }
+    },
+    {
+      "name": "a remap after switches, one purged since",
+      "why": "L1: whoever runs the server deleted it, so it is no switch to count or to move; `detail` still names it",
+      "core": {
+        "log": [
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "sw-1",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "tablet",
+            "at": 2000,
+            "payload": {"action": "switch", "entries": [{"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true}]}
+          },
+          {
+            "id": "sw-2",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "tablet",
+            "at": 2100,
+            "payload": {"action": "switch", "entries": [{"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true}]}
+          },
+          {
+            "id": "rm-1",
+            "kind": "remap.create",
+            "entity_id": "r1",
+            "device_id": "phone",
+            "at": 3000,
+            "seen": 1,
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          }
+        ],
+        "purged": ["sw-1"]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at_ingest": true,
+              "by": [],
+              "decided_by": "rm-1",
+              "detail": ["sw-1", "sw-2"],
+              "front_id": null,
+              "item_id": "held:rm-1",
+              "kind": "remap.create",
+              "op_id": "rm-1",
+              "reason": "late",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "rm-1": {
+              "at": 3000,
+              "device_id": "phone",
+              "entity_id": "r1",
+              "id": "rm-1",
+              "kind": "remap.create",
+              "payload": {
+                "companion_ids": [],
+                "effective_at": 1000,
+                "entries": [{"counts": "merged", "from": ["kit"], "handles": "keep", "id": "e1", "mode": "replaced", "past": "heirs", "to": ["kb", "kc"]}],
+                "scope": "partial",
+                "visibility": {"mode": "private"}
+              },
+              "unpacked": []
+            },
+            "sw-2": {
+              "at": 2100,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [{"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"}],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "tablet",
+              "entity_id": "acct",
+              "id": "sw-2",
+              "kind": "front.change",
+              "payload": {"action": "switch", "entries": [{"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"}]},
+              "retracted": false
+            }
+          },
+          "outcomes": {"rm-1": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 1
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": ["held:rm-1"],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "1",
+        "badge_label": "Fronting, 1 waiting for you",
+        "front_banner": "1 change waiting for you",
+        "notification": "1 change from Phone is waiting for you",
+        "remap_banner": "1 remap is waiting for you",
+        "empty": null,
+        "banners": [],
+        "bulk": null,
+        "groups": [
+          {
+            "device": "Phone",
+            "apply": null,
+            "cards": [
+              {
+                "op_id": "rm-1",
+                "reasons": ["Sent offline for 3 Nov, before 1 switch naming Kit."],
+                "actions": ["Apply", "Set aside"],
+                "more": ["Apply up to this remap", "Delete forever"],
+                "disabled": false
+              }
+            ]
+          }
+        ],
+        "presses": [
+          {
+            "press": "Apply up to this remap",
+            "op_id": "rm-1",
+            "confirm": ["Apply remap and move 1 switch to Trash?", "You can bring it back in Front history, under Saved entries."],
+            "ops": [
+              {
+                "id": "op-1",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {"review_id": "held:rm-1", "resolution": "apply"}
+              },
+              {
+                "id": "op-2",
+                "kind": "front.change",
+                "scope": "account:acct",
+                "entity_id": "acct",
+                "payload": {"action": "retract", "target_op_id": "sw-2"}
+              }
+            ]
+          }
+        ]
       }
     },
     {

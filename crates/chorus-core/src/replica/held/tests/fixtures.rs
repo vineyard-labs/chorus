@@ -105,7 +105,7 @@ fn op_at(ids: &Ids, seq: i64, o: &Value) -> Op {
 }
 
 /// The evidence the server sends for `ops`; `core.quarantined`: it can't trust what it kept; `core.pinned`: items with
-/// a reason only a later server gives.
+/// a reason only a later server gives; `core.purged`: ops an operator purged there.
 fn sent(core: &Value, ids: &Ids, ops: &[Op], restored: &BTreeSet<String>) -> Snapshot {
     let account = ops[0].account_id.clone().unwrap();
     let mut evidence = held::fold_with_unproven(&account, ops, &Evidence::default(), restored).evidence;
@@ -122,7 +122,9 @@ fn sent(core: &Value, ids: &Ids, ops: &[Op], restored: &BTreeSet<String>) -> Sna
         evidence.items.insert(id.as_str().unwrap().into(), serde_json::from_value(pinned).unwrap());
     }
     let covered = ops.last().and_then(|o| o.seq).unwrap();
-    Snapshot { account_id: account, epoch: "E".into(), covered, evidence, ..Default::default() }
+    let purged = core["purged"].as_array().into_iter().flatten();
+    let purged = purged.map(|id| ids.swap(id, true).as_str().unwrap().to_string()).collect();
+    Snapshot { account_id: account, epoch: "E".into(), covered, evidence, purged, ..Default::default() }
 }
 
 struct Case {

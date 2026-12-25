@@ -2411,7 +2411,7 @@ compares every surface of two other accounts before, while a remap with a plan w
   it catches up, and only an empty list without it means that nothing waits. (`settling` is the part of it that what
   is saved says by itself, for a browser tab that another tab syncs; no screen reads it.) Whether a change may be
   deleted for good is asked at the press (`canEraseHeld`). `outcomes` has only ops with an item: a remap or switch that a
-  held remap clashed with has none. `at` is the time a change counts at, the same on its item and in `ops`.
+  held remap clashed with has none, and one that was purged on the server since is not in `ops` either. `at` is the time a change counts at, the same on its item and in `ops`.
   What both apps say and write for it is `fixtures/identity/held/{ui_cards,place_trash,sync_issues}.json`, whose views
   are core's own answers to the logs beside them (`replica/held/tests/fixtures.rs`).
 - **Actions** (owner): **Apply all**, **Apply <device>'s** (one per device), **Discard all** ("Keep

@@ -360,3 +360,20 @@ fn held_view_is_checking_whenever_the_device_cannot_know() {
     j.0.disconnect();
     assert_eq!(ask(&mut j)["checking"], true, "offline, and the list is empty");
 }
+
+/// A switch an operator purged keeps its content on this device (D-463), and is still no switch a remap clashes with:
+/// it is not there to be counted, or to be moved to Trash with the others.
+#[test]
+fn held_view_leaves_out_what_the_server_purged() {
+    let log = history();
+    let mut j = connected(true);
+    evidence(&mut j.0, &Snapshot { purged: [log[2].id.clone()].into_iter().collect(), ..snapshot("E", &log) });
+    j.0.on_frame(ops_frame(&log), 0);
+    caught(&mut j.0, &log);
+    let v = ask(&mut j);
+    let late = items_of(&v, &log[3].id)[0];
+    assert!(late["detail"].as_array().unwrap().contains(&json!(log[2].id)), "precondition: it was a clash");
+    assert!(j.0.store.shown(&log[2].id).is_some_and(|o| !crate::op::is_purged(&o.payload)), "precondition: a copy");
+    let there: Vec<&String> = v["ops"].as_object().unwrap().keys().collect();
+    assert_eq!(there, [&log[0].id, &log[3].id], "the remap and the other switch");
+}
