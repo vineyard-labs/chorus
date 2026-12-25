@@ -542,7 +542,7 @@ fn history(seed: u64, without: Without, verbose: bool, seen: &mut Seen) -> Resul
                 // the answer for one op is the whole ledger's for it (a held one, or one that is not)
                 let asked = w.items.get(seen.reads as usize % (w.items.len() + 1)).map_or(&o.id, |i| &i.op_id);
                 let one = held::restore_evidence_to_erase(ACCT, &g.log, &now, &g.unproven, asked);
-                let one = one.map_err(|e| tag(e))?;
+                let one = one.map_err(&tag)?;
                 same(&Ledger { never_applied: Default::default(), ..one.clone() }, &w)
                     .map_err(|e| tag(&format!("asked for {asked}: {e}")))?;
                 let want: Set<String> = w.never_applied.iter().filter(|id| *id == asked).cloned().collect();

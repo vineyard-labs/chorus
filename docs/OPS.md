@@ -147,6 +147,10 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # that dies there is finished by the next purge or start
                                         # (D-462). Drops the authors' export bundles (D-458). Logs to
                                         # data/purge.log.
+                                        # (A held change that a person deletes for good in the app is
+                                        # erased by the running server, without this command; its line
+                                        # in purge.log has "held_change". Its export files go at once,
+                                        # the scrub waits for the next backup, which does it first.)
                                         # Refuses while the server is running unless --online: writes
                                         # stop for the whole purge, about a minute per GB of database
                                         # (device pushes retry, web actions fail), so prefer a quiet

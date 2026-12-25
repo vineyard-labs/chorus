@@ -144,9 +144,12 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// A word of the rules, the file and the function it is in.
+type Seen = (&'static str, String, String);
+
 /// What is wrong in the shipped sources of the repository at `root`, how many files that is (Rust, all), and
 /// where each word of the rules is.
-fn scan(root: &Path) -> (Vec<String>, [usize; 2], Vec<(&'static str, String, String)>) {
+fn scan(root: &Path) -> (Vec<String>, [usize; 2], Vec<Seen>) {
     let mut files = Vec::new();
     for krate in ["chorus-core", "chorus-server", "chorus-wasm", "chorus-ffi"] {
         collect_prod_rs_files(&root.join("crates").join(krate).join("src"), &mut files);
