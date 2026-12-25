@@ -517,3 +517,32 @@ fn the_purge_deletes_nothing_but_a_held_change_of_the_account() {
     assert!(crate::purge::erase_never_applied_held_op(&conn, &change).is_err(), "outside a transaction");
     assert_eq!(everything(&conn), before);
 }
+
+/// The last thing that is asked: without the change every other op must count as it did. No held change is known
+/// for which that is not so; here the ledger is signed without a decision that counts, which would take the
+/// placement it chose out of the history.
+#[test]
+fn a_ledger_is_not_signed_without_an_op_that_others_lean_on() {
+    let a = Account::new();
+    let held = a.held_switch();
+    let rep = a.placement(2, &lineage(&held));
+    let mut by = a.resolve(&lineage(&held), "replaced");
+    by.payload["by"] = json!([rep.id]);
+    assert_eq!(a.codes(3, unit(vec![rep, by.clone()])), ["ok", "ok"]);
+    let by = a.stored(&by.id).unwrap();
+    let waiting = a.held_switch();
+    let conn = a.f.s.db.write(Class::Other);
+    let sign_without = |op: &Op| {
+        crate::db::savepoint(&conn, "attempt", || {
+            let before = crate::held::BeforeErase::of(&conn, &id(1))?;
+            let marked = chorus_core::op::held_erased_payload().to_string();
+            conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", [&op.id, &marked])?;
+            crate::held::sign_after_erase(&conn, &id(1), op, op.seq.unwrap() + 1, before)
+        })
+    };
+    let rows = everything(&conn);
+    let why = format!("{:#}", sign_without(&by).unwrap_err());
+    assert!(why.contains("other changes would count differently"), "{why}");
+    assert_eq!(everything(&conn), rows);
+    sign_without(&waiting).unwrap();
+}

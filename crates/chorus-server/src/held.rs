@@ -1208,17 +1208,25 @@ pub(crate) struct BeforeErase {
     ledger: Ledger,
 }
 
+impl BeforeErase {
+    /// Refused if the account's evidence is not to be trusted.
+    pub(crate) fn of(conn: &Connection, account: &str) -> anyhow::Result<BeforeErase> {
+        let AccountState::Valid { evidence, rules, stored } = inspect_account(conn, account, None, None, true)? else {
+            anyhow::bail!("the held changes of {account} are not to be trusted");
+        };
+        let ledger = fold_frontier_now(conn, account, &evidence)?.0;
+        Ok(BeforeErase { evidence, rules, stored, ledger })
+    }
+}
+
 /// [`pre_purge_validate`] for "Delete forever" of `change` (§8.7): of the one account, and refused if its
 /// evidence is not to be trusted, or says that the change is not held or is part of the history. Who may delete
 /// was asked before (`ingest::admit_erase_group`); this only keeps a mistake there from costing anybody history.
 pub(crate) fn before_erase(conn: &Connection, account: &str, change: &Op) -> anyhow::Result<BeforeErase> {
-    let AccountState::Valid { evidence, rules, stored } = inspect_account(conn, account, None, None, true)? else {
-        anyhow::bail!("the held changes of {account} are not to be trusted");
-    };
-    let ledger = fold_frontier_now(conn, account, &evidence)?.0;
-    let held = ledger.items.iter().any(|i| i.op_id == change.id);
-    anyhow::ensure!(held && !ledger.was_applied(change), "{} is not held, or it is history", change.id);
-    Ok(BeforeErase { evidence, rules, stored, ledger })
+    let before = BeforeErase::of(conn, account)?;
+    let held = before.ledger.items.iter().any(|i| i.op_id == change.id);
+    anyhow::ensure!(held && !before.ledger.was_applied(change), "{} is not held, or it is history", change.id);
+    Ok(before)
 }
 
 /// The account's ledger as its log is now, under `evidence`, with the frontier it was folded over.
