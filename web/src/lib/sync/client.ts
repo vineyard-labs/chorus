@@ -1562,7 +1562,7 @@ export class SyncClient {
   /** Keep `heldUntil` current and wake at the soonest one to send it (D-076). */
   private watchHeld(): void {
     if (!this.replica) return;
-    const held = JSON.parse(this.replica.held()) as { id: string; entity_id: string | null; until: number }[];
+    const held = JSON.parse(this.replica.held()) as { id: string; kind: string; entity_id: string | null; until: number }[];
     const next: typeof this.heldUntil = {};
     for (const h of held) if (h.entity_id) next[h.entity_id] = { op: h.id, until: h.until };
     this.heldUntil = next;

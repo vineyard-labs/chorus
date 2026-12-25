@@ -27,6 +27,8 @@ mod turn_on;
 pub struct Held {
     /// The op.
     pub id: String,
+    /// The op's kind: not all that waits is a message.
+    pub kind: String,
     /// What it creates or changes (a message's id), for the UI to find it.
     pub entity_id: Option<String>,
     pub until: i64,
@@ -714,10 +716,14 @@ impl Replica {
             .engine
             .held
             .iter()
-            .map(|(id, until)| Held {
-                id: id.clone(),
-                entity_id: self.store.readable(id, Read::Status).and_then(|o| o.entity_id.clone()),
-                until: *until,
+            .map(|(id, until)| {
+                let op = self.store.readable(id, Read::Status);
+                Held {
+                    id: id.clone(),
+                    kind: op.map(|o| o.kind.clone()).unwrap_or_default(),
+                    entity_id: op.and_then(|o| o.entity_id.clone()),
+                    until: *until,
+                }
             })
             .collect();
         crate::sort::by(&mut v, |a, b| (a.until, &a.id).cmp(&(b.until, &b.id)));
