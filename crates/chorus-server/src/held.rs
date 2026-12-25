@@ -1613,16 +1613,29 @@ fn delete_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
 /// Load an account's validated held ledger (or quarantined fail-closed ledger), folded over its
 /// frontier. Returns `Ok(None)` when held review is inactive or the account has no `T_held`.
 pub fn load_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
-    load(conn, account, false)
+    load(conn, account, Over::Frontier)
 }
 
-/// [`load_ledger`] folded over the whole log, so `never_applied` is filled: what D-262's erase admission
-/// asks (I2a2c). Every other reader takes [`load_ledger`], which never says an op may be erased.
+/// [`load_ledger`] folded over the whole log, so `never_applied` is filled, for every held op of the account.
+/// Every other reader takes [`load_ledger`], which never says an op may be erased.
 pub fn load_whole_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
-    load(conn, account, true)
+    load(conn, account, Over::Log(None))
 }
 
-fn load(conn: &Connection, account: &str, whole: bool) -> anyhow::Result<Option<Ledger>> {
+/// [`load_whole_ledger`] with `never_applied` answered for `op` alone: what D-262's erase admission asks, under
+/// the write lock. It reads the whole log, so it is asked last.
+pub(crate) fn load_ledger_to_erase(conn: &Connection, account: &str, op: &str) -> anyhow::Result<Option<Ledger>> {
+    load(conn, account, Over::Log(Some(op)))
+}
+
+/// What an account's ledger is folded over.
+enum Over<'a> {
+    Frontier,
+    /// The whole log; `never_applied` is filled for this op alone, or for all.
+    Log(Option<&'a str>),
+}
+
+fn load(conn: &Connection, account: &str, over: Over<'_>) -> anyhow::Result<Option<Ledger>> {
     if !is_enabled() || is_suppressed_for_import() {
         return Ok(None);
     }
@@ -1634,12 +1647,18 @@ fn load(conn: &Connection, account: &str, whole: bool) -> anyhow::Result<Option<
         AccountState::Quarantined => return Ok(Some(quarantined_ledger(conn, account)?)),
         AccountState::Valid { evidence, .. } => evidence,
     };
-    let folded = if whole {
-        let (ops, unproven) = load_whole_log(conn, account, None)?;
-        core_held::restore_evidence(account, &ops, &evidence, &unproven)
-    } else {
-        let (frontier, unproven) = load_frontier(conn, account, &evidence)?;
-        fold_stored(conn, account, &evidence, (&frontier, &unproven), None)?
+    let folded = match over {
+        Over::Frontier => {
+            let (frontier, unproven) = load_frontier(conn, account, &evidence)?;
+            fold_stored(conn, account, &evidence, (&frontier, &unproven), None)?
+        }
+        Over::Log(asked) => {
+            let (ops, unproven) = load_whole_log(conn, account, None)?;
+            match asked {
+                Some(op) => core_held::restore_evidence_to_erase(account, &ops, &evidence, &unproven, op),
+                None => core_held::restore_evidence(account, &ops, &evidence, &unproven),
+            }
+        }
     };
     match folded {
         Ok(ledger) => Ok(Some(ledger)),

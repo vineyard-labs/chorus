@@ -18,6 +18,7 @@ const INGEST: &str = "crates/chorus-server/src/ingest.rs";
 const PURGE: &str = "crates/chorus-server/src/purge/held_change.rs";
 const REGISTRY: &str = "crates/chorus-server/src/data_locations.rs";
 const FOLD: &str = "crates/chorus-core/src/identity/held.rs";
+const SERVER_HELD: &str = "crates/chorus-server/src/held.rs";
 const DEVICE: &str = "crates/chorus-core/src/replica/held.rs";
 
 /// A word, and the functions (`""`: outside any) whose bodies or signatures may have it.
@@ -32,7 +33,7 @@ const RULES: &[Rule] = &[
             (FOLD, ""),
             (FOLD, "finish"),
             // the frontier's fold, which must not answer it
-            ("crates/chorus-server/src/held.rs", "fold_stored"),
+            (SERVER_HELD, "fold_stored"),
             // `held_answer`: its view's field, what fills it and the one question
             (DEVICE, ""),
             (DEVICE, "view"),
@@ -40,6 +41,8 @@ const RULES: &[Rule] = &[
             (DEVICE, "can_erase"),
         ],
     ),
+    // the answer for one op, over the whole log under the write lock
+    ("load_ledger_to_erase", &[(SERVER_HELD, "load_ledger_to_erase"), (ERASE, "admit_erase_group")]),
     ("admit_erase_group", &[(ERASE, "admit_erase_group"), (INGEST, ""), (INGEST, "judge")]),
     (
         "erase_never_applied_held_op",

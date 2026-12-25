@@ -729,6 +729,8 @@ struct State<'a> {
     frontier: bool,
     /// A frontier fold reached a step that reads every switch: its answer is not this fold's.
     needs_whole: bool,
+    /// Say of this op alone whether it was never applied, not of every op with an item.
+    asked: Option<String>,
 }
 
 impl State<'_> {
@@ -1153,7 +1155,7 @@ pub fn fold_frontier<'a>(
     evidence: &Evidence,
     unproven: &BTreeSet<String>,
 ) -> Result<Ledger, NeedsWhole> {
-    fold_inner(account, frontier.into_iter().collect(), evidence, unproven, true)
+    fold_inner(account, frontier.into_iter().collect(), evidence, unproven, true, None)
 }
 
 /// The op ids `o` names that a frontier holding `o` holds too (rule 4 of [`fold_frontier`]): a
@@ -1244,6 +1246,20 @@ pub fn restore_evidence(
     restore_evidence_refs(account, &refs, evidence, restored)
 }
 
+/// [`restore_evidence`] for one question, whether `asked` may be deleted for good (§8.7): `never_applied` is
+/// answered for that op alone. It takes a look at every op of the log for each op it is answered for.
+pub fn restore_evidence_to_erase(
+    account: &str,
+    ops: &[Op],
+    evidence: &Evidence,
+    restored: &BTreeSet<String>,
+    asked: &str,
+) -> Result<Ledger, &'static str> {
+    let refs: Vec<&Op> = ops.iter().collect();
+    let pins = checked_pins(account, &refs, evidence)?;
+    Ok(fold_whole(account, refs, &pins, restored, Some(asked)))
+}
+
 /// [`restore_evidence`] over borrowed ops (a device folds its store's ops without copying them).
 pub fn restore_evidence_refs(
     account: &str,
@@ -1277,7 +1293,7 @@ pub fn restore_frontier_refs(
     restored: &BTreeSet<String>,
 ) -> Result<Result<Ledger, NeedsWhole>, &'static str> {
     let pins = checked_pins(account, frontier, evidence)?;
-    Ok(fold_inner(account, frontier.to_vec(), &pins, restored, true))
+    Ok(fold_inner(account, frontier.to_vec(), &pins, restored, true, None))
 }
 
 /// The ops `evidence` names (rule 1 of [`fold_frontier`]): a log without one of them cannot fold it
@@ -1452,7 +1468,19 @@ fn checked_pins(account: &str, ops: &[&Op], evidence: &Evidence) -> Result<Evide
 }
 
 fn fold_ops_with_unproven(account: &str, ops: Vec<&Op>, evidence: &Evidence, unproven: &BTreeSet<String>) -> Ledger {
-    fold_inner(account, ops, evidence, unproven, false).unwrap_or_else(|_| unreachable!("only a frontier stops"))
+    fold_whole(account, ops, evidence, unproven, None)
+}
+
+/// Fold the whole log; `asked`: see [`restore_evidence_to_erase`].
+fn fold_whole(
+    account: &str,
+    ops: Vec<&Op>,
+    evidence: &Evidence,
+    unproven: &BTreeSet<String>,
+    asked: Option<&str>,
+) -> Ledger {
+    let folded = fold_inner(account, ops, evidence, unproven, false, asked);
+    folded.unwrap_or_else(|_| unreachable!("only a frontier stops"))
 }
 
 // not generic, so the web core carries one copy (NOTES.md, R25)
@@ -1462,6 +1490,7 @@ fn fold_inner(
     evidence: &Evidence,
     unproven: &BTreeSet<String>,
     frontier: bool,
+    asked: Option<&str>,
 ) -> Result<Ledger, NeedsWhole> {
     // A frontier leaves out only proven ops at or before `through_seq`; without that watermark, or
     // with seq-free pins (`judged`) or a quarantine that trusts nothing, it stands for nothing.
@@ -1483,6 +1512,7 @@ fn fold_inner(
         quarantined: evidence.quarantined,
         evidence: pinned.then_some(evidence),
         frontier,
+        asked: asked.map(String::from),
         ..State::default()
     };
     st.applied = evidence.applied.clone();
@@ -1944,7 +1974,7 @@ fn finish(
     // whether any op names a held op is a question about every op: a frontier fold never answers it,
     // so it lets nothing be erased (I2a2c asks the whole fold)
     if !st.quarantined && !st.frontier {
-        for op in &ops_with_items {
+        for op in ops_with_items.iter().filter(|op| st.asked.as_ref().is_none_or(|asked| asked == *op)) {
             if st.is_unproven_id(op) {
                 continue;
             }

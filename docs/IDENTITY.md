@@ -2509,7 +2509,9 @@ items as one **indivisible erase group**: the ops of one unit (D-547, never spli
 nothing else in it; an op sent alone is a group of one. `ingest::admit_erase_group` judges it, inside
 the unit's savepoint, at the op that finds all the others stored, over the account's whole ledger and the
 erase fence (`Ledger::never_applied`, 1–3 above): the group must name **exactly** the items O is held by
-(`held:<O>`, its `#lineage`, its `#unsettled`). Refused, nothing of the unit is stored:
+(`held:<O>`, its `#lineage`, its `#unsettled`). A push is judged under the write lock, so the frontier's ledger
+is asked first, which holds nearly every refusal, and the whole log is read only for an O that nothing else
+refuses, for that O alone. Refused, nothing of the unit is stored:
 
 | Refused | Code |
 | --- | --- |

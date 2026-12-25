@@ -145,25 +145,34 @@ pub(crate) fn admit_erase_group(
         }
     }
     let account = o.scope.strip_prefix("account:").unwrap_or_default();
-    let ledger = crate::held::load_whole_ledger(conn, account)?.unwrap_or_default();
+    let not_alone =
+        "other changes depend on this one, or it came back from a backup: it can be set aside, not deleted for good";
+    // First what the account's frontier says, which costs what a switch costs: nearly every refusal is in it.
+    // It never says that a change may be deleted. That is asked of the whole log, which a push reads under
+    // the write lock, so only for a change that nothing else refuses, and for that one change.
+    let ledger = crate::held::load_ledger(conn, account)?.unwrap_or_default();
     if ledger.quarantined {
         return no("the held changes of this account are being checked; nothing can be deleted for good until then");
-    }
-    // `released`: its edits are made, or still to be: they are history without it (D-548)
-    if ledger.never_applied.contains(&change.id) && !crate::remap::plan::edits_released(conn, &ledger, &change.id)? {
-        let held: BTreeSet<&str> =
-            ledger.items.iter().filter(|i| i.op_id == change.id).map(|i| i.item_id.as_str()).collect();
-        if items != held {
-            return no("this change waits for more than one reason, or for another one: look at it again");
-        }
-        let decision = group.ops.iter().map(|(id, _)| id.clone()).collect();
-        return Ok(Ok(Erase::Admitted(Admitted { account: account.into(), op_id: change.id, group: decision })));
     }
     if ledger.was_applied(&change) {
         let text = "this change is already part of your history";
         return Ok(Err(WriteDenial::standing_with_code(StandingSite::HeldErase, core_held::ALREADY_APPLIED, text)));
     }
-    no("other changes depend on this one, or it came back from a backup: it can be set aside, not deleted for good")
+    let held: BTreeSet<&str> =
+        ledger.items.iter().filter(|i| i.op_id == change.id).map(|i| i.item_id.as_str()).collect();
+    // `released`: its edits are made, or still to be: they are history without it (D-548)
+    if held.is_empty() || crate::remap::plan::edits_released(conn, &ledger, &change.id)? {
+        return no(not_alone);
+    }
+    if items != held {
+        return no("this change waits for more than one reason, or for another one: look at it again");
+    }
+    let ledger = crate::held::load_ledger_to_erase(conn, account, &change.id)?.unwrap_or_default();
+    if ledger.quarantined || !ledger.never_applied.contains(&change.id) {
+        return no(not_alone);
+    }
+    let decision = group.ops.iter().map(|(id, _)| id.clone()).collect();
+    Ok(Ok(Erase::Admitted(Admitted { account: account.into(), op_id: change.id, group: decision })))
 }
 
 /// Whether `o` places a change that was deleted for good meanwhile: what it stood in for is gone.

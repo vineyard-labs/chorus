@@ -804,3 +804,29 @@ fn every_caller_gets_the_one_answer_about_every_change() {
         }
     }
 }
+
+/// Judging an erase reads the account's whole log only when nothing else refuses it, and then once: a push of
+/// erases that can't be admitted costs what as many switches cost, however long the log is.
+#[test]
+fn only_an_erase_that_nothing_refuses_reads_the_whole_log() {
+    let a = Account::new();
+    let applied = a.take(2, a.switch(2));
+    let (one, two, set_aside) = (a.held_switch(), a.held_switch(), a.held_switch());
+    a.take(2, a.placement(2, &lineage(&set_aside)));
+    let remap = a.held_remap(plan());
+    let mut release = a.resolve(&whole(&remap), "discard");
+    release.payload["companion_action"] = json!("release");
+    a.take(2, release);
+    let cost = |ops: Vec<Op>| {
+        let before = crate::held::whole_loads_for_test();
+        let answers = a.codes(2, ops);
+        (answers, crate::held::whole_loads_for_test() - before)
+    };
+    let many: Vec<Op> = (0..200).map(|_| a.erase(&whole(&applied))).collect();
+    assert_eq!(cost(many), (vec![ALREADY_APPLIED.to_string(); 200], 0));
+    assert_eq!(cost(vec![a.erase(&whole(&one))]), (vec!["forbidden".into()], 0), "not the reason it waits");
+    assert_eq!(cost(vec![a.erase(&whole(&remap))]), (vec!["forbidden".into()], 0), "its edits are made");
+    // whether another op names it is asked of every op
+    assert_eq!(cost(vec![a.erase(&lineage(&set_aside))]), (vec!["forbidden".into()], 1));
+    assert_eq!(cost(vec![a.erase(&lineage(&one)), a.erase(&lineage(&two))]), (vec!["ok".into(); 2], 2));
+}

@@ -417,6 +417,8 @@ struct Seen {
     unproven: u64,
     purged: u64,
     early: u64,
+    /// Asked of one op whether it may be erased: it may, it may not.
+    asked: [u64; 2],
 }
 
 /// Whether a write of `o` may need the whole log: a remap, or a decision that can let a held remap
@@ -537,6 +539,17 @@ fn history(seed: u64, without: Without, verbose: bool, seen: &mut Seen) -> Resul
             (Err(a), Err(b)) if a == b => return Ok(()),
             (Ok(w), Ok(Ok(f))) => {
                 same(&f, &w).map_err(|e| tag(&format!("read: {e}")))?;
+                // the answer for one op is the whole ledger's for it (a held one, or one that is not)
+                let asked = w.items.get(seen.reads as usize % (w.items.len() + 1)).map_or(&o.id, |i| &i.op_id);
+                let one = held::restore_evidence_to_erase(ACCT, &g.log, &now, &g.unproven, asked);
+                let one = one.map_err(|e| tag(e))?;
+                same(&Ledger { never_applied: Default::default(), ..one.clone() }, &w)
+                    .map_err(|e| tag(&format!("asked for {asked}: {e}")))?;
+                let want: Set<String> = w.never_applied.iter().filter(|id| *id == asked).cloned().collect();
+                if one.never_applied != want {
+                    return Err(tag(&format!("{asked} may be erased: {:?}, not {want:?}", one.never_applied)));
+                }
+                seen.asked[usize::from(want.is_empty())] += 1;
                 seen.items += w.items.len() as u64;
             }
             (w, f) => {
@@ -568,6 +581,7 @@ fn the_frontier_fold_is_the_whole_fold_or_says_so() {
     assert!(failed.is_empty(), "{} histories failed:\n{}", failed.len(), failed.join("\n"));
     // the histories reach what they are for
     assert!(seen.reads > cases() * 10 && seen.items > cases(), "{seen:?}");
+    assert!(seen.asked.iter().all(|n| *n > cases()), "{seen:?}");
     assert!(seen.unproven > cases() && seen.purged > cases() / 4 && seen.early > cases() / 4, "{seen:?}");
     assert!(seen.needs_whole.get("remap.create").is_some_and(|&n| n > cases() / 10), "{seen:?}");
 }
