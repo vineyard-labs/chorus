@@ -178,6 +178,19 @@ pub fn is_erase(o: &Op) -> bool {
     o.kind == "front.review_resolve" && o.v == 2 && o.payload["resolution"] == "erase"
 }
 
+/// Whether the person decided about the held change `change` again after they made `erase` (§8.7), so that
+/// the erase is no longer their last word: `o` is another decision about any of its items, whatever it says,
+/// and stands over the erase in the order an item's decisions have ([`wins`]: its clock, not when it
+/// arrived). A purged decision no longer says what it was about, so one from after the erase counts too.
+pub fn answers_after(o: &Op, erase: &Op, change: &str) -> bool {
+    o.kind == "front.review_resolve"
+        && o.v != 1
+        && !is_erase(o)
+        && wins((o.hlc, &o.id), Some((erase.hlc, &erase.id)))
+        && (crate::op::is_purged(&o.payload)
+            || o.payload["review_id"].as_str().and_then(parse_item).is_some_and(|i| i.op_id == change))
+}
+
 /// The held ops whose items `o` was placed for: `front.change` v2's `replaces`, else none.
 pub fn replaced_ops(o: &Op) -> impl Iterator<Item = &str> {
     let items = if o.kind == "front.change" { o.payload["replaces"].as_array() } else { None };

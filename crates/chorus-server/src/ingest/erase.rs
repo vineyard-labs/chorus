@@ -135,6 +135,7 @@ pub(crate) fn admit_erase_group(
     let Some(items) = group.items() else {
         return no("a change is deleted for good in one unit, with every reason it waits and nothing else");
     };
+    let mut erases = vec![o.clone()];
     for (id, item) in group.ops.iter().filter(|(id, _)| *id != o.id) {
         // an id of another account's is free here: its own op is refused where it would be stored
         let Some(stored) = oplog::by_id(conn, id)?.filter(|s| s.scope == o.scope) else {
@@ -143,6 +144,7 @@ pub(crate) fn admit_erase_group(
         if erased_item(&stored) != item.as_deref() {
             return no("another change has the id of a part of this one");
         }
+        erases.push(stored);
     }
     let account = o.scope.strip_prefix("account:").unwrap_or_default();
     let not_alone =
@@ -166,6 +168,11 @@ pub(crate) fn admit_erase_group(
     }
     if items != held {
         return no("this change waits for more than one reason, or for another one: look at it again");
+    }
+    // an erase may wait on its device for long: what the person decided since stands
+    let erases: Vec<&Op> = erases.iter().collect();
+    if crate::held::answered_after(conn, account, &change.id, &erases)? {
+        return no("you decided about this change again after you deleted it: that decision stands");
     }
     let ledger = crate::held::load_ledger_to_erase(conn, account, &change.id)?.unwrap_or_default();
     if ledger.quarantined || !ledger.never_applied.contains(&change.id) {

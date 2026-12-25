@@ -2517,9 +2517,19 @@ refuses, for that O alone. Refused, nothing of the unit is stored:
 | --- | --- |
 | O was applied, or something in its place | `already_applied` |
 | O is not the account's (one text for another account's and for none); a part is missing or too much; O has companions, is named by another op, or came back from a backup; its edits were made without it (`companion_action: "release"`, D-548), or are still to be; the ledger is quarantined | `forbidden` |
+| the person decided about O again after the erase was made (below) | `forbidden` |
 | a restore copy of an erase whose O is not marked here, in the window or after it (a copy is no decision, D-544) | `forbidden` |
 | held review is off on the server | `upgrade_required`: the device keeps it for a later welcome |
 | a `front.change` v2 whose `replaces` names a marked op (live only; the `replaced` that came with it is `unit_refused`) | `already_erased` |
+
+**A later decision stands** (D-553 (e)). An erase can wait on its device for long: offline, or kept back as
+`upgrade_required`. If the person decided about O again meanwhile, on any device, that is their last word and
+the erase is refused; they can make a new one. Later is by the canonical (HLC, id) order that decisions of an
+item have (§8.1), not by arrival, and against each op of the group. Any decision about any of O's items
+counts (`hold`, `discard`, …), whether or not it moves the item. Where it can't be told, the erase is
+refused too: a decision from after the erase that the operator purged says no longer what it was about, and
+an unproven one about O refuses the erase whenever it was made (D-544). A decision that reaches the server
+only after O was deleted finds nothing to decide about: the erase was the last word the server had.
 
 An erase of an O that is marked already is stored as an ordinary op with no effect, whoever sends it and
 however: a second device's decision, or the first's after a lost ack.

@@ -830,3 +830,72 @@ fn only_an_erase_that_nothing_refuses_reads_the_whole_log() {
     assert_eq!(cost(vec![a.erase(&lineage(&set_aside))]), (vec!["forbidden".into()], 1));
     assert_eq!(cost(vec![a.erase(&lineage(&one)), a.erase(&lineage(&two))]), (vec!["ok".into(); 2], 2));
 }
+
+/// An erase that waited on its device (kept back, or offline) while the person decided about the change again:
+/// their later word stands, and the change stays as it is. Later is by the clock that orders decisions, not
+/// by arrival; an erase made after it deletes the change.
+#[test]
+fn an_erase_from_before_a_later_decision_is_refused() {
+    let resolutions = ["hold", "discard"];
+    for later in resolutions {
+        let a = Account::new();
+        let held = a.held_switch();
+        a.take(2, a.resolve(&lineage(&held), "discard"));
+        let erase = a.erase(&lineage(&held));
+        // the server can't take it yet, and the device keeps it
+        assert_eq!(codes(&a.push_as(1, 2, &[], vec![erase.clone()], false)), [UPGRADE_REQUIRED]);
+        a.take(3, a.resolve(&lineage(&held), later));
+        let state = a.state();
+        assert_eq!(a.codes(2, vec![erase.clone()]), ["forbidden"], "{later} after it");
+        let text = a.push(2, vec![erase]).remove(0).error.unwrap().message;
+        assert!(text.contains("decided about this change again"), "{text}");
+        assert_eq!(a.state(), state);
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"], "made after it");
+    }
+
+    // a decision from before the erase that only arrives after others is no later one
+    let a = Account::new();
+    let held = a.held_switch();
+    let earlier = a.resolve(&lineage(&held), "hold");
+    let erase = a.erase(&lineage(&held));
+    a.take(3, earlier);
+    assert_eq!(a.codes(2, vec![erase]), ["ok"]);
+
+    // at one clock the smaller id stands, as for every decision
+    for (n, want) in [(1, "forbidden"), (250, "ok")] {
+        let a = Account::new();
+        let held = a.held_switch();
+        let mut hold = a.resolve(&lineage(&held), "hold");
+        let mut erase = a.erase(&lineage(&held));
+        erase.hlc = hold.hlc;
+        (hold.id, erase.id) = (new_id(9_000, [n; 10]), new_id(9_000, [100; 10]));
+        a.take(3, hold);
+        assert_eq!(a.codes(2, vec![erase]), [want], "{n}");
+    }
+
+    // about any of its reasons, and for every erase of the group
+    let a = Account::new();
+    let held = a.held_twice();
+    let both = unit(vec![a.erase(&whole(&held)), a.erase(&lineage(&held))]);
+    // (written as stored: the next op that is stored would fold the second reason away)
+    let mut hold = a.resolve(&whole(&held), "hold");
+    hold.hlc = both[1].hlc;
+    hold.id = new_id(1, [0; 10]);
+    let conn = a.f.s.db.write(Class::Other);
+    (hold.account_id, hold.device_id) = (Some(id(1)), Some(id(3)));
+    (hold.occurred_at, hold.received_at) = (Some(BASE), Some(BASE));
+    crate::oplog::insert(&conn, &hold, false, false).unwrap();
+    drop(conn);
+    assert_eq!(a.codes(2, both), ["unit_refused", "forbidden"]);
+    assert!(!a.erased(&held.id));
+
+    // one the operator purged no longer says what it was about: nobody can tell, so an older erase is refused
+    let a = Account::new();
+    let (held, other) = (a.held_switch(), a.held_switch());
+    let erase = a.erase(&lineage(&held));
+    let decision = a.take(3, a.resolve(&lineage(&other), "hold"));
+    let purge = "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1";
+    a.f.s.db.write(Class::Other).execute(purge, [&decision.id]).unwrap();
+    assert_eq!(a.codes(2, vec![erase]), ["forbidden"]);
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+}

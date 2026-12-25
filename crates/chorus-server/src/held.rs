@@ -1671,6 +1671,23 @@ fn load(conn: &Connection, account: &str, over: Over<'_>) -> anyhow::Result<Opti
     }
 }
 
+/// Whether the person decided again about the held change `op` after any of `erases` was made
+/// ([`core_held::answers_after`]): asked of every decision in the account's log, also of one that no item counts.
+pub(crate) fn answered_after(conn: &Connection, account: &str, op: &str, erases: &[&Op]) -> anyhow::Result<bool> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {LEDGER_COLUMNS} FROM op WHERE scope = ?1 AND {HELD_FRONTIER_WHERE} AND kind = 'front.review_resolve'"
+    ))?;
+    let mut rows = st.query([format!("account:{account}")])?;
+    while let Some(r) = rows.next()? {
+        if let Some((decision, _)) = ledger_op(r, None)?
+            && erases.iter().any(|erase| core_held::answers_after(&decision, erase, op))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How the account's **own** readers fold its front history (`front_history::fold_masked`,
 /// `front_effective::fold_masked`): without what is held or set aside, with what was placed. Empty
 /// while held review is off. Followers and spaces never read this (`notifier::published_snapshot`).
