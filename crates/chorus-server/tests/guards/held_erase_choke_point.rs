@@ -91,11 +91,11 @@ fn row_writes(tight: &str) -> Vec<&str> {
         }
     }
     // a store taken apart, or built around rows
-    for (at, w) in tight.match_indices("MemStore{") {
+    for (at, w) in tight.match_indices("MemStore{").chain(tight.match_indices("Self{")) {
         let inner = tight[at + w.len()..].split('}').next().unwrap_or_default();
         for field in inner.split(',') {
             if ["ops", "refmutops", "mutops"].contains(&field)
-                || field.strip_prefix("ops:").is_some_and(|v| v != "Default::default()")
+                || field.strip_prefix("ops:").is_some_and(|v| !["Default::default()", "Vec::new()"].contains(&v))
             {
                 out.push(field);
             }
@@ -129,7 +129,7 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
             let part: String = code.split(&format!("fn {name}(")).skip(1).map(|r| bare(until_end(r))).collect();
             allowed += row_writes(&part).iter().filter(|w| w.starts_with("self.ops.get_mut(")).count();
             // through the row itself, not a field of it
-            let whole = part.split([';', '{', '}']).any(|s| s.starts_with('*') && s.contains('='));
+            let whole = part.split([';', '{', '}', '(', ',']).any(|s| s.starts_with('*') && s.contains('='));
             if whole || ["mem::swap(", "mem::replace(", "mem::take(", ".clone_from("].iter().any(|m| part.contains(m)) {
                 out.push(format!("{rel}: `{name}` puts another row in the place of one"));
             }
@@ -239,6 +239,8 @@ fn planted_bypass() {
         "let ops = &mut self.ops; ops.insert(a, b);",
         "if let Some(r) = self.ops.get_mut(id) { *r = record }",
         "self.ops = rows;",
+        // (step 6 fixes review L3)
+        "let more = Self { ops: rows, ..Default::default() };",
     ] {
         let more = format!("{store}\nimpl MemStore {{\n    fn load(&mut self) {{\n        {planted}\n    }}\n}}\n");
         assert!(!violations(STORE, &more).is_empty(), "accepted in {STORE}: {planted}");
@@ -250,6 +252,11 @@ fn planted_bypass() {
             assert!(!violations(STORE, &more).is_empty(), "accepted in `{name}`: {planted}");
         }
     }
+    // a whole row, not at the start of a statement
+    let head = store.rfind("fn ack_sent(").unwrap();
+    let head = store[head..].find("{\n").map(|i| head + i + 2).unwrap();
+    let more = format!("{}        let _ = (*r = record);\n{}", &store[..head], &store[head..]);
+    assert!(!violations(STORE, &more).is_empty(), "accepted in `ack_sent`");
     for part in ["h.erases(&record)", "!self.erased_for_good(record.op())", "self.erased_for_good(r.op())"] {
         assert!(store.contains(part), "{part}");
         assert!(!violations(STORE, &store.replacen(part, "false", 1)).is_empty(), "`put_row` without {part}");
