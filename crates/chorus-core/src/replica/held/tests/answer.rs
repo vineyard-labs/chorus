@@ -241,6 +241,40 @@ fn held_view_is_made_once_per_change() {
     assert!(j.held_answer(r#"{"items":true}"#).is_err() && j.held_answer("{}").is_err());
 }
 
+/// A correction doesn't renew what the switch was held for, so the sheet asks about whom it names as corrected: also
+/// someone a later time put after a split of their own, and nobody it no longer names.
+#[test]
+fn heirs_are_asked_for_whom_the_corrected_switch_names() {
+    let (moss, oak, fern) = (id(1), id(5), id(2));
+    // Moss was split at 1000 and Oak at 3000; a switch of both, held for Moss alone, and a correction of it
+    let ask_after = |at: i64, amend: Value| {
+        let mut log = history()[..2].to_vec();
+        log.push(acked(3, 3, "remap.create", Some(&id(9)), split(&moss, [&id(3), &id(4)])));
+        let mut later = split(&oak, [&id(6), &id(7)]);
+        later["effective_at"] = json!(3000);
+        log.push(acked(4, 4, "remap.create", Some(&id(8)), later));
+        log.push(change(5, json!({"action": "switch", "entries": entries(&[&moss, &oak]), "effective_at": at})));
+        let mut payload = json!({"action": "amend", "target_op_id": log[4].id});
+        payload.as_object_mut().unwrap().extend(amend.as_object().unwrap().clone());
+        log.push(change(6, payload));
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        let v = ask(&mut j);
+        let item = items_of(&v, &log[4].id)[0].clone();
+        (item["detail"].clone(), item["at"].clone(), item["heirs"].clone())
+    };
+    let two = |a: u8, b: u8| json!({"ids": [id(a), id(b)], "ended": false});
+    let (both, time) = (json!({&moss: two(3, 4), &oak: two(6, 7)}), json!({"occurred_at": 4000}));
+    assert_eq!(ask_after(2000, time), (json!([moss]), json!(4000), both), "its time corrected: Oak is unclear too");
+    let named = |ids: &[&str]| json!({"entries": entries(ids)});
+    let asked = |amend| ask_after(2000, amend).2;
+    assert_eq!(asked(named(&[&fern])), json!({}), "corrected to someone else: nobody is left to ask about");
+    assert_eq!(asked(named(&[])), json!({}));
+    assert_eq!(asked(named(&[&moss, &fern])), json!({&moss: two(3, 4)}));
+    // one it was held for who is clear again since is still the person's to say
+    assert_eq!(asked(json!({"occurred_at": 500})), json!({&moss: {"ids": [&moss], "ended": false}}));
+}
+
 /// The app opens from its snapshot because projecting a whole log takes seconds (D-070), and asks this at once, for the
 /// badge: whatever waits, the answer reads no whole projection. The heirs are still those of the remaps it shows.
 #[test]

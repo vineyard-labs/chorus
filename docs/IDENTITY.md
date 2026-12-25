@@ -2403,7 +2403,10 @@ compares every surface of two other accounts before, while a remap with a plan w
 - **One answer for every screen** (I2b/I2c S0): the badge, the cards, Trash and the remap list read core's `heldView`
   (`{on, checking, settling, quarantined, paused, waiting_remaps, items, outcomes, ops}`, `replica/held.rs`
   `answer`) and nothing else: held ops are out of the projection and of `remaps()`. It has the switch as it counts
-  (after its corrections) with its time and today's heirs, so no app reads a held op's own payload to place it.
+  (after its corrections) with its time, so no app reads a held op's own payload to place it. Whom to ask about is in
+  `heirs`: whoever the change as corrected names and has no single heir then, and those it was held for (`detail`, fixed
+  when it was held) that it still names. The sheet and the card go by `heirs`, never by `detail`; with nobody in it the
+  change is placed as corrected.
   `checking` says that some may not be listed yet: an empty list then means nothing. Whether a change may be
   deleted for good is asked at the press (`canEraseHeld`). `outcomes` has only ops with an item: a remap or switch that a
   held remap clashed with has none. `at` is the time a change counts at, the same on its item and in `ops`.

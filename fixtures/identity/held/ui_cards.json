@@ -13,6 +13,7 @@
     "expect.badge … bulk": "null, or false, where it isn't shown. front_banner and remap_banner are followed by · Review",
     "expect.groups": "by device, the newest change's group first; in a group the oldest first. `apply`: the button in the device's heading",
     "card.reasons": "every line, in the order of the op's items; then the ops it clashed with that are remaps, then the switches",
+    "a lineage item's lines": "one for each member in `heirs`, in the order the change names them; none in it: the general line",
     "card.disabled": "its actions, and those in More, are there and can't be pressed",
     "presses": "`press` on `op_id` (or on the section), with the `choice` or the confirmation it asks for; `ops` is what it writes, in one batch",
     "not here": "the card's own heading (what was switched, or the remap's changes): each app has those lines already"
@@ -1498,6 +1499,287 @@
                 "reasons": ["Recorded as Kit. Check who this was."],
                 "actions": ["Place this change", "Set aside"],
                 "more": ["Delete forever"],
+                "disabled": false
+              }
+            ]
+          }
+        ],
+        "presses": []
+      }
+    },
+    {
+      "name": "a switch whose corrected time lies after another split",
+      "why": "M1: a line for each member that is unclear now, not for whom it was held",
+      "core": {
+        "log": [
+          {
+            "id": "rm-9",
+            "kind": "remap.create",
+            "entity_id": "r9",
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "rm-8",
+            "kind": "remap.create",
+            "entity_id": "r8",
+            "payload": {
+              "effective_at": 3000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kai"], "to": ["fern", "moss"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true},
+                {"subject_type": "member", "subject_id": "kai", "layer_id": "front", "is_primary": false}
+              ]
+            }
+          },
+          {"id": "am-1", "kind": "front.change", "entity_id": "acct", "payload": {"action": "amend", "target_op_id": "sw-9", "occurred_at": 4000}}
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at": 4000,
+              "at_ingest": true,
+              "by": [],
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "kai", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "decided_by": "sw-9",
+              "detail": ["kit"],
+              "front_id": "acct",
+              "heirs": {"kai": {"ended": false, "ids": ["fern", "moss"]}, "kit": {"ended": false, "ids": ["kb", "kc"]}},
+              "item_id": "held:sw-9#lineage",
+              "kind": "front.change",
+              "op_id": "sw-9",
+              "reason": "lineage",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "sw-9": {
+              "at": 4000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "kai", "subject_type": "member"}
+                ],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "phone",
+              "entity_id": "acct",
+              "id": "sw-9",
+              "kind": "front.change",
+              "payload": {
+                "action": "switch",
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "kai", "subject_type": "member"}
+                ]
+              },
+              "retracted": false
+            }
+          },
+          "outcomes": {"sw-9": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 0
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "kai": "Kai", "fern": "Fern", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": [],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "1",
+        "badge_label": "Fronting, 1 waiting for you",
+        "front_banner": "1 change waiting for you",
+        "notification": "1 change from Phone is waiting for you",
+        "remap_banner": null,
+        "empty": null,
+        "banners": [],
+        "bulk": null,
+        "groups": [
+          {
+            "device": "Phone",
+            "apply": null,
+            "cards": [
+              {
+                "op_id": "sw-9",
+                "reasons": ["Recorded as Kit after Kit became Kb and Kc.", "Recorded as Kai after Kai became Fern and Moss."],
+                "actions": ["Place this change", "Set aside"],
+                "more": [],
+                "disabled": false
+              }
+            ]
+          }
+        ],
+        "presses": []
+      }
+    },
+    {
+      "name": "a switch corrected to name someone else",
+      "why": "M1: nobody in it is unclear any more, and it still waits",
+      "core": {
+        "log": [
+          {
+            "id": "rm-9",
+            "kind": "remap.create",
+            "entity_id": "r9",
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}],
+              "visibility": {"mode": "private"},
+              "companion_ids": []
+            }
+          },
+          {"id": "on", "kind": "pref.set", "payload": {"device": "", "key": "identity.holds_on", "value": true}},
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {"subject_type": "member", "subject_id": "kit", "layer_id": "front", "is_primary": true},
+                {"subject_type": "member", "subject_id": "fern", "layer_id": "front", "is_primary": false}
+              ]
+            }
+          },
+          {
+            "id": "am-1",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "payload": {
+              "action": "amend",
+              "target_op_id": "sw-9",
+              "entries": [{"subject_type": "member", "subject_id": "moss", "layer_id": "front", "is_primary": true}]
+            }
+          }
+        ]
+      },
+      "input": {
+        "view": {
+          "checking": false,
+          "items": [
+            {
+              "at": 2000,
+              "at_ingest": true,
+              "by": [],
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [{"is_primary": true, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}],
+                "note": null,
+                "notify": "default"
+              },
+              "decided_by": "sw-9",
+              "detail": ["kit"],
+              "front_id": "acct",
+              "heirs": {},
+              "item_id": "held:sw-9#lineage",
+              "kind": "front.change",
+              "op_id": "sw-9",
+              "reason": "lineage",
+              "resolution": null,
+              "resolution_op": null
+            }
+          ],
+          "on": true,
+          "ops": {
+            "sw-9": {
+              "at": 2000,
+              "change": {
+                "action": "switch",
+                "based_on": null,
+                "entries": [{"is_primary": true, "layer_id": "front", "subject_id": "moss", "subject_type": "member"}],
+                "note": null,
+                "notify": "default"
+              },
+              "device_id": "phone",
+              "entity_id": "acct",
+              "id": "sw-9",
+              "kind": "front.change",
+              "payload": {
+                "action": "switch",
+                "entries": [
+                  {"is_primary": true, "layer_id": "front", "subject_id": "kit", "subject_type": "member"},
+                  {"is_primary": false, "layer_id": "front", "subject_id": "fern", "subject_type": "member"}
+                ]
+              },
+              "retracted": false
+            }
+          },
+          "outcomes": {"sw-9": {"state": "waiting"}},
+          "paused": false,
+          "quarantined": false,
+          "settling": false,
+          "waiting_remaps": 0
+        },
+        "names": {"kit": "Kit", "kb": "Kb", "kc": "Kc", "fern": "Fern", "moss": "Moss"},
+        "devices": {"phone": "Phone", "tablet": "Tablet"},
+        "dates": {"1000": "3 Nov", "2000": "4 Nov", "3000": "5 Nov"},
+        "status": "live",
+        "can_erase": [],
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"]
+      },
+      "expect": {
+        "badge": "1",
+        "badge_label": "Fronting, 1 waiting for you",
+        "front_banner": "1 change waiting for you",
+        "notification": "1 change from Phone is waiting for you",
+        "remap_banner": null,
+        "empty": null,
+        "banners": [],
+        "bulk": null,
+        "groups": [
+          {
+            "device": "Phone",
+            "apply": null,
+            "cards": [
+              {
+                "op_id": "sw-9",
+                "reasons": ["Waiting for your review before applying."],
+                "actions": ["Place this change", "Set aside"],
+                "more": [],
                 "disabled": false
               }
             ]

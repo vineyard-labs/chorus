@@ -488,7 +488,9 @@ fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
 /// - `settling`: nothing can be erased for now; `quarantined`: nothing can be decided (D-546);
 /// - `waiting_remaps`: how many remaps wait;
 /// - `items`: every [`held::HeldItem`], and on an open `lineage` one what placing it needs: `at` and `change`, the
-///   switch as it counts ([`held::counted`]), and `heirs`, whom each member of `detail` is read as then;
+///   switch as it counts ([`held::counted`]), and `heirs`, whom each member to ask about is read as then: those it
+///   names with no single heir, and of `detail` (fixed when it was held) those it still names. None: it is placed
+///   as corrected;
 /// - `outcomes`: what each op's items combine to;
 /// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id. A switch has `at` and `change` as
 ///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan.
@@ -528,9 +530,11 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
         {
             let lineage = remaps.get_or_insert_with(|| remaps_shown(store, view));
             let mut heirs = json!({});
-            for id in &i.detail {
-                let h = lineage::resolve(lineage, id, c.at, c.at, Reading::Current);
-                heirs[id] = json!({"ids": h.ids, "ended": h.ended});
+            for id in held::members(&c.change) {
+                let h = lineage::resolve(lineage, &id, c.at, c.at, Reading::Current);
+                if h.ids.len() != 1 || i.detail.contains(&id) {
+                    heirs[&id] = json!({"ids": h.ids, "ended": h.ended});
+                }
             }
             item["at"] = json!(c.at);
             item["change"] = json!(c.change);
