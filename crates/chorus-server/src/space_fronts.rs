@@ -164,8 +164,8 @@ struct Wait {
     /// who came and who went, by all that waited then
     came: Vec<Seen>,
     went: Vec<Seen>,
-    /// for whom of them it is over, and by which switch: one sent with `now`, or one that did the same again after
-    /// they had turned back. It is on again for them once none of these counts.
+    /// for whom of them it is over, and by which switch: one sent with `now`, or one that turned them back. Who does the
+    /// same again by a later switch has that one's own delay. It is on again for them once none of these counts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ended: Vec<(String, Seen)>,
 }
@@ -179,16 +179,16 @@ impl Wait {
         crate::notifier::untold((&on(&self.came), &on(&self.went)), view, shown)
     }
 
-    /// The switch `op` makes `view` of what was `planned`. With `now` it ends the wait. Else whoever is news by it, and
-    /// was not before, is so with that switch's own delay.
+    /// The switch `op` makes `view` of what was `planned`. With `now` it ends the wait, else for whom it turns back.
     fn end(&mut self, op: &str, now: bool, (planned, view): (&[Seen], &[Seen]), shown: &[Seen]) {
         use crate::notifier::untold;
         let again = |came: &[Seen], went: &[Seen]| {
-            now || (untold((came, went), view, shown) && !untold((came, went), planned, shown))
+            now || (untold((came, went), planned, shown) && !untold((came, went), view, shown))
         };
         let came = self.came.iter().filter(|e| again(std::slice::from_ref(e), &[]));
         let went = self.went.iter().filter(|e| again(&[], std::slice::from_ref(e)));
-        self.ended.extend(came.chain(went).map(|e| (op.to_string(), e.clone())).collect::<Vec<_>>());
+        let ended = came.chain(went).map(|e| (op.to_string(), e.clone())).filter(|e| !self.ended.contains(e));
+        self.ended.extend(ended.collect::<Vec<_>>());
     }
 
     /// Is there anything left that could be news to a space that is `shown` that?
@@ -265,6 +265,13 @@ pub fn on_change(conn: &Connection, account: &str, cause: &Cause, now: i64) -> a
             }
             continue;
         }
+        let overrides = overrides(conn, account, cause)?;
+        if let Some((op, ..)) = &cause.switch {
+            let planned = planned.map(Vec::as_slice).unwrap_or_default();
+            for w in &mut waits {
+                w.end(op, overrides, (planned, &view), known);
+            }
+        }
         if pending.is_some() && shown_seen.as_ref() == Some(&view) {
             // back to what the space already knows: drop what was pending
             conn.execute(
@@ -273,13 +280,6 @@ pub fn on_change(conn: &Connection, account: &str, cause: &Cause, now: i64) -> a
                 params![space, account, waits_json(&waits)?],
             )?;
             continue;
-        }
-        let overrides = overrides(conn, account, cause)?;
-        if let Some((op, ..)) = &cause.switch {
-            let planned = planned.map(Vec::as_slice).unwrap_or_default();
-            for w in &mut waits {
-                w.end(op, overrides, (planned, &view), known);
-            }
         }
         let before: BTreeSet<&Seen> = shown_seen.iter().flatten().collect();
         let member_extra: Vec<DelayRange> = view
@@ -456,8 +456,9 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<usize> {
             let existing_seen = existing.as_deref().map(seen_in);
             if existing_seen.as_ref() == Some(&narrowed_seen) || (existing.is_none() && narrowed.is_empty()) {
                 conn.execute(
-                    "UPDATE space_front_view SET pending = NULL, due_at = NULL WHERE space_id = ?1 AND account_id = ?2",
-                    params![space_id, account_id],
+                    "UPDATE space_front_view SET pending = NULL, due_at = NULL, waits = ?3
+                      WHERE space_id = ?1 AND account_id = ?2",
+                    params![space_id, account_id, still(&narrowed_seen)?],
                 )?;
             } else {
                 conn.execute(

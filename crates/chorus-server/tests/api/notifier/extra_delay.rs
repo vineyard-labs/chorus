@@ -255,6 +255,20 @@ fn an_undone_mistake_keeps_what_now_told() {
     }
 }
 
+/// A mistake took Kai away and a later switch brought them back: with the mistake undone, the space waits for the switch
+/// with the extra delay, as a friend does.
+#[test]
+fn a_space_waits_again_though_a_later_switch_did_the_same() {
+    for (named, notify) in [(false, "default"), (false, "silent"), (true, "default"), (true, "silent")] {
+        let mut h = waits(named, "add", "Kai");
+        let mistake = h.send("switch", &["Rin", "Lee"], notify, CAME + MINUTE);
+        h.send("add", &["Kai"], notify, CAME + 2 * MINUTE);
+        assert!(h.space().1.unwrap() < h.space_due, "named {named}, {notify}: its own delay until then");
+        h.undo(&mistake, CAME + 3 * MINUTE);
+        assert_eq!(h.space().1, Some(h.space_due), "named {named}, {notify}");
+    }
+}
+
 /// The switch with the extra delay undone and redone has it again, from the redo on. One sent with `now` tells
 /// nothing at once when it is redone, as a space sees it.
 #[test]
