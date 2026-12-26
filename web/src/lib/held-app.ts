@@ -1,7 +1,7 @@
 // What the held-changes screens take from the app: the names in the cards' sentences, and the store (IDENTITY §8.5).
 import type { HeldApp } from './held-desk';
 import type { HeldWords } from './held-ui';
-import { frontLayers, frontList } from './front-view';
+import { frontLayers, frontList, REMOVED_LAYER } from './front-view';
 import { whoKey, whoMap } from './fronting-subjects';
 import { remapTimes } from './remap-input';
 import { dateText, dateTimeText, memberNames } from './remap-words';
@@ -19,7 +19,7 @@ export function heldWords(p: Projection): HeldWords {
   return {
     name,
     subject: (type, id) => (type === 'member' ? name(id) : subjects.get(whoKey(type, id))?.name ?? (type === 'group' ? 'a group' : 'Someone')),
-    layer: (id) => layers.get(id) ?? id,
+    layer: (id) => layers.get(id) ?? REMOVED_LAYER,
     front: (id) => (fronts.length > 1 ? fronts.find((f) => f.id === id)?.name ?? null : null),
     devices: new Map(Object.entries(p.rows.device ?? {}).map(([id, row]) => [id, String(row.fields.name ?? '')])),
     me: sync.device?.device_id, date: dateText, time: dateTimeText,
