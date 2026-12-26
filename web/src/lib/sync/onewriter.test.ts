@@ -178,6 +178,24 @@ describe('the syncing tab is the one writer of the shared metadata (r9 B)', () =
   });
 });
 
+it('a due hold sleeps offline and goes when the syncing tab is live again', async () => {
+  const { leader, follower } = await twoTabs();
+  const timer = (c: InstanceType<typeof SyncClient>) => c as unknown as { status: string; watchHeld(): void };
+  held = [{ id: 'h', entity_id: 'm', until: Date.now() + 10 }];
+  timer(leader).status = 'live';
+  timer(leader).watchHeld();
+  timer(leader).status = 'offline';
+  timer(follower).status = 'live';
+  timer(follower).watchHeld();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(log.filter(x => x.startsWith('tick'))).toEqual([]);
+  timer(leader).status = 'live';
+  timer(leader).watchHeld();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(log.filter(x => x.startsWith('tick'))).toEqual(['tick#1']);
+  expect(log).toContain('sent:b2');
+});
+
 describe('a cancelled hold releases what waited on it (Astra r7 #10)', () => {
   it('cancelling the last held op pumps at once: a waiting dependent goes without another event', async () => {
     held = [{ id: 'h', entity_id: 'm', until: Date.now() + 30_000 }];

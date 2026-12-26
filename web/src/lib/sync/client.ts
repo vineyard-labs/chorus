@@ -922,6 +922,10 @@ export class SyncClient {
       this.replica?.disconnect();
     }
     this.status = to;
+    if (to !== 'live' && this.heldTimer) {
+      clearTimeout(this.heldTimer);
+      this.heldTimer = null;
+    }
     if (to !== 'live') this.clearTyping();
     if (this.leader) this.bus?.postMessage({ t: 'status', status: to } satisfies BusMessage);
     this.emit();
@@ -1577,10 +1581,10 @@ export class SyncClient {
     this.heldUntil = next;
     if (this.heldTimer) clearTimeout(this.heldTimer);
     this.heldTimer = null;
-    if (!held.length) return;
+    if (!held.length || !this.leader || this.status !== 'live') return;
     this.heldTimer = setTimeout(() => {
       this.heldTimer = null;
-      if (!this.replica) return;
+      if (!this.replica || !this.leader || this.status !== 'live') return;
       this.changed(JSON.parse(this.replica.tickRecords(Date.now())) as string[]);
     }, Math.max(0, held[0].until - Date.now()) + 50);
   }
