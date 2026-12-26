@@ -552,7 +552,7 @@ fn an_export_that_something_was_deleted_under_is_not_kept() {
     std::fs::write(out.join("mine.txt"), "not the export's").unwrap();
     let conn = crate::open_live_existing(&a.f.s.cfg).unwrap();
     let export = |meanwhile: &mut dyn FnMut()| {
-        crate::exports::write_files(&conn, &out, |write| {
+        crate::exports::Export::begin(&a.f.s.cfg, &id(1), Some(&out))?.write(&conn, |write| {
             write("ops.jsonl", crate::exports::ops_jsonl(&conn, &id(1))?)?;
             meanwhile();
             Ok(())
@@ -584,6 +584,114 @@ fn an_export_that_something_was_deleted_under_is_not_kept() {
     export(&mut || ()).unwrap();
     assert_eq!(left(), 2);
     assert_eq!(files_with(&out, &other.id).len(), 1);
+    // a second one there: the first stays as it is
+    let before = std::fs::read(out.join("ops.jsonl")).unwrap();
+    assert_eq!(a.codes(2, vec![a.switch(4)]), ["ok"]);
+    assert!(export(&mut || ()).unwrap_err().to_string().contains("ops.jsonl"));
+    assert_eq!((left(), std::fs::read(out.join("ops.jsonl")).unwrap()), (2, before));
+    assert_eq!(unfinished(&a.dir.0), Vec::<PathBuf>::new());
+}
+
+/// The folders under `dir` that an export is, or was, written into.
+fn unfinished(dir: &Path) -> Vec<PathBuf> {
+    let is = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().starts_with(".unfinished-export-");
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(is).collect()
+}
+
+/// What an export wrote until it was stopped has what is deleted then, and no name or time says so. It never looks
+/// like an export, and every deletion takes it away, whichever of the two came first.
+#[test]
+fn what_a_stopped_export_leaves_goes_with_the_deletion() {
+    for (to_given, how) in [false, true].into_iter().flat_map(|to| ["before", "during", "it goes on"].map(|h| (to, h)))
+    {
+        let a = std::rc::Rc::new(on_disk());
+        let held: Vec<Op> = (0..3).map(|_| noted(&a)).collect();
+        let to = a.dir.0.join("out");
+        std::fs::create_dir_all(crate::export_job::dir(&a.f.s.cfg)).unwrap();
+        let export = crate::exports::Export::begin(&a.f.s.cfg, &id(1), to_given.then_some(to.as_path())).unwrap();
+        let staging = export.staging().to_path_buf();
+        let delete = {
+            let a = a.clone();
+            move || {
+                let push = held.iter().map(|o| a.erase(&lineage(o))).collect();
+                assert_eq!(a.codes(2, push), ["ok"; 3]);
+            }
+        };
+        let conn = crate::open_live_existing(&a.f.s.cfg).unwrap();
+        let (inside, after) = if how == "before" { (None, Some(delete)) } else { (Some(delete), None) };
+        crate::exports::AFTER_SYNC.replace(Some(Box::new(move || {
+            inside.into_iter().for_each(|delete| delete());
+            how != "it goes on"
+        })));
+        let error =
+            export.write(&conn, |write| write("ops.jsonl", crate::exports::ops_jsonl(&conn, &id(1))?)).unwrap_err();
+        after.into_iter().for_each(|delete| delete());
+
+        let how = format!("{how}, --to: {to_given}");
+        assert_eq!((a.log().len(), unlogged(&a)), (3, 0), "{how}");
+        assert!(!to.exists(), "{how}: nothing that looks like an export");
+        let said = files_with(&a.f.s.cfg.server.data_dir.join("exports"), SAID);
+        assert_eq!(said, Vec::<PathBuf>::new(), "{how}");
+        if error.to_string() == "stopped" {
+            // beside `--to` no deletion looks: the command names the folder before it writes
+            assert_eq!(staging.exists(), to_given, "{how}");
+            assert_eq!(staging.parent(), to_given.then_some(a.dir.0.as_path()).or(staging.parent()), "{how}");
+        } else {
+            assert!(error.to_string().contains("run it again"), "{how}: {error:#}");
+            assert!(!staging.exists() && unfinished(&a.dir.0).is_empty(), "{how}");
+        }
+    }
+}
+
+/// A deletion that is finished late takes an export that is being written then, though that has nothing of it: which
+/// one it is from, nothing says. It fails, whole, and says to run it again.
+#[test]
+fn an_export_that_a_late_finisher_takes_is_not_half_published() {
+    let a = std::rc::Rc::new(on_disk());
+    let held = noted(&a);
+    crashes_after(21);
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+    crashes_after(0);
+    let conn = crate::open_live_existing(&a.f.s.cfg).unwrap();
+    let export = || {
+        crate::exports::Export::begin(&a.f.s.cfg, &id(1), None)
+            .unwrap()
+            .write(&conn, |write| write("ops.jsonl", crate::exports::ops_jsonl(&conn, &id(1))?))
+    };
+    let finish = {
+        let a = a.clone();
+        move || {
+            crate::purge::finish_if_pending(&a.f.s.cfg, &a.f.s.db.write(Class::Other));
+            false
+        }
+    };
+    crate::exports::AFTER_SYNC.replace(Some(Box::new(finish)));
+    assert!(export().unwrap_err().to_string().contains("run it again"));
+    assert_eq!(unlogged(&a), 0);
+    let exports = crate::export_job::dir(&a.f.s.cfg);
+    assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 0);
+    // published when it is whole, under a time that no deletion before it has
+    let before = crate::now_ms();
+    let out = export().unwrap();
+    let name = out.file_name().unwrap().to_string_lossy().into_owned();
+    let at: i64 = name.strip_prefix(&format!("{}-", id(1))).unwrap().split('-').next().unwrap().parse().unwrap();
+    assert!(at >= before && out.parent() == Some(exports.as_path()) && out.join("ops.jsonl").exists(), "{name}");
+    assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 1);
+}
+
+/// Exports that can't be listed may be exports of what was deleted: that is not done yet, and is tried again.
+#[test]
+fn a_held_erase_waits_for_exports_that_cannot_be_listed() {
+    let a = on_disk();
+    let held = noted(&a);
+    let exports = crate::export_job::dir(&a.f.s.cfg);
+    let _ = std::fs::remove_dir_all(&exports);
+    std::fs::write(&exports, "no folder").unwrap();
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+    assert_eq!((a.log().len(), unlogged(&a)), (0, 1));
+    std::fs::remove_file(&exports).unwrap();
+    crate::purge::finish_if_pending(&a.f.s.cfg, &a.f.s.db.write(Class::Other));
+    assert_eq!((a.log().len(), unlogged(&a)), (1, 0), "none at all is no error");
 }
 
 /// Deletions go on while a backup is taken. A copy that one of them overlapped is not kept, for it may hold what

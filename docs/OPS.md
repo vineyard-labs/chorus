@@ -135,7 +135,12 @@ chorus-server rebuild [--in-place]      # rebuild all projections from the op lo
                                         # nothing) if a post with such history has no post.create left in the log (D-107)
 chorus-server export --account <id> --kind full|csv|sqlite
                                         # may run beside the server; if something is deleted for good
-                                        # meanwhile it keeps no files and says so: run it again
+                                        # meanwhile it keeps no files and says so: run it again.
+                                        # It writes into .unfinished-export-<hex> beside where the export
+                                        # goes and renames that when it is whole. A run that was stopped
+                                        # leaves it: in data/exports the next deletion takes it away; with
+                                        # --to <dir> it lies beside <dir>, the command prints its name
+                                        # first, and you delete it
 chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # one account from another
                                         # server's export bundle, server stopped (R27): ids, authors,
                                         # times and files kept; any clash or damage refuses it all;

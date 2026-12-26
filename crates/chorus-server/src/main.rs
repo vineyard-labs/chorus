@@ -373,15 +373,15 @@ fn main() -> anyhow::Result<()> {
             let exists: bool =
                 conn.query_row("SELECT EXISTS(SELECT 1 FROM account WHERE id = ?1)", [&account], |r| r.get(0))?;
             anyhow::ensure!(exists, "account does not exist: {account}");
-            let out = to.unwrap_or_else(|| {
-                cfg.server.data_dir.join("exports").join(format!(
-                    "{}-{}-{:08x}",
-                    account,
-                    chorus_server::now_ms(),
-                    rand::random::<u32>()
-                ))
-            });
-            exports::write_files(&conn, &out, |write| {
+            let export = exports::Export::begin(&cfg, &account, to.as_deref())?;
+            if to.is_some() {
+                // (in the default place the next deletion takes it away)
+                eprintln!(
+                    "writing to {} first; if this command is stopped, delete that folder yourself",
+                    export.staging().display()
+                );
+            }
+            let out = export.write(&conn, |write| {
                 match kind {
                     ExportKind::Full => write("ops.jsonl", exports::ops_jsonl(&conn, &account)?)?,
                     ExportKind::Csv => {

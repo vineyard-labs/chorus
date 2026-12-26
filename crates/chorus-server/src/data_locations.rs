@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::config::Config;
@@ -951,7 +952,8 @@ pub enum FileErase {
     /// in the transaction, their files removed after (`export_job::sweep`).
     Bundles,
     /// Exports the operator wrote with `chorus-server export` into the default place
-    /// (`exports/<account>-<ms>-<hex>/`): those of every account that wrote a purged op.
+    /// (`exports/<account>-<ms>-<hex>/`): those of every account that wrote a purged op, and every one that is not
+    /// finished (`exports/.unfinished-export-<hex>/`).
     CliExports,
     /// Short-lived working copies: all removed (an export reading one fails and can be asked
     /// for again).
@@ -1061,6 +1063,15 @@ pub const FILES: &[Location] = &[
         shape: Shape::Dirs,
         erase: FileErase::CliExports,
         backup: InBackup::No(NOT_KEPT),
+    },
+    Location {
+        name: "CLI exports elsewhere",
+        path: None,
+        shape: Shape::Named(crate::exports::UNFINISHED),
+        erase: FileErase::OutOfReach(
+            "`chorus-server export --to <dir>` writes where the operator says, first into an owner-only .unfinished-export-<id>/ beside <dir>; the command names that folder before it writes and removes it unless it is killed; what it wrote is the operator's to delete",
+        ),
+        backup: InBackup::No("the operator's own copy"),
     },
     Location {
         name: "export scratch",
@@ -1622,8 +1633,9 @@ pub fn erase_files(cfg: &Config, conn: &Connection, authors: &[String]) -> anyho
     clear_scratch(cfg)
 }
 
-/// The finished exports of `accounts`: bundles and CLI exports. With a time, a CLI export that started after it
-/// stays: it doesn't have what was deleted then ([`crate::exports::write_files`]). A deletion in the app stops
+/// The finished exports of `accounts`: bundles and CLI exports. With a time, a CLI export that was published after
+/// it stays: it doesn't have what was deleted then ([`crate::exports::Export`]). One that is not published goes,
+/// whoever's it is: a stop may have left it, and one that is still written says to run it again. A deletion in the app stops
 /// here: a scratch copy has no account in its name, and on a running server it can be somebody else's
 /// export. This account's own job is cancelled (`export_job`'s rule) and removes its copy when it ends.
 pub fn erase_exports(cfg: &Config, conn: &Connection, accounts: &[(&str, Option<i64>)]) -> anyhow::Result<()> {
@@ -1634,9 +1646,11 @@ pub fn erase_exports(cfg: &Config, conn: &Connection, accounts: &[(&str, Option<
                 crate::export_job::sweep(conn, cfg)?;
             }
             FileErase::CliExports => {
-                let Ok(entries) = std::fs::read_dir(&at) else { continue };
-                for e in entries.flatten() {
-                    let name = e.file_name().to_string_lossy().into_owned();
+                for name in folders_in(&at)? {
+                    if name.starts_with(crate::exports::UNFINISHED) {
+                        take_unfinished(&at, &name)?;
+                        continue;
+                    }
                     let of = |(account, until): &(&str, Option<i64>)| {
                         let Some(rest) = name.strip_prefix(account).and_then(|r| r.strip_prefix('-')) else {
                             return false;
@@ -1644,8 +1658,8 @@ pub fn erase_exports(cfg: &Config, conn: &Connection, accounts: &[(&str, Option<
                         let started = rest.split_once('-').and_then(|(ms, _)| ms.parse::<i64>().ok());
                         !matches!((started, until), (Some(started), Some(until)) if started > *until)
                     };
-                    if e.path().is_dir() && accounts.iter().any(of) {
-                        std::fs::remove_dir_all(e.path())?;
+                    if accounts.iter().any(of) {
+                        gone(std::fs::remove_dir_all(at.join(name)))?;
                     }
                 }
             }
@@ -1653,6 +1667,49 @@ pub fn erase_exports(cfg: &Config, conn: &Connection, accounts: &[(&str, Option<
         }
     }
     Ok(())
+}
+
+/// The folders in `dir`. None if `dir` is not there; if it can't be told, that is an error: what must be removed
+/// may be there.
+fn folders_in(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.with_context(|| format!("listing {}", dir.display()))?,
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.with_context(|| format!("listing {}", dir.display()))?;
+        match std::fs::metadata(e.path()) {
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {}
+            is => {
+                if is.with_context(|| format!("looking at {}", e.path().display()))?.is_dir() {
+                    out.push(e.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Remove an export that is not published. Its maker may be at work: the folder is taken from it in one move first,
+/// so it can't publish what is half removed.
+fn take_unfinished(dir: &Path, name: &str) -> anyhow::Result<()> {
+    let mine = dir.join(format!("{}{:016x}", crate::exports::UNFINISHED, rand::random::<u64>()));
+    match std::fs::rename(dir.join(name), &mine) {
+        // published since, or given up
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        moved => {
+            moved.with_context(|| format!("removing the unfinished export {name}"))?;
+            gone(std::fs::remove_dir_all(mine))
+        }
+    }
+}
+
+fn gone(removed: std::io::Result<()>) -> anyhow::Result<()> {
+    match removed {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Remove every scratch location's files (a purge; and at start, what a crash left).
