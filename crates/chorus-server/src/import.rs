@@ -444,6 +444,10 @@ pub fn import_account(
                     );
                 }
             }
+            // exported by a server with held review: this one must not have it before it runs it (D-556)
+            if let Some(why) = crate::held::waits_for_held_review(&tx, &b.account, &o, true)? {
+                anyhow::bail!("refused, nothing was imported:\n  - op {} ({}): {why}", o.id, o.kind);
+            }
             // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`),
             // and carries `unproven = 1` (I2a2a, D-544).
             // A change its owner deleted for good arrives as any purged op: that it was deleted is this

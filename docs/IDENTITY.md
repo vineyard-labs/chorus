@@ -746,7 +746,8 @@ not reversed:
   members and groups, not ops, so it may name an heir. While held review is off, on the
   server or for the account, a device's v2 header is refused `upgrade_required`, as the turn-on is on a
   server without it: nothing would unpack it. The device keeps it and sends it again at a later Welcome;
-  one that states `ident3` sends no remap before its turn-on is acked (§8.2).
+  one that states `ident3` sends no remap before its turn-on is acked (§8.2). A server with held review off refuses
+  a restore copy too (D-556); one that has it on takes the copy, and the turn-on may come later.
 - A remap that was undone before it was ever sent is not sent; its heirs and its reversals are (D-551,
   `replica/remap_batch.rs`). A reversal that is there first keeps the remap from ever applying, held or
   not: no part of its plan is made (`a_remap_after_its_own_reversal_changes_nothing`). A v1 remap with

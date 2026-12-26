@@ -850,10 +850,10 @@ fn every_caller_gets_the_one_answer_about_every_change() {
         ("set aside", ["ok", F, F, F, "ok", UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
         ("applied", [ALREADY_APPLIED, ALREADY_APPLIED, F, F, ALREADY_APPLIED, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
         ("named by a placement", [F, F, F, F, F, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
-        ("erased", ["ok", "ok", "ok", "ok", "ok", UPGRADE_REQUIRED, "ok"]),
+        ("erased", ["ok", "ok", "ok", "ok", "ok", UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
         ("purged by the operator", [F, F, F, F, F, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
-        ("unknown", [F, F, F, F, F, UPGRADE_REQUIRED, F]),
-        ("another account's", [F, F, F, F, F, UPGRADE_REQUIRED, F]),
+        ("unknown", [F, F, F, F, F, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
+        ("another account's", [F, F, F, F, F, UPGRADE_REQUIRED, UPGRADE_REQUIRED]),
     ];
     for (what, want) in rows {
         for (by, want) in callers.into_iter().zip(want) {

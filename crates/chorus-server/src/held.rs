@@ -1484,19 +1484,32 @@ fn is_simple_live_front_op(o: &Op) -> bool {
             && !matches!(o.payload.get("action").and_then(|v| v.as_str()), Some("amend" | "retract" | "unretract")))
 }
 
-/// Why `account`'s device may not push `o` yet: it means something only where held review runs. A turn-on
-/// waits for the server ([`is_enabled`]), or it would be stored without its checkpoint (Opus M4); a remap
-/// with a plan (D-548) waits for the account's turn-on ([`has_checkpoint`]), or it would be projected
-/// while nothing unpacks it, and its archives would come long after, with the turn-on.
-pub fn waits_for_held_review(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<Option<&'static str>> {
+/// Why `account`'s op `o` may not be stored yet: it means something only where held review runs.
+///
+/// While the server has it off ([`is_enabled`]) that is a turn-on (it would be stored without its checkpoint, Opus
+/// M4) or its tombstone, a remap with a plan (D-548), a held decision and a placement (`front.review_resolve` and
+/// `front.change` v2). A `preserved` restore copy of one is refused too (D-556): no server took one while held
+/// review was off, so the data a program without it may use ([`may_use`]) has none, and the first start with
+/// it finds none.
+///
+/// With held review on, a remap with a plan waits for the account's turn-on ([`has_checkpoint`]), or it would be
+/// projected while nothing unpacks it, and its archives would come long after, with the turn-on. A preserved copy
+/// was taken once and passes: another device may bring the turn-on later.
+pub fn waits_for_held_review(
+    conn: &Connection,
+    account: &str,
+    o: &Op,
+    preserved: bool,
+) -> anyhow::Result<Option<&'static str>> {
     let plan = o.kind == "remap.create" && o.v >= 2;
-    Ok(if !is_enabled() && (plan || core_held::is_turn_on(o)) {
-        Some("held review is not enabled on this server yet")
-    } else if plan && !has_checkpoint(conn, account)? {
-        Some("held review is not turned on for this account yet")
-    } else {
-        None
-    })
+    if !is_enabled() {
+        let held_only = plan
+            || (o.v == 2 && matches!(o.kind.as_str(), "front.review_resolve" | "front.change"))
+            || (o.kind == "pref.set" && pref_payload_is_holds_on_or_tombstone(o.v, &o.payload));
+        return Ok(held_only.then_some("held review is not enabled on this server yet"));
+    }
+    let too_early = plan && !preserved && !has_checkpoint(conn, account)?;
+    Ok(too_early.then_some("held review is not turned on for this account yet"))
 }
 
 /// What an op did to its account's held ledger ([`after_op`]).

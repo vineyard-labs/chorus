@@ -240,7 +240,7 @@ channel of another space is refused "in another space", as the reference's
 | `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
 | `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
 | `HeldErase` | standing G5 | `ingest::erase`: "Delete forever" of what is not the account's, and a restore copy of one where it was not deleted; live, what `admit_erase_group` refuses (IDENTITY §8.7) | `g5_replay_checks` `delete_forever`, the part that needs no ledger |
-| `LevelGate` | live | `accounts::gate_of` (`Gate::Level`) and `accounts::below_level_may_push` in `ingest::accept_op`, beside `SealGate` (IDENTITY §11.2, D-185, D-528) | `below_level`, `below_level_may_write`, top of `eval_write` |
+| `LevelGate` | live | `accounts::gate_of` (`Gate::Level`) and `accounts::below_level_may_push` in `ingest::accept_op`, beside `SealGate` (IDENTITY §11.2, D-185, D-528); also `held::waits_for_held_review` there, which with held review off judges a restore replay too (D-556) | `below_level`, `below_level_may_write`, top of `eval_write` |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
 | `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
