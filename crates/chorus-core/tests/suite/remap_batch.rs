@@ -158,6 +158,13 @@ fn held_screen_fixtures_are_what_core_gives_and_takes() {
                     let there = plain.as_object_mut().unwrap().remove(key).is_some();
                     assert_eq!(there, item.reason == Reason::Lineage, "{name}: {key}");
                 }
+                let over = plain.as_object_mut().unwrap().remove("over");
+                // whom a remap that waits or is in Trash clashes over, for all it clashed with that is still there
+                let clash = item.reason == Reason::Late && view["ops"].get(&item.op_id).is_some();
+                let mut with: Vec<String> = item.detail.clone();
+                with.retain(|id| view["ops"].get(id).is_some());
+                with.sort();
+                assert_eq!(over.as_ref().map(keys), clash.then_some(with), "{name}: over");
                 assert_eq!(json!(item), plain, "{name}");
                 // the op is there to be read while it waits or is in Trash, and no longer
                 let held = matches!(view["outcomes"][&item.op_id]["state"].as_str(), Some("waiting" | "trash"));
@@ -187,7 +194,12 @@ fn held_screen_fixtures_are_what_core_gives_and_takes() {
     for case in read("sync_issues.json") {
         for i in case["input"]["issues"].as_array().unwrap() {
             let want = ["at", "code", "entity_id", "id", "kind", "member_id", "message", "payload", "scope"];
-            assert_eq!(keys(i), want, "{}", case["name"]);
+            // of a held change, or of what went with an answer to one: which (absent on every other)
+            let mut plain = i.clone();
+            let held = plain.as_object_mut().unwrap().remove("held");
+            let front = i["kind"].as_str().unwrap().starts_with("front.");
+            assert_eq!(held.is_some(), front, "{}", case["name"]);
+            assert_eq!(keys(&plain), want, "{}", case["name"]);
         }
     }
 }

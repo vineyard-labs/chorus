@@ -29,6 +29,8 @@ export type { Status } from './lifecycle';
 export const WINDOW_DAYS = 90;
 
 export interface SyncIssue {
+  /** Core groups the refused answers and replacements, including Body, by change. */
+  held?: string;
   id: string;
   kind: string;
   scope: string;
@@ -58,6 +60,8 @@ export interface HeldItem {
   at?: number;
   change?: HeldChange;
   heirs?: Record<string, { ids: string[]; ended: boolean }>;
+  /** On a `late` one, by the remap or switch it clashed with: whom the two clash over now (nobody: that is over). */
+  over?: Record<string, string[]>;
 }
 
 /** An op that waits or is in Trash, or one it clashed with. */
@@ -71,6 +75,8 @@ export interface HeldOp {
   change?: HeldChange;
   retracted?: boolean;
   unpacked?: { part: string; outcomes: Record<string, unknown>[] }[];
+  /** "Delete forever" was asked for: `refused` is null until the server has answered. */
+  erase?: { refused: { code: string; message: string } | null };
 }
 
 /** Core's `heldView`: all the held-changes screens show. `checking`: some may not be listed yet, so only without it
@@ -1342,13 +1348,20 @@ export class SyncClient {
   }
 
   /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null while opening. The core of a tab
-   * that doesn't sync has no connection and always says it is checking: there the syncing tab's connection counts. */
+   * that doesn't sync has no connection and always says it is checking: there the syncing tab's connection counts.
+   * The same object as long as it says the same: it can be long, and is read for each message. */
   heldView(): HeldView | null {
     if (!this.replica || this.opening) return null;
-    const view = JSON.parse(this.replica.heldView()) as HeldView;
-    if (!this.leader && this.status === 'live') view.checking = view.settling;
-    return view;
+    const text = this.replica.heldView();
+    const other = !this.leader && this.status === 'live';
+    if (this.heldRead?.text !== text || this.heldRead.other !== other) {
+      const view = JSON.parse(text) as HeldView;
+      if (other) view.checking = view.settling;
+      this.heldRead = { text, other, view };
+    }
+    return this.heldRead.view;
   }
+  private heldRead?: { text: string; other: boolean; view: HeldView };
 
   /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
   canEraseHeld(itemId: string): boolean {
@@ -1558,7 +1571,7 @@ export class SyncClient {
   /** Keep `heldUntil` current and wake at the soonest one to send it (D-076). */
   private watchHeld(): void {
     if (!this.replica) return;
-    const held = JSON.parse(this.replica.held()) as { id: string; entity_id: string | null; until: number }[];
+    const held = JSON.parse(this.replica.held()) as { id: string; kind: string; entity_id: string | null; until: number }[];
     const next: typeof this.heldUntil = {};
     for (const h of held) if (h.entity_id) next[h.entity_id] = { op: h.id, until: h.until };
     this.heldUntil = next;

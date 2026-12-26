@@ -132,6 +132,12 @@ internal data class RemapDraft(
         }
     }
 
+    /** Each handle that passes, with who gives it up and who gets it: the server works out both lists when it makes the move. */
+    fun passes(model: Model): List<Triple<String, String, String>> = changes.flatMap { c ->
+        val heir = c.pass?.takeIf { it in c.to } ?: return@flatMap emptyList()
+        c.from.flatMap { id -> model.member(id)?.handles.orEmpty().map { Triple(it, id, heir) } }
+    }
+
     fun withCounting(heir: String, merged: Boolean): RemapDraft {
         val heirs = mutableSetOf(heir)
         val affected = mutableSetOf<String>()
@@ -162,6 +168,10 @@ internal data class RemapDraft(
     companion object {
         const val CHANGED = "Something changed while you were looking. Nothing was recorded; check it over again."
         const val TOO_BIG = "This remap is too big to record at once. Split it into smaller ones."
+        // what core takes in one remap (identity/plan.rs, op.rs)
+        const val MAX_EDITS = 250
+        const val MAX_TRASH = 5000
+        const val MAX_BYTES = 256 * 1024
     }
 }
 
@@ -169,10 +179,7 @@ internal fun RemapDraft.batch(model: Model, preview: RemapPreview, next: () -> S
     problem(model)?.let { throw IllegalArgumentException(it) }
     require(preview.settled) { RemapDraft.CHANGED }
     val ops = mutableListOf<RemapOp>()
-    preview.created.forEach { id ->
-        ops += RemapOp(next(), "member.create", id, JSONObject().put("name", newNames.getValue(id).trim())
-            .put("color", "#C0694E").put("visibility", JSONObject().put("mode", "private")))
-    }
+    preview.created.forEach { ops += create(it, next()) }
     preview.archived.forEach { ops += RemapOp(next(), "member.archive", it) }
     moves(model).forEach { (id, claims) ->
         ops += RemapOp(next(), "member.set", id, JSONObject().put("handles", JSONArray(claims)))
@@ -190,6 +197,39 @@ internal fun RemapDraft.batch(model: Model, preview: RemapPreview, next: () -> S
     }
     return ops
 }
+
+/** Whether what a remap edits goes in its plan (D-548): once this device keeps held review ([held] is core's heldView),
+ * also when it starts without a connection; and as soon as the server takes one ([mayWrite] of `ident3`). */
+internal fun remapPlanMode(held: JSONObject?, mayWrite: Boolean): Boolean = held?.optBoolean("on") == true || mayWrite
+
+internal fun RemapDraft.batch(model: Model, preview: RemapPreview, planMode: Boolean, next: () -> String): List<RemapOp> =
+    if (planMode) planBatch(model, preview, next) else batch(model, preview, next)
+
+/** With held review (REMAP_SHEET §10): only new members are ops of their own. The rest is the remap's plan, which the
+ * server makes when the remap applies; with nothing to plan the remap is written without one. */
+private fun RemapDraft.planBatch(model: Model, preview: RemapPreview, next: () -> String): List<RemapOp> {
+    problem(model)?.let { throw IllegalArgumentException(it) }
+    require(preview.settled) { RemapDraft.CHANGED }
+    val edits = preview.archived.map { planEdit("member.archive", it) } +
+        passes(model).map { (handle, from, to) ->
+            planEdit("handle.move", null, JSONObject().put("handle", handle).put("from", from).put("to", to))
+        } + groups.map { (group, member) -> planEdit("group.add_member", group, JSONObject().put("member_id", member)) }
+    val moved = preview.countedSwitches(trash).map { it.id }
+    require(edits.size <= RemapDraft.MAX_EDITS && moved.size <= RemapDraft.MAX_TRASH && preview.created.size <= 5000) { RemapDraft.TOO_BIG }
+    val created = preview.created.map { create(it, next()) }
+    val payload = payload(created.map { it.id })
+    if (edits.isNotEmpty() || moved.isNotEmpty())
+        payload.put("plan", JSONObject().put("edits", JSONArray(edits)).put("trash", JSONArray(moved)))
+    require(payload.toString().toByteArray().size <= RemapDraft.MAX_BYTES) { RemapDraft.TOO_BIG }
+    return created + RemapOp(next(), "remap.create", id, payload)
+}
+
+private fun planEdit(kind: String, entity: String?, payload: JSONObject = JSONObject()) =
+    JSONObject().put("kind", kind).put("entity_id", entity).put("payload", payload)
+
+private fun RemapDraft.create(member: String, op: String) = RemapOp(op, "member.create", member,
+    JSONObject().put("name", newNames.getValue(member).trim()).put("color", "#C0694E")
+        .put("visibility", JSONObject().put("mode", "private")))
 
 internal fun reverseRemap(id: String, reverse: Boolean, unarchive: List<String>, next: () -> String) =
     listOf(RemapOp(next(), "remap.reverse", id, JSONObject().put("reversed", reverse))) +

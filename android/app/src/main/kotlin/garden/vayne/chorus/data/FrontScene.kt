@@ -28,6 +28,8 @@ data class FrontScene(
     val innermost: SceneLayer? get() = nested.firstOrNull() ?: all.firstOrNull { !it.separate }
 
     companion object {
+        const val REMOVED_LAYER = "Removed layer"
+
         /** The three original layers, inner to outer, for an unconfigured account. */
         val LEGACY = listOf(FrontLayer("front", "Fronting", 0, false), FrontLayer("cocon", "Co-conscious", 1, false),
             FrontLayer("present", "Present", 2, false))

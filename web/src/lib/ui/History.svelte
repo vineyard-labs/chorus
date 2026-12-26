@@ -8,7 +8,9 @@
   import { frontingUi } from '../fronting-ui.svelte';
   import { whoKey, whoMap } from '../fronting-subjects';
   import { sync, type Projection } from '../sync/client';
+  import { router } from '../router.svelte';
   import ReviewRow from './ReviewRow.svelte';
+  import WaitingForYou from './WaitingForYou.svelte';
   import LogPastSwitch from './LogPastSwitch.svelte';
   import Face from './Face.svelte';
   import { andNames, lineageOf, recordedAs, subjectLine, type Byline } from '../lineage';
@@ -22,6 +24,13 @@
   let dayOffset = $state(0);
   let logging = $state(false);
   let savedOpen = $state(false);
+  const readWaitingParam = () => new URLSearchParams(location.hash.split('?')[1] ?? '').get('waiting') === '1';
+  let deepLinkedWaiting = $state(readWaitingParam());
+  $effect(() => {
+    const onHash = () => { deepLinkedWaiting = readWaitingParam(); };
+    addEventListener('hashchange', onHash);
+    return () => removeEventListener('hashchange', onHash);
+  });
   let shown = $state(200);
   let error = $state('');
   // the open line, by its key: a line kept in $state would be a proxy, never === the line (CI1)
@@ -136,6 +145,7 @@
     <div class="fronts">{#each fronts as f (f.id)}<button class:on={f.id === front} aria-pressed={f.id === front} onclick={() => { frontingUi.front = f.id; shown = 200; }}>{f.name}</button>{/each}</div>
   {/if}
   <ReviewRow count={(configured ? named?.reviews ?? [] : projection.reviews?.[sync.accountId] ?? []).filter((r) => !projection.rows.front_review?.[r.id]?.fields?.resolution).length} front={configured ? front : ''} />
+  <WaitingForYou {projection} deepLinked={deepLinkedWaiting} onback={() => { deepLinkedWaiting = false; router.go('/history'); document.getElementById('main-content')?.focus(); }} />
 
   <div class="timeline" aria-label="Who was present" aria-busy={loading}>
     <div class="axis">

@@ -27,6 +27,8 @@ const LEGACY_LAYERS: LayerInfo[] = [
   { id: 'cocon', name: 'Co-conscious', level: 1, custom: false },
   { id: 'present', name: 'Present', level: 2, custom: false },
 ];
+/** What a layer is called once it was deleted. */
+export const REMOVED_LAYER = 'Removed layer';
 const ORIGINAL = new Set(['front', 'cocon', 'present']);
 
 /** Live layers, inner to outer (display level, then ID); the legacy three when unconfigured. */

@@ -52,7 +52,7 @@ data class RecheckProgress(val checked: Int, val total: Int)
 /** A permanently refused local op; core keeps the payload until the owner dismisses it. */
 data class SyncIssue(val id: String, val kind: String, val at: Long, val code: String,
     val message: String, val text: String, val scope: String = "", val entityId: String? = null,
-    val memberId: String? = null, val payload: JSONObject = JSONObject())
+    val memberId: String? = null, val payload: JSONObject = JSONObject(), val held: String? = null)
 
 data class MessageRevision(val rev: Int, val at: Long, val original: Boolean, val text: String,
     val contentWarning: String?)
@@ -395,6 +395,10 @@ class Chorus private constructor(private val ctx: Context) {
     internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
         saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan = plan)
 
+    /** An answer to a held change, checked as a remap is. [unit]: the server takes all of it or none (D-547). */
+    internal suspend fun saveHeld(owner: String, snapshot: Model, unit: Boolean, plan: (nextId: () -> String) -> List<RemapOp>) =
+        saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, unit, plan)
+
     /** Plan Save and Apply in the same store turn as the batch, including a queued rebuild. */
     internal suspend fun saveRelationshipType(owner: String, draft: TypeDraft, delete: Boolean,
         reviewed: TypeImpact?, advanced: Boolean): TypePlan = withContext(dispatcher) {
@@ -417,12 +421,12 @@ class Chorus private constructor(private val ctx: Context) {
         plan
     }
 
-    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String,
+    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String, unit: Boolean = false,
         plan: (nextId: () -> String) -> List<RemapOp>) =
         withContext(dispatcher) {
             check(!signedOut && owner == editorOwner && _status.value != Status.StorageError) { changed }
             check(!rebuildPending.get() && snapshot === _model.value) { changed }
-            commitEditorBatch(plan(::newId))
+            commitEditorBatch(plan(::newId), unit)
         }
 
     /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null before the replica is open. */
@@ -552,7 +556,7 @@ class Chorus private constructor(private val ctx: Context) {
             fun opt(key: String) = row.optString(key).takeIf { !row.isNull(key) && it.isNotEmpty() }
             SyncIssue(row.getString("id"), row.getString("kind"), row.getLong("at"),
                 row.getString("code"), row.getString("message"), payload.optString("text"),
-                row.optString("scope"), opt("entity_id"), opt("member_id"), payload)
+                row.optString("scope"), opt("entity_id"), opt("member_id"), payload, opt("held"))
         }
     }
 
@@ -669,6 +673,7 @@ class Chorus private constructor(private val ctx: Context) {
         if (!r.dismissIssue(id)) return@withContext
         try { store.save(r.takeRecordChanges()) } catch (e: Exception) { storageFailed(e); throw e }
         refreshIssues(r)
+        rebuild() // the held card may have lost its deletion refusal
         // a retry refused again and then discarded was never fixed
         if (_fixedIssues.value.any { it.opId == id }) {
             _fixedIssues.value = _fixedIssues.value.filter { it.opId != id }

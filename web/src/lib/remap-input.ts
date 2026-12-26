@@ -34,6 +34,29 @@ export type Conflict =
   | { kind: 'degenerate' | 'set_aside'; relation: string }
   | { kind: 'also_inside'; entry: string; member: string; container: string };
 
+/** One edit inside a remap's v2 plan (D-548). */
+export type RemapPlanEdit =
+  | { kind: 'member.archive'; entity_id: string; payload: Record<string, unknown> }
+  | { kind: 'handle.move'; payload: { handle: string; from: string; to: string } }
+  | { kind: 'group.add_member'; entity_id: string; payload: { member_id: string } };
+
+/** What the server unpacks when a v2 remap first applies (D-548). */
+export interface RemapPlan {
+  edits: RemapPlanEdit[];
+  trash: string[];
+}
+
+export interface RemapUnpackedOutcome {
+  result: string;
+  why?: string;
+  indexes: number[];
+}
+
+export interface RemapUnpackedPart {
+  part: string;
+  outcomes: RemapUnpackedOutcome[];
+}
+
 /** A recorded remap as the replica's `remaps()` reads it. */
 export interface RecordedRemap {
   id: string;
@@ -44,7 +67,17 @@ export interface RecordedRemap {
   entries: { id: string; from: string[]; to: string[]; mode: string; past: string; counts: string; handles: string }[];
   reversed: boolean;
   companions: { id: string; kind: string; entity_id: string | null }[];
+  plan?: RemapPlan;
+  unpacked?: RemapUnpackedPart[];
 }
+
+/** When each recorded remap starts, to date a held reversal of one. */
+export const remapTimes = (source: { remaps: () => RecordedRemap[] }): Pick<RecordedRemap, 'id' | 'effective_at'>[] =>
+  source.remaps().map(({ id, effective_at }) => ({ id, effective_at }));
+
+/** Plan metadata only (id, plan, unpacked — never lineage entries) for Sync issues (D-443, REMAP_SHEET §10). */
+export const remapPlans = (source: { remaps?: () => RecordedRemap[] }): Pick<RecordedRemap, 'id' | 'plan' | 'unpacked'>[] =>
+  (source.remaps?.() ?? []).map(({ id, plan, unpacked }) => ({ id, plan, unpacked }));
 
 /** Account-wide prefs under a prefix; a pending local change wins over the stamped row. */
 function prefsUnder(p: Projection, accountId: string, prefix: string): Map<string, unknown> {

@@ -1,7 +1,10 @@
 <script lang="ts">
   // Members › Advanced › Remap (IDENTITY §4.7, §4.11; slice I3b): every remap in the order they
   // apply, Reverse and Apply again, and the way into a new one.
-  import { changeLine, names, reverseBatch, STALE } from '../remap';
+  import {
+    changeLine, emptyRemaps, names, remapAppliedArchives, remapAppliedMoves, remapRecordedToast, remapWaitingEdits, reverseBatch, STALE, waitingRemapsLine,
+  } from '../remap';
+  import { held } from '../held-state.svelte';
   import { ownMembers, type RecordedRemap } from '../remap-input';
   import { dateText, memberNames, spanText } from '../remap-words';
   import { sync, type Projection } from '../sync/client';
@@ -27,6 +30,8 @@
     return { update };
   }
   const remaps = $derived.by(() => { void projection; return sync.remaps(); });
+  const waiting = $derived(waitingRemapsLine(held.view));
+  const empty = $derived(remaps.length ? null : emptyRemaps(held.view));
   const known = $derived(memberNames(projection, sync.accountId));
   const name = (id: string) => known.get(id) ?? 'Someone';
   const rows = $derived(new Map(ownMembers(projection, sync.accountId).map((m) => [m.id, m])));
@@ -45,8 +50,8 @@
 
   const what = (r: RecordedRemap) => (r.scope === 'full' ? 'Everyone' : r.scope === 'local' ? `Inside ${name(r.root ?? '')}` : 'Some members');
   const made = (r: RecordedRemap, kind: string) => r.companions.filter((c) => c.kind === kind && c.entity_id && rows.has(c.entity_id)).map((c) => c.entity_id!);
-  const stillArchived = (r: RecordedRemap) => made(r, 'member.archive').filter((id) => rows.get(id)!.archived && !rows.get(id)!.deleted);
-  const moved = (r: RecordedRemap) => r.companions.some((c) => c.kind === 'member.set' || c.kind === 'group.add_member');
+  const stillArchived = (r: RecordedRemap) => remapAppliedArchives(r).filter((id) => rows.get(id)?.archived && !rows.get(id)?.deleted);
+  const moved = (r: RecordedRemap) => remapAppliedMoves(r);
 
   function start() { said = ''; creating = true; }
   function ask(r: RecordedRemap) {
@@ -72,9 +77,9 @@
       asking = null;
     } catch (e) { error = `Nothing was changed. ${e instanceof Error ? e.message : String(e)}`; }
   }
-  function recorded() {
+  function recorded(hasPlan: boolean) {
     creating = false;
-    said = sync.status === 'live' ? 'Remap recorded.' : "Remap recorded on this device. Your other devices get it when you're online.";
+    said = remapRecordedToast(sync.status === 'live', hasPlan);
   }
 </script>
 
@@ -82,15 +87,20 @@
   <header>
     <a class="back" href="#/members" aria-label="Back to members">‹</a>
     <h1>Remap</h1>
-    {#if remaps.length}<Button variant="primary" size="sm" onclick={start}>New remap</Button>{/if}
+    {#if empty === null}<Button variant="primary" size="sm" onclick={start}>New remap</Button>{/if}
   </header>
   <p class="quiet">Record when members change: who went dormant, who was created again, who took over. Nothing already written is changed.</p>
+  {#if waiting}<a class="waiting" href="#/history?waiting=1">{waiting} · Review</a>{/if}
   {#if said}<p class="said" role="status">{said}</p>{/if}
-  {#if !remaps.length}<EmptyState icon="swap" label="No remaps yet" action="New remap" onaction={start} />{/if}
+  {#if empty}<EmptyState icon="swap" label={empty} action="New remap" onaction={start} />{/if}
   {#each remaps as r (r.id)}
     {@const shown = all.has(r.id) || r.entries.length <= 5 ? r.entries : r.entries.slice(0, 4)}
     <article aria-label="Remap, {dateText(r.effective_at)}" class:at={r.id === at} tabindex="-1" use:pointed={r.id === at}>
-      <div class="head"><strong>{spanText(r.effective_at, r.until_at)}</strong>{#if r.reversed}<Pill>Reversed</Pill>{/if}</div>
+      <div class="head">
+        <strong>{spanText(r.effective_at, r.until_at)}</strong>
+        {#if remapWaitingEdits(r)}<Pill>Waiting to apply edits</Pill>{/if}
+        {#if r.reversed}<Pill>Reversed</Pill>{/if}
+      </div>
       <p class="quiet">{what(r)}</p>
       <ul>{#each shown as e (e.id)}<li>{changeLine(e as never, name)}</li>{/each}</ul>
       {#if shown.length < r.entries.length}<button class="link" onclick={() => (all = new Set([...all, r.id]))}>Show all {r.entries.length}</button>{/if}
@@ -134,6 +144,8 @@
   p { margin: 0; }
   .quiet { color: var(--ink-3); font-size: var(--fs-sm); line-height: 18px; }
   .said { padding: 10px var(--s-3); border-radius: var(--r-row); background: var(--accent-soft); font-size: var(--fs-md); }
+  .waiting { display: block; padding: 10px var(--s-3); border-radius: var(--r-row); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 12%, var(--surface)); color: var(--ink); font-size: var(--fs-md); text-decoration: none; }
+  .waiting:hover { background: color-mix(in srgb, var(--warn) 18%, var(--surface)); }
   article { display: grid; gap: var(--s-2); padding: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
   article.at { border-color: var(--accent); }
   .head { display: flex; align-items: center; gap: var(--s-2); }

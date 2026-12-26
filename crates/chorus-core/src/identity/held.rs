@@ -1112,11 +1112,37 @@ pub(crate) fn members(change: &Change) -> Vec<String> {
     }
 }
 
-fn touches(a: &Remap, b: &Remap) -> bool {
-    let from = |r: &Remap| r.entries.iter().flat_map(|e| e.from.iter()).cloned().collect::<BTreeSet<_>>();
-    let all =
-        |r: &Remap| r.entries.iter().flat_map(|e| e.from.iter().chain(e.to.iter())).cloned().collect::<BTreeSet<_>>();
-    !from(a).is_disjoint(&all(b)) || !from(b).is_disjoint(&all(a))
+/// Whom two remaps clash over (§4.3): those one of them changes and the other names. Nobody: they don't clash.
+pub(crate) fn touching(a: &Remap, b: &Remap) -> Vec<String> {
+    let mut out = Vec::new();
+    for (one, other) in [(a, b), (b, a)] {
+        let named = |id: &String| other.entries.iter().any(|e| e.from.contains(id) || e.to.contains(id));
+        for id in one.entries.iter().flat_map(|e| e.from.iter()) {
+            if named(id) && !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Whom of those `r` changes a switch at `at` naming `members` is about (§4.10): by name, or as who `lineage` reads them
+/// as then. Nobody: the two don't clash.
+pub(crate) fn naming(r: &Remap, members: &[String], at: i64, lineage: &Lineage) -> Vec<String> {
+    let mut out = Vec::new();
+    if at < r.effective_at || r.until_at.is_some_and(|u| at >= u) {
+        return out;
+    }
+    for x in members {
+        let mut read = lineage::resolve(lineage, x, at, at, Reading::Current).ids;
+        read.push(x.clone());
+        for id in read {
+            if r.entries.iter().any(|e| e.from.contains(&id)) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
 }
 
 /// §8.1–§8.7 over one account's ops: judge every acked op after `T_held` once, in `seq` order,
@@ -1619,24 +1645,18 @@ fn remap_create(st: &mut State, o: &Op) {
             let mut clash: Vec<String> = st
                 .remaps
                 .iter()
-                .filter(|q| unseen(q.seq, &q.device) && st.remap_participates(q) && touches(&r.remap, &q.remap))
+                .filter(|q| {
+                    unseen(q.seq, &q.device) && st.remap_participates(q) && !touching(&r.remap, &q.remap).is_empty()
+                })
                 .map(|q| q.op_id.clone())
                 .collect();
-            let from: BTreeSet<&String> = r.remap.entries.iter().flat_map(|e| e.from.iter()).collect();
             let prefix = st.lineage(None);
             for f in &st.fronts {
                 if !unseen(f.seq, &f.device) || !st.front_participates(f) {
                     continue;
                 }
                 let (members, at) = st.read(f);
-                if at < r.remap.effective_at || r.remap.until_at.is_some_and(|u| at >= u) {
-                    continue;
-                }
-                let named = members.iter().any(|x| {
-                    from.contains(x)
-                        || lineage::resolve(&prefix, x, at, at, Reading::Current).ids.iter().any(|h| from.contains(h))
-                });
-                if named {
+                if !naming(&r.remap, &members, at, &prefix).is_empty() {
                     clash.push(f.id.clone());
                 }
             }

@@ -37,10 +37,10 @@ use serde_json::json;
 
 use crate::identity::held::{self, Evidence, Ledger, Outcome, Reason};
 use crate::identity::held_wire::{self, Assembly, Snapshot};
-use crate::identity::lineage::{self, Lineage, Reading};
+use crate::identity::lineage::{self, Lineage, Reading, Remap};
 use crate::map::Set as BTreeSet;
 use crate::op::Op;
-use crate::sync::{CAP_IDENT3, ClientEngine, ClientStore, Frame, MemStore};
+use crate::sync::{CAP_IDENT3, ClientEngine, ClientStore, Frame, MemStore, Read};
 
 /// What a device keeps of its account's held evidence.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +480,56 @@ fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
     lineage::from_projection(&crate::model::project_indexed(ops.iter().copied()).0, account)
 }
 
+fn remap_of(store: &MemStore, id: &str) -> Option<Remap> {
+    let o = store.shown(id).filter(|o| o.kind == "remap.create")?;
+    serde_json::from_value(o.payload.clone()).ok()
+}
+
+/// The held change (its op id) that `o` answers or was to take the place of, by what it says itself.
+fn names(o: &Op) -> Option<&str> {
+    let item = match o.kind.as_str() {
+        "front.review_resolve" => &o.payload["review_id"],
+        "front.change" => &o.payload["replaces"][0],
+        _ => return None,
+    };
+    held::parse_item(item.as_str()?).map(|i| i.op_id)
+}
+
+/// The held change `o` is about: the one it [`names`], or an op of its unit does. Placing one can bring Body's
+/// `front.define` along (§8.2), which names none.
+pub(super) fn change_of<'a>(store: &'a MemStore, o: &'a Op) -> Option<&'a str> {
+    names(o).or_else(|| o.unit.iter().find_map(|id| names(store.readable(id, Read::Status)?)))
+}
+
+/// The ops asked to be deleted for good ("Delete forever"), by this device's own copies of the answers, so also after a
+/// restart: `refused` is null while the server hasn't answered, or has and its evidence doesn't say so yet; else why it
+/// refused. Asked again, or answered another way since, an old refusal is over. One the evidence covers and still lists the change was no deletion (it
+/// was written before the server knew any): it says nothing.
+fn erases(store: &MemStore) -> serde_json::Value {
+    let erase = |o: &Op| o.payload["resolution"] == "erase";
+    let about = |o| names(o).filter(|_| erase(o));
+    let mut out = json!({});
+    for (o, why) in store.issues() {
+        // of a unit, the one refused for its own sake says why
+        if let Some(id) = about(o)
+            && (out.get(id).is_none() || why.code != crate::sync::UNIT_REFUSED)
+            && !store
+                .visible()
+                .chain(store.issues().map(|i| i.0))
+                .any(|a| a.hlc > o.hlc && !erase(a) && names(a) == Some(id))
+        {
+            out[id] = json!({"refused": why});
+        }
+    }
+    let covered = store.held_sync.as_ref().and_then(|h| h.adopted.as_ref()).map(|s| s.covered);
+    for o in store.visible().filter(|o| o.seq.is_none() || o.seq > covered) {
+        if let Some(id) = about(o) {
+            out[id] = json!({"refused": null});
+        }
+    }
+    out
+}
+
 /// All a held-changes screen shows (I2b), `heldView` on the hosts.
 /// - `on`: this device has the account's held review (saved, so also offline). Without it nothing is folded and
 ///   the rest is empty;
@@ -492,11 +542,13 @@ fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
 /// - `items`: every [`held::HeldItem`], and on an open `lineage` one what placing it needs: `at` and `change`, the
 ///   switch as it counts ([`held::counted`]), and `heirs`, whom each member to ask about is read as then: those it
 ///   names with no single heir, and of `detail` (fixed when it was held) those it still names. None: it is placed
-///   as corrected;
+///   as corrected. On a `late` one of an op in `ops`, `over`: by the remap or switch it clashed with, whom the two
+///   clash over ([`held::touching`], [`held::naming`]), as those read now: nobody, where that is over since;
 /// - `outcomes`: what each op's items combine to;
 /// - `ops`: the ops that wait or are in Trash, and those they clashed with, by id; one in a `detail` that the server
 ///   purged since isn't here, whatever this device still holds of it (D-463). A switch has `at` and `change` as
-///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan.
+///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan. One that was to be deleted for
+///   good has `erase` ([`erases`]): `refused` is null until the server has answered, then why it was refused.
 pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pulling: bool) -> serde_json::Value {
     #[cfg(test)]
     ANSWERS.with(|n| n.set(n.get() + 1));
@@ -545,9 +597,29 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
             item["change"] = json!(c.change);
             item["heirs"] = heirs;
         }
+        if i.reason == Reason::Late
+            && named.contains(&i.op_id)
+            && let (Some(remap), Some(view)) = (remap_of(store, &i.op_id), view)
+        {
+            let mut over = json!({});
+            for id in i.detail.iter().filter(|id| named.contains(*id)) {
+                let whom = match counted.get(id) {
+                    Some(c) => {
+                        let lineage = remaps.get_or_insert_with(|| remaps_shown(store, view));
+                        Some(held::naming(&remap, &held::members(&c.change), c.at, lineage))
+                    }
+                    None => remap_of(store, id).map(|other| held::touching(&remap, &other)),
+                };
+                if let Some(whom) = whom {
+                    over[id] = json!(whom);
+                }
+            }
+            item["over"] = over;
+        }
         items.push(item);
     }
     let mut ops = json!({});
+    let mut erases = if named.is_empty() { json!({}) } else { erases(store) };
     for o in named.iter().filter_map(|id| store.shown(id)).filter(|o| !crate::op::is_purged(&o.payload)) {
         let mut op = json!({"id": o.id, "kind": o.kind, "entity_id": o.entity_id, "device_id": o.device_id,
             "at": o.time(), "payload": o.payload});
@@ -558,6 +630,9 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
         }
         if o.kind == "remap.create" {
             op["unpacked"] = json!(store.unpacked(&o.id));
+        }
+        if let Some(erase) = erases.get_mut(&o.id) {
+            op["erase"] = erase.take();
         }
         ops[&o.id] = op;
     }

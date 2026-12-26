@@ -3,6 +3,8 @@
 // about it. `fixtures/remap_batch/` pins the batches for web and Android; the words are
 // docs/REMAP_SHEET.md's, the same on both.
 
+import type { RecordedRemap, RemapPlanEdit } from './remap-input';
+
 export type Mode = 'dormant' | 'recreated' | 'replaced' | 'shared' | 'unknown' | 'ended';
 export type Past = 'keep' | 'heirs' | 'both';
 export type Scope = 'full' | 'partial' | 'local';
@@ -47,6 +49,8 @@ export interface BatchInput {
   account_id: string;
   remap_id: string;
   op_ids: string[];
+  /** When true (held review on or `ident3` granted), write a v2 plan batch (D-548). */
+  plan_mode?: boolean;
   members: Record<string, { name: string; active: boolean }>;
   /** Local only: everyone inside the root. */
   inside?: string[];
@@ -76,6 +80,13 @@ export const TOO_BIG = 'This remap is too big to record at once. Split it into s
 const MAX_ENTRIES = 500;
 const MAX_COMPANIONS = 5000;
 const MAX_HANDLES = 5;
+const MAX_EDITS = 250;
+const MAX_TRASH = 5000;
+const MAX_PAYLOAD_BYTES = 256 * 1024;
+const UTF8 = new TextEncoder();
+
+/** Whether the remap sheet writes a v2 plan batch (H4: survives cold offline starts). */
+export const remapPlanMode = (heldOn: boolean, mayWriteIdent3: boolean): boolean => heldOn || mayWriteIdent3;
 
 export const hasHeirs = (mode: Mode | null): boolean => mode === 'recreated' || mode === 'replaced' || mode === 'shared';
 
@@ -205,7 +216,9 @@ export const payloadEntries = (entries: Entry[]): Record<string, unknown>[] =>
 const PRIVATE = { mode: 'private' };
 
 /** The one batch a confirmation writes (§4.11): companions, the remap that names them, then the
- *  retractions of switches moved to Trash. Or the line that says why not, with nothing made. */
+ *  retractions of switches moved to Trash. With `plan_mode` (D-548), only new members are companions
+ *  and archives, handle moves, group additions and moves to Trash go into `plan`. Or the line that
+ *  says why not, with nothing made. */
 export function recordBatch(i: BatchInput): { ops: BatchOp[] } | { error: string } {
   const wrong = problem(i);
   if (wrong) return { error: wrong };
@@ -220,6 +233,50 @@ export function recordBatch(i: BatchInput): { ops: BatchOp[] } | { error: string
 
   for (const id of new Set(preview.members.flatMap((m) => m.create)))
     add('member.create', id, { name: fresh.get(id), color: '#C0694E', visibility: PRIVATE });
+
+  if (i.plan_mode) {
+    const companion_ids = ops.map((o) => o.id);
+    if (companion_ids.length > MAX_COMPANIONS) return { error: TOO_BIG };
+
+    const edits: RemapPlanEdit[] = [];
+    for (const a of preview.members.flatMap((m) => m.archive))
+      if (answers.archive[a.member] ?? a.ticked) edits.push({ kind: 'member.archive', entity_id: a.member, payload: {} });
+    for (const e of draft.entries) {
+      if (e.handles !== 'pass' || !e.to.length) continue;
+      const heir = e.pass_to && e.to.includes(e.pass_to) ? e.pass_to : e.to[0];
+      for (const m of e.from)
+        for (const handle of i.handles[m] ?? []) edits.push({ kind: 'handle.move', payload: { handle, from: m, to: heir } });
+    }
+    for (const g of answers.groups) edits.push({ kind: 'group.add_member', entity_id: g.group, payload: { member_id: g.member } });
+    if (edits.length > MAX_EDITS) return { error: TOO_BIG };
+
+    const moved = new Map<string, SwitchRef>();
+    for (const member of answers.trash) {
+      if (!preview.past_switches.some((p) => p.member === member)) continue;
+      const list = counted(i, member);
+      if (!list) return { error: STALE };
+      for (const s of list) moved.set(s.id, s);
+    }
+    const trash = [...moved.values()]
+      .sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1))
+      .map((s) => s.id);
+    if (trash.length > MAX_TRASH) return { error: TOO_BIG };
+
+    const payload: Record<string, unknown> = {
+      effective_at: draft.effective_at,
+      ...(draft.until_at === null ? {} : { until_at: draft.until_at }),
+      scope: draft.scope,
+      ...(draft.scope === 'local' ? { root: draft.root } : {}),
+      entries: payloadEntries(draft.entries),
+      visibility: PRIVATE,
+      companion_ids,
+      ...(edits.length || trash.length ? { plan: { edits, trash } } : {}),
+    };
+    if (UTF8.encode(JSON.stringify(payload)).length > MAX_PAYLOAD_BYTES) return { error: TOO_BIG };
+    add('remap.create', i.remap_id, payload);
+    return { ops };
+  }
+
   for (const a of preview.members.flatMap((m) => m.archive)) if (answers.archive[a.member] ?? a.ticked) add('member.archive', a.member, {});
   const { off, on } = handleMoves(i);
   for (const id of off) add('member.set', id, { handles: [] });
@@ -254,8 +311,69 @@ export function recordBatch(i: BatchInput): { ops: BatchOp[] } | { error: string
 
 /** How many ops `recordBatch` may need ids for. */
 export const opCount = (i: Omit<BatchInput, 'op_ids'>): number =>
-  i.draft.new_members.length + 4 * i.draft.entries.reduce((n, e) => n + e.from.length + e.to.length, 0) +
-  i.answers.groups.length + 1 + i.answers.trash.reduce((n, m) => n + (i.switches[m]?.length ?? 0), 0);
+  i.plan_mode
+    ? Math.max(i.draft.new_members.length, new Set(i.preview.members.flatMap((m) => m.create)).size) + 1
+    : i.draft.new_members.length + 4 * i.draft.entries.reduce((n, e) => n + e.from.length + e.to.length, 0) +
+      i.answers.groups.length + 1 + i.answers.trash.reduce((n, m) => n + (i.switches[m]?.length ?? 0), 0);
+
+/** How many switches a recorded batch moves to Trash (v1 retracts or v2 `plan.trash`). */
+export function batchTrashCount(ops: BatchOp[]): number {
+  const create = ops.find((o) => o.kind === 'remap.create');
+  const plan = create?.payload.plan as { trash?: unknown[] } | undefined;
+  if (plan && Array.isArray(plan.trash)) return plan.trash.length;
+  return ops.filter((o) => o.kind === 'front.change' || o.kind === 'front.retract').length;
+}
+
+/** Toast line shown above the Remap list after recording (REMAP_SHEET §1; v3 §1). */
+export const remapRecordedToast = (online: boolean, hasPlan: boolean): string =>
+  online
+    ? 'Remap recorded.'
+    : hasPlan
+      ? "Remap recorded on this device. Its archives, handles and moves to Trash happen when you're online."
+      : "Remap recorded on this device. Your other devices get it when you're online.";
+
+/** Whether a remap card shows the `Waiting to apply edits` pill (M8). */
+export const remapWaitingEdits = (r: Pick<RecordedRemap, 'plan' | 'unpacked' | 'reversed'>): boolean =>
+  !!r.plan && r.plan.edits.length + r.plan.trash.length > 0 && (r.unpacked?.length ?? 0) === 0 && !r.reversed;
+
+/** What a remap did beside its changes: its companions, and the edits of its plan the server made. Not those it refused or
+ *  left as they were changed since, and none before it got to them. */
+function besides(r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): { kind: string; entity_id?: string | null }[] {
+  const done = (r.unpacked ?? []).filter((u) => u.part === 'edits');
+  const not = new Set(done.flatMap((u) => u.outcomes.flatMap((o) => o.indexes)));
+  return [...r.companions, ...(done.length ? (r.plan?.edits ?? []).filter((_, i) => !not.has(i)) : [])];
+}
+
+/** The members this remap archived. */
+export const remapAppliedArchives = (r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): string[] =>
+  [...new Set(besides(r).filter((e) => e.kind === 'member.archive' && e.entity_id).map((e) => e.entity_id!))];
+
+/** Whether it passed handles on or added members to groups. */
+export const remapAppliedMoves = (r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): boolean =>
+  besides(r).some((e) => ['member.set', 'handle.move', 'group.add_member'].includes(e.kind));
+
+/** The one line for "the list may be short" (IDENTITY §8.5), wherever held changes are listed. */
+export const CHECKING_HELD = 'Checking held changes. Some may not be listed yet.';
+
+/** What stands where the remaps would be when there are none; null when the row over them says it. A device that can't
+ *  know what waits never says that there is nothing. */
+export function emptyRemaps(view: { on: boolean; waiting_remaps: number; checking: boolean } | null): string | null {
+  if (view?.on && view.waiting_remaps > 0) return null;
+  return view?.on && view.checking ? CHECKING_HELD : 'No remaps yet';
+}
+
+/** Whether a remap was recorded already: it is in the list, or it waits. Asked again before one is written, so that it
+ *  isn't written twice. */
+export const remapSaved = (id: string, remaps: { id: string }[], held: { ops: Record<string, { entity_id: string | null }> } | null): boolean =>
+  remaps.some((r) => r.id === id) || Object.values(held?.ops ?? {}).some((op) => op.entity_id === id);
+
+/** The row over the remap list, followed by "· Review"; null when none waits. */
+export function waitingRemapsLine(view: { on: boolean; waiting_remaps: number } | null): string | null {
+  if (!view?.on || view.waiting_remaps <= 0) return null;
+  return view.waiting_remaps === 1
+    ? '1 remap is waiting for you'
+    : `${view.waiting_remaps} remaps are waiting for you`;
+}
 
 /** Reverse (§4.7): the reversal, then the members to bring back, as ordinary ops. Apply again is the
  *  same op with `reversed: false`. */

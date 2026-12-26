@@ -10,9 +10,10 @@ import org.junit.Test
 class HeldMessagesTest {
     @Test fun keepsOnlyMessagesAndOrdersTheNextWake() {
         val held = HeldMessages.parse("""[
-          {"id":"late","entity_id":"message-b","until":24000},
-          {"id":"no-entity","entity_id":null,"until":22000},
-          {"id":"first","entity_id":"message-a","until":21000}
+          {"id":"late","kind":"message.send","entity_id":"message-b","until":24000},
+          {"id":"no-entity","kind":"message.send","entity_id":null,"until":22000},
+          {"id":"placed","kind":"front.change","entity_id":"front-a","until":20000},
+          {"id":"first","kind":"message.send","entity_id":"message-a","until":21000}
         ]""")
         assertEquals(listOf("message-a", "message-b"), held.map { it.messageId })
         assertEquals(21000L, held.first().until)
@@ -26,7 +27,7 @@ class HeldMessagesTest {
     /** Core counts what waits (`deferred_count_tracks_parked_and_held`): an answer to a held change and an op kept
      *  for another connection too, which are no messages. */
     @Test fun held_messages_caught_up_with_deferred_ops() {
-        val held = """[{"id":"answer","entity_id":null,"until":70000}]"""
+        val held = """[{"id":"answer","kind":"front.review_resolve","entity_id":null,"until":70000}]"""
         assertTrue(HeldMessages.parse(held).isEmpty())
         assertTrue(HeldMessages.caughtUp(true, 2UL, 2UL))
         assertFalse("one can still go", HeldMessages.caughtUp(true, 2UL, 1UL))
@@ -40,8 +41,8 @@ class HeldMessagesTest {
     /** The server asks for a paused answer again in a minute; nothing else would wake the phone for it. */
     @Test fun held_row_without_entity_id_sets_wakeup_timer() {
         val held = """[
-          {"id":"late","entity_id":"message-b","until":24000},
-          {"id":"answer","entity_id":null,"until":22000}
+          {"id":"late","kind":"message.send","entity_id":"message-b","until":24000},
+          {"id":"answer","kind":"front.review_resolve","entity_id":null,"until":22000}
         ]"""
         assertEquals(22000L, HeldMessages.nextWakeAt(held, open = true))
         assertEquals(listOf("message-b"), HeldMessages.parse(held).map { it.messageId })
@@ -54,11 +55,18 @@ class HeldMessagesTest {
     /** A paused server refuses an answer again each minute, for as long as it is paused: with the app closed the phone
      *  would connect each time. The periodic sync takes it then; a message in slow mode still goes on time. */
     @Test fun a_paused_answer_does_not_wake_a_closed_app() {
-        val answer = "{\"id\":\"answer\",\"entity_id\":null,\"until\":22000}"
+        // placing a change writes a switch beside the answer: it names a front, and is no message either
+        val answer = """{"id":"answer","review":true,"entity_id":null,"until":22000},{"id":"placed","review":true,"entity_id":"front-a","until":22000},{"id":"body","review":true,"entity_id":"front-a","until":22000}"""
         assertNull(HeldMessages.nextWakeAt("[$answer]", open = false))
+        assertEquals("while the app is open, for any", 22000L, HeldMessages.nextWakeAt("[$answer]", open = true))
         assertNull(HeldMessages.nextWakeAt("[]", open = false))
-        val both = "[$answer,{\"id\":\"late\",\"entity_id\":\"message-b\",\"until\":24000}]"
+        val both = """[$answer,{"id":"late","kind":"message.send","entity_id":"message-b","until":24000}]"""
         assertEquals(24000L, HeldMessages.nextWakeAt(both, open = false))
+        for (kind in listOf("attachment.create", "post.attachment", "post.vote", "poll.nudge", "front.change", "pref.set")) {
+            val entity = if (kind == "pref.set") "null" else "\"target\""
+            val waiting = """[$answer,{"id":"op","kind":"$kind","review":false,"entity_id":$entity,"until":23000}]"""
+            assertEquals(kind, 23000L, HeldMessages.nextWakeAt(waiting, open = false))
+        }
         // closed while the timer ran: what it was set for is asked again before anything is woken
         val chorus = File("src/main/kotlin/garden/vayne/chorus/data/Chorus.kt").readText()
         val fired = chorus.substringAfter("heldTimer = scope.launch").substringBefore("/** Call on draft changes")

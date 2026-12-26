@@ -51,11 +51,11 @@ object SyncIssues {
     }
 
     /** "Not saved · the channel was deleted": the server's reason, as a sentence's tail. */
-    fun reason(issue: SyncIssue): String {
-        val why = issue.message.trim().trimEnd('.').ifEmpty { issue.code.replace('_', ' ') }
-        if (issue.kind == "remap.create") return "Nobody reads as anyone else. Members it created or archived stay that way. $why."
-        return "Not saved · ${why.replaceFirstChar { it.lowercase() }}"
-    }
+    fun reason(issue: SyncIssue): String = reason(issue.code, issue.message)
+
+    fun reason(code: String, message: String): String = "Not saved · ${why(code, message).replaceFirstChar { it.lowercase() }}"
+
+    private fun why(code: String, message: String): String = message.trim().trimEnd('.').ifEmpty { code.replace('_', ' ') }
 
     /** The words the person wrote, if the op carried any. */
     fun text(issue: SyncIssue): String = issue.payload.let { p ->
@@ -65,6 +65,132 @@ object SyncIssues {
     /** Who wrote it: the acting member, else the first author. */
     fun author(issue: SyncIssue): String? = issue.memberId
         ?: issue.payload.optJSONArray("authors")?.optString(0)?.ifEmpty { null }
+
+    /**
+     * One card: the [issues] it stands for, which go together; [lines], each its own sentence; [why], the server's
+     * reason after them; and [more], a list that can be long (a remap's changes, or its edits that weren't made).
+     * [confirm] is asked before it goes. [retry]: sending it again can help. [dismiss]: the button says Dismiss, since
+     * nothing of ours is thrown away with it.
+     */
+    data class Card(val issues: List<SyncIssue>, val title: String, val lines: List<String>, val why: String? = null,
+        val more: List<String> = emptyList(), val confirm: Pair<String, String>? = null, val retry: Boolean = false,
+        val dismiss: Boolean = true) {
+        val id get() = issues.first().id
+        val text get() = (lines + listOfNotNull(why?.let { "$it." })).joinToString(" ")
+    }
+
+    /** The core's own codes, and those of the server for held changes. */
+    private const val BEFORE_UPDATE = "made_before_update"
+    private const val NOT_UNPACKED = "remap_unpacked"
+    const val APPLIED = "already_applied"
+    const val ERASED = "already_erased"
+
+    /** Whether a card about this one needs the remap list or the held view to say what it is about. */
+    fun needsRemaps(issue: SyncIssue): Boolean = issue.kind.startsWith("remap.")
+
+    /**
+     * What the page shows, in the order core lists it. [remaps] are `remaps()`'s rows and [held] is `heldView()`: a
+     * remap whose edits weren't all made is in one or the other. [gone] names members who were deleted.
+     */
+    internal fun cards(issues: List<SyncIssue>, model: Model, remaps: List<JSONObject> = emptyList(), held: JSONObject? = null,
+        gone: Map<String, String> = emptyMap()): List<Card> {
+        fun name(id: String) = model.member(id)?.shownName ?: gone[id] ?: "Someone"
+        fun changes(p: JSONObject) = p.rowsOf("entries").map { RemapChange.read(it).line(::name) }
+        // one card for a held change, whatever of it was refused: its answers (D-547), what was to take its place, and the
+        // answer that said so. Let go of as one
+        val groups = issues.groupBy { i -> i.held?.let { "change $it" } ?: "issue ${i.id}" }
+        return groups.values.map { group ->
+            val issue = group.first()
+            val p = issue.payload
+            when {
+                issue.code == BEFORE_UPDATE -> Card(group, title(issue, model), listOfNotNull(
+                    "Made before the update: make this remap again.",
+                    when {
+                        p.optBoolean("partial_sent") -> SENT_STAYS
+                        p.optInt("new_members") > 0 -> "New members it created are already saved and ready to pick."
+                        else -> null
+                    }), more = changes(p), confirm = LET_GO)
+                issue.code == NOT_UNPACKED -> Card(group, "Some remap edits weren't made", emptyList(),
+                    more = notMade(issue, remaps, held, ::name) { id -> model.groups.firstOrNull { it.id == id }?.name ?: "a group" })
+                issue.kind == "remap.create" -> {
+                    val line = if (!p.has("plan")) "Nobody reads as anyone else. $SENT_STAYS"
+                        else "Nobody reads as anyone else." + if (p.idsOf("companion_ids").isEmpty()) "" else " New members it created stay."
+                    // with held review a remap is made again in its sheet, where what changed since is seen first: so the
+                    // card says what it was, and asks before that is gone
+                    if (p.has("plan") || held?.optBoolean("on") == true)
+                        Card(group, title(issue, model), listOfNotNull(line, sentence(issue.message)), more = changes(p), confirm = LET_GO)
+                    else Card(group, title(issue, model), listOf(line), why(issue.code, issue.message), retry = true, dismiss = false)
+                }
+                issue.held != null -> when {
+                    // the change is gone, so it can't be looked at again
+                    group.any { it.code == ERASED } -> Card(group, "Change not placed", listOf(HeldUi.ERASED_ELSEWHERE))
+                    group.any { it.code == APPLIED } -> Card(group, "Change not deleted", listOf(HeldUi.NOT_ERASED))
+                    else -> Card(group, "Change not saved", listOf(HeldUi.REFUSED))
+                }
+                else -> Card(group, title(issue, model), listOf(reason(issue)), retry = true, dismiss = false)
+            }
+        }
+    }
+
+    private val LET_GO = "Discard this remap?" to "It is removed from this device. Any new members stay."
+
+    /** The server's own words, if it gave any: a code is not one of them. */
+    private fun sentence(message: String): String? = message.trim().trimEnd('.').takeIf { it.isNotEmpty() }?.let { "${it.replaceFirstChar(Char::uppercase)}." }
+
+    private const val SENT_STAYS = "Members it created or archived stay that way."
+
+    /** What of a remap's plan the server refused, an entry at a time (REMAP_SHEET §10); what was only changed since says nothing. */
+    private fun notMade(issue: SyncIssue, remaps: List<JSONObject>, held: JSONObject?, name: (String) -> String,
+        group: (String) -> String): List<String> {
+        val ops = held?.optJSONObject("ops")
+        val plan = (remaps.firstOrNull { it.optString("id") == issue.entityId }
+            ?: ops?.keys()?.asSequence()?.map { ops.getJSONObject(it) }
+                ?.firstOrNull { it.optString("entity_id") == issue.entityId }?.optJSONObject("payload"))?.optJSONObject("plan")
+        val edits = plan?.rowsOf("edits").orEmpty()
+        val lines = issue.payload.rowsOf("unpacked").flatMap { done ->
+            done.rowsOf("outcomes").filter { it.optString("result") == "refused" }.flatMap { o ->
+                val why = o.optString("why")
+                val at = o.optJSONArray("indexes")?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty()
+                if (done.optString("part") == "trash") listOf(notMoved(at.size, why))
+                else at.map { i -> edits.getOrNull(i)?.let { notMade(it, why, name, group) } }
+            }
+        }
+        // a line that can't name its edit says nothing; then the one that covers them all
+        return if (plan == null || lines.isEmpty() || null in lines) listOf("Some edits of a remap weren't made.") else lines.filterNotNull()
+    }
+
+    private fun notMoved(n: Int, why: String): String {
+        val what = if (n == 1) "a switch" else "$n switches"
+        return if (why == "gone") "Couldn't move $what to Trash: ${if (n == 1) "it's" else "they're"} no longer here."
+            else "Couldn't apply moving $what to Trash: $CANT"
+    }
+
+    private const val CANT = "it can't be made as things are now."
+
+    private fun notMade(edit: JSONObject, why: String, name: (String) -> String, group: (String) -> String): String {
+        val p = edit.optJSONObject("payload") ?: JSONObject()
+        val lost = mapOf("deleted" to "was deleted.", "gone" to "is no longer here.")[why]
+        return when (edit.optString("kind")) {
+            "handle.move" -> {
+                val handle = "@${p.optString("handle")}"
+                val to = name(p.optString("to"))
+                when (why) {
+                    "taken" -> "Couldn't move $handle to $to: $handle is taken."
+                    "gone" -> "Couldn't move $handle to $to: $to is no longer here."
+                    else -> "Couldn't apply moving $handle to $to: $CANT"
+                }
+            }
+            "member.archive" -> name(edit.optString("entity_id")).let { who ->
+                if (lost != null) "Couldn't archive $who: $who $lost" else "Couldn't apply archiving $who: $CANT"
+            }
+            "group.add_member" -> {
+                val who = name(p.optString("member_id"))
+                val into = group(edit.optString("entity_id"))
+                if (lost != null) "Couldn't add $who to $into: $who $lost" else "Couldn't apply adding $who to $into: $CANT"
+            }
+            else -> "Couldn't apply an edit: $CANT"
+        }
+    }
 
     fun parseFixed(json: String?): List<Fixed> = runCatching {
         val rows = JSONArray(json ?: return emptyList())

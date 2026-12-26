@@ -265,11 +265,17 @@ internal suspend fun <T : Any> runReturnFocus(
     keyboard: Boolean,
     alwaysFirst: Boolean = false,
     delayMs: Long = 600L,
+    prepareTarget: suspend () -> Boolean = { false },
     onFirst: () -> Unit = {},
 ) {
     if (!reader && !keyboard && !alwaysFirst) return
     awaitFrame()
     if (!stillActive() || !isScreenAlive()) return
+    // A lazy row may need scrolling after layout, then another frame to attach its focus target.
+    if (prepareTarget()) {
+        awaitFrame()
+        if (!stillActive() || !isScreenAlive()) return
+    }
     val initial = target() ?: return
     requestFocus(initial)
     onFirst()
@@ -330,6 +336,7 @@ internal suspend fun returnFocus(
     alwaysFirst: Boolean = false,
     delayMs: Long = 600L,
     stillActive: () -> Boolean = { true },
+    prepareTarget: suspend () -> Boolean = { false },
     onFirst: () -> Unit = {},
 ) {
     val reader = context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)?.isTouchExplorationEnabled == true
@@ -378,6 +385,7 @@ internal suspend fun returnFocus(
         keyboard = keyboard,
         alwaysFirst = alwaysFirst,
         delayMs = delayMs,
+        prepareTarget = prepareTarget,
         onFirst = onFirst,
     )
 }

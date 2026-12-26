@@ -611,8 +611,9 @@ the saved rows, a reload, another tab's handoff (`adopt_local`).
 skips it until then, `tick(now)` sends it once the time has come, `held()` lists them for the UI
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
 retryable errors stay pending and go again with the next pump, as before. A closed Android app wakes at the
-deadline for messages only (`HeldMessages.nextWakeAt`): slow mode ends, but a server whose held review is paused
-gives an answer another minute each time, so that goes with the periodic sync or when the app is opened.
+deadline for every deferred op except answers to held changes and the ops in their units (`review` in
+`held()`, read by `HeldMessages.nextWakeAt`). A paused server puts those off for another minute each time,
+so they go with the periodic sync or when the app is opened.
 The deadline is saved with the outbox (`MemStore::held`, D-468): a tab taking over and a restart send nothing before the time
 the server gave (`a_retry_deadline_survives_a_takeover_and_a_restart`). Cancelling a held op pumps at
 once on both hosts (the web's `cancelHeld`, Android's `cancelHeld` call `tick`), so a dependent that

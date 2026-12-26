@@ -179,6 +179,7 @@ impl MemStore {
                 at: header.device_at,
                 code: "remap_unpacked".into(),
                 message: String::new(),
+                held: None,
             });
         }
     }

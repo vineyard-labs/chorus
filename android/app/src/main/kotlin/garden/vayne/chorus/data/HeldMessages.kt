@@ -12,20 +12,19 @@ object HeldMessages {
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val op = row.optString("id")
             val entity = if (row.isNull("entity_id")) "" else row.optString("entity_id")
-            if (op.isBlank() || entity.isBlank() || !row.has("until")) null
+            // what else waits can name an entity too: a switch placed for a held change names its front
+            if (!row.optString("kind").startsWith("message.") || op.isBlank() || entity.isBlank() || !row.has("until")) null
             else HeldMessage(op, entity, row.getLong("until"))
         }.sortedWith(compareBy<HeldMessage> { it.until }.thenBy { it.opId })
     }
 
     /** When to wake for the soonest op the server asked for later; null when there is nothing to wake for. While the
-     * app is [open], for any: an answer to a held change names no entity. Closed, for messages alone: slow mode ends,
-     * but a paused server refuses the answer again each minute for as long as it is paused, so that goes with the
-     * periodic sync, or when the app is opened. */
+     * app is [open], for any. Closed, skip only held answers and their units. A paused server defers them every
+     * minute, so they go with the periodic sync or when the app is opened. */
     fun nextWakeAt(json: String, open: Boolean): Long? {
-        if (!open) return parse(json).firstOrNull()?.until
         val rows = JSONArray(json)
         return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
-            .filter { it.has("until") }.minOfOrNull { it.getLong("until") }
+            .filter { it.has("until") && (open || !it.optBoolean("review")) }.minOfOrNull { it.getLong("until") }
     }
 
     /**

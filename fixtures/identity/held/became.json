@@ -1,0 +1,84 @@
+{
+  "states": [
+    "waiting",
+    "trash",
+    "applied",
+    "replaced",
+    "erased",
+    null
+  ],
+  "words": {
+    "Apply": [
+      null,
+      null,
+      "Applied.",
+      null,
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "Apply all": [
+      null,
+      null,
+      "Applied.",
+      null,
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "Apply up to this remap": [
+      null,
+      null,
+      "Applied.",
+      null,
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "Place this change": [
+      null,
+      null,
+      null,
+      "Applied.",
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "Set aside": [
+      null,
+      "Set aside in Trash.",
+      null,
+      null,
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "Discard all": [
+      null,
+      "Set aside in Trash.",
+      null,
+      null,
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "Restore": [
+      "Back in Waiting for you.",
+      null,
+      null,
+      null,
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "More": [
+      "Back in Waiting for you.",
+      "Set aside in Trash.",
+      "It became part of your history on another device.",
+      "It became part of your history on another device.",
+      "This change was deleted forever on another device.",
+      "This change was deleted forever on another device."
+    ],
+    "Delete forever": [
+      null,
+      null,
+      "It became part of your history on another device.",
+      "It became part of your history on another device.",
+      "Deleted forever.",
+      "Deleted forever."
+    ]
+  }
+}

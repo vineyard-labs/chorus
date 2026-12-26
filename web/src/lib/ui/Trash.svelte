@@ -1,14 +1,19 @@
 <script lang="ts">
   // Trash (Figma F9.5): what this account deleted or made, newest first, "This week" then "Earlier",
-  // each with Restore. No Empty trash: nothing is purged from here (D-053).
+  // each with Restore. No Empty trash: nothing is purged from here (D-053). Held changes that were set aside come first,
+  // under All (IDENTITY §8.5).
   import TextField from './kit/TextField.svelte';
   import Icon from './Icon.svelte';
+  import WaitingForYou from './WaitingForYou.svelte';
   import EmptyState from './kit/EmptyState.svelte';
   import PageHeader from './kit/PageHeader.svelte';
   import SectionLabel from './kit/SectionLabel.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
   import { channels, trashItems, type TrashItem, type TrashKind } from '../data';
   import { chatShown } from '../chat-visible';
+  import type { HeldScreen } from '../held-desk';
+  import { held } from '../held-state.svelte';
+  import { asideList, cardsOf, trashEmpty } from '../held-ui';
   import { sync, type Projection } from '../sync/client';
   import { trashDetail, trashFilter, trashSections, type TrashTab } from '../trash';
 
@@ -23,6 +28,12 @@
     (item.kind !== 'message' || !item.channelId || chatOk(byChannel.get(item.channelId))) &&
     (!channelId || (item.kind === 'message' && item.channelId === channelId))));
   const shown = $derived(trashFilter(all, tab, query));
+  let screen = $state.raw<HeldScreen | null>(null);
+  const setAside = $derived(cardsOf(screen?.section ?? null));
+  const aside = $derived(asideList(screen?.section ?? null, !!screen?.acted, tab, query));
+  const count = $derived(all.length + setAside.length);
+  // a chat's own Trash holds its messages alone
+  const empty = $derived(channelId ? (all.length ? 'Nothing here' : 'Trash is empty') : trashEmpty(held.view, count > 0));
   const now = $derived(shown.length || all.length ? Date.now() : 0);
   const sections = $derived(trashSections(shown, now));
   const restoreOp: Record<TrashKind, string> = {
@@ -38,7 +49,7 @@
 
 <section class="trash-page">
   {#if channelId}<a class="back" href="#/chat/{channelId}"><Icon name="back" size={18} />Back</a>{/if}
-  <PageHeader title="Trash" sub={all.length ? `${all.length} ${all.length === 1 ? 'item' : 'items'}` : null}>
+  <PageHeader title="Trash" sub={count ? `${count} ${count === 1 ? 'item' : 'items'}` : null}>
     {#snippet action()}
       <button class="icon" aria-label={searching ? 'Close search' : 'Search Trash'} onclick={() => { searching = !searching; if (!searching) query = ''; }}>
         <Icon name={searching ? 'close' : 'search'} size={20} />
@@ -49,6 +60,7 @@
     <UnderlineTabs label="Item type" bind:value={tab} tabs={[{ id: 'all', label: 'All' }, { id: 'messages', label: 'Messages' }, { id: 'posts', label: 'Posts' }, { id: 'members', label: 'Members' }]} />
   {/if}
   {#if searching}<TextField outlined type="search" bind:value={query} placeholder="Search Trash" aria-label="Search Trash" />{/if}
+  {#if !channelId}<WaitingForYou {projection} {aside} onscreen={(s) => (screen = s)} />{/if}
   {#each sections as section (section.label)}
     <div>
       <SectionLabel label={section.label} />
@@ -61,7 +73,7 @@
       {/each}
     </div>
   {:else}
-    <EmptyState icon="delete" label={all.length ? 'Nothing here' : 'Trash is empty'} />
+    {#if empty && !aside.visible}<EmptyState icon="delete" label={empty} />{/if}
   {/each}
 </section>
 

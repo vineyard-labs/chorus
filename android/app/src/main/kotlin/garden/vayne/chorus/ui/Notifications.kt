@@ -34,7 +34,9 @@ import org.json.JSONObject
 /** Where a notification leads: a post, a chat message, Friends, front history or settings. */
 internal class InboxRoutes(val onPost: (String) -> Unit, val onChat: (String, String?) -> Unit,
     /** Friends, opened at a page: its route stack (e.g. "friend:<account>", then "notify:<follow>"). */
-    val onFriends: (List<String>) -> Unit, val onHistory: () -> Unit, val onReview: () -> Unit, val onSettings: () -> Unit)
+    val onFriends: (List<String>) -> Unit, val onHistory: () -> Unit, val onReview: () -> Unit, val onSettings: () -> Unit,
+    /** Front history, at the changes that wait for the person. */
+    val onWaiting: () -> Unit = {})
 
 /** The member whose read marks the screen shows: whoever is fronting (a person: their own member). */
 internal fun inboxReader(model: Model, chosen: String?): Member? =
@@ -104,6 +106,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
         if (!item.needsYou) save(read.mark(item))
         when {
             item.kind == "review" -> routes.onReview()
+            item.kind == "held" -> routes.onWaiting()
             item.postId != null -> routes.onPost(item.postId)
             item.channelId != null -> routes.onChat(item.channelId, item.messageId)
             item.kind == "own_switch" -> routes.onHistory()
@@ -170,7 +173,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
                                 PeopleApi.decidePostAlert(checkNotNull(chorus.device), item.memberId.orEmpty(), item.accountId.orEmpty(), false) } })
                             else -> null
                         },
-                        onReview = if (item.kind == "review") routes.onReview else null)
+                        onReview = when (item.kind) { "review" -> routes.onReview; "held" -> routes.onWaiting; else -> null })
                 }
             }
         }
@@ -316,7 +319,7 @@ private fun KindBadge(item: InboxItem) {
         "post" -> Triple(R.drawable.ic_book, null, p.ink2)
         "follow_request" -> Triple(R.drawable.ic_members, null, p.warn)
         "alert_ask", "alert_request", "alert_accepted" -> Triple(R.drawable.ic_bell, null, p.warn)
-        "review" -> Triple(null, "!", p.warn)
+        "review", "held" -> Triple(null, "!", p.warn)
         "export_ready" -> Triple(R.drawable.ic_file, null, p.ink2)
         else -> Triple(R.drawable.ic_bell, null, p.ink2)
     }
