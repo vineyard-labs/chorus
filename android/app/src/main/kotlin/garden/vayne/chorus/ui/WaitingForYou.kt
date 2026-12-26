@@ -5,9 +5,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -127,6 +128,9 @@ internal class HeldSession : androidx.lifecycle.ViewModel() {
     }
 }
 
+internal fun heldRowContains(center: Offset, visibleInWindow: Rect, windowOrigin: Offset): Boolean =
+    center - windowOrigin in visibleInWindow
+
 /** Query the old rows immediately before the desk publishes a shorter list. TalkBack can move
  * independently of input focus, including to a button inside the card. */
 internal class HeldRowFocus {
@@ -143,8 +147,10 @@ internal class HeldRowFocus {
         if (bounds.isEmpty) return null
         val center = Offset(bounds.exactCenterX(), bounds.exactCenterY())
         return rows.entries.firstOrNull { (_, coordinates) ->
-            coordinates.isAttached && coordinates.screenToLocal(center) in
-                androidx.compose.ui.geometry.Rect(Offset.Zero, coordinates.size.toSize())
+            if (!coordinates.isAttached) return@firstOrNull false
+            // TalkBack reports screen pixels. The window clip excludes the bar and Trash search field.
+            val origin = coordinates.localToScreen(Offset.Zero) - coordinates.localToWindow(Offset.Zero)
+            heldRowContains(center, coordinates.boundsInWindow(), origin)
         }?.key
     }
 
