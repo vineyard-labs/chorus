@@ -9,13 +9,19 @@ use chorus_core::sync::AckResult;
 /// The ops an account can have only from a server that runs held review.
 fn held_only(a: &Account) -> Vec<(&'static str, Op)> {
     let held = a.switch(1);
-    let turn_on = |device: &str| a.op("pref.set", 1, None, json!({"device": device, "key": HOLDS_ON, "value": true}));
+    let named = |device: &str, value: bool| {
+        a.op("pref.set", 1, None, json!({"device": device, "key": HOLDS_ON, "value": value}))
+    };
+    let turn_on = |device: &str| named(device, true);
     let purged = |o: Op| Op { payload: json!({"purged": true}), ..o };
     let mut tombstone = turn_on("");
     tombstone.payload = json!({"purged": true, "key": HOLDS_ON});
     vec![
         ("a turn-on", turn_on("")),
         ("a turn-on's tombstone", tombstone),
+        // (purged, these would leave the same tombstone)
+        ("the turn-on's name with false", named("", false)),
+        ("the turn-on's name for one device", turn_on("d1")),
         ("a remap with a plan", a.remap(71, 2, &[4, 5], json!({"plan": plan()}))),
         ("a placement", a.placement(4, &whole(&held))),
         ("a purged placement", purged(a.placement(4, &whole(&held)))),
@@ -33,7 +39,6 @@ fn others(a: &Account) -> Vec<Op> {
         a.switch(2),
         a.remap(72, 2, &[4], json!({})),
         a.op("front.review_resolve", 1, None, json!({"review_id": "r1", "resolution": "keep_both"})),
-        not_the_turn_on(HOLDS_ON, json!(false)),
         not_the_turn_on("theme", json!(true)),
     ]
 }

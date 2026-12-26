@@ -483,8 +483,8 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
     is the last op from before.
 
   The scripts ask by themselves. `deploy-linux.ps1` (also with `-NoBuild`) asks the program in the bundle it sends,
-  before the bundle's `install.sh` runs (`scripts/ask-linux-bundle.sh`). A program without `may-use` is refused if the
-  data has the key. `install.sh` asks again once the service is stopped and before it moves anything, also about the
+  before the bundle's `install.sh` runs (`scripts/ask-linux-bundle.sh`). A program without `may-use` is refused: only
+  the program's own yes counts. `install.sh` asks again once the service is stopped and before it moves anything, also about the
   snapshot of an `--import`. If the answer is no, it starts the service again and nothing has changed.
 - Android releases: signed APK built locally (`scripts/android-release.ps1`); served for friends
   at `https://chorus.vayne.garden/download/android` with an in-app "Update available" check

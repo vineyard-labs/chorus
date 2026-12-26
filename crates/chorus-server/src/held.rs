@@ -1542,7 +1542,8 @@ fn is_simple_live_front_op(o: &Op) -> bool {
 
 /// Why `account`'s op `o` may not be stored yet: it means something only where held review runs.
 ///
-/// While the server has it off ([`is_enabled`]) that is each op that [`activation::only_held_review`] names. A
+/// While the server has it off ([`is_enabled`]) that is each op that [`activation::only_held_review`] names,
+/// and any other setting of the turn-on's name. A
 /// `preserved` restore copy of one is refused too (D-556): no server took one while held review was off, so the data
 /// a program without it may use ([`may_use`]) has none, and the first start with it finds none ([`begin`]).
 ///
@@ -1556,7 +1557,11 @@ pub fn waits_for_held_review(
     preserved: bool,
 ) -> anyhow::Result<Option<&'static str>> {
     if !is_enabled() {
-        let held_only = activation::only_held_review(&o.kind, o.v, &o.payload);
+        // any setting of that name, `false` or one device's too: purged, only its name is left (D-546), and that would
+        // look like a turn-on's tombstone to the first start with held review
+        let names_turn_on = o.kind == "pref.set"
+            && o.payload.get(chorus_core::op::PREF_TOMBSTONE_KEY).and_then(|k| k.as_str()) == Some(core_held::HOLDS_ON);
+        let held_only = names_turn_on || activation::only_held_review(&o.kind, o.v, &o.payload);
         return Ok(held_only.then_some("held review is not enabled on this server yet"));
     }
     let plan = o.kind == "remap.create" && o.v >= 2;
