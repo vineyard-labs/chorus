@@ -306,14 +306,12 @@ fn accept_op(
             let site = crate::perms::LiveSite::LevelGate;
             Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
         }
-        // Opus M4: no live turn-on of held review while `CAP_IDENT3` is off, so an account can never
-        // record an activation without its checkpoint before I2a2c backfills them; and no remap whose
-        // plan nothing would unpack (D-548). The device keeps the op and sends it again when a later
-        // Welcome lets it write (`relist_upgraded`).
+        // Nothing that only held review understands is stored while it is off, a restore copy neither (Opus M4,
+        // D-556), and no remap whose plan nothing would unpack (D-548). The device keeps the op, its place among
+        // the restore copies too, and sends it again when a later Welcome lets it write (`relist_upgraded`).
         Gate::Level | Gate::Met => {
-            if !preserved && let Some(text) = crate::held::waits_for_held_review(conn, &s.account_id, &o)? {
-                let site = crate::perms::LiveSite::LevelGate;
-                return Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)));
+            if let Some(text) = crate::held::waits_for_held_review(conn, &s.account_id, &o, preserved)? {
+                return Ok(refused(&o, crate::perms::WriteDenial::not_on_this_server_yet(text)));
             }
             judge(conn, s, o, now, mode, id_taken, push)
         }

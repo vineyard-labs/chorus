@@ -281,6 +281,11 @@
   tag `$initial`): 299.2 → 279.3 KB gz opening, 401 → 375 KB in all. The one stylesheet then has its
   rules in import order, as `vite dev` always had; a screen-by-screen pixel comparison of both builds
   showed no change. Measure with `npm run build` and verify.py's `bundle_budgets` arithmetic.
+  A module is in one file, so one small function the opening needs brings its whole module and that one's imports:
+  the badge's count brought all of `held-ui.ts`, `remap.ts` and `sync-issues.ts` (about 17 KB, 2026-12-27). It is
+  in `held-badge.ts` now; `App`, `Fronting`, `Notifications` and `inbox-state` import that, never `held-ui`.
+  A late screen given `atOnce` (`Lazy.svelte`) shows in the same turn once it was fetched. A part of a page that is
+  loaded late is asked for only when it has something to say, or a failed fetch would show an error on a page that works.
 - Several worktrees sharing `F:\DunBuild\chorus-target` can see each other's artifacts as fresh
   (clippy: `no profiles in the root` with the module present; CLI tests running another tree's
   `debug/chorus-server.exe`; `os error 32` on a test exe). `touch` the crate's `lib.rs`, serialize
@@ -756,9 +761,10 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   SQL NULL still clears the condition. The server's version 5 projection rebuild replays
   the source ops through the same conversion, so a version 4 database (whose booleans
   were stored as numeric text `'1'`/`'0'`) is repaired automatically on startup.
-- A live system.set can introduce ident4 before the next startup. Pass the applied op and
-  its account scope to accounts::sync_needs so the next push sees the same requirements
-  as a rebuild. The rule for which fields require the capability stays in core needs_for.
+- A live op can introduce a capability before the next startup, and it does so even if it loses.
+  `project::needs_after` asks `accounts::sync_needs` for every op before its projector runs (D-558). Don't ask
+  from a projector: one that returned early (a `chat_exclude:*` that lost to a later value) left live and
+  backfilled needs with `ident4` and the rebuilt ones without, and no backup of the server verified.
 
 ## Current front reads during ingestion (I-S2, 2026-12-18)
 

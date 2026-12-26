@@ -2,11 +2,13 @@
 // say, and a press into its ops (D-443). Which change waits, and why, core says; nothing here decides it again.
 // `held-desk.ts` does the pressing. Android's `HeldUi` agrees (`fixtures/identity/held/ui_cards.json`, `place_trash.json`).
 import { deviceName, OTHER_DEVICE, THIS_DEVICE } from './front-reviews';
+import { stateOf, trashed, waiting } from './held-badge';
 import { asked, named, type HeldAsked, type HeldPlacing, type HeldWrite } from './held-place';
 import { CHECKING_HELD, changeLine, names, type Entry } from './remap';
 import { ERASED_ELSEWHERE, HELD_REFUSED, NOT_ERASED } from './sync-issues';
 import type { HeldChange, HeldItem, HeldOp, HeldView } from './sync/client';
 
+export * from './held-badge';
 export { ERASED_ELSEWHERE, HELD_REFUSED, NOT_ERASED };
 
 /** What the cards take from the app beside core's answer: names, the device this is, and how it writes a date. */
@@ -79,7 +81,6 @@ export const APPLY_ALL = 'Apply all';
 export const DISCARD_ALL = 'Discard all';
 export const MORE = 'More';
 export const RESTORE = 'Restore';
-export const TITLE = 'Waiting for you';
 export const ASIDE = 'Set-aside changes';
 export const STILL_ASIDE = "Not saved. It's still in Trash.";
 export const DELETING = 'Deleting…';
@@ -108,42 +109,13 @@ export const ERASE_ASK: HeldQuestion = { title: 'Delete this unsaved change fore
 
 export const NONE: HeldSection = { banners: [], empty: null, bulk: null, groups: [], quarantined: false };
 
-// ── how many, on the tab, over the front, in Notifications ──
-
-export const stateOf = (view: HeldView | null, id: string): string | undefined => view?.outcomes?.[id]?.state;
-const within = (view: HeldView | null, state: string): string[] =>
-  (view?.on ? Object.keys(view.outcomes ?? {}).filter((id) => stateOf(view, id) === state).sort() : []);
-
-/** The changes that wait, as core says; none without held review. */
-export const waiting = (view: HeldView | null): string[] => within(view, 'waiting');
-/** Those that were set aside. */
-export const trashed = (view: HeldView | null): string[] => within(view, 'trash');
 /** Core's list is whole, so what isn't in it is gone. */
 const whole = (view: HeldView): boolean => view.on && !view.checking && !view.quarantined;
 const deleted = (view: HeldView, states: (string | undefined)[]): boolean =>
   whole(view) && states.length > 0 && states.every((s) => s === undefined || s === 'erased');
 
-const count = (n: number): string => `${n} ${n === 1 ? 'change' : 'changes'}`;
-export const badge = (n: number): string | null => (n <= 0 ? null : n > 99 ? '99+' : String(n));
-export const badgeLabel = (n: number): string | null => (n <= 0 ? null : `Fronting, ${n} waiting for you`);
-export const frontBanner = (n: number): string | null => (n <= 0 ? null : `${count(n)} waiting for you`);
-
-/** A name of ours in the middle of a sentence. */
-const quiet = (device: string): string => (device === THIS_DEVICE || device === OTHER_DEVICE ? device.toLowerCase() : device);
 const applyLabel = (device: string): string =>
   (device === THIS_DEVICE ? "Apply this device's" : device === OTHER_DEVICE ? "Apply the other device's" : `Apply ${device}'s`);
-
-/** The one row in Notifications: how many, and from which device when it is one. No names of members. */
-export function notification(view: HeldView | null, words: Pick<HeldWords, 'devices' | 'me'>): string | null {
-  const ids = waiting(view);
-  if (!ids.length) return null;
-  const devices = new Set(ids.map((id) => view?.ops?.[id]?.device_id ?? null));
-  const from = devices.size === 1 ? ` from ${quiet(deviceName(words.devices, [...devices][0], words.me))}` : '';
-  return `${count(ids.length)}${from} ${ids.length === 1 ? 'is' : 'are'} waiting for you`;
-}
-
-/** When the newest of them counts, to order the row by. */
-export const newest = (view: HeldView | null): number => Math.max(0, ...waiting(view).map((id) => view?.ops?.[id]?.at ?? 0));
 
 // ── the two lists ──
 
@@ -451,14 +423,4 @@ export const notErased = (view: HeldView | null, id: string, reach: HeldReach): 
 export function focusAfter(before: string[], gone: string[], now: string[]): string | null {
   const at = before.reduce((last, id, i) => (gone.includes(id) ? i : last), -1);
   return before.slice(at + 1).find((id) => now.includes(id)) ?? null;
-}
-
-export function heldBadge(view: HeldView | null) {
-  const count = waiting(view).length;
-  return count ? { count, badge: badge(count)!, label: badgeLabel(count)! } : null;
-}
-export const heldFrontBanner = (view: HeldView | null) => frontBanner(waiting(view).length);
-export function heldNotification(view: HeldView | null, devices: ReadonlyMap<string, string> | Record<string, string>, me?: string) {
-  const title = notification(view, { devices: devices instanceof Map ? devices : new Map(Object.entries(devices)), me });
-  return title ? { title, at: newest(view) } : null;
 }

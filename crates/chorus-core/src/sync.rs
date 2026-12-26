@@ -506,9 +506,12 @@ pub const ALL_CAPS: &[&str] =
 /// Callers pass the candidate/applied ops together with any relevant prefix ops for the same
 /// entities (so sparse `relationship.set` overrides without `type_id` or split `reltype.set`
 /// Contains patches evaluate identically across live projection, rebuilds, backfills, the access
-/// reference evaluator, and device upgrade warnings). Purged ops are ignored, but for a held change that
-/// was deleted for good (`op::is_held_erased`): what an account needs never shrinks in the app, so its kind and
-/// version still count. (Its fields are gone: `ident4m`, which reads one, has to settle this with I3m.)
+/// reference evaluator, and device upgrade warnings). Purged ops are ignored, with two exceptions, since what an
+/// account needs never shrinks in the app:
+/// - a held change that was deleted for good (`op::is_held_erased`): its kind and version still count. (Its fields
+///   are gone: `ident4m`, which reads one, has to settle this with I3m.)
+/// - the tombstone of a turn-on (`held::is_purged_holds_on_pref`, D-546, D-558): it may be all that is left of it, and
+///   the account's held changes go on without it. No other preference's tombstone counts.
 pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_caps: &[&str]) -> Vec<String> {
     if enabled_caps.is_empty() {
         return Vec::new();
@@ -525,7 +528,12 @@ fn needs_of(mut ops: Vec<&Op>, enabled_caps: &[&str]) -> Vec<String> {
         !matches!(o.kind.as_str(), "relationship.set" | "reltype.set" | "system.set")
             || matches!(op::validate(o), Ok(op::Known::Yes(_)))
     };
-    ops.retain(|o| (!op::is_purged(&o.payload) || op::is_held_erased(&o.payload)) && recognised(o));
+    let counts = |o: &Op| {
+        !op::is_purged(&o.payload)
+            || op::is_held_erased(&o.payload)
+            || crate::identity::held::is_purged_holds_on_pref(o)
+    };
+    ops.retain(|o| counts(o) && recognised(o));
     if ops.is_empty() {
         return Vec::new();
     }
@@ -649,7 +657,10 @@ fn needs_of(mut ops: Vec<&Op>, enabled_caps: &[&str]) -> Vec<String> {
                             add(CAP_IDENT1);
                         }
                     }
-                } else if key == "identity.holds_on" && device.is_empty() && val.is_some_and(|v| *v == true) {
+                } else if key == crate::identity::held::HOLDS_ON
+                    && device.is_empty()
+                    && (val.is_some_and(|v| *v == true) || op::is_purged(&o.payload))
+                {
                     add(CAP_IDENT3);
                 } else if key == "identity.hold_late" && val.is_some_and(|v| *v == true) {
                     add(CAP_IDENT6);

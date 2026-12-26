@@ -8,6 +8,8 @@ mod backup_cli;
 mod channel_root;
 mod export_bundle;
 mod exports;
+mod held_begin;
+mod held_key;
 mod import;
 mod incremental_digests;
 mod ingest;

@@ -78,6 +78,11 @@ thread_local! {
     /// Run once when an export's files are on the disk; true: the export stops there, as a crash would stop it.
     pub(crate) static AFTER_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> =
         const { std::cell::RefCell::new(None) };
+    /// The same, when the working database of a SQLite export has the account's rows.
+    pub(crate) static AFTER_ROWS: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Such a crash is under way: nothing cleans up after itself.
+    static STOPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Export {
@@ -97,6 +102,20 @@ impl Export {
     /// The folder that is written into. A stop leaves it.
     pub fn staging(&self) -> &Path {
         &self.staging
+    }
+
+    /// What makes the SQLite export of the account in this folder ([`sqlite_copy`]).
+    pub fn sqlite(&self) -> impl Fn(&Connection) -> anyhow::Result<Vec<u8>> + use<> {
+        let (account, work) = (self.account.clone(), self.staging.join("work"));
+        // The working database has what the account wrote, so it is in the folder that a deletion takes away. If
+        // that has happened nothing makes the folder again, and the export fails.
+        move |conn| {
+            private_fs::create_private_dir(&work).context(RUN_AGAIN)?;
+            let bytes = sqlite_copy_in(conn, &account, &work)?;
+            // before anything is published, or this would be too
+            fs::remove_dir_all(&work).context("removing the working copy")?;
+            Ok(bytes)
+        }
     }
 
     /// Write the export and return where it is: `files` is given what writes one file, and reads everything it
@@ -119,6 +138,10 @@ impl Export {
             private_fs::sync_dir(&self.staging)?;
             Ok(before)
         })();
+        #[cfg(test)]
+        if STOPPED.take() {
+            return written.map(|_| PathBuf::new());
+        }
         #[cfg(test)]
         if written.is_ok() && AFTER_SYNC.take().is_some_and(|f| f()) {
             anyhow::bail!("stopped");
@@ -478,6 +501,10 @@ struct TemporaryCopy(PathBuf);
 
 impl Drop for TemporaryCopy {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if STOPPED.get() {
+            return;
+        }
         let _ = fs::remove_file(&self.0);
     }
 }
@@ -487,9 +514,14 @@ impl Drop for TemporaryCopy {
 /// pages are copied, so SQLite's free pages cannot retain another account's data.
 pub fn sqlite_copy(source: &Connection, account: &str, work_dir: &Path) -> anyhow::Result<Vec<u8>> {
     fs::create_dir_all(work_dir)?;
+    sqlite_copy_in(source, account, work_dir)
+}
+
+/// [`sqlite_copy`] in a folder that is there: it is not made again if it goes meanwhile.
+fn sqlite_copy_in(source: &Connection, account: &str, work_dir: &Path) -> anyhow::Result<Vec<u8>> {
     let path = work_dir.join(format!("export-{:016x}.sqlite", rand::random::<u64>()));
     let _cleanup = TemporaryCopy(path.clone());
-    let mut target = db::open(&path)?;
+    let mut target = db::open_new(&path)?;
     db::migrate_new(&mut target)?;
     // the account's own rows of every table data_locations says the export takes: its account
     // and device rows, its authored ops, and retained legacy history of its posts (D-107) that no
@@ -502,6 +534,11 @@ pub fn sqlite_copy(source: &Connection, account: &str, work_dir: &Path) -> anyho
         }
     }
     target.execute_batch("PRAGMA foreign_keys = ON")?;
+    #[cfg(test)]
+    if AFTER_ROWS.take().is_some_and(|f| f()) {
+        STOPPED.set(true);
+        anyhow::bail!("stopped");
+    }
     // push endpoints and keys are delivery credentials, not the account's data
     target.execute("UPDATE device SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL", [])?;
     crate::keys::carry_admission(source, &target)?;

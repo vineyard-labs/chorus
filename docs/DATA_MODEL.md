@@ -964,6 +964,8 @@ CREATE TABLE export_job (                           -- the export bundle (0008, 
 );
 -- held_paused (D-557) is '1' during an operator pause, '0' or absent otherwise.
 CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- schema_version, instance_id, …
+-- held_activated_seq: held review has run on this data, since this op number. Written once, by the first server start
+-- with held review, together with every account's needs (D-558). A program without it refuses the data (D-556)
 ```
 
 ### 4.1 Visibility JSON

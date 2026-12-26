@@ -365,6 +365,7 @@ impl Drop for Doomed {
 /// Refuse every op for which `when` holds, or none, with the server stopped. An entry of a plan that is
 /// refused is logged, which is where the child stops.
 fn refuse(cfg: &chorus_server::config::Config, when: Option<&str>) {
+    let _on = held::enable_ident3_for_test();
     let conn = db::open(&cfg.db_path()).unwrap();
     conn.execute_batch("DROP TRIGGER IF EXISTS refuse_for_test").unwrap();
     if let Some(when) = when {
@@ -435,6 +436,7 @@ async fn killed_in_the_middle_of_an_unpack_nothing_is_half_made() {
 
         let decided = decided.unwrap();
         {
+            let _on = held::enable_ident3_for_test();
             let conn = db::open(&cfg.db_path()).unwrap();
             assert_eq!(made(&conn), Vec::<String>::new(), "{tag}: nothing is half made");
             assert_eq!(oplog::by_id(&conn, &decided).unwrap().is_some(), at_start, "{tag}: the Apply");

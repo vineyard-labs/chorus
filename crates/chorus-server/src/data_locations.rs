@@ -841,6 +841,7 @@ pub const TABLES: &[Table] = &[
             (
                 "value",
                 "server settings and counters: instance id, epoch, schema version, projection version, \
+                 since which op number held review has run (held_activated_seq), \
                  VAPID key, last error, and the identity cache's generation token (ACCESS-0, D-448) \
                  (no content); legacy keys \
                  from the parked offsite uploader (D-466) - `offsite_receipts`, \
@@ -953,7 +954,7 @@ pub enum FileErase {
     Bundles,
     /// Exports the operator wrote with `chorus-server export` into the default place
     /// (`exports/<account>-<ms>-<hex>/`): those of every account that wrote a purged op, and every one that is not
-    /// finished (`exports/.unfinished-export-<hex>/`).
+    /// finished (`exports/.unfinished-export-<hex>/`), with the working database of a SQLite one.
     CliExports,
     /// Short-lived working copies: all removed (an export reading one fails and can be asked
     /// for again).
@@ -1078,7 +1079,7 @@ pub const FILES: &[Location] = &[
         path: Some(export_work),
         shape: Shape::Tree,
         erase: FileErase::Scratch,
-        backup: InBackup::No("working copies of an export being made"),
+        backup: InBackup::No("working copies of an app's SQLite export being made"),
     },
     Location {
         name: "upload/purge lock",
@@ -1109,7 +1110,9 @@ pub const FILES: &[Location] = &[
         name: "purge log",
         path: Some(purge_log),
         shape: Shape::File(&[]),
-        erase: FileErase::NoContent("what was asked, op ids and file hashes: the audit D-053 keeps"),
+        erase: FileErase::NoContent(
+            "what was asked, op ids and file hashes, and the op ids of a purge a restore found unfinished: the audit D-053 keeps",
+        ),
         backup: InBackup::No("an audit beside the data"),
     },
     Location {

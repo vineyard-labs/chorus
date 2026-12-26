@@ -2,7 +2,7 @@
 //!
 //! What a remap's plan becomes is [`plan`]'s (D-548). Here, three things, each the one place it happens:
 //! - [`project`]: `remap.create` and `remap.reverse` into `remap`, `remap_entry` and `remap_member`
-//!   (migration 0042), and the account's needs grow through `accounts::sync_needs` (§11.1, D-536);
+//!   (migration 0042);
 //! - [`load`]: those rows for one account, handed to `chorus_core::identity::lineage::from_rows`, the
 //!   one reader of the remap tables on devices and here (D-443; `tests/access_choke_point.rs` guards
 //!   it). `access::identity` fills `Config.lineage` from it (I3f);
@@ -36,8 +36,7 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         } else {
             crate::held::load_ledger(conn, account)?.map(|l| l.excluded_reversals).unwrap_or_default()
         };
-        recompute_reversals_for_entity(conn, account, id, &excluded)?;
-        return crate::accounts::sync_needs(conn, account, std::iter::once(o));
+        return recompute_reversals_for_entity(conn, account, id, &excluded);
     }
     // `validate_new` checked the payload at ingest; a stored op that does not parse projects nothing
     let Ok(r) = serde_json::from_value::<Remap>(o.payload.clone()) else { return Ok(()) };
@@ -93,7 +92,7 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             }
         }
     }
-    crate::accounts::sync_needs(conn, account, std::iter::once(o))
+    Ok(())
 }
 
 /// Take what [`project`] made of the held remap `op_id`, which is being deleted for good (IDENTITY §8.7). No

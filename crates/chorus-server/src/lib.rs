@@ -113,11 +113,30 @@ pub fn open_for_rebuild(
     Ok((conn, rebuilt))
 }
 
+/// Whether this program may use the data directory (or backup) `dir`: its database, and the one an interrupted
+/// rebuild set aside, need no newer program ([`held::may_use`], D-556) and no newer schema. Only reads. Returns
+/// how many databases there are to use.
+pub fn may_use_data(dir: &std::path::Path) -> anyhow::Result<usize> {
+    let mut cfg = config::Config::default();
+    cfg.server.data_dir = dir.to_path_buf();
+    let mut found = 0;
+    for file in [cfg.db_path(), project::set_aside_path(&cfg.db_path())] {
+        if file.exists() {
+            let conn = db::look_at(&file)?;
+            held::may_use(&conn, &file)?;
+            db::check_migratable(&conn)?;
+            found += 1;
+        }
+    }
+    Ok(found)
+}
+
 /// D-443 choke point: open the live database for a CLI command that does not hold `.server.lock`
 /// (`check`, `backup`, `export`, `purge`, and [`open_for_cli`]). Refuses when
 /// `chorus.db.before-rebuild` is present, when the file is missing, when `schema_version == 0`
-/// (uninitialized), or when `projection_version` is behind [`project::PROJECTION_VERSION`]. Never
-/// creates a missing database file and never migrates or rebuilds it.
+/// (uninitialized), when `projection_version` is behind [`project::PROJECTION_VERSION`], or when held review runs in
+/// this program and has not begun on the data (D-558). Never creates a missing database file and never migrates or
+/// rebuilds it.
 pub fn open_live_existing(cfg: &config::Config) -> anyhow::Result<Connection> {
     let path = cfg.db_path();
     // Only a holder of `.server.lock` may touch `chorus.db.before-rebuild`, so a CLI command can
@@ -131,6 +150,7 @@ pub fn open_live_existing(cfg: &config::Config) -> anyhow::Result<Connection> {
         "{}",
         project::NEEDS_REBUILD_MESSAGE
     );
+    held::must_have_begun(&conn)?;
     Ok(conn)
 }
 
@@ -153,6 +173,9 @@ fn open_and_migrate(
         project::recover_set_aside(&path)?;
         let existed = path.exists();
         let conn = if create_db { db::open(&path)? } else { db::open_existing(&path)? };
+        if !create_db {
+            held::must_have_begun(&conn)?; // `rebuild` is a command: only a server begins it (D-558)
+        }
         let existing_schema = db::schema_version(&conn)? > 0;
         (conn, existed, existing_schema)
     } else {
@@ -174,6 +197,9 @@ fn open_and_migrate(
         // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
         // server from starting.
         purge::finish_if_pending(cfg, c);
+        // D-558: the first start with held review on writes its key, or refuses. A rebuild that is swapped in before
+        // or after this keeps what is written here.
+        held::begin(c, &path)?;
         // I2a2a (D-544): validate held-evidence integrity and detect missing checkpoints on every
         // serving open before reads or writes, even when PROJECTION_VERSION matches and no rebuild runs.
         held::validate_all(c)?;

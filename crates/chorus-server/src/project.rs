@@ -134,6 +134,7 @@ pub(crate) fn after_insert_fronts_later(conn: &Connection, o: &Op) -> anyhow::Re
         return after_insert(conn, o);
     }
     crate::digests::before_project(conn, o)?;
+    needs_after(conn, o)?;
     crate::access::identity::after_project(conn, o)?;
     crate::digests::after_project(conn, o)
 }
@@ -168,17 +169,26 @@ fn record_roots(conn: &Connection, o: &Op, before: Option<crate::access::chain::
     Ok(())
 }
 
+/// `o` may make its account need more of its devices (IDENTITY §11.1, D-558). Asked here of every op, live and
+/// replayed, before its own projector, which may well return early: a preference that loses to a later one, a
+/// tombstone, a kind that has no rows. The release's backfill (`accounts::backfill_needs`) counts them all, so a
+/// projector that asked for itself would differ from it. `sync::needs_for` owns the answer and the release gate.
+///
+/// Two kinds are asked where more than the op is known: a key record where it is admitted (`accounts::mark_sealed`),
+/// and a relation's patch with the rest of its row ([`entity_from`]).
+fn needs_after(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let Some(account) = account_of(&o.scope) else { return Ok(()) };
+    if o.kind.starts_with("key.") || matches!(o.kind.as_str(), "relationship.set" | "reltype.set") {
+        return Ok(());
+    }
+    crate::accounts::sync_needs(conn, account, std::iter::once(o))
+}
+
 fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    needs_after(conn, o)?;
     let Ok(Known::Yes(spec)) = op::validate(o) else {
         if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
             crate::fronts::after_op(conn, o)?;
-        }
-        // A remap deleted for good projects nothing, but it was applied here, so the account needs what it
-        // needed then: a rebuild derives the same (`backup::compare_rebuild`).
-        if op::is_held_erased(&o.payload)
-            && let Some(account) = account_of(&o.scope)
-        {
-            crate::accounts::sync_needs(conn, account, std::iter::once(o))?;
         }
         return Ok(());
     };
@@ -204,13 +214,6 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     }?;
     if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
         crate::fronts::after_op(conn, o)?;
-    }
-    // Schedules need only this applied op. Use its account scope, never another
-    // account's history sharing the same entity id. needs_for owns the release gate.
-    if o.kind == "system.set"
-        && let Some(account) = account_of(&o.scope)
-    {
-        crate::accounts::sync_needs(conn, account, std::iter::once(o))?;
     }
     // A channel can arrive after an account override named it (an offline device's order): the
     // override granted nothing while the channel was unknown (`access::scope::refresh` needs the row), so
@@ -1933,9 +1936,6 @@ fn project_pref(conn: &Connection, o: &Op) -> anyhow::Result<()> {
            value = excluded.value, hlc = excluded.hlc, op_id = excluded.op_id",
         params![account, device, key, val, o.hlc.to_string(), o.id],
     )?;
-    if let Some(acct) = account_of(&o.scope) {
-        crate::accounts::sync_needs(conn, acct, std::iter::once(o))?;
-    }
     Ok(())
 }
 
@@ -2380,10 +2380,20 @@ pub fn recover_set_aside(path: &std::path::Path) -> anyhow::Result<()> {
         return Ok(());
     }
     if !path.exists() {
+        crate::held::may_use_file(&aside)?;
         std::fs::rename(&aside, path)?;
         crate::private_fs::sync_dir(db_parent_dir(path))?;
         tracing::warn!("put back the database an interrupted rebuild had set aside");
         return Ok(());
+    }
+    // Neither is moved, and nobody is told to remove one, if this program may use one of them only when it is newer
+    // (D-556). What can't be read at all is what the checks below are for.
+    for file in [path, &aside] {
+        if let Err(error) = crate::held::may_use_file(file)
+            && error.is::<crate::held::CannotUse>()
+        {
+            return Err(error);
+        }
     }
     let valid_live_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
     anyhow::ensure!(
@@ -2419,6 +2429,9 @@ pub fn rebuild_swap_timed(
     let aside = set_aside_path(path);
     if !path.exists() && aside.exists() {
         recover_set_aside(path)?;
+    }
+    if path.exists() {
+        crate::held::may_use_file(path)?;
     }
     for stale in [
         fresh.clone(),
@@ -2787,6 +2800,9 @@ fn rebuild_on(
             };
             for (o, ready) in batch {
                 n += 1;
+                if ready.is_some() {
+                    needs_after(tx, o)?; // (`project_insert` isn't asked of these)
+                }
                 if let Some(Some(p)) = ready
                     && is_new_message(p)
                 {
@@ -2845,7 +2861,7 @@ fn rebuild_on(
                                 if let Some((ids, payload)) = &overrides {
                                     for (o, raw) in batch.iter_mut() {
                                         if ids.contains(&o.id) {
-                                            raw.clone_from(payload);
+                                            *raw = crate::held::purged_payload(&o.kind, raw, payload);
                                         }
                                     }
                                 }

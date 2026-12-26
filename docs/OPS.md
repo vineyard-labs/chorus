@@ -137,7 +137,8 @@ chorus-server export --account <id> --kind full|csv|sqlite
                                         # may run beside the server; if something is deleted for good
                                         # meanwhile it keeps no files and says so: run it again.
                                         # It writes into .unfinished-export-<hex> beside where the export
-                                        # goes and renames that when it is whole. A run that was stopped
+                                        # goes, the working copy of a sqlite export too, and renames
+                                        # that when it is whole. A run that was stopped
                                         # leaves it: in data/exports the next deletion takes it away; with
                                         # --to <dir> it lies beside <dir>, the command prints its name
                                         # first, and you delete it
@@ -194,6 +195,9 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # build are out of this machine's reach; offsite is parked
                                         # (D-466), so delete any from the bucket by hand.
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets
+chorus-server may-use [--data <dir>]    # may this program use the data (or backup) in that directory? Only
+                                        # reads, and may run beside the server. Exit code 0: yes, or there
+                                        # is no database yet; else no, and why (§6 "Data with held changes")
 chorus-server reconcile-status          # after a restore: is the restore window open, which devices are back
 chorus-server reconcile-close           # close it once they all are (it closes by itself 7 days after)
                                         # (both also in the web app: Your data → Server health, admins)
@@ -324,7 +328,9 @@ Three rules govern local backups (D-443, D-466, D-515):
     of the history after another restore, or one that does not fit the backup: the content is kept.
   Nothing is lost by restoring again with other arguments into another directory. An operator's own purges
   (`chorus-server purge`) are **not** done again: those that the backup doesn't have are named by their `run`. Look
-  them up in the copied `purge.log` and run them again. What a restore deleted is still in the new database's
+  them up in the copied `purge.log` and run them again. One that was not finished in the old data has a line with
+  `"unfinished_run"` there: `to_purge` are the op ids it was to delete. If it is finished after all, its own line
+  follows, and both stay. What a restore deleted is still in the new database's
   free pages until its first start, which rewrites the file.
 - **Pre-migration copies.** Before every schema migration or automatic projection rebuild
   (`project::PROJECTION_VERSION`), Chorus takes a `VACUUM INTO` copy into
@@ -342,7 +348,8 @@ Three rules govern local backups (D-443, D-466, D-515):
   invalid, or has fewer ops). Nothing rotates `chorus.db.before-rebuild-<ms>`, and `chorus-server
   purge` reports them because they still hold pre-purge content; delete them once the server has
   started and run fine.
-- **Going back to the previous program after a migration or projection rebuild.** With the service stopped, move the
+- **Going back to the previous program after a migration or projection rebuild.** Not for data with held changes:
+  see §6 "Data with held changes" first. For all other data: with the service stopped, move the
   migrated/rebuilt `chorus.db` aside **together with its `chorus.db-wal` and `chorus.db-shm`** (a `-wal` left
   next to the copy you put back belongs to the newer database and damages it), copy the newest
   `pre-migrate-<ms>.db` to `data/chorus.db` (owned by the service user), put the previous program back
@@ -452,6 +459,33 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
   dropped; `web/plugins/whats-new.ts`), so the web update sheet's "What's new" needs no separate
   step: rewrite the Android file for the deploy and build the web app as usual.
 - Migrations are forward-only, run automatically on start after the pre-migration backup.
+- **Data with held changes (D-556).** The first release that runs held changes writes `held_activated_seq` into the
+  database when its server first starts, before it serves anything. From then on **there is no way back to an older program or an older copy of the
+  database**:
+  - Never put back a `pre-migrate-<ms>.db` or another copy from before. What everybody wrote since would be gone from
+    the server.
+  - Never start an older program on this data. One without held changes says "This data uses held changes. Upgrade
+    Chorus Server to a version that supports held changes before you start, verify or restore it." and stops, before
+    it writes anything. Programs from before this check don't know to stop: they would show everybody what waits.
+  - If a new release has a fault, keep the data as it is and install a bundle with the fix.
+  - `app.old` may be used again only if it says itself that it may: `sudo -u chorus /opt/chorus/app.old/chorus-server
+    may-use --data /opt/chorus/data`.
+  - A backup of such data that is refused with that sentence is a good backup. It stays marked as verified; restore it
+    with a program that supports held changes.
+  - **Start the server first after that upgrade.** Until it has started once, `rebuild`, `check`, `backup`, `purge` and
+    the other commands say "held changes have not begun on this data yet: start the server once, then run this again"
+    and change nothing. A backup from before the upgrade is checked and restored as usual; the restored copy begins
+    when its server starts (D-558).
+  - "This data has N records of held changes, but held changes never began on it" means that the data is from a test
+    version, or damaged. The new program doesn't start on it and has changed nothing. Go on with the version that ran
+    before, and don't try to repair it by hand.
+  - `held_changes_since_seq` in `GET /admin/health` says whether held changes have begun here: `null` is no, a number
+    is the last op from before.
+
+  The scripts ask by themselves. `deploy-linux.ps1` (also with `-NoBuild`) asks the program in the bundle it sends,
+  before the bundle's `install.sh` runs (`scripts/ask-linux-bundle.sh`). A program without `may-use` is refused if the
+  data has the key. `install.sh` asks again once the service is stopped and before it moves anything, also about the
+  snapshot of an `--import`. If the answer is no, it starts the service again and nothing has changed.
 - Android releases: signed APK built locally (`scripts/android-release.ps1`); served for friends
   at `https://chorus.vayne.garden/download/android` with an in-app "Update available" check
   (compares `/api/v1/server` → `android_latest`), silent OTA where Android allows it
@@ -465,7 +499,8 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
 - `GET /admin/health`: DB/WAL size, op count (maintained on every insert, not counted per request),
   connected devices, pending notifications, suspended accounts, remaps whose plan the last start had no
   time to unpack or that failed (`remaps_waiting_to_unpack`; the next start goes on, and the log names
-  what failed), ntfy reachability, last backup,
+  what failed), whether held changes have begun here and after which op (`held_changes_since_seq`, §6), ntfy
+  reachability, last backup,
   last error, and the disk alarm (§7 below).
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so
@@ -792,7 +827,8 @@ updates). What differs from the PC:
   10 minutes for `/api/v1/server` to answer while the service stays active (the first start after an
   upgrade copies the database to `pre-migrate-<ms>.db` and migrates it before answering) and keeps
   the previous program in `/opt/chorus/app.old` until then; if the restart fails or the service
-  stops, it prints the journal and how to go back. No binary watcher (`CHORUS_RESTART_ON_CHANGE` is a
+  stops, it prints the journal and how to go back, or how to go forward if the data has held changes (§6). Before it
+  moves anything it asks the new program whether it may use the data. No binary watcher (`CHORUS_RESTART_ON_CHANGE` is a
   Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
   (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer. With

@@ -513,8 +513,9 @@ mod denial {
             Self { code, message: message.into(), retry_after_ms: None, sealed: Seal }
         }
         /// This server can't take the write yet: refused as `upgrade_required`, so the device keeps the op
-        /// and sends it again when a later welcome lets it (D-528). Held review's "Delete forever" while
-        /// the server has it off, or can't carry it out (IDENTITY §8.7).
+        /// and sends it again when a later welcome lets it (D-528). What only held review understands while the
+        /// server has it off (`held::waits_for_held_review`), in a restore replay too: no server took such an op
+        /// before, and the device keeps it (D-556). Also a "Delete forever" that can't be carried out (IDENTITY §8.7).
         pub fn not_on_this_server_yet(message: impl Into<String>) -> Self {
             Self::live(LiveSite::LevelGate, "upgrade_required", message)
         }

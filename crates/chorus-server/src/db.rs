@@ -182,10 +182,25 @@ fn key_root_columns(tx: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Open the database at `path` for writing, made if it is missing. One that this program may not use is refused
+/// first, untouched ([`crate::held::may_use`], D-556).
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
+    if path.exists() {
+        crate::held::may_use_file(path)?;
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).context("the database's directory could not be created")?;
     }
+    open_in_its_folder(path)
+}
+
+/// Make a new database in a folder that is there. If the folder is gone that is an error: it is not made again.
+pub(crate) fn open_new(path: &Path) -> anyhow::Result<Connection> {
+    drop(crate::private_fs::create_private_file(path)?);
+    open_in_its_folder(path)
+}
+
+fn open_in_its_folder(path: &Path) -> anyhow::Result<Connection> {
     // A fixed category, with SQLite's own text dropped: it can name the configured pathname, which
     // is not for stderr or a log (Astra R6-16).
     let mut conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
@@ -193,14 +208,29 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
-/// Open an existing database file without creating it (`SQLITE_OPEN_CREATE` omitted).
+/// Open an existing database file without creating it (`SQLITE_OPEN_CREATE` omitted), if this program may use it.
 pub fn open_existing(path: &Path) -> anyhow::Result<Connection> {
     anyhow::ensure!(path.is_file(), "the server database does not exist: start the server once");
+    crate::held::may_use_file(path)?;
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn =
         Connection::open_with_flags(path, flags).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
     pragmas(&mut conn)?;
     Ok(conn)
+}
+
+/// Open the database at `path` only to look at it: nothing in it changes. Without a `-wal` beside it nobody has it
+/// open and it is whole, so it is read as it lies and no file appears beside it; with one, what it holds counts.
+pub(crate) fn look_at(path: &Path) -> anyhow::Result<Connection> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let opened = if Path::new(&wal).exists() {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        Connection::open_with_flags(path, flags)
+    } else {
+        crate::backup::open_immutable_readonly(path)
+    };
+    opened.map_err(|_| anyhow::anyhow!("the database could not be opened"))
 }
 
 pub fn open_memory() -> anyhow::Result<Connection> {
@@ -301,12 +331,16 @@ pub fn is_busy(error: &anyhow::Error) -> bool {
     })
 }
 
-pub fn schema_version(conn: &Connection) -> anyhow::Result<usize> {
-    let has_meta: bool = conn
+/// Whether the database has the settings table at all: a new file, or no database of ours, has none.
+pub(crate) fn has_server_meta(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(conn
         .query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='server_meta'", [], |_| Ok(true))
         .optional()?
-        .unwrap_or(false);
-    if !has_meta {
+        .unwrap_or(false))
+}
+
+pub fn schema_version(conn: &Connection) -> anyhow::Result<usize> {
+    if !has_server_meta(conn)? {
         return Ok(0);
     }
     let v: Option<String> =

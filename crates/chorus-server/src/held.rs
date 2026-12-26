@@ -17,9 +17,12 @@ use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+mod activation;
 pub mod evidence;
 pub(crate) mod publication;
 mod repair;
+pub use activation::{ACTIVATED_SEQ, CannotUse, NEEDS_UPGRADE, began_at, may_use, may_use_file};
+pub(crate) use activation::{as_it_was_written, begin, must_have_begun};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use publication::{
     builds_for_test as publication_builds_for_test, row_is_current_for_test as publication_row_is_current_for_test,
@@ -45,6 +48,22 @@ thread_local! {
     #[cfg(any(test, feature = "test-hooks"))]
     static IDENT3_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static SUPPRESS_IMPORTING: Cell<bool> = const { Cell::new(false) };
+    static OFF_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Held review is off on this thread for as long as this lives: see [`as_it_was_written`], which alone makes one.
+pub(crate) struct HeldOff(bool);
+
+impl HeldOff {
+    fn new() -> HeldOff {
+        HeldOff(OFF_HERE.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for HeldOff {
+    fn drop(&mut self) {
+        OFF_HERE.with(|c| c.set(self.0));
+    }
 }
 
 /// RAII guard suppressing held-ledger reads/quarantine while `import_account` stages ops
@@ -69,6 +88,9 @@ fn is_suppressed_for_import() -> bool {
 /// Whether held-evidence processing is active (`CAP_IDENT3` in `ENABLED_CAPS_FOR_RELEASE`, or
 /// enabled via `enable_ident3_for_test` in tests while `CAP_IDENT3` remains off for deploy #1/#2).
 pub fn is_enabled() -> bool {
+    if OFF_HERE.with(Cell::get) {
+        return false;
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(v) = IDENT3_OVERRIDE.with(Cell::get) {
         return v;
@@ -76,16 +98,23 @@ pub fn is_enabled() -> bool {
     chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&chorus_core::sync::CAP_IDENT3)
 }
 
-/// The capability names a Welcome acknowledges (D-536, SYNC §6.2): the release's, and `ident3`
-/// whenever held review runs here ([`is_enabled`]), since a device folds held evidence only under a
-/// Welcome that names it. In a build without test hooks this is exactly the release's set.
-pub fn welcome_caps() -> Vec<String> {
-    let mut caps = chorus_core::sync::release_enabled_caps();
+/// The capabilities that are on here: the release's (`ENABLED_CAPS_FOR_RELEASE`), with `ident3` exactly when held
+/// review runs ([`is_enabled`]). What an account needs is worked out under these (`accounts::sync_needs`), and a
+/// Welcome names them, so the two never differ. In a build without test hooks this is the release's own set.
+pub fn enabled_caps() -> Vec<&'static str> {
     let ident3 = chorus_core::sync::CAP_IDENT3;
-    if is_enabled() && !caps.iter().any(|c| c == ident3) {
-        caps.push(ident3.to_string());
-        caps.sort();
+    let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().copied();
+    if is_enabled() == chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&ident3) {
+        return release.collect();
     }
+    release.filter(|c| *c != ident3).chain(is_enabled().then_some(ident3)).collect()
+}
+
+/// The capability names a Welcome acknowledges (D-536, SYNC §6.2), sorted: a device folds held evidence only under
+/// a Welcome that names `ident3`.
+pub fn welcome_caps() -> Vec<String> {
+    let mut caps: Vec<String> = enabled_caps().into_iter().map(str::to_string).collect();
+    caps.sort();
     caps
 }
 
@@ -633,7 +662,7 @@ fn ledger_op(r: &rusqlite::Row<'_>, overrides: Option<&PurgeOverrides>) -> anyho
     let kind: String = r.get(3)?;
     let raw: String = r.get(5)?;
     let payload_str = match overrides {
-        Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key(&kind, &raw, purged),
+        Some((set, purged)) if set.contains(&id) => purged_payload(&kind, &raw, purged),
         _ => raw,
     };
     let payload = crate::oplog::parse_payload(&payload_str);
@@ -804,7 +833,10 @@ fn pref_payload_is_holds_on_or_tombstone(v: u32, payload: &serde_json::Value) ->
         && payload.get("device").and_then(|v| v.as_str()) == Some("")
 }
 
-fn override_payload_preserving_pref_key(kind: &str, orig: &str, purged: &str) -> String {
+/// What a purge under way makes of an op's payload `orig`, for those who still read it from the committed log: a
+/// tombstone that is there already stays as it is, and a preference's keeps its name (D-546).
+/// `purged` is the bare one.
+pub(crate) fn purged_payload(kind: &str, orig: &str, purged: &str) -> String {
     let orig_val = crate::oplog::parse_payload(orig);
     if chorus_core::op::is_purged(&orig_val) {
         return orig.to_string();
@@ -843,7 +875,7 @@ fn has_holds_on_or_tombstone_op(
         let v: u32 = r.get(1)?;
         let raw: String = r.get(2)?;
         let payload_str = match overrides {
-            Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key("pref.set", &raw, purged),
+            Some((set, purged)) if set.contains(&id) => purged_payload("pref.set", &raw, purged),
             _ => raw,
         };
         let payload = crate::oplog::parse_payload(&payload_str);
@@ -890,7 +922,7 @@ fn validate_bindings(
             .optional()?;
         Ok(row.map(|(k, p, s)| {
             let p = match overrides {
-                Some((set, purged)) if set.contains(id) => override_payload_preserving_pref_key(&k, &p, purged),
+                Some((set, purged)) if set.contains(id) => purged_payload(&k, &p, purged),
                 _ => p,
             };
             (k, p, s)
@@ -1196,7 +1228,7 @@ fn candidate_accounts(conn: &Connection, overrides: Option<&PurgeOverrides>) -> 
         let v: u32 = r.get(2)?;
         let raw: String = r.get(3)?;
         let payload_str = match overrides {
-            Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key("pref.set", &raw, purged),
+            Some((set, purged)) if set.contains(&id) => purged_payload("pref.set", &raw, purged),
             _ => raw,
         };
         let payload = crate::oplog::parse_payload(&payload_str);
@@ -1511,19 +1543,28 @@ fn is_simple_live_front_op(o: &Op) -> bool {
             && !matches!(o.payload.get("action").and_then(|v| v.as_str()), Some("amend" | "retract" | "unretract")))
 }
 
-/// Why `account`'s device may not push `o` yet: it means something only where held review runs. A turn-on
-/// waits for the server ([`is_enabled`]), or it would be stored without its checkpoint (Opus M4); a remap
-/// with a plan (D-548) waits for the account's turn-on ([`has_checkpoint`]), or it would be projected
-/// while nothing unpacks it, and its archives would come long after, with the turn-on.
-pub fn waits_for_held_review(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<Option<&'static str>> {
+/// Why `account`'s op `o` may not be stored yet: it means something only where held review runs.
+///
+/// While the server has it off ([`is_enabled`]) that is each op that [`activation::only_held_review`] names. A
+/// `preserved` restore copy of one is refused too (D-556): no server took one while held review was off, so the data
+/// a program without it may use ([`may_use`]) has none, and the first start with it finds none ([`begin`]).
+///
+/// With held review on, a remap with a plan waits for the account's turn-on ([`has_checkpoint`]), or it would be
+/// projected while nothing unpacks it, and its archives would come long after, with the turn-on. A preserved copy
+/// was taken once and passes: another device may bring the turn-on later.
+pub fn waits_for_held_review(
+    conn: &Connection,
+    account: &str,
+    o: &Op,
+    preserved: bool,
+) -> anyhow::Result<Option<&'static str>> {
+    if !is_enabled() {
+        let held_only = activation::only_held_review(&o.kind, o.v, &o.payload);
+        return Ok(held_only.then_some("held review is not enabled on this server yet"));
+    }
     let plan = o.kind == "remap.create" && o.v >= 2;
-    Ok(if !is_enabled() && (plan || core_held::is_turn_on(o)) {
-        Some("held review is not enabled on this server yet")
-    } else if plan && !has_checkpoint(conn, account)? {
-        Some("held review is not turned on for this account yet")
-    } else {
-        None
-    })
+    let too_early = plan && !preserved && !has_checkpoint(conn, account)?;
+    Ok(too_early.then_some("held review is not turned on for this account yet"))
 }
 
 /// What an op did to its account's held ledger ([`after_op`]).

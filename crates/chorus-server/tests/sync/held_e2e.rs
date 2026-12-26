@@ -1215,8 +1215,7 @@ async fn e2e_held_pause_and_resume() {
     let change = switch(&mut d, set.id("Zed")).await;
     d.drain().await;
     let item = held_items(&s, &d.account())[0].item_id.clone();
-    let cli = common::ServerProc::with_data(dir.join("cli"), s.cfg.server.data_dir.clone(), "");
-    assert!(cli.cli(&["held", "pause"]).contains("paused"));
+    db::set_meta(&s.conn(), held::PAUSE_KEY, "1").unwrap();
     let scope = d.own_scope();
     let erase = d.write("front.review_resolve", &scope, None, json!({"review_id": item, "resolution":"erase"})).await;
     d.drain().await;
@@ -1227,7 +1226,7 @@ async fn e2e_held_pause_and_resume() {
     d.drain().await;
     assert!(d.rows[&ordinary].seq.is_some());
     d.reload();
-    assert!(cli.cli(&["held", "resume"]).contains("resumed"));
+    db::set_meta(&s.conn(), held::PAUSE_KEY, "0").unwrap();
     d.connect(&s).await;
     d.drain().await;
     assert!(d.replica.tick(wait.until - 1).is_empty());
@@ -1237,4 +1236,16 @@ async fn e2e_held_pause_and_resume() {
     assert!(d.rows[&erase].seq.is_some());
     assert!(chorus_core::op::is_held_erased(&d.rows[&change].payload));
     agree(&s, &mut d, "resumed");
+}
+
+// The separate CLI process has the shipped cap, so its server must use that same release (D-556).
+#[tokio::test]
+async fn held_cli_changes_the_live_setting() {
+    let dir = common::TestDir::new("held-cli");
+    let s = serve(config(dir.join("data"), &dir.join("backups")), held::is_enabled()).await;
+    let cli = common::ServerProc::with_data(dir.join("cli"), s.cfg.server.data_dir.clone(), "");
+    for (action, value) in [("pause", "1"), ("resume", "0")] {
+        assert!(cli.cli(&["held", action]).contains(action));
+        assert_eq!(db::meta(&s.conn(), held::PAUSE_KEY).unwrap().as_deref(), Some(value));
+    }
 }

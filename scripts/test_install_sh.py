@@ -1,4 +1,5 @@
-"""Tests of deploy/linux/install.sh --import: the shipped functions, run by bash in a temporary folder.
+"""Tests of deploy/linux/install.sh and scripts/ask-linux-bundle.sh: the shipped functions, run by bash in a
+temporary folder. Importing data, and whether the new program may use the data (D-556).
 
 Stand-ins answer for what needs root or a real server: `runuser`, `systemctl`, `chown`, `install` and the program.
 So this shows the order of the moves, what a stop at each of them leaves, and what the next run says. It does not
@@ -15,9 +16,12 @@ import tempfile
 import unittest
 
 INSTALL = pathlib.Path(__file__).resolve().parent.parent / "deploy" / "linux" / "install.sh"
-START, END = "# ── importing data:", "# ── end of importing data ──"
+START, END = "# ── functions:", "# ── end of functions ──"
+ASK = INSTALL.parent.parent.parent / "scripts" / "ask-linux-bundle.sh"
+DEPLOY = ASK.parent / "deploy-linux.ps1"
+KEY = "held_activated_seq"
 
-HARNESS = r"""
+STAND_INS = r"""
 set -euo pipefail
 say() { :; }; ok() { echo "$*"; }; warn() { echo "$*"; }; note() { echo "$*"; }
 fail() { echo "FAILED: $*"; exit 1; }
@@ -26,7 +30,15 @@ mkdir -p "$TMP"
 sync() { :; }
 chown() { :; }
 install() { mkdir -p "${@: -1}"; }
-systemctl() { echo "systemctl $*" >> calls; [ "$1" != is-active ] || [ -n "${RUNS:-}" ]; }
+systemctl() {
+  echo "systemctl $*" >> calls
+  case "$1" in
+    stop) rm -f running ;;
+    start) touch running ;;
+    is-active) [ -n "${RUNS:-}" ] || [ -e running ] ;;
+  esac
+}
+journalctl() { :; }
 runuser() { shift 3; "$@"; }
 moves=0
 mv() {
@@ -37,6 +49,9 @@ mv() {
 }
 . ./functions.sh
 trap cleanup EXIT
+"""
+
+HARNESS = STAND_INS + r"""
 interrupted_swap
 if [ -e "$IMPORT_WORK" ]; then rm -rf "$IMPORT_WORK"; fi
 mkdir -p "$OPT/data"
@@ -57,6 +72,22 @@ done
 mkdir "$into" && echo "the new data" > "$into/chorus.db"
 """
 
+# answers `may-use` as the real program does: no for data with the key, unless it KNOWS held changes
+ASKED = r"""#!/bin/bash
+echo "$(basename "$(dirname "$0")") $*" >> calls
+[ "${1:-}" != --config ] || shift 2
+[ "${1:-} ${2:-}" != "may-use --help" ] || exit 0
+[ "$1 $2" = "may-use --data" ] || exit 9
+[ -n "${KNOWS:-}" ] || ! grep -aqs held_activated_seq "$3"/chorus.db* || { echo "This data uses held changes."; exit 1; }
+"""
+
+# a program from before the question: clap's answer to a command it doesn't have
+OLDER = """#!/bin/bash
+echo "older $*" >> calls
+echo "error: unrecognized subcommand 'may-use'" >&2
+exit 2
+"""
+
 
 def bash():
     """Git's bash on Windows (the one on the PATH may be WSL's)."""
@@ -67,17 +98,13 @@ def bash():
     return shutil.which("bash")
 
 
-class ImportTests(unittest.TestCase):
+class InAFolder(unittest.TestCase):
     def setUp(self):
         self.dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         text = INSTALL.read_text(encoding="utf-8")
         self.assertIn(START, text)
         functions = text[text.index(START) : text.index(END)]
         self.write("functions.sh", functions)
-        self.write("harness.sh", HARNESS)
-        self.write("program", PROGRAM)
-        os.chmod(self.dir / "program", 0o755)
-        self.write("bundle/import/chorus-20261226-040000-00000001/manifest.json", "{}")
         self.write("opt/data/chorus.db", "the old data\n")
 
     def write(self, name, text):
@@ -85,12 +112,28 @@ class ImportTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
 
-    def run_it(self, **env):
+    def bash(self, *args, **env):
         done = subprocess.run(
-            [bash(), "harness.sh"], cwd=self.dir, env={**os.environ, **{k: str(v) for k, v in env.items()}},
+            [bash(), *args], cwd=self.dir, env={**os.environ, **{k: str(v) for k, v in env.items()}},
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
         return done.returncode, done.stdout + done.stderr
+
+    def calls(self):
+        path = self.dir / "calls"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+class ImportTests(InAFolder):
+    def setUp(self):
+        super().setUp()
+        self.write("harness.sh", HARNESS)
+        self.write("program", PROGRAM)
+        os.chmod(self.dir / "program", 0o755)
+        self.write("bundle/import/chorus-20261226-040000-00000001/manifest.json", "{}")
+
+    def run_it(self, **env):
+        return self.bash("harness.sh", **env)
 
     def data(self, at="data"):
         path = self.dir / "opt" / at / "chorus.db"
@@ -115,7 +158,7 @@ class ImportTests(unittest.TestCase):
         code, said = self.run_it()
         self.assertEqual(code, 0, said)
         self.finished()
-        calls = (self.dir / "calls").read_text()
+        calls = self.calls()
         self.assertRegex(calls, r"systemctl stop chorus[\s\S]*--old-data \S+/opt/data\n")
 
     def test_a_snapshot_that_does_not_verify_changes_nothing(self):
@@ -134,7 +177,7 @@ class ImportTests(unittest.TestCase):
         (self.dir / "opt/data/chorus.db").unlink()
         code, said = self.run_it(REPLACE=0)
         self.assertEqual((code, self.data(), self.left()), (0, "the new data", ["data"]), said)
-        self.assertNotIn("--old-data", (self.dir / "calls").read_text())
+        self.assertNotIn("--old-data", self.calls())
 
     def test_without_replace_data_nothing_is_replaced(self):
         code, said = self.run_it(REPLACE=0)
@@ -199,8 +242,138 @@ class ImportTests(unittest.TestCase):
         text = INSTALL.read_text(encoding="utf-8")
         rest = text[text.index(END) :]
         order = ["flock -n 9", "trap cleanup EXIT", "\ninterrupted_swap\n", 'rm -rf "$IMPORT_WORK"',
-                 'install -d -o chorus -g chorus -m 750 "$OPT/data"', "systemctl stop chorus", "\n  import_data\n"]
+                 'install -d -o chorus -g chorus -m 750 "$OPT/data"', 'cp -a "$HERE/app" "$OPT/app.new"',
+                 "\nstop_and_ask\n", 'rm -rf "$OPT/app.old"', 'mv "$OPT/app" "$OPT/app.old"', "\n  import_data\n",
+                 "systemctl restart chorus || not_running"]
         self.assertEqual(sorted(order, key=rest.index), order)
+        self.assertNotIn("systemctl stop", rest)
+
+
+class MayUseTests(InAFolder):
+    """Whether the new program may use the data, asked with the service stopped and before anything moves."""
+
+    SNAPSHOT = "bundle/import/chorus-20261226-040000-00000001"
+
+    def setUp(self):
+        super().setUp()
+        self.write("ask.sh", STAND_INS + 'IMPORT=${IMPORT:-0}\nstop_and_ask\necho "went on"\n')
+        self.write("not-running.sh", STAND_INS + 'copy_before=""\nnot_running "no answer"\n')
+        self.write("opt/app/chorus-server", "the running program\n")
+        self.write("opt/app.new/chorus-server", ASKED)
+        self.write("running", "")
+
+    def refused(self, code, said):
+        self.assertEqual(code, 1, said)
+        self.assertIn("nothing was changed", said)
+        self.assertNotIn("went on", said)
+        self.assertEqual(sorted(p.name for p in (self.dir / "opt").iterdir()), ["app", "data"])
+
+    def test_it_asks_the_new_program_after_the_stop(self):
+        code, said = self.bash("ask.sh")
+        self.assertEqual(code, 0, said)
+        self.assertIn("went on", said)
+        self.assertRegex(self.calls(), r"systemctl stop chorus[\s\S]*app\.new \S* ?\S* ?may-use --data \S+/opt/data\n")
+        self.assertFalse((self.dir / "running").exists(), "the rest of the script starts it")
+
+    def test_data_with_held_changes_is_left_to_the_program_that_ran(self):
+        for runs in [True, False]:
+            with self.subTest(runs=runs):
+                self.write("opt/app.new/chorus-server", ASKED)
+                self.write("opt/data/chorus.db", f"x{KEY}5")
+                (self.dir / "running").unlink(missing_ok=True)
+                if runs:
+                    self.write("running", "")
+                self.refused(*self.bash("ask.sh"))
+                self.assertEqual((self.dir / "running").exists(), runs, "it runs again only if it did before")
+                self.assertEqual(self.data_bytes(), f"x{KEY}5")
+
+    def data_bytes(self):
+        return (self.dir / "opt/data/chorus.db").read_text(encoding="utf-8")
+
+    def test_a_program_with_held_review_goes_on(self):
+        self.write("opt/data/chorus.db", f"x{KEY}5")
+        code, said = self.bash("ask.sh", KNOWS=1)
+        self.assertEqual(code, 0, said)
+
+    def test_what_is_imported_is_asked_about_too(self):
+        self.write(f"{self.SNAPSHOT}/chorus.db", f"x{KEY}5")
+        code, said = self.bash("ask.sh")
+        self.assertEqual(code, 0, "without --import it is not looked at: " + said)
+        self.write("running", "")
+        code, said = self.bash("ask.sh", IMPORT=1)
+        self.refused(code, said)
+        self.assertIn("chorus-20261226-040000-00000001", said)
+        self.assertTrue((self.dir / "running").exists())
+
+    def test_the_data_an_import_replaces_is_asked_about(self):
+        self.write(f"{self.SNAPSHOT}/chorus.db", "from before")
+        self.write("opt/data/chorus.db", f"x{KEY}5")
+        self.refused(*self.bash("ask.sh", IMPORT=1, REPLACE=1))
+
+    def test_a_server_that_does_not_stop_is_left_alone(self):
+        self.refused(*self.bash("ask.sh", RUNS=1))
+
+    def test_the_way_back_without_held_changes_is_as_before(self):
+        self.write("opt/app.old/chorus-server", OLDER)
+        self.write("opt/backups/pre-migrate-20261226-040000.db", "")
+        code, said = self.bash("not-running.sh")
+        self.assertEqual(code, 1, said)
+        self.assertRegex(said, r"cp -p \S*pre-migrate-20261226-040000\.db")
+        self.assertIn("app.old", said)
+
+    def test_with_held_changes_nobody_is_told_to_put_an_old_copy_back(self):
+        self.write("opt/backups/pre-migrate-20261226-040000.db", "")
+        for more in ["", "-wal", ".before-rebuild"]:
+            for file in (self.dir / "opt/data").iterdir():
+                file.unlink()
+            self.write("opt/data/chorus.db", "x")
+            self.write(f"opt/data/chorus.db{more}", f"x{KEY}5")
+            for old, knows in [(OLDER, 0), (ASKED, 0), (ASKED, 1)]:
+                with self.subTest(more=more, knows=knows, older=old is OLDER):
+                    self.write("opt/app.old/chorus-server", old)
+                    code, said = self.bash("not-running.sh", **({"KNOWS": 1} if knows else {}))
+                    self.assertEqual(code, 1, said)
+                    self.assertNotIn("cp -p", said)
+                    self.assertNotIn("migrated-aside", said)
+                    self.assertIn("go forward", said)
+                    self.assertEqual("mv" in said, bool(knows), "only a program that may use the data is offered")
+
+    def ask(self, **env):
+        return self.bash(str(ASK).replace("\\", "/"), "bundle", "opt/data", **env)
+
+    def test_the_deploy_script_asks_the_bundle_it_sends(self):
+        for program, key, env, ok in [
+            (ASKED, False, {}, True), (ASKED, True, {}, False), (ASKED, True, {"KNOWS": 1}, True),
+            (OLDER, False, {}, True), (OLDER, True, {}, False),
+        ]:
+            for more in ["", "-wal", ".before-rebuild"]:
+                with self.subTest(older=program is OLDER, key=key, env=env, more=more):
+                    for file in (self.dir / "opt/data").iterdir():
+                        file.unlink()
+                    self.write("opt/data/chorus.db", "x")
+                    if key:
+                        self.write(f"opt/data/chorus.db{more}", f"x{KEY}5")
+                    self.write("bundle/app/chorus-server", program)
+                    code, said = self.ask(**env)
+                    self.assertEqual(code == 0, ok, said)
+                    self.assertEqual("nothing was changed" in said, not ok, said)
+
+    def test_the_first_install_has_nothing_to_ask_about(self):
+        shutil.rmtree(self.dir / "opt/data")
+        self.write("bundle/app/chorus-server", OLDER)
+        code, said = self.ask()
+        self.assertEqual(code, 0, said)
+
+    def test_the_deploy_script_asks_before_it_installs(self):
+        text = DEPLOY.read_text(encoding="utf-8")
+        order = ["$packArgs.NoBuild = $true", "ask-linux-bundle.sh", "ssh $Remote $ask\nif ($LASTEXITCODE) { throw",
+                 "chorus/install.sh; ", "ssh $Remote $remoteScript"]
+        self.assertEqual(sorted(order, key=text.index), order)
+        # the name of the key is the one the server writes
+        rust = INSTALL.parent.parent.parent / "crates/chorus-server/src/held/activation.rs"
+        self.assertIn(f'ACTIVATED_SEQ: &str = "{KEY}"', rust.read_text(encoding="utf-8"))
+        for script in [INSTALL, ASK]:
+            self.assertIn(KEY, script.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -1199,6 +1199,21 @@ fn stage_database(from: &Path, database: &Path, expected: &str) -> Result<(), St
     Ok(())
 }
 
+/// Whether this program may use the staged copy of `from`'s database (D-556), asked before anything reads more of it.
+/// A backup of data that needs a newer program is no bad backup: nothing about it changes.
+fn may_use_staged(database: &Path, from: &Path) -> Result<(), StageFailure> {
+    let asked = open_immutable_readonly(database)
+        .map_err(anyhow::Error::from)
+        .and_then(|conn| crate::held::may_use(&conn, &from.join(DATABASE_NAME)));
+    asked.map_err(|error| match error.downcast_ref::<crate::held::CannotUse>() {
+        Some(crate::held::CannotUse::NeedsUpgrade(_) | crate::held::CannotUse::NeverBegan { .. }) => {
+            StageFailure::Infra(error)
+        }
+        Some(crate::held::CannotUse::Damaged(_)) => StageFailure::Defect(error),
+        None => StageFailure::after_checksum("the snapshot's database could not be read", error),
+    })
+}
+
 /// Copy and verify `from` into a fresh private scratch inside `parent`: everything a restore checks
 /// before it publishes. Returns the scratch (removed on drop), the digest of the exact manifest
 /// bytes it verified, and what it wrote into the staged database (a new history branch).
@@ -1225,6 +1240,7 @@ fn stage(
         match loc.backup {
             InBackup::Database => {
                 stage_database(from, &database, &manifest.database_sha256)?;
+                may_use_staged(&database, from)?;
                 check_inventory(&database, &mut blobs)?;
             }
             InBackup::Blobs => {
@@ -1270,6 +1286,9 @@ fn stage(
     if integrity != "ok" {
         return Err(StageFailure::Defect(anyhow::anyhow!("SQLite integrity check failed")));
     }
+    // one that held review never ran on is checked as the release that made it checks it (D-558)
+    let as_written = crate::held::as_it_was_written(&conn)
+        .map_err(|error| StageFailure::after_checksum("the snapshot's database could not be read", error))?;
     // a snapshot from an older build: bring the copy (never the snapshot) to this schema first
     db::migrate(&mut conn).map_err(|error| {
         StageFailure::after_checksum("the snapshot's database could not be migrated to this version", error)
@@ -1291,6 +1310,7 @@ fn stage(
             }
         })?;
     }
+    drop(as_written);
     let restored = (|| -> anyhow::Result<Restored> {
         // I2a2c step 9: before the fence and the new branch, which the backup's own deletions don't know
         let held = match purpose {
@@ -1453,6 +1473,13 @@ pub fn restore_over(from: &Path, into: &Path, old: Option<&Path>) -> anyhow::Res
     ensure!(from.is_dir(), "the backup {} does not exist", from.display());
     if let Some(old) = old {
         ensure!(old.is_dir(), "the old data directory {} does not exist", old.display());
+        // Its log and its database are read (IDENTITY §8.7), so this program must be able to (D-556). One that can't be
+        // read at all may be why there is a restore: the replay says what that means.
+        if let Err(error) = crate::may_use_data(old)
+            && error.is::<crate::held::CannotUse>()
+        {
+            return Err(error);
+        }
     }
     ensure!(
         !into.components().any(|part| matches!(part, std::path::Component::ParentDir)),

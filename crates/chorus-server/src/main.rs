@@ -44,6 +44,13 @@ enum Cmd {
     Migrate,
     /// Integrity check and a short status report.
     Check,
+    /// May this program use the data in a directory? It only reads, and may run beside the server. Exit code 0: yes,
+    /// or there is no database yet. Anything else: no, and why. Ask it before you replace the program.
+    MayUse {
+        /// The data directory, or a backup; defaults to the configured data_dir.
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
     /// After a restore: is the restore window open, and which devices are back (SYNC.md §7.3)?
     ReconcileStatus,
     /// Close the restore window: from now on, restore pushes count as the pusher's own ops.
@@ -314,6 +321,14 @@ fn main() -> anyhow::Result<()> {
                 );
             }
         }
+        Cmd::MayUse { data } => {
+            let dir = data.unwrap_or(cfg.server.data_dir);
+            anyhow::ensure!(dir.is_dir(), "there is no directory {}", dir.display());
+            match chorus_server::may_use_data(&dir)? {
+                0 => println!("there is no database in {} yet", dir.display()),
+                _ => println!("this program can use the data in {}", dir.display()),
+            }
+        }
         Cmd::ReconcileStatus => {
             use chorus_server::reconcile;
             let conn = chorus_server::open_for_cli(&cfg)?;
@@ -400,6 +415,7 @@ fn main() -> anyhow::Result<()> {
                     export.staging().display()
                 );
             }
+            let sqlite = export.sqlite();
             let out = export.write(&conn, |write| {
                 match kind {
                     ExportKind::Full => write("ops.jsonl", exports::ops_jsonl(&conn, &account)?)?,
@@ -409,10 +425,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     ExportKind::Sqlite => {
-                        write(
-                            "account.sqlite",
-                            exports::sqlite_copy(&conn, &account, &cfg.server.data_dir.join("export-work"))?,
-                        )?;
+                        write("account.sqlite", sqlite(&conn)?)?;
                     }
                 }
                 Ok(())

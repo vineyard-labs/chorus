@@ -12,7 +12,7 @@
   import { listedBeside, shownBody } from '../identity-device';
   import { dualsOf } from '../duals';
   import { statusLines, stretchStarts } from '../member-status-line';
-  import { heldFrontBanner } from '../held-ui';
+  import { heldFrontBanner } from '../held-badge';
   import { held } from '../held-state.svelte';
   import LinkDevice from './LinkDevice.svelte';
   import Icon from './Icon.svelte';

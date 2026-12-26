@@ -4622,6 +4622,11 @@ fn needs_for_out_of_order_patches_with_prefix() {
     assert!(!matches!(crate::op::validate(&state_end), Ok(crate::op::Known::Yes(_))));
     assert_eq!(needs_for([&state_end], ALL_CAPS), Vec::<String>::new());
     assert_eq!(needs_for([&purged], ALL_CAPS), Vec::<String>::new(), "purged ops set no capability");
+    // but for what may be the last trace of a turn-on (D-546, D-558): its keyed tombstone, and no other pref's
+    for (key, want) in [("identity.holds_on", vec![CAP_IDENT3]), ("identity.hold_late", vec![]), ("theme", vec![])] {
+        let tombstone = mk(1101, "pref.set", 1, None, serde_json::json!({"purged": true, "key": key}));
+        assert_eq!(needs_for([&tombstone], ALL_CAPS), want, "{key}");
+    }
 
     // enabled_caps filter: under R2a1's release only seal1 + ident2 activated; R2a2 adds ident4
     // (the Dual template), and ident1 (`identity.limit`) and ident4m (a maintainer) stay off.

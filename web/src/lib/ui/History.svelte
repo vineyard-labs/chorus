@@ -10,7 +10,10 @@
   import { sync, type Projection } from '../sync/client';
   import { router } from '../router.svelte';
   import ReviewRow from './ReviewRow.svelte';
-  import WaitingForYou from './WaitingForYou.svelte';
+  import Lazy from './Lazy.svelte';
+  import { screens } from '../lazy-screens';
+  import { heldFrontBanner, speaks, TITLE } from '../held-badge';
+  import { held } from '../held-state.svelte';
   import LogPastSwitch from './LogPastSwitch.svelte';
   import Face from './Face.svelte';
   import { andNames, lineageOf, recordedAs, subjectLine, type Byline } from '../lineage';
@@ -26,8 +29,13 @@
   let savedOpen = $state(false);
   const readWaitingParam = () => new URLSearchParams(location.hash.split('?')[1] ?? '').get('waiting') === '1';
   let deepLinkedWaiting = $state(readWaitingParam());
+  // the list is a file of its own, asked for only when it has something to say; once here it stays, for what is said there
+  let asked = false;
+  const waiting = $derived((asked ||= deepLinkedWaiting || speaks(held.view)));
+  // someone who went on to something else while it was fetched keeps the focus there
+  let wentOn = false;
   $effect(() => {
-    const onHash = () => { deepLinkedWaiting = readWaitingParam(); };
+    const onHash = () => { wentOn = false; deepLinkedWaiting = readWaitingParam(); };
     addEventListener('hashchange', onHash);
     return () => removeEventListener('hashchange', onHash);
   });
@@ -132,7 +140,7 @@
 {#if logging}
   <LogPastSwitch {projection} {dark} front={front} {named} onclose={() => (logging = false)} />
 {:else}
-<section class="page">
+<section class="page" onfocusin={() => (wentOn = true)}>
   <div class="bar">
     <a class="back" href="#/fronting" aria-label="Back to Fronting"><Icon name="back" size={22} /></a>
     <div class="titles"><strong>Front history</strong><span>{new Date(dayStart).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })}</span></div>
@@ -145,7 +153,14 @@
     <div class="fronts">{#each fronts as f (f.id)}<button class:on={f.id === front} aria-pressed={f.id === front} onclick={() => { frontingUi.front = f.id; shown = 200; }}>{f.name}</button>{/each}</div>
   {/if}
   <ReviewRow count={(configured ? named?.reviews ?? [] : projection.reviews?.[sync.accountId] ?? []).filter((r) => !projection.rows.front_review?.[r.id]?.fields?.resolution).length} front={configured ? front : ''} />
-  <WaitingForYou {projection} deepLinked={deepLinkedWaiting} onback={() => { deepLinkedWaiting = false; router.go('/history'); document.getElementById('main-content')?.focus(); }} />
+  {#if waiting}
+    <Lazy load={screens.waiting} atOnce {projection} deepLinked={deepLinkedWaiting} busy={() => wentOn} onback={() => { deepLinkedWaiting = false; router.go('/history'); document.getElementById('main-content')?.focus(); }}>
+      {#snippet pending()}
+        {@const banner = heldFrontBanner(held.view)}
+        {#if held.view?.on}<div class="waiting"><h2>{TITLE}</h2>{#if banner}<p>{banner}</p>{/if}</div>{/if}
+      {/snippet}
+    </Lazy>
+  {/if}
 
   <div class="timeline" aria-label="Who was present" aria-busy={loading}>
     <div class="axis">
@@ -230,6 +245,9 @@
   .seg { display: flex; gap: 3px; padding: 3px; border-radius: var(--r-row); background: var(--surface-2); }
   .seg button { flex: 1; min-height: 36px; border: 0; border-radius: 9px; background: none; color: var(--ink-3); font: inherit; font-size: var(--fs-sm); font-weight: 500; cursor: pointer; }
   .seg button.on { background: var(--surface); color: var(--ink); font-weight: 600; }
+  .waiting { display: grid; gap: var(--s-2); }
+  .waiting h2 { margin: 0; font-size: var(--fs-lg); }
+  .waiting p { margin: 0; color: var(--ink-3); font-size: var(--fs-sm); }
   .fronts { display: flex; gap: var(--s-2); overflow-x: auto; }
   .fronts button { border: 1px solid var(--line); border-radius: var(--r-full); background: var(--surface); color: var(--ink); font: inherit; font-size: var(--fs-sm); font-weight: 600; padding: 7px var(--s-3); cursor: pointer; white-space: nowrap; }
   .fronts button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }

@@ -746,7 +746,8 @@ not reversed:
   members and groups, not ops, so it may name an heir. While held review is off, on the
   server or for the account, a device's v2 header is refused `upgrade_required`, as the turn-on is on a
   server without it: nothing would unpack it. The device keeps it and sends it again at a later Welcome;
-  one that states `ident3` sends no remap before its turn-on is acked (§8.2).
+  one that states `ident3` sends no remap before its turn-on is acked (§8.2). A server with held review off refuses
+  a restore copy too (D-556); one that has it on takes the copy, and the turn-on may come later.
 - A remap that was undone before it was ever sent is not sent; its heirs and its reversals are (D-551,
   `replica/remap_batch.rs`). A reversal that is there first keeps the remap from ever applying, held or
   not: no part of its plan is made (`a_remap_after_its_own_reversal_changes_nothing`). A v1 remap with
@@ -2363,6 +2364,28 @@ where time(x) is x's effective time (effective_at, else occurred_at) as amended 
     by the clash test and D-037's review cards are computed as now (`front_history::own_reviews`,
     `front::reviews`). Holding switches needs Body on named fronts: the first `ident6` feature
     configures Body with a `front.define`, asking first, as FRONTS says the first added front does.
+  - **Which program may use the data (D-556).** The first release that runs held review writes
+    `server_meta.held_activated_seq` at its first start, before there can be any evidence (below). It is the
+    server's, not an account's: neither a watermark nor a switch, and never taken away. A program with held review
+    off refuses data that has it, whatever it says, before it writes, copies, checks or restores anything;
+    `held::may_use` alone answers (D-443). While held review is off, a server stores nothing that only held review
+    understands: a turn-on or its tombstone, a `remap.create` v2, a `front.review_resolve` v2, a `front.change` v2.
+    It answers `upgrade_required`, to a restore copy too, and refuses an import that has one
+    (`held::waits_for_held_review`). The device keeps the op and sends it again at a later Welcome. So the first
+    start with held review finds none of them.
+  - **The first start with held review (D-558, `held::begin`).** Before the server serves anything, one immediate
+    transaction writes what every account needs under this release's capabilities (§11.1) and the key, whose value is
+    the log's last op number. A stop before the commit leaves neither, and the next start does it; after it no start
+    writes the key again, moves it or takes it away. It comes after the migrations and after a purge that was cut
+    short, and before the ledger is read. A rebuild that the same start swaps in, before it or after it, keeps both.
+    **Nothing is worked out for the past:** no checkpoint is seeded. If data without the key has anything that only
+    held review understands (one of the ops above, or a row of the ledger's own tables), no release made it, and it is
+    refused before any write (`CannotUse::NeverBegan`). A checkpoint that is missing once the key is there is damage,
+    as on any other day (D-544).
+  - **Only a server begins it.** A command (`rebuild`, `migrate`, `check`, `backup`, `purge`, an import) on data
+    without the key says to start the server once, and changes nothing. A backup without the key is checked as
+    the release that wrote it would check it, with held review off for that check alone, stays as it is, and the
+    restored copy gets the key at its first start.
 - Not judged: ops without a `seq` (they show provisionally on the device that wrote them and move
   to "Waiting for you" if their ack says held).
 
@@ -2597,7 +2620,8 @@ erase, purge, backup or start) the account's export files are removed, the recor
 `data/purge.log`, once, and then taken out of the database. However late it is done, a CLI export that began
 after the erase stays: `chorus-server export` writes into a folder named as unfinished
 (`exports/.unfinished-export-<hex>`), and only when that is whole, and no purge was committed since it began, does it
-get its name, with the time, under the write lock (`exports::Export`). Every unfinished folder goes, whoever made it
+get its name, with the time, under the write lock (`exports::Export`). The database a SQLite export works in is in
+that folder too, and removed before the export gets its name (`Export::sqlite`). Every unfinished folder goes, whoever made it
 and whenever; an export that loses its folder so fails and says to run it again. With `--to` the folder lies beside
 the target, where no purge looks: the command names it before it writes. If exports can't be listed, this isn't
 done. If it can't be done, the record waits and `/admin/health` counts it; a
@@ -2663,7 +2687,9 @@ The log can't say that it is whole, so the old database is asked: every marked o
 deny-list, that no line names and the restored database doesn't have as deleted is named in a warning. Nothing is
 deleted by that. An old database that is missing, unreadable or another server's is a warning itself. So a restore
 that warns of nothing means that the log and the old database agree. An operator's own purges that the backup
-doesn't have are named by run, and not done again. All of it is also in `restore-report.txt` in the new directory,
+doesn't have are named by run, and not done again. One that was not finished in the old database has no line: the
+restore writes one of its own kind (`unfinished_run`, `at`, `to_purge`: the run and the op ids), which nothing takes
+for a finished purge, or the next restore would know nothing of it. If it is finished later, both lines stand. All of it is also in `restore-report.txt` in the new directory,
 written before that has its name.
 
 From then on `purge::on_record::deleted_on_record` is the one answer to "was this deleted here, though the log
@@ -2910,6 +2936,13 @@ capabilities the account has used in `account.needs`, computed by one core choke
 (`chorus_core::sync::needs_for(ops_with_prefix, enabled_caps)`, D-443) shared by projection,
 rebuild, backfill migrations, the reference evaluator and device upgrade warnings (always passing
 identical account prefix context so sparse row overrides without `type_id` evaluate identically).
+**One answer (D-558):** an op counts because it is in the log, not because it won. The server asks for every
+applied op, live and in a replay, before the op's own projector (`project::needs_after` →
+`accounts::sync_needs`), since a projector may return early: a preference that loses to a later one, a
+tombstone, a kind without rows. So acceptance, import, purge, rebuild, backfill, the backup's comparison and the
+reference evaluator agree. Two kinds are asked where more is known: a key record where it is admitted, and a
+`relationship.set` or `reltype.set` with the rest of its row. `ident3` is in `enabled_caps` exactly when
+held review runs here (`held::enabled_caps`, which the Welcome names too).
 **Atomic per-release activation:** each capability (`ident4`, `ident1`, `ident3`, `ident4m`) enters
 `enabled_caps` and is backfilled **atomically in the deploy that supports it** (never activating an
 unshipped capability early, and always preserving previously recorded `account.needs` on replay);
@@ -2920,7 +2953,7 @@ each client states every capability it implements and enables gated writers **on
 | --- | --- | --- |
 | `ident1` | I1 / S1a | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit`; an `identity.fronting_layers` value narrower than the default, one that omits `front` or `cocon` (D-260: it narrows the `access` pool, which an old device does not read) |
 | `ident2` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector (I3 ships before I2, so the two levels swapped, D-520) |
-| `ident3` | I2 | `front.review_resolve` v2 (held items), `pref.set identity.holds_on = true` (`device: ""`), `front.change` v2 (`history_only` single-layer replacement carrying `replaces`, §8.5), `remap.create` v2 (a `plan`, D-548), `remap.unpacked` (D-548) |
+| `ident3` | I2 | `front.review_resolve` v2 (held items), `pref.set identity.holds_on = true` (`device: ""`; also one that lost to a later value, and the tombstone that a purge leaves of any `identity.holds_on` op, D-546, D-558), `front.change` v2 (`history_only` single-layer replacement carrying `replaces`, §8.5), `remap.create` v2 (a `plan`, D-548), `remap.unpacked` (D-548) |
 | `ident4` | I4 / R2 | a `see_messages` value on any type or row, Contains included (D-265); any **functional** relation type or row other than Contains (at least one non-null effect or explicit veto on the type or row, including Dual, Equivalent and Overseer — **never** a Basic name-only custom type whose effects are all absent/off, D-533/D-534/D-540); a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
 | `ident4m` | I3m | a `remap.create` with a non-null `maintainer` (§4.5; frozen separately from `ident2` and `ident4` so step-1 `ident2` and first-wave `ident4` builds stay sound) |
 | `ident5` | I5 | `composition` |

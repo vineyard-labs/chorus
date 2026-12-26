@@ -958,7 +958,7 @@ fn accounts_left_by_the_last_start_go_first() {
     push(&w.conn, &w.s1, release(&w, 60, &h), T + HOUR, false);
     // bob's remap applies while his account is quarantined, and he writes nothing after the repair
     let sb = Session {
-        caps: Vec::new(),
+        caps: w.s1.caps.clone(),
         account_id: w.bob.clone(),
         device_id: "dev1-bob".into(),
         sample: chorus_core::time::ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
