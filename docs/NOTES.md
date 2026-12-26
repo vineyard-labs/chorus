@@ -1076,3 +1076,16 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.
+
+## Two answers to who still waits for an extra delay (D-554, 2026-12-26, Claude Opus 5.6)
+
+`notifier::undo` hands the extra delays that an undo gives back to the rows after it (`waited`, `handed`), and
+`notifier::waits_on` finds the same ones from the rows that stand. For the extra delays the lists look redundant, and
+two answers cost something: only `undo` knew that a row whose reveal was told waits no more, so `waits_on` took the time
+of a digest for an extra delay (review of D-554, M1).
+
+Merge them before the next rule is added there, in a commit of its own:
+
+- keep only entries without `came` and `went` in `waited` and `handed` (D-549's newer changes, which `waits_on` leaves out);
+- drop `more`, `nows` and `over` from `undo`, and hand its sorted chain to `waits_on`, which saves the second read too;
+- first run the random test (`tests/api/notifier/random.rs`) with both, asserting that they agree.

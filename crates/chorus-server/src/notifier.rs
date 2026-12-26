@@ -856,7 +856,7 @@ struct Origin {
     cause: Option<String>,
     also: Vec<String>,
     released: Option<String>,
-    /// what the held switch was placed as until now, if this places it as something else
+    /// every form the held switch had before, if it was let in until now and is placed as something else
     instead: Vec<String>,
 }
 
@@ -1385,6 +1385,9 @@ struct News {
 /// delay of these counts: a row doesn't say which one it was.) Not if a `now` that stands told it since. [`Queued::keep`] asks whether it counts.
 ///
 /// `instead`: the placements that no longer count ([`Origin::instead`]).
+///
+/// [`undo`] finds the same extra delays itself, for the rows it hands them to. One answer would do: see docs/NOTES.md,
+/// "Two answers to who still waits for an extra delay".
 fn waits_on(
     conn: &Connection,
     f: &Follow,
@@ -1397,16 +1400,23 @@ fn waits_on(
     if news.is_empty() {
         return Ok(out);
     }
+    // (only the places are put in order: SQLite would sort the payloads too)
     let mut st = conn.prepare_cached(&format!(
-        "SELECT id, due_at, payload FROM notification
+        "SELECT rowid FROM notification
           WHERE {OF_FRONT_SQL} AND coalesce(json_extract(payload, '$.undone'), 0) = 0 ORDER BY rowid DESC"
     ))?;
-    let mut rows = st.query(params![f.follower, f.id, front])?;
+    let rows = st.query_map(params![f.follower, f.id, front], |r| r.get(0))?;
+    let rows: Vec<i64> = rows.collect::<Result<_, _>>()?;
+    let mut one = conn.prepare_cached("SELECT id, due_at, payload FROM notification WHERE rowid = ?1")?;
     // of the `now`s that stand, all that came after the row that is read: when the newest of them happened
     let mut told = i64::MIN;
-    while let Some(r) = rows.next()?.filter(|_| !news.is_empty()) {
-        let id: String = r.get(0)?;
-        let Some(q) = read_row::<Queued>(&id, r.get_ref(2)?.as_str()?) else { continue };
+    for rowid in rows {
+        if news.is_empty() {
+            break;
+        }
+        let (id, due, payload): (String, i64, String) =
+            one.query_row([rowid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let Some(q) = read_row::<Queued>(&id, &payload) else { continue };
         if q.cause.iter().chain(&q.also).any(|cause| instead.contains(cause)) {
             continue;
         }
@@ -1418,14 +1428,17 @@ fn waits_on(
         // (its view may have lost some of them for a while)
         came.extend(q.came.iter().cloned());
         went.extend(q.went.iter().cloned());
-        let row = Row { id, due: r.get(1)?, accepted_at: 0, q, stored: None };
+        // (Once it is told, nothing of it waits any more: `due` is then when the alert is, with a digest or at the end of
+        // quiet hours. A row that another took the place of is still pending.)
+        let waiting = q.state == QueueState::Pending;
+        let row = Row { id, due, accepted_at: 0, q, stored: None };
         news.retain_mut(|n| {
             let one = |all: &[Seen]| all.iter().any(|e| same_one(e, &n.who));
             let (so, back) = if n.here { (&came, &went) } else { (&went, &came) };
             if !one(so) {
                 return !(n.found || n.placed && one(back));
             }
-            let mut waits = row.tells();
+            let mut waits = if waiting { row.tells() } else { Vec::new() };
             if row.q.notify == Notify::ExtraDelay
                 && let Some(c) = waits.last_mut()
                 && !one(if n.here { &c.came } else { &c.went })
@@ -2239,6 +2252,12 @@ fn queue_for_front(
         });
         came.chain(went).collect()
     };
+    // Who left, and may not be seen any more, waits for no extra delay that is given back, and nobody waits for them. Who
+    // came and may not be seen does wait: allowed again in time, they come when they would have (NOTIFICATIONS §3).
+    let given_back = |mut c: Carried| {
+        c.went.retain(|e| !s.narrow(&ctx.id, std::slice::from_ref(e), audience).is_empty());
+        c
+    };
     let corrects = matches!(ctx.how, How::Undo(_) | How::Redo(_) | How::Narrow);
     let mut source = None;
     if !matches!(ctx.how, How::Same) {
@@ -2253,6 +2272,7 @@ fn queue_for_front(
         let view = notify::plan(&from, placed, ctx.here, audience);
         let seen = s.narrow(&ctx.id, &view, audience);
         waited.extend(waits_on(conn, f, &ctx.id, untold_by(&view), &origin.instead, now)?);
+        waited = waited.into_iter().map(given_back).collect();
         if seen != base && (at.is_some() || queued.is_empty()) {
             let mut q = plan(view, at.unwrap_or(&quiet));
             let from = redo.map(|(_, origin)| origin).or_else(|| at.map(|_| origin.clone()));
@@ -2333,7 +2353,7 @@ fn queue_for_front(
             // an extra delay that somebody the undo gives back had, or whose leave it gives back (D-550), by this undo
             // or by one before it
             if matches!(ctx.how, How::Undo(_)) {
-                waited.extend(last.q.handed.iter().filter(|c| c.due > now).cloned());
+                waited.extend(last.q.handed.iter().filter(|c| c.due > now).cloned().map(given_back));
             }
             waited.retain(|c| c.cause.is_none() || c.cause != last.q.cause);
             last.due = last.due.max(last.q.keep(waited, &shown.view).unwrap_or(last.due));

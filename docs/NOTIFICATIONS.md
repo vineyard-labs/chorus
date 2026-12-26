@@ -138,7 +138,9 @@ brings the extra delay back for whoever is news again, also when more was switch
 then, and however many of those later switches are undone too. Not if a `now` that stands ended it. The same if the
 mistake's time or list is corrected instead, or a held switch is placed as somebody else (D-554), for friends and
 spaces: a correction brings nobody in, but the next switch that tells of them does so no sooner than the extra delay.
-(A mistake sent with `now` stands when it is corrected, so it has ended the extra delay.) Redoing the switch it was asked for
+(A mistake sent with `now` stands when it is corrected, so it has ended the extra delay.) An extra delay is over once
+the friend was told, even if the alert still waits for a digest or the end of quiet hours. Who left, and may not be seen
+any more, waits for none that is given back this way, and holds nobody else. Redoing the switch it was asked for
 asks for it again, if the friend was not told of it yet.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal

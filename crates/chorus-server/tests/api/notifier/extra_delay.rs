@@ -98,6 +98,27 @@ impl Waits {
         self.w.push_v("phone", ("front.review_resolve", 2), None, by, at + 1);
     }
 
+    /// A switch to somebody who was remapped, which is held: its item.
+    fn held(&mut self, notify: &str, happened: i64) -> String {
+        self.w.held_review(self.named, false);
+        let old = self.w.member("Old", json!({"announce": "everyone"}));
+        let heir = self.w.member("Heir", json!({"announce": "everyone"}));
+        let split = json!({"effective_at": NOW - 9_000, "scope": "partial",
+            "entries": [{"id": "e1", "from": [old], "to": [heir, self.ids[0]], "mode": "recreated", "past": "heirs"}]});
+        self.w.push_v("phone", ("remap.create", 1), Some(&new_id(4, [250; 10])), split, happened - 1_000);
+        let entries = json!([{"subject_type": "member", "subject_id": old, "level": "front"}]);
+        let switch = self.w.body_op(self.named, "switch", json!({"entries": entries, "notify": notify}), happened);
+        let id = self.w.accept(switch, happened).id;
+        item_id(&id, &Part::Lineage)
+    }
+
+    /// When the reveals are due that wait: not the alerts that wait for a digest or the end of quiet hours.
+    fn reveals(&self) -> Vec<i64> {
+        let rows = pending_for(&self.w, &self.w.friend);
+        let waits = |payload: &str| serde_json::from_str::<Value>(payload).unwrap()["state"] == "pending";
+        rows.iter().filter(|(_, _, payload)| waits(payload)).map(|(_, at, _)| *at).collect()
+    }
+
     fn due(&self) -> Vec<i64> {
         pending_reveals(&self.w).iter().map(|(_, at)| *at).collect()
     }
@@ -815,22 +836,13 @@ fn a_held_switch_placed_as_somebody_else_gives_the_extra_delay_back() {
     ] {
         let at = format!("named {named}, told {told}, left before {left}");
         let mut h = known(named);
-        h.w.held_review(named, false);
-        let old = h.w.member("Old", json!({"announce": "everyone"}));
-        let heir = h.w.member("Heir", json!({"announce": "everyone"}));
-        let split = json!({"effective_at": NOW - 9_000, "scope": "partial",
-            "entries": [{"id": "e1", "from": [old], "to": [heir, h.ids[0]], "mode": "recreated", "past": "heirs"}]});
-        h.w.push_v("phone", ("remap.create", 1), Some(&new_id(4, [250; 10])), split, CAME - HOUR);
         h.send("add", &["Kai"], "extra_delay", CAME);
         let space_due = h.space().1.unwrap();
         if left {
             h.send("remove", &["Kai"], "default", CAME + MINUTE);
         }
         let happened = CAME + 2 * MINUTE;
-        let switch = json!({"entries": [{"subject_type": "member", "subject_id": old, "level": "front"}]});
-        let switch = h.w.body_op(named, "switch", switch, happened);
-        h.w.accept(switch.clone(), happened);
-        let item = item_id(&switch.id, &Part::Lineage);
+        let item = h.held("default", happened);
         h.place(&item, &["June"], happened, CAME + 3 * MINUTE);
         let again = CAME + if told { 40 * MINUTE } else { 4 * MINUTE };
         notifier::process_due(&h.w.c, again).unwrap();
@@ -889,5 +901,147 @@ fn a_space_row_of_an_older_build() {
         h.undo(&mistake, at);
         let due = h.space().1.unwrap() - at - SETTLE;
         assert!((15 * MINUTE..=23 * MINUTE).contains(&due), "named {named}: {}", due / MINUTE);
+    }
+}
+
+/// Kai came with an extra delay and was seen by the friend, whose alert waits for the day's digest, or for the end of
+/// their quiet hours. A mistake takes Kai away and is told too. Undone or corrected, nothing of the extra delay is left:
+/// Kai comes back after the usual delay, and nobody waits for the alert's time.
+#[test]
+fn an_extra_delay_is_over_once_it_is_told_though_the_alert_waits() {
+    for (named, alert) in [(false, "digest"), (true, "digest"), (false, "quiet hours"), (true, "quiet hours")] {
+        for corrected in [false, true] {
+            let at = format!("named {named}, {alert}, corrected {corrected}");
+            let mut h = known(named);
+            if alert == "digest" {
+                let hour = json!({"min_s": 3600, "max_s": 3600});
+                let rules =
+                    json!({"stacking": "collapse", "allow_now": true, "extra_delay": hour, "digest_only": true});
+                h.w.rules(rules, NOW + HOUR);
+            } else {
+                let follow: String = h.w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+                let prefs = json!({"quiet_hours": {"from": "15:00", "to": "08:00"}, "tz_offset_min": 0});
+                follows::set_prefs(&h.w.c, &h.w.friend, &follow, prefs, NOW + HOUR).unwrap();
+            }
+            h.send("add", &["Kai"], "extra_delay", CAME);
+            notifier::process_due(&h.w.c, CAME + LONG).unwrap();
+            assert_eq!(h.w.sorted_view(), ["Kai", "Lee", "Rin"], "{at}: precondition");
+            let alerted = h.due();
+            assert!(alerted.len() == 1 && alerted[0] > CAME + 5 * HOUR / 2, "{at}: precondition, the alert waits");
+
+            let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + 100 * MINUTE);
+            notifier::process_due(&h.w.c, CAME + 100 * MINUTE + USUAL).unwrap();
+            assert_eq!(h.w.sorted_view(), ["Lee", "Rin"], "{at}: precondition");
+            let mut next = CAME + 135 * MINUTE;
+            if corrected {
+                h.correct(&mistake, &["Rin", "Lee", "Kai"], next);
+                assert!(h.reveals().is_empty(), "{at}: a correction brings nobody in");
+            } else {
+                h.undo(&mistake, next);
+                assert_eq!(h.reveals(), [next + USUAL], "{at}");
+            }
+            next += 5 * MINUTE;
+            h.send("add", &["June"], "default", next);
+            assert_eq!(h.reveals(), [next + USUAL], "{at}: the next switch");
+        }
+    }
+}
+
+/// Rin left with an extra delay, a mistake that brought them back was told, and then this friend may not see Rin any
+/// more. The mistake corrected or undone, Rin goes after the usual delay, and Kai waits for nothing else either.
+#[test]
+fn who_may_not_be_seen_any_more_waits_for_no_extra_delay() {
+    for (named, corrected) in [(false, false), (false, true), (true, false), (true, true)] {
+        let at = format!("named {named}, corrected {corrected}");
+        let mut h = waits(named, "remove", "Rin");
+        let mistake = h.send("switch", &["Rin", "Lee", "June"], "default", CAME + MINUTE);
+        notifier::process_due(&h.w.c, CAME + MINUTE + USUAL).unwrap();
+        assert_eq!(h.w.sorted_view(), ["June", "Lee", "Rin"], "{at}: precondition");
+        let rin = h.ids[2].clone();
+        h.w.announce(&rin, json!("nobody"), CAME + 35 * MINUTE);
+        let mut next = CAME + 40 * MINUTE;
+        if corrected {
+            h.correct(&mistake, &["Lee", "June"], next);
+        } else {
+            h.undo(&mistake, next);
+        }
+        next += 5 * MINUTE;
+        h.send("add", &["Kai"], "default", next);
+        assert_eq!(h.due(), [next + USUAL], "{at}");
+        notifier::process_due(&h.w.c, next + USUAL).unwrap();
+        let then: &[&str] = if corrected { &["June", "Kai", "Lee"] } else { &["Kai", "Lee"] };
+        assert_eq!(h.w.sorted_view(), then, "{at}");
+    }
+}
+
+/// Who came is another matter: Kai, whom a mistake took away, may not be seen for a while, and then may again. An undo
+/// in between puts them back into what waits, so they come no sooner than their own switch asked (NOTIFICATIONS §3,
+/// "the order of edits before the due time doesn't matter"), and June, who is told with them, waits too. A correction
+/// brings nobody in: June has the usual delay.
+#[test]
+fn who_may_be_seen_again_still_waits_for_the_extra_delay() {
+    for (named, corrected) in [(false, false), (false, true), (true, false), (true, true)] {
+        let at = format!("named {named}, corrected {corrected}");
+        let mut h = waits(named, "add", "Kai");
+        let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + MINUTE);
+        let june = CAME + 35 * MINUTE;
+        notifier::process_due(&h.w.c, june).unwrap();
+        h.send("add", &["June"], "default", june);
+        let kai = h.ids[0].clone();
+        h.w.announce(&kai, json!("nobody"), june + MINUTE);
+        if corrected {
+            h.correct(&mistake, &["Rin", "Lee", "Kai"], june + 2 * MINUTE);
+        } else {
+            h.undo(&mistake, june + 2 * MINUTE);
+        }
+        h.w.announce(&kai, json!("everyone"), june + 3 * MINUTE);
+        assert_eq!(h.due(), [if corrected { june + USUAL } else { CAME + LONG }], "{at}");
+        notifier::process_due(&h.w.c, CAME + LONG - 1).unwrap();
+        assert!(!h.w.sorted_view().contains(&"Kai".to_string()), "{at}: too soon");
+        notifier::process_due(&h.w.c, CAME + LONG).unwrap();
+        let then: &[&str] = if corrected { &["June", "Lee", "Rin"] } else { &["June", "Kai", "Lee", "Rin"] };
+        assert_eq!(h.w.sorted_view(), then, "{at}");
+    }
+}
+
+/// A held switch is placed three times, the second time in a way that tells the friend nothing: whom the first
+/// placement took away wait for their extra delay all the same.
+#[test]
+fn a_held_switch_placed_three_times_gives_the_extra_delay_back() {
+    let _g = chorus_server::held::enable_ident3_for_test();
+    for (named, second) in [(false, &["June"][..]), (true, &["June"]), (false, &["Rin"]), (true, &["Rin"])] {
+        let at = format!("named {named}, the second time as {second:?}");
+        let mut h = waits(named, "add", "Kai");
+        let happened = CAME + 2 * MINUTE;
+        let item = h.held("default", happened);
+        h.place(&item, &["June"], happened, CAME + 3 * MINUTE);
+        h.place(&item, second, happened, CAME + 4 * MINUTE);
+        h.place(&item, &["June", "Kai"], happened, CAME + 5 * MINUTE);
+        assert_eq!(h.due(), [CAME + LONG], "{at}");
+    }
+}
+
+/// A held switch asked for an extra delay and is placed twice with the same people. The space waits for it all the
+/// same once a mistake in between is undone, also when it is placed as somebody else after that.
+#[test]
+fn a_space_keeps_the_extra_delay_of_a_held_switch_placed_twice() {
+    let _g = chorus_server::held::enable_ident3_for_test();
+    for (named, times) in [(false, 2), (true, 2), (false, 3), (true, 3)] {
+        let at = format!("named {named}, {times} times");
+        let mut h = known(named);
+        let item = h.held("extra_delay", CAME);
+        for n in 1..=times {
+            h.place(&item, &["Rin", "Lee", "June"], CAME, CAME + n * MINUTE);
+        }
+        let due = h.space().1.unwrap();
+        assert!(due >= CAME + 75 * MINUTE, "{at}: precondition");
+        let mistake = h.send("switch", &["Rin", "Lee"], "default", CAME + 5 * MINUTE);
+        h.undo(&mistake, CAME + 6 * MINUTE);
+        assert_eq!(h.space().1, Some(due), "{at}");
+        // (what it was placed as before counts no more)
+        h.place(&item, &["Rin", "Lee"], CAME, CAME + 7 * MINUTE);
+        assert_eq!(h.space().1, None, "{at}: nobody is left to wait for");
+        h.send("add", &["June"], "default", CAME + 8 * MINUTE);
+        assert!(h.space().1.unwrap() < CAME + 8 * MINUTE + SETTLE + 24 * MINUTE, "{at}: June by another switch");
     }
 }
