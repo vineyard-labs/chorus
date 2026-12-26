@@ -240,6 +240,32 @@ it('Deleted is said only once it is gone, and nothing can be pressed until then'
   expect(fresh.screen.said).toBeNull(); // not news to who wasn't there
 });
 
+it('a sentence said again is another one: each answer is read out, and nothing is read twice for one', () => {
+  const { app, desk, again, tap } = open('a', 'b', 'c', 'd', 'e');
+  app.live = false;
+  const turns: number[][] = [];
+  const now = () => { turns.push([desk.screen.turn.said, desk.screen.turn.error]); return desk.screen.said ?? desk.screen.error; };
+  tap(ui.SET_ASIDE, 'a'); const first = now();
+  again(); again(); now(); // a message came
+  tap(ui.SET_ASIDE, 'b');
+  expect(now()).toBe(first);
+  // a press that can't be done, twice
+  app.cannotSave = 'The disk is full.';
+  tap(ui.APPLY, 'c'); now();
+  tap(ui.APPLY, 'c'); now();
+  app.cannotSave = '';
+  // two deletions that end one after the other
+  app.live = true;
+  for (const id of ['d', 'e']) { tap(ui.ERASE, id); desk.confirm(); }
+  app.states.d = undefined; again(); expect(now()).toBe(ui.DELETED);
+  app.states.e = undefined; again(); expect(now()).toBe(ui.DELETED);
+  const [a, same, b, x, y, d, e] = turns;
+  expect(same).toEqual(a);
+  expect(b[0]).toBeGreaterThan(a[0]);
+  expect(y[1]).toBeGreaterThan(x[1]);
+  expect(e[0]).toBeGreaterThan(d[0]);
+});
+
 it('a card that goes by itself gives the focus on, if it has it: deleted here, or answered elsewhere', () => {
   for (const [how, ids, gone, focus] of [
     ['deleted', ['a', 'b', 'c'], 'b', { card: 'c', top: false }], ['deleted', ['a'], 'a', { card: null, top: true }],
@@ -376,7 +402,7 @@ it('a question stays whatever comes, and the focus goes back, then on', () => {
   tap(ui.APPLY, 'b');
   expect([desk.screen.focus, desk.screen.acted]).toEqual([{ card: null, top: true }, true]);
   desk.leave();
-  expect(desk.screen).toEqual({ section: desk.screen.section, ask: null, acted: false, said: null, error: null, focus: null });
+  expect(desk.screen).toEqual({ section: desk.screen.section, ask: null, acted: false, said: null, error: null, focus: null, turn: desk.screen.turn });
 });
 
 it('two devices of one name, or of none, are told apart', () => {

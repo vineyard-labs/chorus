@@ -58,7 +58,9 @@
   });
 
   const said = $derived(screen?.said ?? null);
+  const turn = $derived(screen?.turn.said);
   $effect(() => {
+    void turn; // the same words again have their own ten seconds
     if (said === null) return;
     // what is stored changes a moment after the list does
     if (said === ui.SAVING) { const t = setInterval(() => void desk.follow(), 1000); return () => clearInterval(t); }
@@ -107,7 +109,10 @@
       {/each}
     {/each}
     <!-- over the list, wherever in it one is; there before the words are, or a screen reader would not hear them come -->
-    <div class="said"><div role="status">{screen?.said ?? ''}</div><div role="alert" class="problem">{screen?.error ?? ''}</div></div>
+    <div class="said">
+      <div role="status">{#key screen?.turn.said}{screen?.said ?? ''}{/key}</div>
+      <div role="alert" class="problem">{#key screen?.turn.error}{screen?.error ?? ''}{/key}</div>
+    </div>
   </section>
 {/if}
 

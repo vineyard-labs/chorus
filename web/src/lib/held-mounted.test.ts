@@ -27,7 +27,7 @@ beforeAll(async () => {
         const names = window.input.names;
         const name = (id) => names[id] ?? 'Someone';
         export const heldWords = () => ({ name, subject: (_, id) => name(id), layer: () => 'Fronting', front: () => null, devices: new Map([['phone', 'Phone']]), time: String, date: String });
-        export const heldApp = (words) => ({ account: 'acct', words, reach: () => ({ live: true, leader: true }), remapTimes: () => [], view: () => window.view,
+        export const heldApp = (words) => ({ account: 'acct', words, reach: () => ({ live: !window.offline, leader: true }), remapTimes: () => [], view: () => window.view,
           canErase: (id) => window.input.can_erase.includes(id), configured: () => true, refused: () => [], taken: async () => false, newId: () => 'op-' + Math.random(),
           batch: (ops) => { window.batches.push(ops); window.answer(); }, unit: (ops) => { window.units.push(ops); if (!window.wait) window.answer(); } });`;
       if (id === 'test:page') return 'export const blockedBlobs = async () => []; export const retryUpload = async () => {}; export const remapPlans = () => []; export const memberNames = () => new Map(Object.entries(window.input.names));';
@@ -54,12 +54,13 @@ beforeAll(async () => {
 afterAll(() => browser?.close(), 30_000);
 
 /** 320 px wide with text twice as large, as somebody has it who can't read the small one. */
-async function open(of: Input, linked: boolean, test: (page: Page) => Promise<void>, trash = false, issues?: unknown[]) {
+async function open(of: Input, linked: boolean, test: (page: Page) => Promise<void>, trash = false, issues?: unknown[], clock = false) {
   const page = await browser.newPage({ viewport: { width: 320, height: 600 } });
   page.setDefaultTimeout(5000);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   try {
+    if (clock) await page.clock.install();
     await page.setContent('<!doctype html><style>html{font-size:200%}body{height:4000px;margin:8px}</style><main></main>');
     await page.evaluate(([input, linked, trash, issues]) => { Object.assign(window, { input, linked, trash, issues }); scrollTo(0, linked ? 2200 : 0); }, [of, linked, trash, issues] as const);
     await page.addScriptTag({ content: script });
@@ -136,6 +137,33 @@ it('"Show all" gives the focus to the first line it brings', async () => {
   await open(of, false, press);
   await open(of, false, press, false, [{ id: 'i', kind: 'remap.create', scope: 'account:acct', entity_id: 'r', payload: { entries }, code: 'made_before_update', message: '' }]);
 });
+
+it('a second answer with the same words is read out too, and stands its own ten seconds', () => open(input('ui_cards', 'two devices, one to place'), false, async (page) => {
+  await page.evaluate(() => {
+    const read: string[] = [];
+    Object.assign(window, { offline: true, wait: true, answer: () => {}, read });
+    new MutationObserver((all) => { for (const m of all) for (const n of m.type === 'characterData' ? [m.target] : m.addedNodes) if (n.textContent) read.push(n.textContent); })
+      .observe(document.querySelector('.held [role=status]')!, { childList: true, characterData: true, subtree: true });
+  });
+  const box = page.locator('.held [role=status]');
+  const says = "Saved on this device. Your server checks it when you're online.";
+  const aside = async (n: number) => {
+    const id = await page.locator('article').nth(n).getAttribute('id');
+    await page.locator('article').nth(n).getByRole('button', { name: /^Set aside,/ }).click();
+    await became(page, id!.slice(5), 'trash');
+    await page.locator(`[id="${id}"]`).waitFor({ state: 'detached' });
+  };
+  expect((await box.boundingBox())?.height ?? 0).toBe(0);
+  await aside(0);
+  expect(await box.textContent()).toBe(says);
+  await page.clock.runFor(9000);
+  await aside(0);
+  expect(await page.evaluate(() => (window as never as { read: string[] }).read)).toEqual([says, says]);
+  await page.clock.runFor(2000);
+  expect(await box.textContent()).toBe(says);
+  await page.clock.runFor(9000);
+  expect([await box.textContent(), (await box.boundingBox())?.height ?? 0]).toEqual(['', 0]);
+}, false, undefined, true));
 
 const units = (page: Page) => page.evaluate(() => (window as never as { units: { kind: string; payload: { entry?: unknown; entries?: { subject_id: string; layer_id: string }[] } }[][] }).units);
 

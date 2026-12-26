@@ -44,9 +44,11 @@ export interface HeldScreen {
   acted: boolean;
   said: string | null;
   error: string | null;
+  /** How often each of the two came anew: the same words said of another press are read out again, and stand as long. */
+  turn: { said: number; error: number };
   focus: HeldFocus | null;
 }
-const START: HeldScreen = { section: null, ask: null, acted: false, said: null, error: null, focus: null };
+const START: HeldScreen = { section: null, ask: null, acted: false, said: null, error: null, turn: { said: 0, error: 0 }, focus: null };
 
 /** Its buttons are off: a repair is needed, or it is being deleted. */
 export const off = (c: HeldCard): boolean => c.deleting || c.disabled;
@@ -73,7 +75,10 @@ export class HeldDesk {
   constructor(private app: HeldApp, private trash = false, private publish: (s: HeldScreen) => void = () => {}, private holds: (card: string) => boolean = () => false) {}
 
   private set(patch: Partial<HeldScreen>): void {
-    this.screen = { ...this.screen, ...patch };
+    const was = this.screen;
+    const next = { ...was, ...patch };
+    const anew = (k: 'said' | 'error') => was.turn[k] + Number(next[k] !== null && next[k] !== was[k]);
+    this.screen = { ...next, turn: { said: anew('said'), error: anew('error') } };
     this.publish(this.screen);
   }
 
@@ -107,10 +112,14 @@ export class HeldDesk {
       const end = ui.goneSince(view, id);
       if (!end) continue;
       this.going.delete(id);
+      this.set({ said: null, error: null }); // the one before it can have ended the same way
       this.set(end === 'deleted' ? { said: ui.DELETED, error: null, acted: true } : { said: null, error: ui.NOT_ERASED, acted: true });
     }
     const refused = cards.find((c) => c.problem !== null && this.going.delete(c.id));
-    if (refused) this.set({ said: null, error: refused.problem });
+    if (refused) {
+      this.set({ said: null, error: null });
+      this.set({ error: refused.problem });
+    }
     for (const c of cards) if (c.deleting) this.going.add(c.id);
     const now = cards.map((c) => c.id);
     if (this.left && !this.left.about.some((id) => now.includes(id))) {
