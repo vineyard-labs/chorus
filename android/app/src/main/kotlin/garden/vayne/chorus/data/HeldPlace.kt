@@ -24,6 +24,7 @@ internal data class HeldPlacing(val item: String, val others: List<String>, val 
  * The web's `held-place.ts` agrees (`fixtures/identity/held/place_trash.json`).
  */
 internal object HeldPlace {
+    private const val MAX_UNIT = 64
     const val WHO = "Pick who this was."
     const val TOO_LARGE = "This change is too large to place in one go."
     private val OWN = setOf("based_on", "notify")
@@ -83,7 +84,7 @@ internal object HeldPlace {
         val needsBody = !configured && changes.isNotEmpty()
         // Count the entire unit before allocating ids. Core enforces sync::MAX_UNIT at the write.
         val size = changes.size + 1 + p.others.size + (if (needsBody) 1 else 0)
-        check(size <= 64) { TOO_LARGE }
+        check(size <= MAX_UNIT) { TOO_LARGE }
         val define = if (needsBody) RemapOp(next(), "front.define", account, JSONObject().put("name", "Body")) else null
         val placed = changes.map { RemapOp(next(), "front.change", p.front ?: account, it) }
         fun answer(item: String) = JSONObject().put("review_id", item)
