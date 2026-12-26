@@ -1155,7 +1155,7 @@ and 1402, and the shortest of each kind) and `who_is_left_by_a_redo_alone_waits_
 random model excuses the first kind in its short form (`unsaid`), so it finds few of them. Spaces have no rows and compare
 views, so they show the right people.
 
-**What doesn't work.** Both were built and taken out again:
+**What doesn't work.** All three were built and taken out again:
 
 - Letting an undo also bring back whoever is in front and in the undone row, or in one that stands. It mended 891 and 1402,
   but in 86 somebody came five minutes too soon, since the undone switch had no row and the reveal kept its old time; and
@@ -1163,8 +1163,12 @@ views, so they show the right people.
 - Taking whom the undone switch brought out of the `before` of the rows after it. It mended 1386, but not the short history
   above, and it is wrong when somebody left and came back by a switch that stands: they went missing from the `before` of
   the row after that one. `unpack_one_pass_equals_n_passes` finds it (`Both`, seed 10); the notifier's own tests do not.
+- A net after each undo: who is in front by a live switch that stands, but isn't in what waits, comes silently a usual delay
+  from the undo; and after a redo that stands, nothing that waits comes before the usual delay from it. It mended all the
+  histories above, but it brought in new early reveals (seeds 86, 380 and 915; two to nine minutes). The switch that the net
+  went by is undone too, another keeps them in front, and since they wait already, they keep the time of the first undo.
 
-**The simpler model.** Derive what waits, never patch it. For each friend and front keep one record for each switch, with
+**The simpler model** (not being built, decided 2026-12-26). Derive what waits, never patch it. For each friend and front keep one record for each switch, with
 news or not, written once: the op, when it happened and arrived, its alert, its random draws, and whom this friend might be
 told of then (D-531). After every op, build the waiting line anew:
 
