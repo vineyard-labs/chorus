@@ -742,8 +742,6 @@ struct State<'a> {
     frontier: bool,
     /// A frontier fold reached a step that reads every switch: its answer is not this fold's.
     needs_whole: bool,
-    /// Say of this op alone whether it was never applied, not of every op with an item.
-    asked: Option<String>,
 }
 
 impl State<'_> {
@@ -1168,7 +1166,7 @@ pub fn fold_frontier<'a>(
     evidence: &Evidence,
     unproven: &BTreeSet<String>,
 ) -> Result<Ledger, NeedsWhole> {
-    fold_inner(account, frontier.into_iter().collect(), evidence, unproven, true, None)
+    fold_inner(account, frontier.into_iter().collect(), evidence, unproven, true)
 }
 
 /// The op ids `o` names that a frontier holding `o` holds too (rule 4 of [`fold_frontier`]): a
@@ -1259,20 +1257,6 @@ pub fn restore_evidence(
     restore_evidence_refs(account, &refs, evidence, restored)
 }
 
-/// [`restore_evidence`] for one question, whether `asked` may be deleted for good (§8.7): `never_applied` is
-/// answered for that op alone. It takes a look at every op of the log for each op it is answered for.
-pub fn restore_evidence_to_erase(
-    account: &str,
-    ops: &[Op],
-    evidence: &Evidence,
-    restored: &BTreeSet<String>,
-    asked: &str,
-) -> Result<Ledger, &'static str> {
-    let refs: Vec<&Op> = ops.iter().collect();
-    let pins = checked_pins(account, &refs, evidence)?;
-    Ok(fold_whole(account, refs, &pins, restored, Some(asked)))
-}
-
 /// [`restore_evidence`] over borrowed ops (a device folds its store's ops without copying them).
 pub fn restore_evidence_refs(
     account: &str,
@@ -1306,7 +1290,7 @@ pub fn restore_frontier_refs(
     restored: &BTreeSet<String>,
 ) -> Result<Result<Ledger, NeedsWhole>, &'static str> {
     let pins = checked_pins(account, frontier, evidence)?;
-    Ok(fold_inner(account, frontier.to_vec(), &pins, restored, true, None))
+    Ok(fold_inner(account, frontier.to_vec(), &pins, restored, true))
 }
 
 /// The ops `evidence` names (rule 1 of [`fold_frontier`]): a log without one of them cannot fold it
@@ -1481,18 +1465,7 @@ fn checked_pins(account: &str, ops: &[&Op], evidence: &Evidence) -> Result<Evide
 }
 
 fn fold_ops_with_unproven(account: &str, ops: Vec<&Op>, evidence: &Evidence, unproven: &BTreeSet<String>) -> Ledger {
-    fold_whole(account, ops, evidence, unproven, None)
-}
-
-/// Fold the whole log; `asked`: see [`restore_evidence_to_erase`].
-fn fold_whole(
-    account: &str,
-    ops: Vec<&Op>,
-    evidence: &Evidence,
-    unproven: &BTreeSet<String>,
-    asked: Option<&str>,
-) -> Ledger {
-    let folded = fold_inner(account, ops, evidence, unproven, false, asked);
+    let folded = fold_inner(account, ops, evidence, unproven, false);
     folded.unwrap_or_else(|_| unreachable!("only a frontier stops"))
 }
 
@@ -1503,7 +1476,6 @@ fn fold_inner(
     evidence: &Evidence,
     unproven: &BTreeSet<String>,
     frontier: bool,
-    asked: Option<&str>,
 ) -> Result<Ledger, NeedsWhole> {
     // A frontier leaves out only proven ops at or before `through_seq`; without that watermark, or
     // with seq-free pins (`judged`) or a quarantine that trusts nothing, it stands for nothing.
@@ -1525,7 +1497,6 @@ fn fold_inner(
         quarantined: evidence.quarantined,
         evidence: pinned.then_some(evidence),
         frontier,
-        asked: asked.map(String::from),
         ..State::default()
     };
     st.applied = evidence.applied.clone();
@@ -1826,17 +1797,74 @@ fn resolve(st: &mut State, o: &Op) {
     }
 }
 
-fn is_item_of(s: &str, item_prefix: &str) -> bool {
-    s == item_prefix
-        || (s.len() > item_prefix.len() && s.starts_with(item_prefix) && s.as_bytes()[item_prefix.len()] == b'#')
+/// The candidates that no op of the log is built on (§8.7, 3). An op names a candidate by its id or an item of
+/// it, anywhere in what it says, or by being about the remap it makes (`candidates`: id, remap). A decision
+/// about its own items doesn't count, nor does the `by` of one that never `won`; but any op that is unproven
+/// does, whatever it is (D-544).
+///
+/// One pass over the log, whatever the number of candidates: each id an op says is looked up.
+fn unnamed(
+    ops: &[&Op],
+    mut candidates: BTreeMap<&str, Option<&str>>,
+    unproven: &dyn Fn(&str) -> bool,
+    won: &dyn Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    let mut makers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (op, entity) in &candidates {
+        if let Some(entity) = entity {
+            makers.entry(entity).or_default().push(op);
+        }
+    }
+    for p in ops {
+        if candidates.is_empty() {
+            break;
+        }
+        if p.kind == "front.review_resolve" && p.v == 2 && !unproven(&p.id) {
+            if won(&p.id) {
+                let mut own: Vec<&str> = Vec::new();
+                if let Some(review) = p.payload["review_id"].as_str() {
+                    item_ops(review, &mut |id| own.push(id));
+                }
+                each_named(&p.payload["by"], &mut |id| {
+                    if id != p.id && !own.contains(&id) {
+                        candidates.remove(id);
+                    }
+                });
+            }
+            continue;
+        }
+        for maker in p.entity().and_then(|e| makers.get(e)).into_iter().flatten() {
+            if *maker != p.id {
+                candidates.remove(maker);
+            }
+        }
+        each_named(&p.payload, &mut |id| {
+            if id != p.id {
+                candidates.remove(id);
+            }
+        });
+    }
+    candidates.into_keys().map(String::from).collect()
 }
 
-fn names(v: &Value, op: &str, item: &str) -> bool {
+/// Every op id a text in `v` can stand for: the text itself, and the op of the item it is ([`item_ops`]).
+fn each_named<'a>(v: &'a Value, f: &mut dyn FnMut(&'a str)) {
     match v {
-        Value::String(s) => s == op || is_item_of(s, item),
-        Value::Array(a) => a.iter().any(|x| names(x, op, item)),
-        Value::Object(m) => m.values().any(|x| names(x, op, item)),
-        _ => false,
+        Value::String(s) => {
+            f(s);
+            item_ops(s, f);
+        }
+        Value::Array(a) => a.iter().for_each(|x| each_named(x, f)),
+        Value::Object(m) => m.values().for_each(|x| each_named(x, f)),
+        _ => {}
+    }
+}
+
+/// The op of the item id `s`, `held:<op>` or `held:<op>#…`: what stands before each `#`, whatever an op id is.
+fn item_ops<'a>(s: &'a str, f: &mut dyn FnMut(&'a str)) {
+    if let Some(rest) = s.strip_prefix(ITEM_PREFIX) {
+        f(rest);
+        rest.match_indices('#').for_each(|(at, _)| f(&rest[..at]));
     }
 }
 
@@ -1987,7 +2015,9 @@ fn finish(
     // whether any op names a held op is a question about every op: a frontier fold never answers it,
     // so it lets nothing be erased (I2a2c asks the whole fold)
     if !st.quarantined && !st.frontier {
-        for op in ops_with_items.iter().filter(|op| st.asked.as_ref().is_none_or(|asked| asked == *op)) {
+        // each with the entity it makes, if it is a remap
+        let mut candidates: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        for op in &ops_with_items {
             if st.is_unproven_id(op) {
                 continue;
             }
@@ -2007,30 +2037,10 @@ fn finish(
             if !held_at_ingest || companions || st.applied.contains(op) || st.provisional.contains(op) {
                 continue;
             }
-            let item_prefix = format!("{ITEM_PREFIX}{op}");
-            let entity = st.remap_at.get(op).map(|&i| st.remaps[i].remap.id.clone());
-            let named = ops.iter().any(|p| {
-                if p.id == *op {
-                    return false;
-                }
-                // Targeted uncertainty veto (condition 5): ANY unproven op naming O or any of O's
-                // items (including unproven resolutions of O) vetoes erase, never cleared by supersession.
-                if st.is_unproven_id(&p.id) {
-                    return (entity.is_some() && p.entity() == entity.as_deref())
-                        || names(&p.payload, op, &item_prefix);
-                }
-                // Proven ops keep the own-resolution and never-winning-`by` exemptions.
-                if p.kind == "front.review_resolve" && p.v == 2 {
-                    let own = p.payload["review_id"].as_str().is_some_and(|r| is_item_of(r, &item_prefix));
-                    let won = st.ever_won.contains(&p.id) || st.provisional.contains(&p.id);
-                    return !own && names(&p.payload["by"], op, &item_prefix) && won;
-                }
-                (entity.is_some() && p.entity() == entity.as_deref()) || names(&p.payload, op, &item_prefix)
-            });
-            if !named {
-                never_applied.insert(op.clone());
-            }
+            candidates.insert(op, st.remap_at.get(op).map(|&i| st.remaps[i].remap.id.as_str()));
         }
+        let won = |id: &str| st.ever_won.contains(id) || st.provisional.contains(id);
+        never_applied = unnamed(ops, candidates, &|id| st.is_unproven_id(id), &won);
     }
 
     let remap_out: BTreeSet<String> =
@@ -2090,3 +2100,6 @@ fn finish(
         pub_with_unproven,
     }
 }
+
+#[cfg(test)]
+mod tests;

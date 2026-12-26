@@ -2517,8 +2517,21 @@ nothing else in it; an op sent alone is a group of one. `ingest::admit_erase_gro
 the unit's savepoint, at the op that finds all the others stored, over the account's whole ledger and the
 erase fence (`Ledger::never_applied`, 1–3 above): the group must name **exactly** the items O is held by
 (`held:<O>`, its `#lineage`, its `#unsettled`). A push is judged under the write lock, so the frontier's ledger
-is asked first, which holds nearly every refusal, and the whole log is read only for an O that nothing else
-refuses, for that O alone. Refused, nothing of the unit is stored:
+is asked first, which holds nearly every refusal, and the whole log is asked only about an O that nothing else
+refuses.
+
+**One push, one reading of the whole log** (`ingest::PushErases`). The answer is for every held op at once,
+and is kept for the push, never longer. The push reads it before it takes the write lock, so other
+writers don't wait for a long log. Under the lock it is used only while the log is still what was read: same
+`purge_generation` and erase fence, same signature of the ledger, and no `front.*`, `remap.*` or
+`identity.holds_on` op of the account past the seq read to, the push's own and the server's included. The
+push's own erases are the exception: each names its own O alone, and that O names nothing any more, so the
+answer can only be too strict for the others. If it doesn't stand, it is read again under the lock, once for a
+push. A push may ask for 50 groups (`MAX_ERASES`). What is over that, or would need a second reading under
+the lock, is **held, not refused**: `rate_limited` with a wait of a second, the whole unit
+(`unit_waiting`), nothing of it stored, and the device sends it again by itself.
+
+Refused, nothing of the unit is stored:
 
 | Refused | Code |
 | --- | --- |
@@ -2567,7 +2580,11 @@ is valid. It
 If any of it fails, nothing is stored and the group is refused (`unprocessable`; a busy database: the push is
 tried again). **After the commit** (`purge::finish_held_erases`; the push does it at once, or else the next
 erase, purge, backup or start) the account's export files are removed, the record is written to
-`data/purge.log`, once, and then taken out of the database. The commit is on the disk before the line is
+`data/purge.log`, once, and then taken out of the database. However late it is done, a CLI export that began
+after the erase stays: its folder's name has its time, and `chorus-server export` keeps nothing that a purge
+overlapped (`exports::write_files`). If it can't be done, the record waits and `/admin/health` counts it; a
+backup is taken all the same, for the snapshot has the tombstone and the record, and an operator's purge is
+finished all the same. The commit is on the disk before the line is
 written, so the log never names an op that a power cut gave back. Any number of records may wait: one erase
 never keeps another from being admitted, and `purge::pending` doesn't count them. The database file is
 rewritten (`VACUUM`, so that free pages and the WAL keep nothing) by the next backup, before it takes its copy,

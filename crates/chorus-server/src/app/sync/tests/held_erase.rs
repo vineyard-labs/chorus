@@ -805,8 +805,8 @@ fn every_caller_gets_the_one_answer_about_every_change() {
     }
 }
 
-/// Judging an erase reads the account's whole log only when nothing else refuses it, and then once: a push of
-/// erases that can't be admitted costs what as many switches cost, however long the log is.
+/// Judging an erase reads the account's whole log only when nothing else refuses it. A push reads it once for all
+/// of its erases, admitted or refused, and before it takes the write lock.
 #[test]
 fn only_an_erase_that_nothing_refuses_reads_the_whole_log() {
     let a = Account::new();
@@ -818,17 +818,166 @@ fn only_an_erase_that_nothing_refuses_reads_the_whole_log() {
     release.payload["companion_action"] = json!("release");
     a.take(2, release);
     let cost = |ops: Vec<Op>| {
-        let before = crate::held::whole_loads_for_test();
+        let (before, locked) = (crate::held::whole_loads_for_test(), crate::held::locked_loads_for_test());
         let answers = a.codes(2, ops);
+        assert_eq!(crate::held::locked_loads_for_test(), locked, "none under the write lock");
         (answers, crate::held::whole_loads_for_test() - before)
     };
-    let many: Vec<Op> = (0..200).map(|_| a.erase(&whole(&applied))).collect();
-    assert_eq!(cost(many), (vec![ALREADY_APPLIED.to_string(); 200], 0));
+    for _ in 0..4 {
+        let many: Vec<Op> = (0..50).map(|_| a.erase(&whole(&applied))).collect();
+        assert_eq!(cost(many), (vec![ALREADY_APPLIED.to_string(); 50], 0));
+    }
     assert_eq!(cost(vec![a.erase(&whole(&one))]), (vec!["forbidden".into()], 0), "not the reason it waits");
     assert_eq!(cost(vec![a.erase(&whole(&remap))]), (vec!["forbidden".into()], 0), "its edits are made");
     // whether another op names it is asked of every op
     assert_eq!(cost(vec![a.erase(&lineage(&set_aside))]), (vec!["forbidden".into()], 1));
-    assert_eq!(cost(vec![a.erase(&lineage(&one)), a.erase(&lineage(&two))]), (vec!["ok".into(); 2], 2));
+    let named: Vec<Op> = (0..50).map(|_| a.erase(&lineage(&set_aside))).collect();
+    assert_eq!(cost(named), (vec!["forbidden".into(); 50], 1), "nor many of them more than one");
+    assert_eq!(cost(vec![a.erase(&lineage(&one)), a.erase(&lineage(&two))]), (vec!["ok".into(); 2], 1));
+}
+
+/// What the whole log said counts as long as the log is what was read. An op that came since may name any change,
+/// whoever sent it and in this push or not; and a purge or a restore window takes from what may be deleted.
+#[test]
+fn an_answer_from_the_whole_log_is_not_used_once_the_log_moved() {
+    let ident = [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4];
+    for what in ["nothing", "named", "a purge", "the fence", "another account"] {
+        let a = Account::new();
+        let (one, two) = (a.held_switch(), a.held_switch());
+        let erases = [a.erase(&lineage(&one)), a.erase(&lineage(&two))];
+        let ahead = ingest::PushErases::read_ahead(&a.f.s.db.read(Class::Other), &id(1), &erases).unwrap();
+        match what {
+            "named" => drop(a.take(3, a.placement(2, &lineage(&two)))),
+            "a purge" => drop(crate::purge::bump_generation(&a.f.s.db.write(Class::Other)).unwrap()),
+            "the fence" => {
+                let conn = a.f.s.db.write(Class::Other);
+                crate::held::advance_erase_fence(&conn, two.seq.unwrap()).unwrap();
+            }
+            "another account" => {
+                let mut theirs = a.op("front.change", 1, Some(id(9)), a.switch(1).payload);
+                (theirs.scope, theirs.payload["entries"]) = (format!("account:{}", id(9)), json!([]));
+                assert_eq!(codes(&a.push_as(9, 4, &ident, vec![theirs], false)), ["ok"]);
+            }
+            _ => {}
+        }
+        let conn = a.f.s.db.write(Class::Other);
+        let sess = ingest::Session {
+            caps: ident.iter().map(|c| c.to_string()).collect(),
+            account_id: id(1),
+            device_id: id(2),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let locked = crate::held::locked_loads_for_test();
+        let answers = erases.map(|o| {
+            let push = ingest::InPush { erases: &ahead, unit: None };
+            let ack = ingest::accept_uncounted(&conn, &sess, o, BASE + 90_000, false, push).unwrap().0;
+            codes(&[ack]).remove(0)
+        });
+        let want = match what {
+            "named" => ["ok", "forbidden"],
+            // (the fence: from a restored copy, up to the second change)
+            "the fence" => ["forbidden", "forbidden"],
+            _ => ["ok", "ok"],
+        };
+        assert_eq!(answers, want, "{what}");
+        let again = crate::held::locked_loads_for_test() - locked;
+        assert_eq!(again, u64::from(!["nothing", "another account"].contains(&what)), "{what}: read again, once");
+    }
+}
+
+/// The same inside one push. Its own deletions leave the answer standing; any other op of the account that the
+/// ledger reads doesn't. Under the lock the log is read once, and what would need it again comes in the
+/// next push.
+#[test]
+fn an_op_between_two_erases_of_a_push_is_not_missed() {
+    let a = Account::new();
+    let held: Vec<Op> = (0..5).map(|_| a.held_switch()).collect();
+    let erase = |n: usize| a.erase(&lineage(&held[n]));
+    let loads = || (crate::held::whole_loads_for_test(), crate::held::locked_loads_for_test());
+    let before = loads();
+    let last = [erase(2), erase(3)];
+    let names = a.placement(2, &lineage(&held[4]));
+    let push = vec![erase(0), names, erase(4), erase(1), a.switch(4), last[0].clone(), last[1].clone()];
+    let answers = a.push(2, push);
+    assert_eq!(codes(&answers), ["ok", "ok", "forbidden", "ok", "ok", "rate_limited", "rate_limited"]);
+    let later = answers[5].error.as_ref().unwrap();
+    assert!(later.retry && later.retry_after_ms.is_some_and(|ms| ms > 0), "{later:?}");
+    assert_eq!((loads().0 - before.0, loads().1 - before.1), (2, 1));
+    assert_eq!(a.codes(2, last.to_vec()), ["ok", "ok"], "as they were, in the next push");
+}
+
+/// A refused decision is taken back, and the next op gets its seq. What was read while it was stored must not
+/// take that op for it.
+#[test]
+fn an_answer_read_inside_a_refused_unit_does_not_hide_the_next_op() {
+    let a = Account::new();
+    let other = a.held_switch();
+    let held = a.held_twice();
+    // (`held_twice` lasts until an op is stored, so the log moves by one that no fold follows)
+    let conn = a.f.s.db.write(Class::Other);
+    let mut names = a.placement(2, &whole(&held));
+    names.payload["note"] = json!("names it");
+    let push = ingest::PushErases::default();
+    let sess = ingest::Session {
+        caps: [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4].map(String::from).to_vec(),
+        account_id: id(1),
+        device_id: id(2),
+        sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let both = unit(vec![a.erase(&whole(&held)), a.erase(&lineage(&held))]);
+    let seq = crate::oplog::max_seq(&conn, &other.scope).unwrap();
+    let undone = crate::db::savepoint(&conn, "refused", || -> anyhow::Result<()> {
+        let group = ingest::EraseGroup::of(&both);
+        for o in &both {
+            let push = ingest::InPush { erases: &push, unit: Some(&group) };
+            let ack = ingest::accept_uncounted(&conn, &sess, o.clone(), BASE + 90_000, false, push)?.0;
+            assert_eq!(ack.error, None);
+        }
+        anyhow::bail!("refused after all")
+    });
+    assert_eq!(undone.unwrap_err().to_string(), "refused after all");
+    assert_eq!(crate::oplog::max_seq(&conn, &other.scope).unwrap(), seq);
+    let one = |o: Op| {
+        let push = ingest::InPush { erases: &push, unit: None };
+        codes(&[ingest::accept_uncounted(&conn, &sess, o, BASE + 91_000, false, push).unwrap().0]).remove(0)
+    };
+    assert_eq!(one(a.placement(2, &lineage(&other))), "ok");
+    assert_ne!(one(a.erase(&lineage(&other))), "ok", "it is named now");
+    drop(conn);
+    assert_eq!(a.codes(2, vec![a.erase(&lineage(&other))]), ["forbidden"]);
+}
+
+/// One push deletes so many changes and no more: each is folded and signed while nobody else can write. The rest
+/// is held whole, unit by unit, nothing of it is stored, and it is taken as it is in the pushes after.
+#[test]
+fn a_push_deletes_so_many_and_holds_the_rest_whole() {
+    let a = Account::new();
+    let held: Vec<Op> = (0..60).map(|_| a.held_switch()).collect();
+    let mut push: Vec<Op> = held.iter().map(|o| a.erase(&lineage(o))).collect();
+    // two parts (one of them names nothing it is held by): held like the others, not refused
+    let parts = unit(vec![a.erase(&lineage(&held[59])), a.erase(&whole(&held[59]))]);
+    push.splice(59.., parts.clone());
+    let rename = a.op("member.set", 1, Some(member(5)), json!({"name": "after"}));
+    push.push(rename.clone());
+    assert_eq!(push.len(), 62);
+
+    let answers = a.push(2, push.clone());
+    let got = codes(&answers);
+    assert_eq!(got[..50], vec!["ok"; 50]);
+    assert_eq!(got[50..59], vec!["rate_limited"; 9]);
+    assert_eq!(got[59..61], ["unit_waiting", "rate_limited"]);
+    assert_eq!(got[61], "ok", "what deletes nothing goes on");
+    for held in &answers[50..61] {
+        let error = held.error.as_ref().unwrap();
+        assert!(error.retry && error.retry_after_ms.is_some_and(|ms| ms > 0), "{error:?}");
+        assert!(a.stored(&held.id).is_none());
+    }
+    assert!(held[..50].iter().all(|o| a.erased(&o.id)) && !held[50..].iter().any(|o| a.erased(&o.id)));
+
+    let rest = a.codes(2, push[50..].to_vec());
+    assert_eq!(rest[..9], vec!["ok"; 9]);
+    assert_eq!(rest[9..], ["unit_refused", "forbidden", "ok"], "judged now, and it was not what waits");
+    assert_eq!(a.admitted().len(), 59);
 }
 
 /// An erase that waited on its device (kept back, or offline) while the person decided about the change again:

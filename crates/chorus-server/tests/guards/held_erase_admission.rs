@@ -28,7 +28,10 @@ const RULES: &[Rule] = &[
     (
         "never_applied",
         &[
-            (ERASE, "admit_erase_group"),
+            // what a push keeps of it: the field, what fills it and the one question
+            (ERASE, ""),
+            (ERASE, "read"),
+            (ERASE, "admits"),
             // what fills it: the field, and the fold of the whole log
             (FOLD, ""),
             (FOLD, "finish"),
@@ -41,8 +44,8 @@ const RULES: &[Rule] = &[
             (DEVICE, "can_erase"),
         ],
     ),
-    // the answer for one op, over the whole log under the write lock
-    ("load_ledger_to_erase", &[(SERVER_HELD, "load_ledger_to_erase"), (ERASE, "admit_erase_group")]),
+    // the answer over the whole log, read once for a push
+    ("load_ledger_to_erase", &[(SERVER_HELD, "load_ledger_to_erase"), (ERASE, "read")]),
     ("admit_erase_group", &[(ERASE, "admit_erase_group"), (INGEST, ""), (INGEST, "judge")]),
     (
         "erase_never_applied_held_op",

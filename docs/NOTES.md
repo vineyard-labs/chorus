@@ -1108,6 +1108,9 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **An erase is judged twice.** When its ops are stored O has no marker yet, so they count for nothing; a replay
   of the log sees the marker from the start and counts them (`ever_won`). `held::sign_after_erase` therefore
   puts `through_seq` back to before the group and lets the fold judge them again (replay seed 7 found it).
+- **What a push read stands for the seqs it read, not for those it may take back** (`ingest::PushErases`). A
+  refused unit is rolled back and the next op gets its seq: an answer read while the unit's ops were stored
+  must stop before them, or an op that names the change goes unseen.
 - **A line in `purge.log` must not outlive its commit.** The server runs WAL with `synchronous=NORMAL`: a power
   cut can take back a commit that was already acted on, and the seqs in the line would then belong to
   other ops, which a restore would refuse to bring back. So the record is confirmed by a commit with

@@ -539,17 +539,20 @@ fn history(seed: u64, without: Without, verbose: bool, seen: &mut Seen) -> Resul
             (Err(a), Err(b)) if a == b => return Ok(()),
             (Ok(w), Ok(Ok(f))) => {
                 same(&f, &w).map_err(|e| tag(&format!("read: {e}")))?;
-                // the answer for one op is the whole ledger's for it (a held one, or one that is not)
-                let asked = w.items.get(seen.reads as usize % (w.items.len() + 1)).map_or(&o.id, |i| &i.op_id);
-                let one = held::restore_evidence_to_erase(ACCT, &g.log, &now, &g.unproven, asked);
-                let one = one.map_err(&tag)?;
-                same(&Ledger { never_applied: Default::default(), ..one.clone() }, &w)
-                    .map_err(|e| tag(&format!("asked for {asked}: {e}")))?;
-                let want: Set<String> = w.never_applied.iter().filter(|id| *id == asked).cloned().collect();
-                if one.never_applied != want {
-                    return Err(tag(&format!("{asked} may be erased: {:?}, not {want:?}", one.never_applied)));
+                // what may be erased is a held op that nothing applied and no other op names
+                for asked in w.items.iter().map(|i| &i.op_id).collect::<Set<_>>() {
+                    let may = w.never_applied.contains(asked);
+                    let named = g.log.iter().any(|p| {
+                        p.id != *asked && p.kind != "front.review_resolve" && p.payload.to_string().contains(&**asked)
+                    });
+                    if may && (named || now.applied.contains(asked) || g.unproven.contains(asked)) {
+                        return Err(tag(&format!("{asked} may be erased")));
+                    }
+                    seen.asked[usize::from(!may)] += 1;
                 }
-                seen.asked[usize::from(want.is_empty())] += 1;
+                if let Some(id) = w.never_applied.iter().find(|id| w.items.iter().all(|i| i.op_id != **id)) {
+                    return Err(tag(&format!("{id} may be erased and is not held")));
+                }
                 seen.items += w.items.len() as u64;
             }
             (w, f) => {

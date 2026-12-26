@@ -1570,6 +1570,7 @@ fn push(
     if let Some(gate) = test_hooks::held(&test_hooks::HOLD_PUSH, &batch) {
         gate.wait();
     }
+    let erases = read_erases_ahead(s, sess, &ops, restore);
     // Keep the writer through commit and fan-out. Hello publishes its generation under the
     // same writer, and fence_current releases the socket lock as soon as it reads the generation.
     let fenced_writer = fence.map(|_| s.db.write(Class::Ingest));
@@ -1625,7 +1626,8 @@ fn push(
     let mut ops = ops.into_iter().peekable();
     while let Some(o) = ops.next() {
         if restore || o.unit.is_empty() {
-            let (r, new) = accept_held(&t, sess, o, now, restore, &mut held, None)?;
+            let (r, new) =
+                accept_held(&t, sess, o, now, restore, &mut held, ingest::InPush { erases: &erases, unit: None })?;
             results.push(r);
             fresh.extend(new);
             continue;
@@ -1635,7 +1637,7 @@ fn push(
         while let Some(next) = ops.next_if(|n| n.unit == run[0].unit) {
             run.push(next);
         }
-        let (rs, new, outcomes) = accept_unit(&t, sess, run, now, &mut held)?;
+        let (rs, new, outcomes) = accept_unit(&t, sess, run, now, &mut held, &erases)?;
         // counted once, by the unit's final answers (Astra d547 r2)
         for o in &outcomes {
             o.count();
@@ -1674,6 +1676,21 @@ fn push(
     Ok(SocketStep::Continue)
 }
 
+/// What a push that deletes held changes for good asks the account's whole log (IDENTITY §8.7), read while others
+/// can write. If it can't be read here, the push reads it under the write lock.
+fn read_erases_ahead(s: &AppState, sess: &ingest::Session, ops: &[Op], restore: bool) -> ingest::PushErases {
+    let asks = !restore && ops.iter().any(chorus_core::identity::held::is_erase);
+    if !asks || cooldown_left(s, &sess.device_id).is_some() {
+        return ingest::PushErases::default();
+    }
+    let read =
+        s.db.snapshot(Class::Ingest).and_then(|conn| ingest::PushErases::read_ahead(&conn, &sess.account_id, ops));
+    read.unwrap_or_else(|error| {
+        tracing::warn!(error = %format!("{error:#}"), "the held changes could not be read before the push");
+        ingest::PushErases::default()
+    })
+}
+
 /// What "Delete forever" leaves to do once it is committed and the devices are told (IDENTITY §8.7): export
 /// files, `purge.log`. The writer is free while files are written. Nothing is lost if it fails or if another
 /// finisher is at work: the record stays in the database for the next deletion, purge, backup or start.
@@ -1694,7 +1711,7 @@ fn finish_held_erases(s: &AppState) {
 type Held = Vec<(&'static str, String, String, i64)>;
 
 /// One op of a push, held when it names what an earlier op of the batch was held on (SYNC §6.5).
-/// `unit`: the op is of a unit (D-547), which deletes this for good; it is not counted yet.
+/// `push`: what the push deletes for good. An op of a unit (D-547) is not counted yet.
 fn accept_held(
     t: &Connection,
     sess: &ingest::Session,
@@ -1702,7 +1719,7 @@ fn accept_held(
     now: i64,
     restore: bool,
     held: &mut Held,
-    unit: Option<&ingest::EraseGroup>,
+    push: ingest::InPush<'_>,
 ) -> anyhow::Result<(chorus_core::sync::AckResult, Option<ingest::Accepted>)> {
     // a unit (D-547) is how a device sent it: never stored or sent on, a restore re-push included
     // (Helium r2 H2)
@@ -1729,10 +1746,10 @@ fn accept_held(
         }
     }
     let held_info = held_entity(&o);
-    let (r, new) = match unit {
-        None => ingest::accept(t, sess, o, now, restore)?,
-        Some(erases) => ingest::accept_uncounted(t, sess, o, now, restore, erases)?,
-    };
+    let (r, new) = ingest::accept_uncounted(t, sess, o, now, restore, push)?;
+    if push.unit.is_none() {
+        ingest::Outcome::of(&r, new.is_some()).count();
+    }
     if let Some(error) = &r.error
         && error.retry
         && let Some((table, entity)) = held_info
@@ -1768,6 +1785,7 @@ fn accept_unit(
     run: Vec<Op>,
     now: i64,
     held: &mut Held,
+    erases: &ingest::PushErases,
 ) -> anyhow::Result<(Vec<chorus_core::sync::AckResult>, Vec<ingest::Accepted>, Vec<ingest::Outcome>)> {
     use ingest::Outcome;
     // the shape, then whether it arrived whole: the one check, the reference server's too (D-443);
@@ -1784,7 +1802,8 @@ fn accept_unit(
         return Ok((refused, Vec::new(), outcomes));
     }
     let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
-    let erases = ingest::EraseGroup::of(&run);
+    let group = ingest::EraseGroup::of(&run);
+    let push = ingest::InPush { erases, unit: Some(&group) };
     let held_before = held.len();
     // one savepoint for the whole unit, through the one place a write transaction begins (D-519):
     // a refused unit leaves as an error, so `db::savepoint` rolls all of it back
@@ -1796,7 +1815,7 @@ fn accept_unit(
         let mut before = BTreeSet::new();
         for o in run {
             // counted once, by the final answer, below
-            let (r, new) = accept_held(t, sess, o, now, false, held, Some(&erases))?;
+            let (r, new) = accept_held(t, sess, o, now, false, held, push)?;
             if r.error.is_none() && new.is_none() {
                 before.insert(r.id.clone());
             }

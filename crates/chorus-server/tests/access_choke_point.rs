@@ -2171,8 +2171,9 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         (HELD, "replay_mismatch"),
         (REPAIR, "refold"),
     ];
-    /// Who asks whether a change may be deleted for good: the admission of "Delete forever" (IDENTITY §8.7).
-    const TO_ERASE: &[(&str, &str)] = &[("crates/chorus-server/src/ingest/erase.rs", "admit_erase_group")];
+    /// Who asks whether a change may be deleted for good: the admission of "Delete forever" (IDENTITY §8.7), which
+    /// keeps the answer for its push.
+    const TO_ERASE: &[(&str, &str)] = &[("crates/chorus-server/src/ingest/erase.rs", "read")];
     /// `fold_frontier_now`: the ledger before and after a change is deleted for good.
     const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load"), (HELD, "fold_frontier_now")];
     /// Who folds the ledger's ops (core's `held::fold`, `fold_with_unproven`, `restore_*`, `fold_frontier`).
@@ -2262,7 +2263,6 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             ("load_frontier", FRONTIER_LOADS),
             ("fold_with_unproven", LEDGER_FOLDS),
             ("restore_evidence", LEDGER_FOLDS),
-            ("restore_evidence_to_erase", LEDGER_FOLDS),
             ("restore_frontier", LEDGER_FOLDS),
             ("fold_frontier", LEDGER_FOLDS),
         ] {
@@ -2546,8 +2546,13 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         ),
         (
             "crates/chorus-server/src/project.rs",
-            "fn bad(c: &Connection) { let _ = held::load_ledger_to_erase(c, a, op); }",
+            "fn bad(c: &Connection) { let _ = held::load_ledger_to_erase(c, a); }",
             "planted erase-admission ledger outside its caller",
+        ),
+        (
+            "crates/chorus-server/src/ingest/erase.rs",
+            "fn admit_erase_group(c: &Connection) { let _ = crate::held::load_ledger_to_erase(c, a); }",
+            "planted erase-admission ledger read again for each change of a push",
         ),
         (
             "crates/chorus-server/src/ingest/erase.rs",
@@ -2556,8 +2561,8 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         ),
         (
             "crates/chorus-server/src/ingest/erase.rs",
-            "fn admit_erase_group() { let _ = core_held::restore_evidence_to_erase(a, &ops, &ev, &u, op); }",
-            "planted fold for one op outside held.rs",
+            "fn admit_erase_group() { let _ = core_held::restore_evidence(a, &ops, &ev, &u); }",
+            "planted fold in the erase admission",
         ),
         (
             "crates/chorus-server/src/a_new_module.rs",

@@ -610,7 +610,7 @@ fn a_unit_counts_each_op_once_by_its_final_answer() {
     let text = |n: u64| make(n, sx.clone(), "message.send", json!({"channel_id": ch, "text": "hi", "authors": []}));
     assert_eq!(ingest::accept(&conn, &sess, text(50), now, false).unwrap().0.error, None);
     let mut held = Vec::new();
-    let mut decide = |run: Vec<Op>| accept_unit(&conn, &sess, run, now, &mut held).unwrap().2;
+    let mut decide = |run: Vec<Op>| accept_unit(&conn, &sess, run, now, &mut held, &Default::default()).unwrap().2;
     // [fresh, slow]: two held
     let outcomes = decide(unit(vec![member(51), text(52)]));
     assert_eq!(outcomes, vec![Outcome::Held("unit_waiting".into()), Outcome::Held("slow_mode".into())]);
@@ -2544,7 +2544,7 @@ fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
     let mut foreign = make(22, "member.create", 1, Some(m(9)), json!({"name": "x"}));
     foreign.scope = format!("account:{}", id(9));
     let run = unit(vec![rep.clone(), placing(21, &[&rep]), foreign]);
-    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 100_000, &mut held).unwrap();
+    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 100_000, &mut held, &Default::default()).unwrap();
     assert!(answers.iter().all(|r| r.error.is_some()) && fresh.is_empty(), "{answers:?}");
     assert_eq!(state(), before, "a refused unit must leave the ledger and everything read from it alone");
     assert!(current().is_empty());
@@ -2553,7 +2553,7 @@ fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
     // the resolution first: it waits for its replacement inside the unit
     let rep = replacement(30, 2);
     let run = unit(vec![placing(29, &[&rep]), rep]);
-    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 200_000, &mut held).unwrap();
+    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 200_000, &mut held, &Default::default()).unwrap();
     assert!(answers.iter().all(|r| r.error.is_none()), "{answers:?}");
     assert_eq!(fresh.len(), 2);
     assert_eq!(current(), vec![m(2)], "the placement is published once the unit is in");

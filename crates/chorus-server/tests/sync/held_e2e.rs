@@ -762,6 +762,55 @@ async fn held_erase_reaches_offline_device_through_evidence() {
     drop(s);
 }
 
+/// The person clears a long list of waiting changes, offline. One push deletes no more than so many of them, and
+/// says "later" for the rest; the device brings all of them there by itself, without a refusal, an error shown or
+/// a word from the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_hundred_held_erases_get_through_by_themselves() {
+    let dir = common::TestDir::new("held-e2e-many");
+    let s = serve(config(dir.join("data"), &dir.join("backups")), true).await;
+    let sys = enrol(&s, auth::InviteKind::System, 63, "stars").await;
+    let mut phone = Dev::new("phone", &sys, 1);
+    phone.connect(&s).await;
+    phone.drain().await;
+    let set = held_account(&mut phone, ["Zed", "Zia", "Zoe", "Kit"]).await;
+    let zed = set.id("Zed").to_string();
+    for _ in 0..200 {
+        switch(&mut phone, &zed).await;
+    }
+    phone.drain().await;
+    let items = held_items(&s, &phone.account());
+    assert_eq!(items.len(), 200);
+
+    phone.drop_socket();
+    let scope = phone.own_scope();
+    for item in &items {
+        let payload = json!({"review_id": item.item_id, "resolution": "erase"});
+        phone.write("front.review_resolve", &scope, None, payload).await;
+    }
+    phone.connect(&s).await;
+    let (mut answered, started) = (Vec::new(), std::time::Instant::now());
+    while !held_items(&s, &phone.account()).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(60), "{} are left", held_items(&s, &phone.account()).len());
+        // the host's timer
+        let out = phone.replica.tick(chorus_server::now_ms());
+        phone.send(out).await;
+        for f in phone.frames().await {
+            if let Frame::Ack { results, .. } = f {
+                answered.extend(results.into_iter().filter_map(|r| r.error));
+            }
+        }
+    }
+    phone.drain().await;
+    assert!(answered.len() >= 150 && answered.iter().all(|e| e.retry && e.code == "rate_limited"), "{answered:?}");
+    assert!(phone.replica.refusals().is_empty(), "{:?}", phone.replica.refusals());
+    agree(&s, &mut phone, "after them all");
+    let log = std::fs::read_to_string(s.cfg.server.data_dir.join("purge.log")).unwrap();
+    assert_eq!(log.lines().count(), 200, "each once");
+    drop(phone);
+    drop(s);
+}
+
 // ─── shared helpers of the restore tests ─────────────────────────────────────
 
 /// Restore `snap` into a new data directory under `root` and serve it.

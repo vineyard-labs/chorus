@@ -12,10 +12,10 @@ use crate::space_fronts::Cause;
 use crate::{db, oplog, project};
 
 mod erase;
-pub use erase::EraseGroup;
 #[cfg(test)]
 pub(crate) use erase::tests::admitted as admitted_for_test;
 pub(crate) use erase::{Admitted, Erase, admit_erase_group};
+pub use erase::{EraseGroup, InPush, MAX_ERASES, PushErases};
 
 /// Stored v1 target for sparse writes.
 pub(crate) fn stored_target(
@@ -106,23 +106,24 @@ pub fn accept(
     now: i64,
     restore: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    let (result, new) = accept_op(conn, s, o, now, restore, None)?;
+    let (result, new) =
+        accept_uncounted(conn, s, o, now, restore, InPush { erases: &PushErases::default(), unit: None })?;
     Outcome::of(&result, new.is_some()).count();
     Ok((result, new))
 }
 
-/// [`accept`] for an op of a unit (D-547), without counting it: its answer is not final yet, and is
-/// counted once after the unit is decided (Astra d547 r2). `erases`: what the whole unit deletes for good
-/// ([`admit_erase_group`]). The caller stores all of the unit or none of it.
+/// [`accept`] for an op of a push, without counting it: the answer of an op of a unit (D-547) is not final
+/// yet, and is counted once after the unit is decided (Astra d547 r2). `push`: what the push and the whole unit
+/// delete for good ([`admit_erase_group`]). The caller stores all of the unit or none of it.
 pub fn accept_uncounted(
     conn: &Connection,
     s: &Session,
     o: Op,
     now: i64,
     restore: bool,
-    erases: &EraseGroup,
+    push: InPush<'_>,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    accept_op(conn, s, o, now, restore, Some(erases))
+    accept_op(conn, s, o, now, restore, push)
 }
 
 /// How an op's final answer counts in the metrics (`chorus_ops_total`): each op once.
@@ -210,7 +211,7 @@ fn accept_op(
     o: Op,
     now: i64,
     restore: bool,
-    unit: Option<&EraseGroup>,
+    push: InPush<'_>,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     use crate::accounts::Gate;
     // A duplicate is answered with its stored stamp only to its own account (a server-made op to
@@ -281,7 +282,7 @@ fn accept_op(
         // in Sync issues for good, where this one is sent again after the update, behind the message.
         Gate::Level if !preserved => {
             if crate::accounts::below_level_may_push(&o, &s.device_id) {
-                let answer = judge(conn, s, o.clone(), now, mode, id_taken, unit)?;
+                let answer = judge(conn, s, o.clone(), now, mode, id_taken, push)?;
                 if answer.0.error.as_ref().is_none_or(|e| e.retry) {
                     return Ok(answer);
                 }
@@ -298,7 +299,7 @@ fn accept_op(
                 let site = crate::perms::LiveSite::LevelGate;
                 return Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)));
             }
-            judge(conn, s, o, now, mode, id_taken, unit)
+            judge(conn, s, o, now, mode, id_taken, push)
         }
     }
 }
@@ -324,8 +325,8 @@ impl Replay {
 }
 
 /// Everything [`accept_op`] asks once the device itself may push: [`refusal_of`] (the op's shape
-/// and its gates), whether a "Delete forever" may be taken ([`admit_erase_group`]; `unit`: what the
-/// op's unit deletes, `None` for an op sent alone), then storing it.
+/// and its gates), whether a "Delete forever" may be taken ([`admit_erase_group`]; `push`: what the
+/// op's push and unit delete), then storing it.
 fn judge(
     conn: &Connection,
     s: &Session,
@@ -333,12 +334,12 @@ fn judge(
     now: i64,
     mode: Replay,
     id_taken: bool,
-    unit: Option<&EraseGroup>,
+    push: InPush<'_>,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     if let Some(ack) = refusal_of(conn, s, &o, now, mode)? {
         return Ok((ack, None));
     }
-    let erase = match admit_erase_group(conn, &o, unit, mode.flagged)? {
+    let erase = match admit_erase_group(conn, &o, push, mode.flagged)? {
         Ok(erase) => erase,
         Err(denial) => return Ok(refused(&o, denial)),
     };

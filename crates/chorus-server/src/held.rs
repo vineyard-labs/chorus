@@ -574,12 +574,20 @@ fn purged_statements() -> [String; 2] {
 
 thread_local! {
     static WHOLE_LOADS: Cell<u64> = const { Cell::new(0) };
+    /// Those of them on a connection that may write: on a server, under the write lock.
+    static LOCKED_LOADS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How often this thread read an account's whole log for its ledger. Every whole fold starts with one.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn whole_loads_for_test() -> u64 {
     WHOLE_LOADS.with(Cell::get)
+}
+
+/// [`whole_loads_for_test`], of those that kept the writer.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn locked_loads_for_test() -> u64 {
+    LOCKED_LOADS.with(Cell::get)
 }
 
 /// One row of `LEDGER_COLUMNS` as an op, with whether its provenance is unproven; `None`: a pref that
@@ -656,6 +664,9 @@ pub(crate) fn load_whole_log(
     overrides: Option<&PurgeOverrides>,
 ) -> anyhow::Result<(Vec<Op>, BTreeSet<String>)> {
     WHOLE_LOADS.with(|c| c.set(c.get() + 1));
+    if !read_only(conn)? {
+        LOCKED_LOADS.with(|c| c.set(c.get() + 1));
+    }
     let scope = format!("account:{account}");
     let mut st = conn.prepare_cached(&format!(
         "SELECT {LEDGER_COLUMNS} FROM op WHERE scope = ?1 AND status = 'applied' AND {LEDGER_KINDS}
@@ -1631,26 +1642,50 @@ pub fn load_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Le
     load(conn, account, Over::Frontier)
 }
 
-/// [`load_ledger`] folded over the whole log, so `never_applied` is filled, for every held op of the account.
-/// Every other reader takes [`load_ledger`], which never says an op may be erased.
+/// [`load_ledger`] folded over the whole log, so `never_applied` is filled. Every other reader takes
+/// [`load_ledger`], which never says an op may be erased.
 pub fn load_whole_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
-    load(conn, account, Over::Log(None))
+    load(conn, account, Over::Log)
 }
 
-/// [`load_whole_ledger`] with `never_applied` answered for `op` alone: what D-262's erase admission asks, under
-/// the write lock. It reads the whole log, so it is asked last.
-pub(crate) fn load_ledger_to_erase(conn: &Connection, account: &str, op: &str) -> anyhow::Result<Option<Ledger>> {
-    load(conn, account, Over::Log(Some(op)))
+/// [`load_whole_ledger`] for D-262's erase admission, which asks it once for a push and keeps the answer
+/// (`ingest::PushErases`). `None` also while it can't be folded: nothing may be erased then.
+pub(crate) fn load_ledger_to_erase(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
+    load(conn, account, Over::Log)
+}
+
+/// The checkpoint's signature: it changes with everything that the account's ledger says.
+pub(crate) fn signature(conn: &Connection, account: &str) -> anyhow::Result<Option<String>> {
+    Ok(load_checkpoint(conn, account)?.map(|c| c.integrity_hash))
+}
+
+/// Whether the log of `account` has an op past `seq` that its ledger reads, other than `known`.
+pub(crate) fn ledger_moved(
+    conn: &Connection,
+    account: &str,
+    seq: i64,
+    known: &BTreeSet<String>,
+) -> anyhow::Result<bool> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT id FROM op WHERE scope = ?1 AND seq > ?2
+           AND (kind GLOB 'front.*' OR kind GLOB 'remap.*' OR ({HOLDS_ON_WHERE}))"
+    ))?;
+    let mut rows = st.query(params![format!("account:{account}"), seq])?;
+    while let Some(r) = rows.next()? {
+        if !known.contains(&r.get::<_, String>(0)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What an account's ledger is folded over.
-enum Over<'a> {
+enum Over {
     Frontier,
-    /// The whole log; `never_applied` is filled for this op alone, or for all.
-    Log(Option<&'a str>),
+    Log,
 }
 
-fn load(conn: &Connection, account: &str, over: Over<'_>) -> anyhow::Result<Option<Ledger>> {
+fn load(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Option<Ledger>> {
     if !is_enabled() || is_suppressed_for_import() {
         return Ok(None);
     }
@@ -1667,12 +1702,9 @@ fn load(conn: &Connection, account: &str, over: Over<'_>) -> anyhow::Result<Opti
             let (frontier, unproven) = load_frontier(conn, account, &evidence)?;
             fold_stored(conn, account, &evidence, (&frontier, &unproven), None)?
         }
-        Over::Log(asked) => {
+        Over::Log => {
             let (ops, unproven) = load_whole_log(conn, account, None)?;
-            match asked {
-                Some(op) => core_held::restore_evidence_to_erase(account, &ops, &evidence, &unproven, op),
-                None => core_held::restore_evidence(account, &ops, &evidence, &unproven),
-            }
+            core_held::restore_evidence(account, &ops, &evidence, &unproven)
         }
     };
     match folded {
