@@ -450,6 +450,8 @@ impl World {
         w.record_op_index(&ordered, facts);
         w.load_keys(&valid_ops, facts);
         w.load_accounts_and_identity_base(&proj, &valid_ops);
+        // (tombstones too: `needs_for` knows which of them still count)
+        w.load_needs(&ordered, held.ident3_enabled);
         w.load_spaces(&proj, &valid_ops, facts);
         w.load_channels_and_guest_grants(&proj, &ordered, facts);
         w.load_messages_and_attachments(&proj, &valid_ops, facts);
@@ -743,6 +745,41 @@ impl World {
         self.erased.retain(|id, _| !live_entities.contains(id));
     }
 
+    /// What each account needs of its devices (IDENTITY §11.1), under the release's capabilities, and `ident3` where
+    /// held review runs.
+    fn load_needs(&mut self, ordered: &[&Op], ident3: bool) {
+        let mut enabled = crate::sync::ENABLED_CAPS_FOR_RELEASE.to_vec();
+        if ident3 && !enabled.contains(&crate::sync::CAP_IDENT3) {
+            enabled.push(crate::sync::CAP_IDENT3);
+        }
+        let mut ops_by_account: BTreeMap<String, Vec<&Op>> = BTreeMap::new();
+        for &o in ordered {
+            if let Some(acct) = o.scope.strip_prefix("account:")
+                && (!o.kind.starts_with("key.") || self.facts.key_record_admitted(o))
+            {
+                ops_by_account.entry(acct.to_string()).or_default().push(o);
+            }
+        }
+        for (acct, acct_ops) in ops_by_account {
+            let derived = crate::sync::needs_for(acct_ops, &enabled);
+            if derived.is_empty() {
+                continue;
+            }
+            let acc = self.accounts.entry(acct.clone()).or_insert_with(|| AccountRecord {
+                id: acct,
+                kind: "system".into(),
+                exists: true,
+                ..AccountRecord::default()
+            });
+            for cap in derived {
+                if !acc.needs.iter().any(|n| n == &cap) {
+                    acc.needs.push(cap);
+                }
+            }
+            acc.needs.sort();
+        }
+    }
+
     fn load_accounts_and_identity_base(&mut self, proj: &model::Projection, valid_ops: &[&Op]) {
         if let Some(rows) = proj.rows.get("account") {
             for (id, row) in rows {
@@ -766,36 +803,12 @@ impl World {
                 }
             }
         }
-        let mut ops_by_account: BTreeMap<String, Vec<&Op>> = BTreeMap::new();
         for &o in valid_ops {
-            if let Some(acct) = o.scope.strip_prefix("account:")
-                && (!o.kind.starts_with("key.") || self.facts.key_record_admitted(o))
-            {
-                ops_by_account.entry(acct.to_string()).or_default().push(o);
-            }
             if o.kind == "remap.create"
                 && let Some(id) = o.entity()
             {
                 self.remaps.insert(id.to_string());
             }
-        }
-        for (acct, acct_ops) in ops_by_account {
-            let derived = crate::sync::needs_for(acct_ops, crate::sync::ENABLED_CAPS_FOR_RELEASE);
-            if derived.is_empty() {
-                continue;
-            }
-            let acc = self.accounts.entry(acct.clone()).or_insert_with(|| AccountRecord {
-                id: acct,
-                kind: "system".into(),
-                exists: true,
-                ..AccountRecord::default()
-            });
-            for cap in derived {
-                if !acc.needs.iter().any(|n| n == &cap) {
-                    acc.needs.push(cap);
-                }
-            }
-            acc.needs.sort();
         }
         for (id, row) in proj.rows.get("member").into_iter().flatten() {
             if !row.exists {

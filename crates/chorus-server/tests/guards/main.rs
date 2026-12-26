@@ -17,6 +17,7 @@ mod held_erase_choke_point;
 mod held_evidence_choke_point;
 mod held_key_choke_point;
 mod identity_release_writers;
+mod needs_choke_point;
 mod remap_unpack_choke_point;
 mod saved_state_choke_point;
 mod unit_choke_point;

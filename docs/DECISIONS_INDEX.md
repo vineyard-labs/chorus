@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 413 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 414 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -434,3 +434,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-554** *(A friend saw somebody up to the whole extra delay early when a mistake was corrected instead of undone.)*: Correcting a mistaken switch keeps the extra delay it had replaced (OWNER 2026-12-26; amends…
 - **D-555** *(Claude Opus 5.6 (design and review))*: A restore and what was deleted for good since its backup: the server's own record decides…
 - **D-556** *(Claude Opus 5.6 (design and review))*: Data that held review has run on is refused by a program without it (2026-12-26; IDENTITY…
+- **D-558** *(Claude Opus 5.6 (design and review))*: What an account needs has one answer (2026-12-27; IDENTITY §11.1; I2a2c step 10). (a) Every…

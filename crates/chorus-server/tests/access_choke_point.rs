@@ -805,6 +805,28 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::CodeWord("add_need")],
         allow: &[],
     },
+    // D-558: a projector that asks for its own ops misses those it returns early on, which the release's backfill
+    // counts. `identity/identity_needs.rs` runs every caller.
+    Rule {
+        name: "D-558: what an op makes its account need is asked once, before its projector (`project::needs_after`)",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/project.rs",
+                func: "needs_after",
+                reason: "the one place: every op, live and replayed",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/project.rs",
+                func: "entity_from",
+                reason: "a relation's patch means something only with the rest of its row",
+            },
+        ],
+        patterns: &[MatchKind::CodeWord("sync_needs"), MatchKind::CodeWord("sync_needs_with")],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/accounts.rs",
+            reason: "defines it, and asks for the backfill and for an admitted key record",
+        }],
+    },
     // IDENTITY §11.1 (R2a1, D-536, D-443): capability gating uses exact capability sets via
     // `sync::gates_met`, never numeric `ident_level` / `needs_ident_level` comparisons or parsing.
     Rule {

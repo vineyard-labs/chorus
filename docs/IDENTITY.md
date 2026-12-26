@@ -2918,6 +2918,13 @@ capabilities the account has used in `account.needs`, computed by one core choke
 (`chorus_core::sync::needs_for(ops_with_prefix, enabled_caps)`, D-443) shared by projection,
 rebuild, backfill migrations, the reference evaluator and device upgrade warnings (always passing
 identical account prefix context so sparse row overrides without `type_id` evaluate identically).
+**One answer (D-558):** an op counts because it is in the log, not because it won. The server asks for every
+applied op, live and in a replay, before the op's own projector (`project::needs_after` →
+`accounts::sync_needs`), since a projector may return early: a preference that loses to a later one, a
+tombstone, a kind without rows. So acceptance, import, purge, rebuild, backfill, the backup's comparison and the
+reference evaluator agree. Two kinds are asked where more is known: a key record where it is admitted, and a
+`relationship.set` or `reltype.set` with the rest of its row. `ident3` is in `enabled_caps` exactly when
+held review runs here (`held::enabled_caps`, which the Welcome names too).
 **Atomic per-release activation:** each capability (`ident4`, `ident1`, `ident3`, `ident4m`) enters
 `enabled_caps` and is backfilled **atomically in the deploy that supports it** (never activating an
 unshipped capability early, and always preserving previously recorded `account.needs` on replay);
@@ -2928,7 +2935,7 @@ each client states every capability it implements and enables gated writers **on
 | --- | --- | --- |
 | `ident1` | I1 / S1a | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit`; an `identity.fronting_layers` value narrower than the default, one that omits `front` or `cocon` (D-260: it narrows the `access` pool, which an old device does not read) |
 | `ident2` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector (I3 ships before I2, so the two levels swapped, D-520) |
-| `ident3` | I2 | `front.review_resolve` v2 (held items), `pref.set identity.holds_on = true` (`device: ""`), `front.change` v2 (`history_only` single-layer replacement carrying `replaces`, §8.5), `remap.create` v2 (a `plan`, D-548), `remap.unpacked` (D-548) |
+| `ident3` | I2 | `front.review_resolve` v2 (held items), `pref.set identity.holds_on = true` (`device: ""`; also one that lost to a later value, and the tombstone that a purge leaves of any `identity.holds_on` op, D-546, D-558), `front.change` v2 (`history_only` single-layer replacement carrying `replaces`, §8.5), `remap.create` v2 (a `plan`, D-548), `remap.unpacked` (D-548) |
 | `ident4` | I4 / R2 | a `see_messages` value on any type or row, Contains included (D-265); any **functional** relation type or row other than Contains (at least one non-null effect or explicit veto on the type or row, including Dual, Equivalent and Overseer — **never** a Basic name-only custom type whose effects are all absent/off, D-533/D-534/D-540); a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
 | `ident4m` | I3m | a `remap.create` with a non-null `maintainer` (§4.5; frozen separately from `ident2` and `ident4` so step-1 `ident2` and first-wave `ident4` builds stay sound) |
 | `ident5` | I5 | `composition` |

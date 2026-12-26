@@ -372,7 +372,7 @@ pub fn sync_needs<'a>(
     account: &str,
     ops_with_prefix: impl IntoIterator<Item = &'a chorus_core::op::Op>,
 ) -> anyhow::Result<()> {
-    sync_needs_with(conn, account, ops_with_prefix, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE)
+    sync_needs_with(conn, account, ops_with_prefix, &crate::held::enabled_caps())
 }
 
 /// Parameterized variant of [`sync_needs`] for atomic deploy backfills and activation tests
@@ -524,7 +524,8 @@ pub fn ensure_release_needs(conn: &Connection) -> anyhow::Result<bool> {
     // one snapshot: the covered position, the high-water mark and the marker are read and
     // written in the same transaction, so a concurrent append is never skipped
     let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
-    let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.join(",");
+    let enabled = crate::held::enabled_caps();
+    let release = enabled.join(",");
     let recorded = crate::db::meta(conn, RELEASE_CAPS_KEY)?;
     let covered: Option<(i64, String)> =
         match (crate::db::meta(conn, RELEASE_NEEDS_SEQ_KEY)?, crate::db::meta(conn, RELEASE_NEEDS_OP_KEY)?) {
@@ -555,9 +556,9 @@ pub fn ensure_release_needs(conn: &Connection) -> anyhow::Result<bool> {
     }
     match &covered {
         Some((seq, id)) if same_release && at_covered.as_deref() == Some(id.as_str()) && *seq < top => {
-            backfill_needs_since(conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE, *seq)?;
+            backfill_needs_since(conn, &enabled, *seq)?;
         }
-        _ => backfill_needs(conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE)?,
+        _ => backfill_needs(conn, &enabled)?,
     }
     let top_id: Option<String> = if top > 0 {
         conn.prepare_cached("SELECT id FROM op WHERE seq = ?1 AND status = 'applied'")?
@@ -587,7 +588,7 @@ pub fn reset_sealed(conn: &Connection) -> anyhow::Result<()> {
         let mut st = conn.prepare("SELECT id, needs FROM account WHERE sealed_at IS NOT NULL OR needs <> '[]'")?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
-    let enabled = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE;
+    let enabled = crate::held::enabled_caps();
     for (id, raw) in rows {
         let mut kept: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
         kept.retain(|c| !enabled.contains(&c.as_str()));

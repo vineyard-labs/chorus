@@ -75,16 +75,23 @@ pub fn is_enabled() -> bool {
     chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&chorus_core::sync::CAP_IDENT3)
 }
 
-/// The capability names a Welcome acknowledges (D-536, SYNC §6.2): the release's, and `ident3`
-/// whenever held review runs here ([`is_enabled`]), since a device folds held evidence only under a
-/// Welcome that names it. In a build without test hooks this is exactly the release's set.
-pub fn welcome_caps() -> Vec<String> {
-    let mut caps = chorus_core::sync::release_enabled_caps();
+/// The capabilities that are on here: the release's (`ENABLED_CAPS_FOR_RELEASE`), with `ident3` exactly when held
+/// review runs ([`is_enabled`]). What an account needs is worked out under these (`accounts::sync_needs`), and a
+/// Welcome names them, so the two never differ. In a build without test hooks this is the release's own set.
+pub fn enabled_caps() -> Vec<&'static str> {
     let ident3 = chorus_core::sync::CAP_IDENT3;
-    if is_enabled() && !caps.iter().any(|c| c == ident3) {
-        caps.push(ident3.to_string());
-        caps.sort();
+    let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().copied();
+    if is_enabled() == chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&ident3) {
+        return release.collect();
     }
+    release.filter(|c| *c != ident3).chain(is_enabled().then_some(ident3)).collect()
+}
+
+/// The capability names a Welcome acknowledges (D-536, SYNC §6.2), sorted: a device folds held evidence only under
+/// a Welcome that names `ident3`.
+pub fn welcome_caps() -> Vec<String> {
+    let mut caps: Vec<String> = enabled_caps().into_iter().map(str::to_string).collect();
+    caps.sort();
     caps
 }
 
@@ -632,7 +639,7 @@ fn ledger_op(r: &rusqlite::Row<'_>, overrides: Option<&PurgeOverrides>) -> anyho
     let kind: String = r.get(3)?;
     let raw: String = r.get(5)?;
     let payload_str = match overrides {
-        Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key(&kind, &raw, purged),
+        Some((set, purged)) if set.contains(&id) => purged_payload(&kind, &raw, purged),
         _ => raw,
     };
     let payload = crate::oplog::parse_payload(&payload_str);
@@ -803,7 +810,10 @@ fn pref_payload_is_holds_on_or_tombstone(v: u32, payload: &serde_json::Value) ->
         && payload.get("device").and_then(|v| v.as_str()) == Some("")
 }
 
-fn override_payload_preserving_pref_key(kind: &str, orig: &str, purged: &str) -> String {
+/// What a purge under way makes of an op's payload `orig`, for those who still read it from the committed log: a
+/// tombstone that is there already stays as it is, and a preference's keeps its name (D-546).
+/// `purged` is the bare one.
+pub(crate) fn purged_payload(kind: &str, orig: &str, purged: &str) -> String {
     let orig_val = crate::oplog::parse_payload(orig);
     if chorus_core::op::is_purged(&orig_val) {
         return orig.to_string();
@@ -842,7 +852,7 @@ fn has_holds_on_or_tombstone_op(
         let v: u32 = r.get(1)?;
         let raw: String = r.get(2)?;
         let payload_str = match overrides {
-            Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key("pref.set", &raw, purged),
+            Some((set, purged)) if set.contains(&id) => purged_payload("pref.set", &raw, purged),
             _ => raw,
         };
         let payload = crate::oplog::parse_payload(&payload_str);
@@ -889,7 +899,7 @@ fn validate_bindings(
             .optional()?;
         Ok(row.map(|(k, p, s)| {
             let p = match overrides {
-                Some((set, purged)) if set.contains(id) => override_payload_preserving_pref_key(&k, &p, purged),
+                Some((set, purged)) if set.contains(id) => purged_payload(&k, &p, purged),
                 _ => p,
             };
             (k, p, s)
@@ -1195,7 +1205,7 @@ fn candidate_accounts(conn: &Connection, overrides: Option<&PurgeOverrides>) -> 
         let v: u32 = r.get(2)?;
         let raw: String = r.get(3)?;
         let payload_str = match overrides {
-            Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key("pref.set", &raw, purged),
+            Some((set, purged)) if set.contains(&id) => purged_payload("pref.set", &raw, purged),
             _ => raw,
         };
         let payload = crate::oplog::parse_payload(&payload_str);
