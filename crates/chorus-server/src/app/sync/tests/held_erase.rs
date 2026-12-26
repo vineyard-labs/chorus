@@ -344,6 +344,25 @@ fn paused_refuses_resolutions_and_erase_retryably_and_keeps_masks() {
 }
 
 #[test]
+fn paused_remap_and_move_to_trash_wait_as_one() {
+    let a = Account::new();
+    let mut remap = a.remap(80, 4, &[5], json!({}));
+    remap.seen_seq = crate::oplog::max_seq(&a.f.s.db.read(Class::Other), &remap.scope).unwrap();
+    let switch = a.take(2, a.switch(4));
+    let remap = a.take(3, remap);
+    let apply = a.resolve(&whole(&remap), "apply");
+    let retract = a.op("front.change", 1, Some(id(1)), json!({"action":"retract","target_op_id":switch.id}));
+    let choice = unit(vec![apply, retract]);
+    let pause = |value| crate::db::set_meta(&a.f.s.db.write(Class::Other), "held_paused", value).unwrap();
+    pause("1");
+    let before = a.state();
+    assert_eq!(a.codes(2, choice.clone()), ["held_paused", "unit_waiting"]);
+    assert_eq!(before, a.state());
+    pause("0");
+    assert_eq!(a.codes(2, choice), ["ok", "ok"]);
+}
+
+#[test]
 fn every_hold_answers_through_the_one_mode_gate() {
     let a = Account::new();
     let item = lineage(&a.held_switch());

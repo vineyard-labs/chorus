@@ -24,7 +24,7 @@ internal data class HeldPlacing(val item: String, val others: List<String>, val 
  * The web's `held-place.ts` agrees (`fixtures/identity/held/place_trash.json`).
  */
 internal object HeldPlace {
-    private const val MAX_UNIT = 64
+    const val MAX_UNIT = 64
     const val WHO = "Pick who this was."
     const val TOO_LARGE = "This change is too large to place in one go."
     private val OWN = setOf("based_on", "notify")

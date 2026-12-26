@@ -3,7 +3,7 @@
 // `held-desk.ts` does the pressing. Android's `HeldUi` agrees (`fixtures/identity/held/ui_cards.json`, `place_trash.json`).
 import { deviceName, OTHER_DEVICE, THIS_DEVICE } from './front-reviews';
 import { stateOf, trashed, waiting } from './held-badge';
-import { asked, named, type HeldAsked, type HeldPlacing, type HeldWrite } from './held-place';
+import { MAX_UNIT, PlacementTooLarge, asked, named, type HeldAsked, type HeldPlacing, type HeldWrite } from './held-place';
 import { CHECKING_HELD, changeLine, names, type Entry } from './remap';
 import { ERASED_ELSEWHERE, HELD_REFUSED, NOT_ERASED } from './sync-issues';
 import type { HeldChange, HeldItem, HeldOp, HeldView } from './sync/client';
@@ -366,15 +366,18 @@ export const asideOps = (account: string, cards: HeldCard[], next: Next, release
 /** Back to waiting: every item that was set aside. */
 export const restoreOps = (account: string, c: HeldCard, next: Next): HeldWrite[] => c.items.map((i) => answer(account, i, 'hold', next));
 
-export const upToOps = (account: string, c: HeldCard, next: Next): HeldWrite[] => [
-  ...applyOps(account, [c], next),
-  ...c.upTo.map(({ id, front }): HeldWrite => {
-    const op = next();
-    return front === null
-      ? { id: op, kind: 'front.retract', scope: `account:${account}`, entity_id: op, payload: { target_op_id: id } }
-      : { id: op, kind: 'front.change', scope: `account:${account}`, entity_id: front, payload: { action: 'retract', target_op_id: id } };
-  }),
-];
+export const upToOps = (account: string, c: HeldCard, next: Next): HeldWrite[] => {
+  if (c.items.length + c.upTo.length > MAX_UNIT) throw new PlacementTooLarge('Too many switches to move to Trash in one go.');
+  return [
+    ...applyOps(account, [c], next),
+    ...c.upTo.map(({ id, front }): HeldWrite => {
+      const op = next();
+      return front === null
+        ? { id: op, kind: 'front.retract', scope: `account:${account}`, entity_id: op, payload: { target_op_id: id } }
+        : { id: op, kind: 'front.change', scope: `account:${account}`, entity_id: front, payload: { action: 'retract', target_op_id: id } };
+    }),
+  ];
+};
 
 /** All of them or none: they go as one unit (D-547). */
 export const eraseOps = (account: string, c: HeldCard, next: Next): HeldWrite[] => c.erase.map((i) => answer(account, i, 'erase', next));

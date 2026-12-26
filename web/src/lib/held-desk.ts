@@ -249,7 +249,7 @@ export class HeldDesk {
     this.set({ ask: null });
     if (ask.kind === 'aside') this.write(ui.SET_ASIDE, [ask.card], (l, next) => ui.asideOps(account, l, next, ask.release), back);
     else if (ask.kind === 'discardAll') this.write(ui.DISCARD_ALL, ask.cards, (l, next) => ui.asideOps(account, l, next), back);
-    else if (ask.kind === 'upTo') this.write(ui.UP_TO, [ask.card], ([c], next) => ui.upToOps(account, c, next), back);
+    else if (ask.kind === 'upTo') this.write(ui.UP_TO, [ask.card], ([c], next) => ui.upToOps(account, c, next), back, true);
     else if (ask.kind === 'place') this.write(ui.PLACE, [ask.card], ([c], next) => placeOps(c.placing!, ask.picks, account, this.app.configured(), next), back, true);
     else if (ask.kind === 'erase') this.erase(ask.card);
   }

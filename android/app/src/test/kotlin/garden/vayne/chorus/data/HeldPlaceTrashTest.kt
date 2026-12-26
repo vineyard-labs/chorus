@@ -129,7 +129,7 @@ class HeldPlaceTrashTest {
         val core = requireNotNull(fixtures.parentFile).resolve("crates/chorus-core/src/sync.rs").readText()
         val limit = Regex("""pub const MAX_UNIT: usize = (\d+);""").find(core)!!.groupValues[1]
         val source = File("src/main/kotlin/garden/vayne/chorus/data/HeldPlace.kt").readText()
-        assertTrue(source.lineSequence().any { it.trim() == "private const val MAX_UNIT = $limit" })
+        assertTrue(source.lineSequence().any { it.trim() == "const val MAX_UNIT = $limit" })
         assertTrue(source.contains("check(size <= MAX_UNIT)"))
     }
 

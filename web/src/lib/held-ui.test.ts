@@ -149,10 +149,10 @@ describe('web_held_ui_cards_fixture_conformance', () => {
           return id;
         };
 
-        const batch = vi.fn();
+        const batch = vi.fn(), unit = vi.fn();
         const desk = new HeldDesk({ account: 'acct', view: () => view, words: () => model.words,
           reach: () => ({ live: c.input.status === 'live', leader: true }), remapTimes: () => [], canErase: id => erasable.has(id),
-          newId: nextId, batch, unit: vi.fn(), refused: () => [], taken: async () => false, configured: () => true });
+          newId: nextId, batch, unit, refused: () => [], taken: async () => false, configured: () => true });
         desk.show(view);
         const cards = ui.cardsOf(desk.screen.section);
         const card = cards.find(x => x.id === press.op_id) ?? null;
@@ -169,7 +169,11 @@ describe('web_held_ui_cards_fixture_conformance', () => {
           expect([q.title, ...q.lines]).toEqual(press.confirm);
         }
         if (ask) desk.confirm();
-        expect(batch.mock.calls).toEqual([[press.ops]]);
+        expect((press.press === ui.UP_TO ? unit : batch).mock.calls).toEqual([[press.ops]]);
+        if (press.press === ui.UP_TO && card) {
+          const upTo = Array.from({ length: 64 }, () => card.upTo[0]);
+          expect(() => ui.upToOps('acct', { ...card, upTo }, nextId)).toThrow('Too many switches to move to Trash in one go.');
+        }
         if (press.toast !== undefined) expect(desk.screen.said).toBe(press.toast);
       }
     });

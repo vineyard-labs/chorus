@@ -110,7 +110,12 @@ class HeldUiTest {
         val ops = when {
             label == HeldUi.APPLY -> HeldUi.apply(listOf(card!!), ids::next)
             label == HeldUi.SET_ASIDE -> HeldUi.setAside(listOf(card!!), ids::next, release = press.optInt("choice") == 1)
-            label == HeldUi.UP_TO -> HeldUi.applyUpTo(card!!, ids::next)
+            label == HeldUi.UP_TO -> {
+                val large = card!!.copy(upTo = List(64) { card.upTo.first() })
+                assertEquals("Too many switches to move to Trash in one go.",
+                    runCatching { HeldUi.applyUpTo(large) { error("allocated an id") } }.exceptionOrNull()?.message)
+                HeldUi.applyUpTo(card, ids::next)
+            }
             label == HeldUi.APPLY_ALL -> HeldUi.apply(open, ids::next)
             label == HeldUi.DISCARD_ALL -> HeldUi.setAside(open, ids::next)
             else -> HeldUi.apply(group!!.cards, ids::next)

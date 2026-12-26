@@ -207,7 +207,7 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         state.update { it.copy(ask = null) }
         when (ask) {
             is HeldAsk.Aside -> write(HeldUi.SET_ASIDE, listOf(ask.card), { l, n -> HeldUi.setAside(l, n, ask.release) }, back(ask))
-            is HeldAsk.UpTo -> write(HeldUi.UP_TO, listOf(ask.card), { l, n -> HeldUi.applyUpTo(l.single(), n) }, back(ask))
+            is HeldAsk.UpTo -> write(HeldUi.UP_TO, listOf(ask.card), { l, n -> HeldUi.applyUpTo(l.single(), n) }, back(ask), unit = true)
             is HeldAsk.Place -> write(HeldUi.PLACE, listOf(ask.card), { l, n ->
                 HeldPlace.ops(l.single().placing!!, ask.picks, app.account, app.model().namedFronts != null, n)
             }, back(ask), unit = true)
@@ -261,7 +261,7 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         catch (e: Exception) {
             val why = when (e.message) {
                 RemapDraft.CHANGED -> HeldUi.CHANGED
-                HeldPlace.TOO_LARGE -> HeldPlace.TOO_LARGE
+                HeldPlace.TOO_LARGE, HeldUi.TOO_MANY_SWITCHES -> e.message
                 in HeldUi.NOT_ERASABLE -> e.message
                 else -> "Nothing was changed. ${e.message.orEmpty()}".trim()
             }

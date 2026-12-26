@@ -396,10 +396,15 @@ internal object HeldUi {
     /** Back to waiting: every item that was set aside. */
     fun restore(card: HeldCard, next: () -> String): List<RemapOp> = card.items.map { answer(it, "hold", next) }
 
-    fun applyUpTo(card: HeldCard, next: () -> String): List<RemapOp> = apply(listOf(card), next) + card.upTo.map { (id, front) ->
-        val op = next()
-        if (front == null) RemapOp(op, "front.retract", op, JSONObject().put("target_op_id", id))
-        else RemapOp(op, "front.change", front, JSONObject().put("action", "retract").put("target_op_id", id))
+    const val TOO_MANY_SWITCHES = "Too many switches to move to Trash in one go."
+
+    fun applyUpTo(card: HeldCard, next: () -> String): List<RemapOp> {
+        check(card.items.size + card.upTo.size <= HeldPlace.MAX_UNIT) { TOO_MANY_SWITCHES }
+        return apply(listOf(card), next) + card.upTo.map { (id, front) ->
+            val op = next()
+            if (front == null) RemapOp(op, "front.retract", op, JSONObject().put("target_op_id", id))
+            else RemapOp(op, "front.change", front, JSONObject().put("action", "retract").put("target_op_id", id))
+        }
     }
 
     /** All of them or none: they go as one unit when there are more than one (D-547). */

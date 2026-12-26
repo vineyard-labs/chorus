@@ -21,9 +21,9 @@ export interface HeldPlacing { item: string; others: string[]; front: string | n
 type Entry = Record<string, unknown> & { subject_type?: string; subject_id?: string; layer_id?: string; is_primary?: boolean };
 
 // chorus_core::sync::MAX_UNIT, checked against the source in held-place-trash.test.ts.
-const MAX_UNIT = 64;
+export const MAX_UNIT = 64;
 export class PlacementTooLarge extends Error {
-  constructor() { super('This change is too large to place in one go.'); }
+  constructor(message = 'This change is too large to place in one go.') { super(message); }
 }
 
 export const WHO = 'Pick who this was.';
