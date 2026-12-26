@@ -39,6 +39,108 @@ TOML="$ETC/chorus.toml"
 UNIT=/etc/systemd/system/chorus.service
 EXE="$OPT/app/chorus-server"
 
+# ── importing data: scripts/test_install_sh.py runs the functions from here to the end mark ──
+IMPORT_WORK="$OPT/import-work"
+# there while the data directory is being replaced; it names where the previous one goes
+IMPORT_SWAP="$OPT/import-swap"
+
+# The work tree holds a plaintext copy of the database (data_locations: "installer import staging"): removed on
+# every exit, but for a run that stopped between the two moves: the new data is in it then.
+cleanup() {
+  rm -rf "$TMP" "$IMPORT_SWAP.new"
+  [ -e "$IMPORT_SWAP" ] || rm -rf "$IMPORT_WORK"
+}
+
+# An earlier run stopped while it replaced the data. Its file says what goes where, so nothing is guessed from the
+# names of the folders; where one of them has to be moved, say how, and stop before anything makes a new one.
+interrupted_swap() {
+  [ -e "$IMPORT_SWAP" ] || return 0
+  local data="$OPT/data" new="$IMPORT_WORK/restored" aside
+  aside="$(sed -n 's/^aside=//p' "$IMPORT_SWAP")"
+  [ -n "$aside" ] || fail "$IMPORT_SWAP doesn't say where the previous data is; look at $OPT, then delete that file"
+  if [ -e "$data" ] && [ ! -e "$aside" ]; then
+    warn "an earlier import stopped before it changed anything: $data is as it was"
+    rm -f "$IMPORT_SWAP"
+  elif [ -e "$data" ] && [ ! -e "$new" ]; then
+    warn "an earlier import stopped when it was done; the data from before it is in $aside"
+    rm -f "$IMPORT_SWAP"
+  elif [ -e "$data" ] || [ ! -e "$aside" ]; then
+    warn "an earlier import stopped while it replaced $data, and since then something else was moved there."
+    note "the data from before the import belongs in: $aside"
+    note "the imported data belongs in:               $new"
+    note "put the one you want at $data, delete $IMPORT_SWAP, and run this again"
+    fail "$data was not replaced as a whole; nothing was changed now"
+  else
+    warn "an earlier import stopped between its two moves: there is no $data."
+    if [ -e "$new" ]; then
+      note "To finish the import (then run install.sh again, without --import):"
+      note "  mv -T $new $data && rm $IMPORT_SWAP"
+      note "Or to go back to the data from before it (then run install.sh again):"
+    else
+      note "The imported data is gone. To go back to the data from before it (then run install.sh again):"
+    fi
+    note "  mv -T $aside $data && rm $IMPORT_SWAP"
+    fail "$data has to be put back first; nothing was changed now"
+  fi
+}
+
+import_data() {
+  local snap work aside="" old_data=()
+  snap="$(find "$HERE/import" -mindepth 1 -maxdepth 1 -type d -name 'chorus-*' 2> /dev/null | sort | tail -n1)"
+  [ -n "$snap" ] && [ -f "$snap/manifest.json" ] || fail "no snapshot in $HERE/import (pack with -WithData)"
+  # the data is read, and then moved: nothing may write it meanwhile
+  systemctl stop chorus 2> /dev/null || true
+  if systemctl is-active --quiet chorus; then fail "chorus is still running; nothing was imported"; fi
+  if [ -e "$OPT/data/chorus.db" ]; then
+    [ "$REPLACE" = 1 ] || fail "$OPT/data already has a database; add --replace-data to set it aside and import"
+    aside="$OPT/data.before-import-$(date +%Y%m%d-%H%M%S)"
+    [ ! -e "$aside" ] || fail "$aside is there already; nothing was imported"
+    # its purge.log and its database say what people deleted for good after the snapshot (docs/OPS.md, D-555)
+    old_data=(--old-data "$OPT/data")
+  else
+    [ -z "$(ls -A "$OPT/data")" ] || fail "$OPT/data isn't empty; nothing was imported"
+  fi
+  # The work tree holds plaintext, one directory below a 0755 /opt: create it owner-only BEFORE
+  # anything is copied into it, and copy the bundle into a subdirectory so `cp -a` (whose Windows
+  # directories are 0777) cannot change the work tree's own mode (M3).
+  work="$OPT/import-work"
+  rm -rf "$work"
+  install -d -o chorus -g chorus -m 700 "$work"
+  cp -a "$HERE/import" "$work/in" && chown -R chorus:chorus "$work/in"
+  # the data that is replaced stays where it is until the copy is whole
+  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/in/$(basename "$snap")" --into "$work/restored" \
+      ${old_data[@]+"${old_data[@]}"}; then
+    rm -rf "$work"
+    fail "the snapshot didn't verify; nothing was imported, and $OPT/data is as it was (systemctl start chorus)"
+  fi
+  chown -R chorus:chorus "$work/restored"
+  chmod 750 "$work/restored"
+  if [ -n "$aside" ]; then
+    printf 'aside=%s\n' "$aside" > "$IMPORT_SWAP.new"
+    sync
+    mv -T "$IMPORT_SWAP.new" "$IMPORT_SWAP"
+    sync
+    if ! mv -T "$OPT/data" "$aside"; then
+      rm -f "$IMPORT_SWAP"
+      fail "$OPT/data could not be set aside; nothing was imported"
+    fi
+    mv -T "$work/restored" "$OPT/data" || interrupted_swap
+    sync
+    rm -f "$IMPORT_SWAP"
+    warn "the previous data is in $aside"
+  else
+    rmdir "$OPT/data"
+    mv -T "$work/restored" "$OPT/data"
+  fi
+  rm -rf "$work"
+  ok "imported $(basename "$snap")"
+  note "what the restore had to say is also in $OPT/data/restore-report.txt"
+  # import/ beside the unpacked bundle is a plaintext copy of the whole database (Astra R6-14).
+  # It is the operator's own file: named, never deleted by this script.
+  warn "delete the unpacked bundle directory and its import/ now: they still hold a plaintext copy of the data"
+}
+# ── end of importing data ──
+
 DOMAIN="" EMAIL="" NTFY="" IMPORT=0 REPLACE=0 CADDY=1 TAILNET=0 CF_TOKEN_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -90,10 +192,10 @@ if command -v flock > /dev/null; then
   exec 9> /run/chorus-install.lock
   flock -n 9 || fail "another install.sh is running on this machine (it holds /run/chorus-install.lock)"
 fi
-# The import's work tree holds a plaintext copy of the database (data_locations: "installer import
-# staging"): removed on every exit, and a leftover from a run that was killed is removed now.
-IMPORT_WORK="$OPT/import-work"
-trap 'rm -rf "$TMP" "$IMPORT_WORK"' EXIT
+trap cleanup EXIT
+# before anything makes a new data directory
+interrupted_swap
+# (a leftover from a run that was killed)
 if [ -e "$IMPORT_WORK" ]; then
   rm -rf "$IMPORT_WORK"
   warn "removed $IMPORT_WORK, which an interrupted import left behind"
@@ -181,40 +283,7 @@ fi
 fresh=0
 if [ "$IMPORT" = 1 ]; then
   say "Importing data"
-  snap="$(find "$HERE/import" -mindepth 1 -maxdepth 1 -type d -name 'chorus-*' 2> /dev/null | sort | tail -n1)"
-  [ -n "$snap" ] && [ -f "$snap/manifest.json" ] || fail "no snapshot in $HERE/import (pack with -WithData)"
-  old_data=()
-  if [ -e "$OPT/data/chorus.db" ]; then
-    [ "$REPLACE" = 1 ] || fail "$OPT/data already has a database; add --replace-data to set it aside and import"
-    aside="$OPT/data.before-import-$(date +%Y%m%d-%H%M%S)"
-    mv "$OPT/data" "$aside"
-    install -d -o chorus -g chorus -m 750 "$OPT/data"
-    warn "the previous data is in $aside"
-    # its purge.log names what people deleted for good after the snapshot (docs/OPS.md, D-555)
-    old_data=(--old-data "$aside")
-  fi
-  # The work tree holds plaintext, one directory below a 0755 /opt: create it owner-only BEFORE
-  # anything is copied into it, and copy the bundle into a subdirectory so `cp -a` (whose Windows
-  # directories are 0777) cannot change the work tree's own mode (M3).
-  work="$OPT/import-work"
-  rm -rf "$work"
-  install -d -o chorus -g chorus -m 700 "$work"
-  cp -a "$HERE/import" "$work/in" && chown -R chorus:chorus "$work/in"
-  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/in/$(basename "$snap")" --into "$work/restored" \
-      ${old_data[@]+"${old_data[@]}"}; then
-    rm -rf "$work"
-    fail "the snapshot didn't verify; nothing was imported"
-  fi
-  [ -z "$(ls -A "$OPT/data")" ] || fail "$OPT/data isn't empty; nothing was imported"
-  rmdir "$OPT/data"
-  mv "$work/restored" "$OPT/data"
-  chown -R chorus:chorus "$OPT/data"
-  chmod 750 "$OPT/data"
-  rm -rf "$work"
-  ok "imported $(basename "$snap")"
-  # import/ beside the unpacked bundle is a plaintext copy of the whole database (Astra R6-14).
-  # It is the operator's own file: named, never deleted by this script.
-  warn "delete the unpacked bundle directory and its import/ now: they still hold a plaintext copy of the data"
+  import_data
   note "devices hand back what the snapshot missed as they reconnect; follow it with 'reconcile-status' (README.txt, step 5)"
 elif [ ! -e "$OPT/data/chorus.db" ]; then
   fresh=1
