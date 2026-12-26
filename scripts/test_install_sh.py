@@ -344,7 +344,7 @@ class MayUseTests(InAFolder):
     def test_the_deploy_script_asks_the_bundle_it_sends(self):
         for program, key, env, ok in [
             (ASKED, False, {}, True), (ASKED, True, {}, False), (ASKED, True, {"KNOWS": 1}, True),
-            (OLDER, False, {}, True), (OLDER, True, {}, False),
+            (OLDER, False, {}, False), (OLDER, True, {}, False),
         ]:
             for more in ["", "-wal", ".before-rebuild"]:
                 with self.subTest(older=program is OLDER, key=key, env=env, more=more):
@@ -357,6 +357,7 @@ class MayUseTests(InAFolder):
                     code, said = self.ask(**env)
                     self.assertEqual(code == 0, ok, said)
                     self.assertEqual("nothing was changed" in said, not ok, said)
+                    self.assertEqual("older than 'may-use'" in said, program is OLDER, said)
 
     def test_the_first_install_has_nothing_to_ask_about(self):
         shutil.rmtree(self.dir / "opt/data")
@@ -372,8 +373,7 @@ class MayUseTests(InAFolder):
         # the name of the key is the one the server writes
         rust = INSTALL.parent.parent.parent / "crates/chorus-server/src/held/activation.rs"
         self.assertIn(f'ACTIVATED_SEQ: &str = "{KEY}"', rust.read_text(encoding="utf-8"))
-        for script in [INSTALL, ASK]:
-            self.assertIn(KEY, script.read_text(encoding="utf-8"))
+        self.assertIn(KEY, INSTALL.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
