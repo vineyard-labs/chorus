@@ -11,6 +11,7 @@
   import { sync, type Projection } from '../sync/client';
   import HeldQuestions from './HeldQuestions.svelte';
   import Button from './kit/Button.svelte';
+  import { showAll } from './show-all';
 
   let { projection, deepLinked = false, onback, aside, onscreen }: {
     projection: Projection; deepLinked?: boolean; onback?: () => void;
@@ -91,8 +92,8 @@
         <article id="held-{card.id}" tabindex="-1" aria-label={card.title}>
           <strong>{card.title}</strong>
           <p class="quiet">{card.meta}</p>
-          {#each list.visible as line, i (i)}<p>{line}</p>{/each}
-          {#if list.all}<div class="actions"><Button size="sm" variant="quiet" aria-label="Show all {list.all}, {card.title}" onclick={() => (expanded = [...expanded, card.id])}>Show all {list.all}</Button></div>{/if}
+          {#each list.visible as line, i (i)}<p data-line tabindex="-1">{line}</p>{/each}
+          {#if list.all}<div class="actions"><Button size="sm" variant="quiet" aria-label="Show all {list.all}, {card.title}" onclick={(e: MouseEvent) => showAll(e, 'article', () => (expanded = [...expanded, card.id]))}>Show all {list.all}</Button></div>{/if}
           {#if card.plan}<p>{card.plan}</p>{/if}
           {#each card.reasons as line (line)}<p>{line}</p>{/each}
           {#if card.deleting}<p>{ui.DELETING}</p>{:else if card.problem}<p class="problem">{card.problem}</p>{/if}

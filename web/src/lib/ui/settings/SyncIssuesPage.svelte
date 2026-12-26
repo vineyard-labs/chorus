@@ -16,6 +16,7 @@
   import { sync, type Projection } from '../../sync/client';
   import { blockedBlobs } from '../../sync/persist';
   import { retryUpload } from '../../sync/uploads';
+  import { showAll } from '../show-all';
 
   let { projection }: { projection: Projection } = $props();
   const cards = $derived.by(() => {
@@ -82,9 +83,10 @@
         <span class="tile"><Icon name="target" size={20} /></span>
         <div class="titles">
           <strong>{card.title}</strong>
-          {#each [...card.lines, ...list.visible] as line, idx (idx)}<span>{line}</span>{/each}
+          {#each card.lines as line, i (i)}<span>{line}</span>{/each}
+          {#each list.visible as line, i (i)}<span data-line tabindex="-1">{line}</span>{/each}
           {#if list.all}
-            <button class="more" onclick={() => (expanded = new Set([...expanded, card.ids[0]]))}>Show all {list.all}</button>
+            <button class="more" onclick={(e) => showAll(e, '.card', () => (expanded = new Set([...expanded, card.ids[0]])))}>Show all {list.all}</button>
           {/if}
         </div>
       </div>

@@ -18,10 +18,11 @@ beforeAll(async () => {
       if (source.startsWith('test:')) return source;
       if (source.endsWith('/sync/client')) return 'test:client';
       if (source.endsWith('/held-app')) return 'test:app';
+      if (/\/(sync\/persist|sync\/uploads|remap-words|remap-input)$/.test(source)) return 'test:page';
       for (const m of ['data', 'front-view', 'fronting-subjects', 'chat-visible']) if (source.endsWith(`/${m}`)) return `test:${m}`;
     },
     load(id) {
-      if (id === 'test:client') return "export const sync = { accountId: 'acct', status: 'live', isLeader: true, subscribe: () => () => {} }";
+      if (id === 'test:client') return "export const sync = { accountId: 'acct', status: 'live', isLeader: true, subscribe: () => () => {}, syncIssues: () => window.issues ?? [] }";
       if (id === 'test:app') return `
         const names = window.input.names;
         const name = (id) => names[id] ?? 'Someone';
@@ -29,6 +30,7 @@ beforeAll(async () => {
         export const heldApp = (words) => ({ account: 'acct', words, reach: () => ({ live: true, leader: true }), remapTimes: () => [], view: () => window.view,
           canErase: (id) => window.input.can_erase.includes(id), configured: () => true, refused: () => [], taken: async () => false, newId: () => 'op-' + Math.random(),
           batch: (ops) => { window.batches.push(ops); window.answer(); }, unit: (ops) => { window.units.push(ops); if (!window.wait) window.answer(); } });`;
+      if (id === 'test:page') return 'export const blockedBlobs = async () => []; export const retryUpload = async () => {}; export const remapPlans = () => []; export const memberNames = () => new Map(Object.entries(window.input.names));';
       if (id === 'test:data') return 'export const fuzzy = (q, t) => (t.toLowerCase().includes(q.toLowerCase()) ? 0 : null); export const channels = () => []; export const members = () => []; export const groups = () => []; export const trashItems = () => window.items ?? [];';
       if (id === 'test:front-view') return "export const frontLayers = () => [{ id: 'front', name: 'Fronting' }, { id: 'cocon', name: 'Co-conscious' }]; export const frontList = () => []";
       if (id === 'test:fronting-subjects') return "export const ownMembers = () => Object.entries(window.input.names).map(([id, name]) => ({ id, name })); export const whoMap = () => new Map(); export const whoKey = String;";
@@ -37,13 +39,14 @@ beforeAll(async () => {
         import { mount } from 'svelte';
         import Trash from '${root}/src/lib/ui/Trash.svelte';
         import Waiting from '${root}/src/lib/ui/WaitingForYou.svelte';
+        import Issues from '${root}/src/lib/ui/settings/SyncIssuesPage.svelte';
         import { held } from '${root}/src/lib/held-state.svelte.ts';
         Object.assign(window, { batches: [], units: [], view: window.input.view });
         // as core does: the answer shows at once
         window.answer = () => { window.view = { ...window.view, outcomes: {} }; held.view = window.view; };
         // the server's word on one of them, a while after the press or from another device
         window.became = (id, state) => { window.view = { ...window.view, outcomes: { ...window.view.outcomes, [id]: state && { state } } }; held.view = window.view; };
-        mount(window.trash ? Trash : Waiting, { target: document.querySelector('main'), props: { projection: {}, deepLinked: window.linked } });
+        mount(window.issues ? Issues : window.trash ? Trash : Waiting, { target: document.querySelector('main'), props: { projection: {}, deepLinked: window.linked } });
         setTimeout(() => (held.view = window.view), 10);`;
     },
   })]);
@@ -51,16 +54,16 @@ beforeAll(async () => {
 afterAll(() => browser?.close(), 30_000);
 
 /** 320 px wide with text twice as large, as somebody has it who can't read the small one. */
-async function open(of: Input, linked: boolean, test: (page: Page) => Promise<void>, trash = false) {
+async function open(of: Input, linked: boolean, test: (page: Page) => Promise<void>, trash = false, issues?: unknown[]) {
   const page = await browser.newPage({ viewport: { width: 320, height: 600 } });
   page.setDefaultTimeout(5000);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   try {
     await page.setContent('<!doctype html><style>html{font-size:200%}body{height:4000px;margin:8px}</style><main></main>');
-    await page.evaluate(([input, linked, trash]) => { Object.assign(window, { input, linked, trash }); scrollTo(0, linked ? 2200 : 0); }, [of, linked, trash] as const);
+    await page.evaluate(([input, linked, trash, issues]) => { Object.assign(window, { input, linked, trash, issues }); scrollTo(0, linked ? 2200 : 0); }, [of, linked, trash, issues] as const);
     await page.addScriptTag({ content: script });
-    await page.waitForSelector('#held-heading');
+    await page.waitForSelector(issues ? '.card' : '#held-heading');
     await test(page);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
     expect(errors).toEqual([]);
@@ -116,6 +119,23 @@ it('a deleted card gives the focus to the next one when it goes, and takes it fr
   if (ids.length > 2) await became(page, ids[at ? 0 : 1].slice(5), 'applied');
   expect([await page.locator('article').count(), await focused(page)]).toEqual([ids.length - 2, on]);
 }));
+
+it('"Show all" gives the focus to the first line it brings', async () => {
+  const of = structuredClone(input('ui_cards', 'a remap beside another remap'));
+  const names = Object.fromEntries(['Ash', 'Bay', 'Cove', 'Dell', 'Elm', 'Fen'].map((n) => [n.toLowerCase(), n]));
+  const entries = Object.keys(names).map((from) => ({ from: [from], to: ['kit'], kind: 'rename' }));
+  const remap = Object.values((of.view as unknown as { ops: Record<string, { kind: string; payload: { entries: unknown } }> }).ops).filter((o) => o.kind === 'remap.create');
+  for (const r of remap) r.payload.entries = entries;
+  Object.assign(of.names, names);
+  const press = async (page: Page) => {
+    await page.getByRole('button', { name: /^Show all 6/ }).focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.activeElement?.textContent?.startsWith('Elm '));
+    expect(await page.getByRole('button', { name: /^Show all/ }).count()).toBe(0);
+  };
+  await open(of, false, press);
+  await open(of, false, press, false, [{ id: 'i', kind: 'remap.create', scope: 'account:acct', entity_id: 'r', payload: { entries }, code: 'made_before_update', message: '' }]);
+});
 
 const units = (page: Page) => page.evaluate(() => (window as never as { units: { kind: string; payload: { entry?: unknown; entries?: { subject_id: string; layer_id: string }[] } }[][] }).units);
 
