@@ -6,6 +6,7 @@ use chorus_core::time::TimeSource;
 mod held;
 mod held_erase;
 mod held_purge;
+mod held_restore;
 
 fn id(n: u8) -> String {
     new_id(1, [n; 10])

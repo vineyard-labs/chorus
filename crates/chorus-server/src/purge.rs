@@ -31,8 +31,11 @@ use crate::data_locations::{self, TargetKind};
 use crate::{config::Config, project};
 
 mod held_change;
+mod on_record;
 pub use held_change::{HeldErase, finish as finish_held_erases, unlogged as held_erases_unlogged};
 pub(crate) use held_change::{Unlogged, erase_never_applied_held_op};
+pub use on_record::{Log as OldLog, Replayed};
+pub(crate) use on_record::{as_recorded, deleted_on_record, replay as replay_held_erases};
 
 const PURGED: &str = crate::data_locations::PURGED_PAYLOAD;
 /// What to erase.
@@ -561,11 +564,31 @@ fn log_once(cfg: &Config, pending: &Pending) -> anyhow::Result<()> {
     append_once(cfg, &[(pending.run.as_str(), line.to_string())])
 }
 
+fn log_path(cfg: &Config) -> std::path::PathBuf {
+    cfg.server.data_dir.join("purge.log")
+}
+
+/// Bring the `purge.log` of one data directory into another, byte for byte, and return what it says.
+/// `None`: there is none.
+fn copy_log(from: &Config, into: &Config) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
+    let path = log_path(from);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut file = crate::private_fs::create_private_file(&log_path(into))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 /// Append the lines `purge.log` does not have, each known by its run id, and wait for the disk: what is
 /// recorded in the database for them is dropped next. A line that a crash cut short is no line: it is
 /// closed, and the whole one follows it.
 fn append_once(cfg: &Config, lines: &[(&str, String)]) -> anyhow::Result<()> {
-    let path = cfg.server.data_dir.join("purge.log");
+    let path = log_path(cfg);
     let known = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

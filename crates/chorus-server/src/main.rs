@@ -56,6 +56,10 @@ enum Cmd {
         from: PathBuf,
         #[arg(long)]
         into: PathBuf,
+        /// The data directory that the restored one replaces. It is only read: its purge.log goes on in the
+        /// new directory, and what people deleted for good after the backup was taken stays deleted.
+        #[arg(long)]
+        old_data: Option<PathBuf>,
     },
     /// Export one account's op log, CSV tables or filtered SQLite copy.
     Export {
@@ -357,9 +361,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Cmd::Restore { from, into } => {
-            backup::restore(&from, &into)?;
+        Cmd::Restore { from, into, old_data } => {
+            let held = backup::restore_over(&from, &into, old_data.as_deref())?;
             println!("restored to {}", into.display());
+            for line in held.report() {
+                println!("{line}");
+            }
         }
         Cmd::Export { account, kind, to } => {
             let conn = chorus_server::open_live_existing(&cfg)?;

@@ -14,7 +14,7 @@ use crate::{db, oplog, project};
 mod erase;
 #[cfg(test)]
 pub(crate) use erase::tests::admitted as admitted_for_test;
-pub(crate) use erase::{Admitted, Erase, admit_erase_group};
+pub(crate) use erase::{Admitted, Erase, admit_erase_group, admit_on_record};
 pub use erase::{EraseGroup, InPush, MAX_ERASES, PushErases};
 
 /// Stored v1 target for sparse writes.
@@ -257,6 +257,17 @@ fn accept_op(
             None,
         ));
     }
+    // A change that was deleted for good after the backup this server was restored from (I2a2c step 9, IDENTITY
+    // §8.7): whatever copy of it a device sends, and whenever, its tombstone is stored. That is judged as a restore
+    // copy is, with the device's own stamp where it carries none.
+    let mut o = o;
+    let mut mode = Replay::of(conn, &o, now, restore)?;
+    if !id_taken && crate::purge::as_recorded(conn, &mut o)? {
+        if !mode.preserved {
+            stamp(&mut o, s, now);
+        }
+        mode = Replay { restoring: true, preserved: true, flagged: true, on_record: true };
+    }
     // ENCRYPTION §9.1 (D-487, D-503): a device below its sealed account's version gate writes
     // nothing. Every push is refused `upgrade_required` (never retried), plain spaces included, in a
     // restore replay too: after the duplicate check and a suspension's hold, before any other rule
@@ -268,7 +279,6 @@ fn accept_op(
     //
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
     // The wire flag alone must not let a fresh write bypass today's value rules.
-    let mode = Replay::of(conn, &o, now, restore)?;
     let preserved = mode.preserved;
     let gate = if by_server { Gate::Met } else { crate::accounts::gate_of(conn, &s.account_id, &s.caps)? };
     let text = gate.upgrade_text();
@@ -313,6 +323,9 @@ pub struct Replay {
     preserved: bool,
     /// Marked at all, also after the window closed: stored as `op.unproven` (D-544).
     flagged: bool,
+    /// The op is the tombstone of a change that the server's own record says was deleted for good
+    /// (`purge::on_record`), whatever was pushed.
+    on_record: bool,
 }
 
 impl Replay {
@@ -320,8 +333,20 @@ impl Replay {
     pub fn of(conn: &Connection, o: &Op, now: i64, restore: bool) -> anyhow::Result<Replay> {
         let restoring = restore && restore_open(conn, now)?;
         let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
-        Ok(Replay { restoring, preserved, flagged: restore })
+        Ok(Replay { restoring, preserved, flagged: restore, on_record: false })
     }
+}
+
+/// Stamp `o` as this device's, received now; whether its time is suspect.
+fn stamp(o: &mut Op, s: &Session, now: i64) -> bool {
+    let t =
+        time::OpTime { device_at: o.device_at, mono: o.mono, boot_id: o.boot_id.clone(), time_source: o.time_source };
+    let c = time::correct(&t, &s.sample, now);
+    o.occurred_at = Some(c.occurred_at);
+    o.account_id = Some(s.account_id.clone());
+    o.device_id = Some(s.device_id.clone());
+    o.received_at = Some(now);
+    c.suspect
 }
 
 /// Everything [`accept_op`] asks once the device itself may push: [`refusal_of`] (the op's shape
@@ -346,18 +371,7 @@ fn judge(
     let Replay { preserved, flagged, .. } = mode;
     let mut suspect = false;
     if !preserved {
-        let t = time::OpTime {
-            device_at: o.device_at,
-            mono: o.mono,
-            boot_id: o.boot_id.clone(),
-            time_source: o.time_source,
-        };
-        let c = time::correct(&t, &s.sample, now);
-        suspect = c.suspect;
-        o.occurred_at = Some(c.occurred_at);
-        o.account_id = Some(s.account_id.clone());
-        o.device_id = Some(s.device_id.clone());
-        o.received_at = Some(now);
+        suspect = stamp(&mut o, s, now);
     } else {
         if o.device_id.is_none() {
             o.device_id = Some(s.device_id.clone());
@@ -498,8 +512,9 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
         ));
     }
     // IDENTITY §8.7: every device drops its copy of a change on this marker's word, so only an admitted
-    // erase writes it: a restore copy of one is refused too, and another device's full copy gets in
-    if op::is_held_erased(&o.payload) {
+    // erase writes it, and the server's own record of one: any other restore copy is refused, and another
+    // device's full copy gets in
+    if op::is_held_erased(&o.payload) && !mode.on_record {
         return Ok(refused(
             o,
             crate::perms::WriteDenial::standing(

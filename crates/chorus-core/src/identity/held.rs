@@ -443,6 +443,8 @@ impl Ledger {
 
     /// Whether `o`, a stored op of this account, is or was part of the history: let in or placed, or folded
     /// at its own ingest and held only later, if at all (§8.7's condition 2). A quarantined ledger can't say.
+    /// A copy that a device sent back after a restore, and that is held since, is not: here nobody saw it applied.
+    /// (It can't be deleted for good for that very reason, but not because it is history.)
     pub fn was_applied(&self, o: &Op) -> bool {
         if crate::op::is_purged(&o.payload)
             || !is_relevant(o)
@@ -455,7 +457,7 @@ impl Ledger {
         if items.peek().is_none() && o.payload.get("replaces").is_some() {
             return self.mask.selected.contains(&o.id);
         }
-        self.evidence.applied.contains(&o.id) || items.all(|i| !i.at_ingest && i.reason != Reason::Restored)
+        self.evidence.applied.contains(&o.id) || items.all(|i| i.decided_by != i.op_id && i.reason != Reason::Restored)
     }
 
     /// [`Lineage`] with every remap this ledger keeps out (held, discarded, erased) removed and

@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-const Q: Duration = Duration::from_millis(300);
+pub(crate) const Q: Duration = Duration::from_millis(300);
 
 // ─── the server ──────────────────────────────────────────────────────────────
 
@@ -219,7 +219,7 @@ impl Dev {
     }
 
     /// One frame from the server, handled; `None` once the socket is quiet for `quiet` or closed.
-    async fn step(&mut self, quiet: Duration) -> Option<Frame> {
+    pub(crate) async fn step(&mut self, quiet: Duration) -> Option<Frame> {
         let ws = self.ws.as_mut()?;
         let msg = match tokio::time::timeout(quiet, ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => t,
@@ -410,7 +410,7 @@ fn never_erases_more(s: &Srv, d: &mut Dev, tag: &str) {
 /// At any step, catching up or not: the device shows as applied nothing the server holds out now (a
 /// replacement it did not select included), apart from its own writes not yet acked, and offers no
 /// erase the server would refuse (step 4 fixes: rule 1 and `canEraseHeld`, frame by frame).
-fn own_view_holds(s: &Srv, d: &mut Dev, tag: &str) {
+pub(crate) fn own_view_holds(s: &Srv, d: &mut Dev, tag: &str) {
     let acct = d.account();
     let scope = d.own_scope();
     {
@@ -586,7 +586,7 @@ pub(crate) async fn caught_up(s: &Srv, d: &mut Dev, ids: &[String]) {
     }
 }
 
-fn held_items(s: &Srv, account: &str) -> Vec<chorus_core::identity::held::HeldItem> {
+pub(crate) fn held_items(s: &Srv, account: &str) -> Vec<chorus_core::identity::held::HeldItem> {
     let _g = s.ident3().then(held::enable_ident3_for_test);
     held::load_whole_ledger(&s.conn(), account).unwrap().map(|l| l.items).unwrap_or_default()
 }
@@ -824,13 +824,13 @@ async fn restored(snap: &std::path::Path, root: &common::TestDir, name: &str, id
 }
 
 /// A backup of the running server, as `chorus-server backup` makes one (the release gate as the server's).
-fn backup_now(s: &Srv) -> std::path::PathBuf {
+pub(crate) fn backup_now(s: &Srv) -> std::path::PathBuf {
     let _g = s.ident3().then(held::enable_ident3_for_test);
     backup::create(&s.cfg, None).unwrap()
 }
 
 /// `chorus-server check-backup`: the backup restores and verifies in a scratch directory.
-fn check(s: &Srv, snap: &std::path::Path, root: &common::TestDir) {
+pub(crate) fn check(s: &Srv, snap: &std::path::Path, root: &common::TestDir) {
     let _g = s.ident3().then(held::enable_ident3_for_test);
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();

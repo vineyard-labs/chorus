@@ -22,7 +22,7 @@ use crate::data_locations::{self, TargetKind};
 /// `server_meta` key: the deletions `purge.log` does not have yet, oldest first (JSON; ids and seqs only).
 const AUDIT: &str = "held_erase_audit";
 
-/// One deletion, as `purge.log` keeps it. A restore reads it back (I2a2c step 9): a snapshot of this
+/// One deletion, as `purge.log` keeps it. A restore reads it back ([`super::on_record`]): a snapshot of this
 /// `instance_id` and `branch_id` from before `group` was stored must not bring the change back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldErase {
@@ -44,7 +44,7 @@ pub struct HeldErase {
 }
 
 impl HeldErase {
-    fn line(&self) -> String {
+    pub(super) fn line(&self) -> String {
         json!({
             "run": self.run, "at": self.at, "asked": "delete a held change for good", "ops": [self.op],
             "held_change": {
@@ -70,8 +70,9 @@ fn save(conn: &Connection, records: &[HeldErase]) -> anyhow::Result<()> {
 }
 
 /// Erase a held change that was never applied, inside the transaction that stores the decision to. Only
-/// `ingest::admit_erase_group` makes an [`Admitted`], so nothing a client sends gets here another way, and
-/// nothing else on the server writes the marked tombstone.
+/// `ingest::admit_erase_group` makes an [`Admitted`] of what a client sends, so nothing gets here another way. The
+/// other maker is a restore's (`ingest::admit_on_record`): the decision is in the server's own log then, not in
+/// the restored one, and so is the line of `purge.log`.
 ///
 /// It touches that op and what is derived from it, and asks again what it relies on: the op is the
 /// account's, a ledger op, not a tombstone and names no file, and without it every other op is treated as
@@ -95,12 +96,19 @@ pub(crate) fn erase_never_applied_held_op(conn: &Connection, change: &crate::ing
     step(12)?;
     crate::remap::erase_create(conn, account, id)?;
     let group: Vec<i64> = change.group().iter().map(|id| seq_of(conn, id)).collect::<anyhow::Result<_>>()?;
-    let first = group.iter().min().copied().ok_or_else(|| anyhow::anyhow!("no decision deletes {id}"))?;
+    let first = match group.iter().min() {
+        Some(first) => *first,
+        None if change.on_record() => crate::oplog::max_seq(conn, &op.scope)? + 1,
+        None => anyhow::bail!("no decision deletes {id}"),
+    };
     crate::held::sign_after_erase(conn, account, &op, first, before)?;
     step(13)?;
     crate::digests::drop_scope(conn, &op.scope)?;
     let generation = bump_generation(conn)?;
     crate::db::set_meta(conn, SCRUB, &format!("generation:{generation}"))?;
+    if change.on_record() {
+        return step(14);
+    }
     let mut records = unlogged(conn)?;
     records.push(HeldErase {
         run: super::new_run(),

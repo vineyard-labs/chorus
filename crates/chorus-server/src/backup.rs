@@ -1175,14 +1175,17 @@ fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
 struct Restored {
     branch: String,
     from: String,
+    /// What it did about the changes deleted for good since the backup.
+    held: crate::purge::Replayed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Purpose {
+enum Purpose<'a> {
     /// Verify only: an attachment's bytes are hashed in place, never copied.
     Check,
-    /// Copy everything into the staged tree that a restore publishes.
-    Restore,
+    /// Copy everything into the staged tree that a restore publishes, to replace a data directory if one is
+    /// named: what its `purge.log` says was deleted for good since the backup is deleted again.
+    Restore(Option<&'a Path>),
 }
 
 fn stage_database(from: &Path, database: &Path, expected: &str) -> Result<(), StageFailure> {
@@ -1202,7 +1205,7 @@ fn stage_database(from: &Path, database: &Path, expected: &str) -> Result<(), St
 fn stage(
     from: &Path,
     parent: &Path,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
 ) -> Result<(private_fs::Scratch, String, Restored), StageFailure> {
     if !from.is_dir() {
         return Err(StageFailure::Infra(anyhow::anyhow!("the backup {} does not exist", from.display())));
@@ -1233,7 +1236,7 @@ fn stage(
                     let found = match purpose {
                         Purpose::Check => digest_reader(opened.take(entry.size.saturating_add(1)))
                             .map_err(|error| classify_read(error.into()))?,
-                        Purpose::Restore => {
+                        Purpose::Restore(_) => {
                             let target =
                                 blob_path(&staging.join(BLOB_POOL), &entry.hash).map_err(StageFailure::Defect)?;
                             let mut dir = staging.clone();
@@ -1289,9 +1292,14 @@ fn stage(
         })?;
     }
     let restored = (|| -> anyhow::Result<Restored> {
+        // I2a2c step 9: before the fence and the new branch, which the backup's own deletions don't know
+        let held = match purpose {
+            Purpose::Restore(Some(old)) => crate::purge::replay_held_erases(&conn, old, &staging)?,
+            _ => Default::default(),
+        };
         // I2a2a (L1, D-544): generate the 128-bit random branch BEFORE writing epoch and reuse
         // that exact branch for BRANCH_ID so restoring the same backup twice yields distinct epochs.
-        let restored = Restored { branch: format!("{:032x}", rand::random::<u128>()), from: branch(&conn)? };
+        let restored = Restored { branch: format!("{:032x}", rand::random::<u128>()), from: branch(&conn)?, held };
         let prev_n = db::meta(&conn, "epoch")?
             .and_then(|s| s.split('-').next().and_then(|p| p.parse::<u64>().ok()))
             .unwrap_or(1);
@@ -1325,7 +1333,7 @@ fn stage(
 fn stage_or_invalidate(
     from: &Path,
     parent: &Path,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
 ) -> anyhow::Result<(private_fs::Scratch, String, Restored)> {
     match stage(from, parent, purpose) {
         Ok(staged) => Ok(staged),
@@ -1418,7 +1426,16 @@ pub(crate) fn is_verified(snapshot: &Path) -> bool {
 /// Restore `from` into a new directory `into`. A failed verification leaves `into` untouched; an
 /// existing `into` is never overwritten.
 pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
+    restore_over(from, into, None).map(drop)
+}
+
+/// [`restore`], to replace the data directory `old`, which is only read: its `purge.log` goes on in the new one,
+/// and what people deleted for good after the backup was taken stays deleted (IDENTITY §8.7, OPS §4).
+pub fn restore_over(from: &Path, into: &Path, old: Option<&Path>) -> anyhow::Result<crate::purge::Replayed> {
     ensure!(from.is_dir(), "the backup {} does not exist", from.display());
+    if let Some(old) = old {
+        ensure!(old.is_dir(), "the old data directory {} does not exist", old.display());
+    }
     ensure!(
         !into.components().any(|part| matches!(part, std::path::Component::ParentDir)),
         "the restore destination must not contain \"..\""
@@ -1426,7 +1443,7 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
     ensure!(into.symlink_metadata().is_err(), "the restore destination {} already exists", into.display());
     let parent = into.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let (scratch, _, restored) = stage_or_invalidate(from, parent, Purpose::Restore)?;
+    let (scratch, _, restored) = stage_or_invalidate(from, parent, Purpose::Restore(old))?;
     scratch.publish(into)?;
     drop(scratch);
     private_fs::sync_dir(parent).with_context(|| {
@@ -1436,7 +1453,7 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
         )
     })?;
     record_restore(from, &restored);
-    Ok(())
+    Ok(restored.held)
 }
 
 // ─── history branches (round 7 item 2, D-466) ────────────────────────────────────────────────

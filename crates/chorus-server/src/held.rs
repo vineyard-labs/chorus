@@ -108,6 +108,13 @@ pub fn enable_ident3_for_test() -> Ident3Guard {
     Ident3Guard { prev, _not_send: std::marker::PhantomData }
 }
 
+/// The other way round: as a release that does not run held review.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn disable_ident3_for_test() -> Ident3Guard {
+    let prev = IDENT3_OVERRIDE.with(|c| c.replace(Some(false)));
+    Ident3Guard { prev, _not_send: std::marker::PhantomData }
+}
+
 /// Current restore erase fence sequence (0 when unset).
 pub fn erase_fence_seq(conn: &Connection) -> anyhow::Result<i64> {
     Ok(crate::db::meta(conn, ERASE_FENCE_KEY)?.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0))

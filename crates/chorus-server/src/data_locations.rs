@@ -852,7 +852,8 @@ pub const TABLES: &[Table] = &[
                  key records were checked (E2a); `remap_unpack_waits` names the remaps whose plan is still to \
                  be unpacked, by op and account id (D-548); \
                  `held_erase_audit` holds the deleted held changes that `purge.log` does not have yet, by op id, \
-                 seq and account id (D-262)",
+                 seq and account id (D-262); `held_erase_deny:<op id>` names a held change that was deleted for \
+                 good after the backup this database was restored from, and holds its account id",
             ),
         ],
         // D-466: the offsite uploader is parked, but a database from a build that ran it may still

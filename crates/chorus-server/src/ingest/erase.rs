@@ -201,11 +201,13 @@ fn erased_item(o: &Op) -> Option<&str> {
     core_held::is_erase(o).then(|| o.payload["review_id"].as_str()).flatten()
 }
 
-/// A held change that may be deleted for good now. Only [`admit_erase_group`] makes one.
+/// A held change that may be deleted for good now. Only [`admit_erase_group`] makes one, and for a restore
+/// [`admit_on_record`].
 pub(crate) struct Admitted {
     account: String,
     op_id: String,
     group: Vec<String>,
+    on_record: bool,
 }
 
 impl Admitted {
@@ -221,6 +223,10 @@ impl Admitted {
     pub(crate) fn group(&self) -> &[String] {
         &self.group
     }
+    /// It was deleted before, and this is a restored copy: the decision is on the server's record alone.
+    pub(crate) fn on_record(&self) -> bool {
+        self.on_record
+    }
 }
 
 /// What storing an op deletes for good.
@@ -235,13 +241,17 @@ pub(crate) enum Erase {
 /// The change `o` erases, unless `o` is no erase or the change is deleted already (`None`: then `o` is
 /// stored as an ordinary op, and a second device's decision is acknowledged like the first's). Refused
 /// for a change the account doesn't have, and for a restore copy whose change is still here: a copy is no
-/// decision (D-544), and this branch of the log may have applied it.
+/// decision (D-544), and this branch of the log may have applied it. A change that is not here because the
+/// backup never had it, and that the server's own record names (`purge::on_record`), is deleted already.
 fn standing_target(conn: &Connection, o: &Op, restore: bool) -> anyhow::Result<Result<Option<Op>, WriteDenial>> {
     let no = |why: &str| Ok(Err(WriteDenial::standing(StandingSite::HeldErase, why)));
     let Some(item) = erased_item(o) else { return Ok(Ok(None)) };
     let Some(target) = parse_item(item) else { return no(core_held::NO_SUCH_CHANGE) };
     // another account's change and one that never was are answered alike
     let Some(change) = oplog::by_id(conn, target.op_id)?.filter(|c| c.scope == o.scope) else {
+        if crate::purge::deleted_on_record(conn, &o.scope, target.op_id)? {
+            return Ok(Ok(None));
+        }
         return no(core_held::NO_SUCH_CHANGE);
     };
     if op::is_held_erased(&change.payload) {
@@ -358,13 +368,42 @@ pub(crate) fn admit_erase_group(
         None => return next_push(),
     }
     let decision = group.ops.iter().map(|(id, _)| id.clone()).collect();
-    Ok(Ok(Erase::Admitted(Admitted { account: account.into(), op_id: change.id, group: decision })))
+    Ok(Ok(Erase::Admitted(Admitted { account: account.into(), op_id: change.id, group: decision, on_record: false })))
+}
+
+/// [`admit_erase_group`] for a restore: whether `change`, which the server's own record says was deleted for good
+/// after the backup was taken, may be deleted from the restored copy too. Asked of the same ledger, with the same
+/// answers, on the backup's log; who decided it, and when, was judged when it was deleted. `Err`: why not.
+pub(crate) fn admit_on_record(
+    conn: &Connection,
+    account: &str,
+    change: &Op,
+    push: &PushErases,
+) -> anyhow::Result<Result<Admitted, String>> {
+    if !crate::held::is_enabled() {
+        return Ok(Err("held review is not enabled in this build, so it can't be judged".into()));
+    }
+    let ledger = crate::held::load_ledger(conn, account)?.unwrap_or_default();
+    let items: BTreeSet<&str> =
+        ledger.items.iter().filter(|i| i.op_id == change.id).map(|i| i.item_id.as_str()).collect();
+    if let Some(denial) = refused_by_frontier(conn, account, &ledger, change, &items, &[])? {
+        return Ok(Err(denial.message));
+    }
+    if push.admits(conn, account, change, &EraseGroup::of(&[]))? != Some(true) {
+        return Ok(Err(NOT_ALONE.into()));
+    }
+    let (account, op_id) = (account.to_string(), change.id.clone());
+    Ok(Ok(Admitted { account, op_id, group: Vec::new(), on_record: true }))
 }
 
 /// Whether `o` places a change that was deleted for good meanwhile: what it stood in for is gone.
 pub(super) fn replaces_erased(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     for id in core_held::replaced_ops(o) {
-        if oplog::by_id(conn, id)?.is_some_and(|c| c.scope == o.scope && op::is_held_erased(&c.payload)) {
+        let gone = match oplog::by_id(conn, id)? {
+            Some(c) => c.scope == o.scope && op::is_held_erased(&c.payload),
+            None => crate::purge::deleted_on_record(conn, &o.scope, id)?,
+        };
+        if gone {
             return Ok(true);
         }
     }
@@ -376,6 +415,6 @@ pub(crate) mod tests {
     /// What [`super::admit_erase_group`] would make for a change it admits, for a test of what the purge asks itself.
     pub(crate) fn admitted(account: &str, op_id: &str, group: &[&str]) -> super::Admitted {
         let group = group.iter().map(|id| id.to_string()).collect();
-        super::Admitted { account: account.into(), op_id: op_id.into(), group }
+        super::Admitted { account: account.into(), op_id: op_id.into(), group, on_record: false }
     }
 }

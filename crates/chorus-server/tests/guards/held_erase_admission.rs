@@ -4,9 +4,11 @@
 //! 1. reads `never_applied` anywhere else;
 //! 2. makes an `Admitted`, which is what the purge takes, or calls the purge, or the admission, elsewhere;
 //! 3. writes the marked tombstone on the server outside that one function of the purge, or uses the registry's
-//!    kind for it (`TargetKind::NeverAppliedHeldOp`) elsewhere.
+//!    kind for it (`TargetKind::NeverAppliedHeldOp`) elsewhere;
+//! 4. asks what the server's own record says was deleted (step 9: `purge::on_record`, the deny-list and
+//!    `purge.log`) in a function that is not named here, or spells the deny-list's key or the log's name elsewhere.
 //!
-//! The matrix over every caller is `app/sync/tests/held_erase.rs`.
+//! The matrix over every caller is `app/sync/tests/held_erase.rs`, and of 4 `app/sync/tests/held_restore.rs`.
 
 use crate::common;
 
@@ -16,6 +18,9 @@ use std::path::{Path, PathBuf};
 const ERASE: &str = "crates/chorus-server/src/ingest/erase.rs";
 const INGEST: &str = "crates/chorus-server/src/ingest.rs";
 const PURGE: &str = "crates/chorus-server/src/purge/held_change.rs";
+const RECORD: &str = "crates/chorus-server/src/purge/on_record.rs";
+const PURGES: &str = "crates/chorus-server/src/purge.rs";
+const BACKUP: &str = "crates/chorus-server/src/backup.rs";
 const REGISTRY: &str = "crates/chorus-server/src/data_locations.rs";
 const FOLD: &str = "crates/chorus-core/src/identity/held.rs";
 const SERVER_HELD: &str = "crates/chorus-server/src/held.rs";
@@ -51,10 +56,44 @@ const RULES: &[Rule] = &[
         "erase_never_applied_held_op",
         &[
             (PURGE, "erase_never_applied_held_op"),
-            ("crates/chorus-server/src/purge.rs", ""), // the re-export
+            (PURGES, ""), // the re-export
             (INGEST, "judge"),
+            // a restore, of what is on record
+            (RECORD, ""),
+            (RECORD, "again"),
         ],
     ),
+    ("admit_on_record", &[(ERASE, "admit_on_record"), (INGEST, ""), (RECORD, "again")]),
+    // what the server's own record says of an op that the log doesn't have
+    (
+        "deleted_on_record",
+        &[
+            (RECORD, "deleted_on_record"),
+            (PURGES, ""),
+            // a copy of it, an erase of it, a placement for it
+            (RECORD, "as_recorded"),
+            (ERASE, "standing_target"),
+            (ERASE, "replaces_erased"),
+            // the door into the log
+            ("crates/chorus-server/src/oplog.rs", "insert_with_unproven"),
+            (RECORD, "settled"),
+        ],
+    ),
+    // the two ways an op comes in
+    (
+        "as_recorded",
+        &[
+            (RECORD, "as_recorded"),
+            (PURGES, ""),
+            (INGEST, "accept_op"),
+            ("crates/chorus-server/src/import.rs", "import_account"),
+        ],
+    ),
+    // the one reader of the log's lines
+    ("replay_held_erases", &[(PURGES, ""), (BACKUP, "stage")]),
+    ("log_path", &[(PURGES, "log_path"), (PURGES, "copy_log"), (PURGES, "append_once")]),
+    ("copy_log", &[(PURGES, "copy_log"), (RECORD, "replay")]),
+    ("deny_key", &[(RECORD, "deny_key"), (RECORD, "deleted_on_record"), (RECORD, "again")]),
     // the registry's rules for it, and what is run by them
     ("NeverAppliedHeldOp", &[(REGISTRY, ""), (REGISTRY, "erase_table"), (PURGE, "erase_never_applied_held_op")]),
     ("select_held", &[(REGISTRY, "select_held"), (PURGE, "erase_never_applied_held_op")]),
@@ -62,6 +101,14 @@ const RULES: &[Rule] = &[
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The strings of a shipped source, those of its inline test modules left out.
+fn strings(text: &str) -> Vec<String> {
+    let lexed = lex(text);
+    let tests = test_module_ranges(&lexed.code);
+    let shipped = lexed.strings.iter().filter(|(at, _)| !tests.iter().any(|(from, to)| (from..to).contains(&at)));
+    shipped.map(|&(from, to)| lexed.chars[from..to].iter().collect()).collect()
 }
 
 /// A shipped source without comments, strings and inline test modules.
@@ -120,7 +167,15 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
         }
     }
     let server = rel.starts_with("crates/chorus-server/");
-    let eraser = |f: &String| rel == PURGE && f == "erase_never_applied_held_op";
+    // the deny-list's key, and the log's path (`main.rs` prints it)
+    for s in strings(text).iter().filter(|_| server) {
+        let deny = s.contains("held_erase_deny") && ![RECORD, REGISTRY].contains(&rel);
+        if deny || (s == "purge.log" && ![PURGES, REGISTRY, "crates/chorus-server/src/main.rs"].contains(&rel)) {
+            out.push(format!("{rel} names `{s}`"));
+        }
+    }
+    let eraser =
+        |f: &String| (rel == PURGE && f == "erase_never_applied_held_op") || (rel == RECORD && f == "as_recorded");
     if server && !uses(&code, "held_erased_payload").iter().all(eraser) {
         out.push(format!("{rel} writes a held change's tombstone"));
     }
@@ -129,7 +184,8 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
     let made = tight.matches("Admitted {").count()
         - tight.matches("struct Admitted {").count()
         - tight.matches("impl Admitted {").count();
-    if server && made != usize::from(rel == ERASE) {
+    // for a push, and for a restore
+    if server && made != if rel == ERASE { 2 } else { 0 } {
         out.push(format!("{rel} makes an `Admitted` {made} times"));
     }
     out
@@ -217,8 +273,10 @@ fn planted_bypass_in_a_folder_called_tests() {
 fn planted_bypass() {
     let erase = std::fs::read_to_string(repo().join(ERASE)).unwrap();
     assert_eq!(violations(ERASE, &erase), Vec::<String>::new());
-    let purge = std::fs::read_to_string(repo().join(PURGE)).unwrap();
-    assert_eq!(violations(PURGE, &purge), Vec::<String>::new());
+    for file in [PURGE, RECORD, PURGES] {
+        let text = std::fs::read_to_string(repo().join(file)).unwrap();
+        assert_eq!(violations(file, &text), Vec::<String>::new());
+    }
     let again = "fn f() -> Admitted { let it = Admitted { account, op_id }; it }";
     for (rel, planted) in [
         ("crates/chorus-server/src/purge.rs", "fn may(l: &Ledger, op: &str) -> bool { l.never_applied.contains(op) }"),
@@ -243,6 +301,19 @@ fn planted_bypass() {
             "fn kind(&self) -> TargetKind { match self { Target::Op(_) => TargetKind::NeverAppliedHeldOp } }",
         ),
         ("crates/chorus-server/src/app/http.rs", "fn erase(c: &Connection) { data_locations::select_held(c, op, a); }"),
+        // what the record says, asked or answered elsewhere
+        (INGEST, "fn judge(c: &Connection) { if purge::deleted_on_record(c, &o.scope, &o.id)? { return ok(o); } }"),
+        (INGEST, "fn judge(c: &Connection) { purge::as_recorded(c, &mut o)?; }"),
+        ("crates/chorus-server/src/app/http.rs", "fn f(c: &Connection) { purge::as_recorded(c, &mut o)?; }"),
+        ("crates/chorus-server/src/ingest.rs", "fn accept_op() { crate::ingest::admit_on_record(c, a, &o, &p)?; }"),
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn f(c: &Connection) { meta(c, &format!(\"held_erase_deny:{id}\")); }",
+        ),
+        ("crates/chorus-server/src/ingest.rs", "fn f(d: &Path) { std::fs::read(d.join(\"purge.log\")); }"),
+        (RECORD, "fn again(c: &Connection) { write(c, op::held_erased_payload()); }"),
+        (BACKUP, "fn restore() { crate::purge::replay_held_erases(&conn, old, into)?; }"),
+        (PURGES, "fn state(c: &Config) { std::fs::read(log_path(c)); }"),
         ("web/src/lib/held.ts", "if (ledger.never_applied.has(op)) erase(op)"),
         ("android/app/src/main/kotlin/X.kt", "ledger.neverApplied.contains(op)"),
     ] {

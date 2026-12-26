@@ -1287,3 +1287,36 @@ fn every_cli_live_db_caller_shares_open_choke_point() {
         assert!(stderr.contains("does not exist"), "{args:?} stderr: {stderr}");
     }
 }
+
+/// `--old-data` (I2a2c step 9, OPS §4): the log of the replaced directory goes on in the new one, and the operator is
+/// told what could not be known. Without the directory that was named nothing is restored.
+#[test]
+fn restore_takes_the_purge_log_of_the_data_it_replaces() {
+    let fixture = Fixture::new();
+    let backup = fixture.run(&["backup"]);
+    let snapshot = String::from_utf8(backup.stdout).unwrap().trim().to_string();
+    let restore = |into: &str, old: Option<&Path>| {
+        let into = fixture.root.join(into);
+        let mut args = vec!["restore".to_string(), "--from".into(), snapshot.clone()];
+        args.extend(["--into".into(), into.to_string_lossy().into_owned()]);
+        args.extend(old.iter().flat_map(|old| ["--old-data".into(), old.to_string_lossy().into_owned()]));
+        let out = fixture.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), into)
+    };
+    let data = fixture.root.join("data");
+    let (ok, said, into) = restore("not-given", None);
+    assert!(ok && said.contains("no --old-data was given"), "{said}");
+    assert!(!into.join("purge.log").exists());
+    let (ok, said, _) = restore("no-log", Some(&data));
+    assert!(ok && said.contains("has no purge.log"), "{said}");
+
+    let log = "{\"run\":\"r\",\"at\":1,\"asked\":\"op x\",\"ops\":[\"x\"]}\n{\"run\":\"torn";
+    fs::write(data.join("purge.log"), log).unwrap();
+    let (ok, said, into) = restore("with-log", Some(&data));
+    assert!(ok && said.contains("1 damaged line(s)"), "{said}");
+    assert!(fs::read_to_string(into.join("purge.log")).unwrap().starts_with(log));
+    assert_eq!(fs::read_to_string(data.join("purge.log")).unwrap(), log);
+
+    let (ok, _, into) = restore("wrong", Some(&fixture.root.join("no-such-directory")));
+    assert!(!ok && !into.exists());
+}
