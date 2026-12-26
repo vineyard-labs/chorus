@@ -328,7 +328,9 @@ Three rules govern local backups (D-443, D-466, D-515):
     of the history after another restore, or one that does not fit the backup: the content is kept.
   Nothing is lost by restoring again with other arguments into another directory. An operator's own purges
   (`chorus-server purge`) are **not** done again: those that the backup doesn't have are named by their `run`. Look
-  them up in the copied `purge.log` and run them again. What a restore deleted is still in the new database's
+  them up in the copied `purge.log` and run them again. One that was not finished in the old data has a line with
+  `"unfinished_run"` there: `to_purge` are the op ids it was to delete. If it is finished after all, its own line
+  follows, and both stay. What a restore deleted is still in the new database's
   free pages until its first start, which rewrites the file.
 - **Pre-migration copies.** Before every schema migration or automatic projection rebuild
   (`project::PROJECTION_VERSION`), Chorus takes a `VACUUM INTO` copy into

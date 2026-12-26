@@ -886,11 +886,52 @@ fn the_operators_purges_that_the_backup_lacks_are_named() {
     let line = said.iter().find(|l| l.contains("3 of the operator's own purges")).unwrap_or_else(|| panic!("{said:?}"));
     assert!(line.starts_with("warning") && [&run, &pending].iter().all(|r| line.contains(*r)), "{line}");
     assert_eq!(b.stored(&shown.id).unwrap().payload, shown.payload, "named, not done again");
+    // the unfinished one has a record now, which is not that of a finished one and says nothing of the content
+    assert_eq!(replayed.unfinished, [pending.clone()]);
+    assert!(said.iter().any(|l| l.contains("unfinished_run") && l.contains(&pending)), "{said:?}");
+    let recorded = |a: &Account| {
+        let log = log_text(&data(a));
+        let line = log.lines().find(|l| l.contains(&pending)).unwrap_or_else(|| panic!("{log}")).to_string();
+        assert!(!log.contains(SAID));
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    let record = recorded(&b);
+    assert_eq!((&record["unfinished_run"], &record["to_purge"]), (&json!(pending), &json!([waiting.id])));
+    assert!(record.get("run").is_none() && record.get("ops").is_none() && record.get("asked").is_none());
+    // restored again, now over the first restored directory: it is still known, and once
+    let (c, again) = restore_over(&b, &snapshot);
+    assert_eq!((again.operator.clone(), again.unfinished.clone()), (replayed.operator.clone(), vec![pending.clone()]));
+    assert_eq!((again.unreadable, recorded(&c)), (0, record));
+    assert_eq!(log_text(&data(&c)), log_text(&data(&b)));
+    // over a directory where it was finished since, both lines stand and it is named as any other
+    let finished = json!({"run": pending, "at": 1, "asked": "op", "ops": [waiting.id], "blobs_deleted": []});
+    write_log(&data(&c), &format!("{}{finished}\n", log_text(&data(&c))));
+    let (_, last) = restore_over(&c, &snapshot);
+    assert_eq!((last.operator.len(), last.unfinished.len(), last.unreadable), (3, 0, 0));
+    assert!(last.operator.contains(&pending));
     // the backup has them all: nothing to name
     crate::purge::finish_pending(&a.f.s.cfg, &a.f.s.db.write(Class::Other)).unwrap();
     write_log(&data(&a), &log_text(&data(&a)).replace(&format!("{old_line}\n"), ""));
     let (_, replayed) = restore_over(&a, &backup(&a));
     assert_eq!(replayed, Replayed { log: OldLog::Read, ..Default::default() });
+}
+
+/// One that stopped after its line was written is finished: the restore writes no other line.
+#[test]
+fn a_purge_that_has_its_line_is_not_recorded_as_unfinished() {
+    let a = on_disk();
+    let one = noted(&a);
+    let snapshot = backup(&a);
+    let target = crate::purge::Target::Op(one.id.clone());
+    crashes_after(5);
+    let stopped = crate::purge::run(&a.f.s.cfg, &mut a.f.s.db.write(Class::Other), &target, "op");
+    crashes_after(0);
+    assert!(stopped.is_err());
+    assert!(crate::db::meta(&a.f.s.db.read(Class::Other), "purge_pending").unwrap().is_some(), "precondition");
+    assert_eq!(a.log().len(), 1, "precondition");
+    let (b, replayed) = restore_over(&a, &snapshot);
+    assert_eq!((replayed.operator.len(), replayed.unfinished.len()), (1, 0));
+    assert_eq!(b.log(), a.log());
 }
 
 /// What the operator is told is also in the restored directory before that has its name, so a stop just after

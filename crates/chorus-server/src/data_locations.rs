@@ -1110,7 +1110,9 @@ pub const FILES: &[Location] = &[
         name: "purge log",
         path: Some(purge_log),
         shape: Shape::File(&[]),
-        erase: FileErase::NoContent("what was asked, op ids and file hashes: the audit D-053 keeps"),
+        erase: FileErase::NoContent(
+            "what was asked, op ids and file hashes, and the op ids of a purge a restore found unfinished: the audit D-053 keeps",
+        ),
         backup: InBackup::No("an audit beside the data"),
     },
     Location {

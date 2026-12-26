@@ -2669,7 +2669,9 @@ The log can't say that it is whole, so the old database is asked: every marked o
 deny-list, that no line names and the restored database doesn't have as deleted is named in a warning. Nothing is
 deleted by that. An old database that is missing, unreadable or another server's is a warning itself. So a restore
 that warns of nothing means that the log and the old database agree. An operator's own purges that the backup
-doesn't have are named by run, and not done again. All of it is also in `restore-report.txt` in the new directory,
+doesn't have are named by run, and not done again. One that was not finished in the old database has no line: the
+restore writes one of its own kind (`unfinished_run`, `at`, `to_purge`: the run and the op ids), which nothing takes
+for a finished purge, or the next restore would know nothing of it. If it is finished later, both lines stand. All of it is also in `restore-report.txt` in the new directory,
 written before that has its name.
 
 From then on `purge::on_record::deleted_on_record` is the one answer to "was this deleted here, though the log

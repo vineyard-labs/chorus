@@ -21,7 +21,7 @@ use std::path::Path;
 
 use chorus_core::op::{self, Op};
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::held_change::{ASKED, HeldErase, erase_never_applied_held_op, unlogged};
 use crate::config::Config;
@@ -69,6 +69,8 @@ pub struct Replayed {
     pub uncovered: BTreeSet<String>,
     /// The operator's own purges that the restored copy does not have, by run: they are not done again.
     pub operator: Vec<String>,
+    /// Those of them that were not finished where they began: the log has an [`Unfinished`] record of each.
+    pub unfinished: Vec<String>,
 }
 
 /// The `purge.log` of the data directory that is replaced.
@@ -115,6 +117,13 @@ impl Replayed {
                 self.operator.join(", ")
             ));
         }
+        if !self.unfinished.is_empty() {
+            out.push(format!(
+                "warning: of these, never known to be finished: {}. Its line in purge.log has \"unfinished_run\", and \
+                 what it was to delete",
+                self.unfinished.join(", ")
+            ));
+        }
         if !self.deleted.is_empty() {
             out.push(format!("deleted for good again: {}", self.deleted.join(", ")));
         }
@@ -140,12 +149,24 @@ struct Purge {
     _blobs: Vec<String>,
 }
 
+/// An operator's own purge that was not finished in the data a restore replaced, so that no line said so. The restore
+/// writes this one, or the next restore would know nothing of it. It has names of its own: nothing takes it for a
+/// purge that was done. If that is finished later, its own line follows.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Unfinished {
+    unfinished_run: String,
+    at: i64,
+    to_purge: Vec<String>,
+}
+
 /// What the log's text says.
 #[derive(Default)]
 struct Lines {
     held: Vec<HeldErase>,
+    unfinished: Vec<Unfinished>,
     operator: Vec<Purge>,
-    /// The lines that are neither, exactly as they are written.
+    /// The lines that are none of these, exactly as they are written.
     unreadable: usize,
 }
 
@@ -155,6 +176,10 @@ fn read(text: &str) -> Lines {
         let line = serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
         if let Some(held) = HeldErase::of_line(&line) {
             out.held.push(held);
+            continue;
+        }
+        if let Ok(purge) = Unfinished::deserialize(&line) {
+            out.unfinished.push(purge);
             continue;
         }
         match serde_json::from_value::<Purge>(line) {
@@ -253,13 +278,21 @@ pub(crate) fn replay(conn: &Connection, old: &Path, into: &Path) -> anyhow::Resu
         Err(_) => Some("there is no database beside it that can be read".into()),
     };
     let database = database.ok();
-    let Lines { held: mut records, operator, unreadable } = read(text.as_deref().unwrap_or_default());
+    let Lines { held: mut records, mut unfinished, operator, unreadable } = read(text.as_deref().unwrap_or_default());
     out.unreadable = unreadable;
     // the lines that were still to be written, now (one that is there is not written twice, and is settled below)
     let late: Vec<HeldErase> = database.iter().flat_map(|d| &d.unlogged).cloned().collect();
     if !late.is_empty() {
         super::append_once(&into, &late.iter().map(HeldErase::line).collect::<Vec<_>>())?;
         records.extend(late);
+    }
+
+    // (one that has its line only was not forgotten yet)
+    let has_line = |run: &str| operator.iter().any(|p| p.run.as_deref() == Some(run));
+    if let Some(p) = database.as_ref().and_then(|d| d.pending.as_ref()).filter(|p| !has_line(&p.run)) {
+        let record = Unfinished { unfinished_run: p.run.clone(), at: p.at, to_purge: p.ids.clone() };
+        super::append_once(&into, &[serde_json::to_string(&record)?])?;
+        unfinished.push(record);
     }
 
     // the whole log of an account is read once for all of its changes
@@ -294,10 +327,14 @@ pub(crate) fn replay(conn: &Connection, old: &Path, into: &Path) -> anyhow::Resu
             out.uncovered.insert(op.clone());
         }
     }
-    let logged = operator.into_iter().map(|p| (p.run.unwrap_or_else(|| format!("at {}", p.at)), p.ops));
-    let pending = database.and_then(|d| d.pending).map(|p| (p.run, p.ids));
-    for (run, ops) in logged.chain(pending) {
+    let done = operator.into_iter().map(|p| (p.run.unwrap_or_else(|| format!("at {}", p.at)), p.ops, false));
+    let not_done = unfinished.into_iter().map(|p| (p.unfinished_run, p.to_purge, true));
+    for (run, ops, unfinished) in done.chain(not_done) {
+        // (one that was finished later has both lines)
         if !out.operator.contains(&run) && !all_purged(conn, &ops)? {
+            if unfinished {
+                out.unfinished.push(run.clone());
+            }
             out.operator.push(run);
         }
     }
