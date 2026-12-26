@@ -38,6 +38,7 @@ class FriendsState {
   requests = $derived(this.followers.filter((f) => f.status === 'requested'));
   activeFollowers = $derived(this.followers.filter((f) => f.status === 'active'));
   private loading: Promise<void> | null = null;
+  private next: Promise<void> | null = null;
 
   row(account: string): FriendRow | undefined { return this.rows.find((r) => r.account.id === account); }
 
@@ -55,8 +56,17 @@ class FriendsState {
     if (this.loaded && !this.following.some((f) => f.account.id === id)) this.followBack = { id, name };
   }
 
+  /** What the server has now, or later. A load that runs already may have read it before what the caller just did
+   * (a request sent): those who ask meanwhile share one more, after it. */
   load(): Promise<void> {
-    this.loading ??= this.fetch().finally(() => (this.loading = null));
+    if (this.loading) {
+      this.next ??= this.loading.then(() => {
+        this.next = null;
+        return this.load();
+      });
+      return this.next;
+    }
+    this.loading = this.fetch().finally(() => (this.loading = null));
     return this.loading;
   }
 
