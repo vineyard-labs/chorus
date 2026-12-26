@@ -20,6 +20,12 @@ export interface HeldPlacing { item: string; others: string[]; front: string | n
 
 type Entry = Record<string, unknown> & { subject_type?: string; subject_id?: string; layer_id?: string; is_primary?: boolean };
 
+// chorus_core::sync::MAX_UNIT, checked against the source in held-place-trash.test.ts.
+const MAX_UNIT = 64;
+export class PlacementTooLarge extends Error {
+  constructor() { super('This change is too large to place in one go.'); }
+}
+
 export const WHO = 'Pick who this was.';
 export const NO_ONE_TO_PICK = 'There is no one to pick. It goes into your history as it reads here.';
 export const SOMEONE_ELSE = 'Someone else';
@@ -88,7 +94,10 @@ export function placeOps(p: HeldPlacing, picks: HeldPicks, account: string, conf
   if (problem(p, picks)) throw new Error(WHO);
   const op = (kind: string, entity_id: string | null, payload: Record<string, unknown>): HeldWrite => ({ id: next(), kind, scope: `account:${account}`, entity_id, payload });
   const changes = replacements(p, picks);
-  const define = configured || !changes.length ? [] : [op('front.define', account, { name: 'Body' })];
+  const needsBody = !configured && changes.length > 0;
+  const size = Number(needsBody) + changes.length + 1 + p.others.length;
+  if (size > MAX_UNIT) throw new PlacementTooLarge();
+  const define = needsBody ? [op('front.define', account, { name: 'Body' })] : [];
   const placed = changes.map((c) => op('front.change', p.front ?? account, c));
   return [
     ...define, ...placed,

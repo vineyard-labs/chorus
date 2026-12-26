@@ -27,6 +27,21 @@ const reachOf = (i: Case['input']) => ({ live: i.status === 'live', leader: i.le
 const aside = (i: Case['input'], view = i.view) => ui.trash(view, wordsOf(i), new Set(i.can_erase), reachOf(i));
 const placingOf = (i: Case['input']) => ui.cardsOf(ui.section(i.view, wordsOf(i), new Set(i.can_erase))).find((c) => c.id === i.op_id)!.placing!;
 const ids = (list: string[]) => { const left = [...list]; return () => left.shift() ?? 'no id left'; };
+it('counts Body and every other answer against core’s unit limit before making ids', () => {
+  const core = readFileSync(new URL('../../../crates/chorus-core/src/sync.rs', import.meta.url), 'utf8');
+  const limit = Number(/pub const MAX_UNIT: usize = (\d+);/.exec(core)?.[1]);
+  expect(limit).toBe(64);
+  const p: HeldPlacing = { item: 'held:a', front: null, at: 1, change: { action: 'switch', entries: [] }, ask: [],
+    others: Array.from({ length: limit - 2 }, (_, i) => `held:a#${i}`) };
+  let made = 0;
+  const write = (configured: boolean) => place.placeOps(p, {}, 'acct', configured, () => String(++made));
+  expect(() => write(false)).toThrow('This change is too large to place in one go.');
+  expect(made).toBe(0);
+  expect(write(true)).toHaveLength(limit);
+  p.others.pop();
+  expect(write(false)).toHaveLength(limit);
+});
+
 const placed = (i: Case['input']) => place.placeOps(placingOf(i), i.choices, 'acct', i.configured, ids(i.op_ids));
 
 /** The app as the desk sees it; an answer shows in core's view at once. */

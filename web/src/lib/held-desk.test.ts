@@ -449,5 +449,5 @@ it('a placement too large for one unit writes nothing and says so', () => {
   const ask = press(); // 63 of them and the answer: 64 together
   desk.choose({ ...ask, picks: { x: ask.picks.x.slice(1) } });
   desk.confirm();
-  expect([app.units[0].length, desk.screen.error]).toEqual([64, null]);
+  expect([app.units[0].length, app.units[0][0].id, desk.screen.error]).toEqual([64, 'op-1', null]);
 });

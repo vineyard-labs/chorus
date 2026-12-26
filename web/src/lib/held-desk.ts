@@ -1,7 +1,7 @@
 // The state of "Waiting for you", or of Trash's "Set-aside changes", and what a press on it does, without a screen
 // (IDENTITY §8.5). Android's `HeldDesk` agrees. Core answers and writes at once here, so a press compares and writes in one
 // go: nothing can come between. Only whether the server has an answer takes a look at what is stored (`follow`).
-import { problem, placeOps, start, type HeldPicks, type HeldWrite } from './held-place';
+import { PlacementTooLarge, problem, placeOps, start, type HeldPicks, type HeldWrite } from './held-place';
 import * as ui from './held-ui';
 import type { HeldCard, HeldQuestion, HeldReach, HeldSection, HeldWords } from './held-ui';
 import type { HeldView } from './sync/client';
@@ -262,7 +262,6 @@ export class HeldDesk {
       const now = new Map(view ? ui.cardsOf(this.list(view, true)).map((c) => [c.id, c]) : []);
       if (!cards.every((c) => { const n = now.get(c.id); return n && !n.disabled && !n.deleting && ui.changeOf(n) === ui.changeOf(c); })) throw new Stop(ui.CHANGED);
       const written = ops(cards, () => this.app.newId());
-      if (unit && written.length > ui.MAX_UNIT) throw new Stop(ui.TOO_LARGE);
       if (unit) this.app.unit(written);
       else this.app.batch(written);
       const about = cards.map((c) => c.id);
@@ -291,7 +290,7 @@ export class HeldDesk {
     try {
       act();
     } catch (e) {
-      this.set({ error: e instanceof Stop ? e.message : `Nothing was changed. ${e instanceof Error ? e.message : String(e)}`.trim(), focus: back });
+      this.set({ error: e instanceof Stop || e instanceof PlacementTooLarge ? e.message : `Nothing was changed. ${e instanceof Error ? e.message : String(e)}`.trim(), focus: back });
     }
     // seen here at once, whatever is handed in next
     this.newest = this.app.view() ?? this.newest;
