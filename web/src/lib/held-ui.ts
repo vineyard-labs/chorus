@@ -415,30 +415,26 @@ export const said = (live: boolean, paused: boolean): string => (!live ? SAVED :
 /** Once the server has the answer: what became of the `changes` it was about, since another device's answer can have come
  *  first or later. Null: something else became of them, which the lists show. */
 export function became(press: string, view: HeldView, changes: string[]): string | null {
-  const [fits, words] = press === SET_ASIDE || press === DISCARD_ALL ? ['trash', ASIDE_NOW]
-    : press === RESTORE ? ['waiting', WAITS_NOW] : press === PLACE ? ['replaced', 'Applied.'] : ['applied', 'Applied.'];
   const states = changes.map((id) => stateOf(view, id));
-  if (states.length && states.every((s) => s === fits)) return words;
-  return deleted(view, states) ? ERASED_ELSEWHERE : null;
-}
+  if (!states.length) return null;
+  if (deleted(view, states)) return press === ERASE ? DELETED : ERASED_ELSEWHERE;
 
-/** What became of one that was being deleted here: it is gone, or something else came first. Undefined while it is still
- *  listed, and while core can't tell. */
-export function goneSince(view: HeldView, id: string): 'deleted' | 'counts' | undefined {
-  if (!whole(view)) return undefined;
-  const s = stateOf(view, id);
-  return deleted(view, [s]) ? 'deleted' : s === 'applied' || s === 'replaced' ? 'counts' : undefined;
-}
-
-/** What became of one that left the list while its "More" was open: answered on another device, or in another tab. */
-export function elsewhere(view: HeldView, id: string): string {
-  switch (stateOf(view, id)) {
-    case 'applied': case 'replaced': return NOT_ERASED;
-    case 'trash': return ASIDE_NOW;
-    case 'waiting': return WAITS_NOW;
-    default: return deleted(view, [stateOf(view, id)]) ? ERASED_ELSEWHERE : CHANGED;
+  const expected = press === SET_ASIDE || press === DISCARD_ALL ? 'trash'
+    : press === RESTORE ? 'waiting' : press === PLACE ? 'replaced'
+    : press === MORE || press === ERASE ? null : 'applied';
+  const first = states[0];
+  if (states.some((s) => s !== first) || (expected && expected !== first)) return null;
+  switch (first) {
+    case 'trash': return press === ERASE ? null : ASIDE_NOW;
+    case 'waiting': return press === ERASE ? null : WAITS_NOW;
+    case 'applied': case 'replaced': return expected ? 'Applied.' : NOT_ERASED;
+    default: return press === MORE ? CHANGED : null;
   }
 }
+
+/** Wait for the complete list before ending a pending deletion, even if another answer is visible. */
+export const goneSince = (view: HeldView, id: string): string | null =>
+  whole(view) ? became(ERASE, view, [id]) : null;
 
 /** What the card says when the server refused to delete it. */
 function eraseRefused(why: { code: string; message: string }): string {

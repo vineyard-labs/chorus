@@ -1,4 +1,5 @@
 // What a press on a held change does, without a screen (IDENTITY §8.5). Android's `HeldDeskTest` presses the same.
+import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { HeldDesk, off, type HeldApp } from './held-desk';
 import * as ui from './held-ui';
@@ -207,10 +208,27 @@ it('"deleted forever" is said only of a list that is whole: held review on, noth
   }
 });
 
+// HeldUi.became at 5b7f30e0. A null state means the change is absent.
+const results = JSON.parse(readFileSync(new URL('../../../fixtures/identity/held/became.json', import.meta.url), 'utf8')) as {
+  states: (State | null)[]; words: Record<string, (string | null)[]>;
+};
+it.each(Object.entries(results.words))('what became of a change after %s', (press, words) => {
+  const { app } = open('a');
+  expect(results.states.map((state) => {
+    app.states.a = state ?? undefined;
+    return ui.became(press, app.view(), ['a']);
+  })).toEqual(words);
+  for (const flags of [{ on: false }, { checking: true }, { quarantined: true }]) {
+    app.flags = flags;
+    app.states.a = undefined;
+    expect(ui.became(press, app.view(), ['a'])).toBe(press === ui.MORE ? ui.CHANGED : null);
+  }
+});
+
 it('absence needs a change to check and no contrary evidence', () => {
   const view = open('a').app.view()!;
   expect(ui.became(ui.APPLY, view, [])).toBeNull();
-  expect(ui.elsewhere({ ...view, outcomes: { a: { state: 'unknown' as never } } }, 'a')).toBe(ui.CHANGED);
+  expect(ui.became(ui.MORE, { ...view, outcomes: { a: { state: 'unknown' as never } } }, ['a'])).toBe(ui.CHANGED);
 });
 
 it('an answer to what was deleted meanwhile says so, until the page is left', () => {

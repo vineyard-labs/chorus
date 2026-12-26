@@ -106,14 +106,14 @@ export class HeldDesk {
     const looked = ask?.kind === 'more' && !cards.some((c) => c.id === ask.card.id) ? ask.card.id : null;
     if (looked) {
       this.going.delete(looked); // one sentence for it
-      this.set({ ask: null, error: ui.elsewhere(view, looked) });
+      this.set({ ask: null, error: ui.became(ui.MORE, view, [looked]) });
     }
     for (const id of [...this.going]) {
       const end = ui.goneSince(view, id);
       if (!end) continue;
       this.going.delete(id);
       this.set({ said: null, error: null }); // the one before it can have ended the same way
-      this.set(end === 'deleted' ? { said: ui.DELETED, error: null, acted: true } : { said: null, error: ui.NOT_ERASED, acted: true });
+      this.set(end === ui.DELETED ? { said: end, error: null, acted: true } : { said: null, error: end, acted: true });
     }
     const refused = cards.find((c) => c.problem !== null && this.going.delete(c.id));
     if (refused) {
