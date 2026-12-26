@@ -2922,10 +2922,12 @@ impl MemStore {
 
     /// Whether `o` only says that a change was deleted for good: its tombstone, or the decision to. A restored
     /// server that has neither on its own record refuses both copies for good. There is nothing in them for the
-    /// person to read or send again, so they are no sync issue: they go, and what the server has counts.
+    /// person to read or send again, so they are no sync issue: they go, and what the server has counts. A decision
+    /// with anything else in it does say more, and stays one.
     fn tells_of_an_erase(&self, o: &Op) -> bool {
+        use crate::identity::held::{erase_reaches, is_erase, resolution_problem};
         self.erased_for_good(o)
-            || (crate::identity::held::is_erase(o) && crate::identity::held::erase_reaches(o, self.account.as_deref()))
+            || (is_erase(o) && erase_reaches(o, self.account.as_deref()) && resolution_problem(&o.payload).is_none())
     }
 
     /// Give up an op for good, in every tab (r7 O0): out of both queues, and a tombstone saved with the

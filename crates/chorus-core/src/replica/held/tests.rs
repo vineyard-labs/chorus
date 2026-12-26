@@ -1138,6 +1138,21 @@ mod purged {
             assert!(is_held_erased(payload(&r, id)), "{code}");
         }
 
+        // a decision with more in it than one has: nobody here knows what that is, so it is shown
+        for (key, value) in
+            [("note", json!("words")), ("review_id", json!(before[3].id)), ("by", json!([before[3].id]))]
+        {
+            let mut odd = after.clone();
+            odd[4].payload[key] = value;
+            let mut r = holding(&before);
+            evidence(&mut r, &sent("E", &after));
+            r.on_frame(ops_frame(&odd[4..]), 0);
+            let (batch, ops) = copies(r.on_frame(welcome("E2", true, true), 0));
+            r.on_frame(Frame::Ack { batch, results: answers(&ops, &before[..3]) }, 0);
+            let shown: Vec<String> = r.sync_issues().into_iter().map(|i| i.id).collect();
+            assert_eq!(shown, [erase], "{key}");
+        }
+
         // the person's own decision, sent now
         let mut r = holding(&before);
         let decision = Op {
