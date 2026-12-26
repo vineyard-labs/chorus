@@ -13,6 +13,7 @@
   import { dualsOf } from '../duals';
   import { statusLines, stretchStarts } from '../member-status-line';
   import { heldFrontBanner } from '../held-ui';
+  import { held } from '../held-state.svelte';
   import LinkDevice from './LinkDevice.svelte';
   import Icon from './Icon.svelte';
   import Face from './Face.svelte';
@@ -63,7 +64,7 @@
     const open = configured ? sync.frontHistory(frontId)?.reviews ?? [] : projection.reviews?.[sync.accountId] ?? [];
     return open.filter((r) => !projection.rows.front_review?.[r.id]?.fields?.resolution).length;
   });
-  const heldBanner = $derived.by(() => { void projection; return heldFrontBanner(sync.heldView?.() ?? null); });
+  const heldBanner = $derived.by(() => { void projection; return heldFrontBanner(held.view); });
   const showEmpty = $derived(!view.hideEmpty || view.preset === 'complete');
   const rings = $derived(scene.nested.filter((l, i) => i === 0 || showEmpty || l.entries.length));
   let awayOpen = $state<boolean | null>(null);

@@ -5,12 +5,10 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  buildApplyAllOps, buildApplyDeviceOps, buildApplyOpOps, buildApplyUpToOps,
-  buildDiscardAllOps, buildDiscardOpOps, buildEraseOpOps,
-  heldBadge, heldFrontBanner, heldNotification, heldUi, shouldShowWaitingSection,
-  type HeldCardModel, type HeldUiModel,
-} from './held-ui';
+import * as ui from './held-ui';
+import { heldBadge, heldFrontBanner, heldNotification } from './held-ui';
+import { HeldDesk, type HeldApp } from './held-desk';
+import { waitingRemapsLine } from './remap';
 import { needsYou, unread, visible, withHeldWaiting } from './inbox';
 import type { HeldItem, HeldOp, HeldView, SyncClient } from './sync/client';
 import { browser, device, seededBrowser, settle, SPACE, tab, wasmBytes } from './sync/browser.test.kit';
@@ -75,13 +73,21 @@ function expandView(input: UiCardCase['input']): HeldView {
 const fixturePath = new URL('../../../fixtures/identity/held/ui_cards.json', import.meta.url);
 const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as { cases: UiCardCase[] };
 
-function cardById(model: HeldUiModel, opId: string): HeldCardModel {
-  for (const g of model.groups) {
-    const found = g.cards.find((c) => c.op_id === opId);
-    if (found) return found;
-  }
-  throw new Error(`card ${opId} not found`);
+function heldUi(input: {
+  accountId: string; view: HeldView | null; status: string; isLeader?: boolean; names: Record<string,string>;
+  devices: Record<string,string>; formatDate(ms: number): string; canErase(id: string): boolean;
+}) {
+  const { view, names, formatDate } = input;
+  const words = { name: (id: string) => names[id] ?? 'Someone', subject: (_: string, id: string) => names[id],
+    layer: String, front: () => null, devices: new Map(Object.entries(input.devices)), me: undefined, date: formatDate, time: String };
+  const s = ui.section(view, words, new Set(view?.items.map(i => i.item_id).filter(input.canErase)));
+  return { ...s, section: s, words, badge: heldBadge(view)?.badge ?? null, badge_label: heldBadge(view)?.label ?? null,
+    front_banner: heldFrontBanner(view), notification: ui.notification(view, words), remap_banner: waitingRemapsLine(view),
+    bulk: s.bulk && { apply_all: s.bulk.applyAll, note: s.bulk.note, discard_all: true },
+    groups: s.groups.map(g => ({ ...g, cards: g.cards.map(c => ({ ...c, op_id: c.id, actions: ui.actions(c), more: ui.more(c) })) })) };
 }
+const shouldShowWaitingSection = (view: HeldView | null, linked: boolean) =>
+  ui.appears(heldUi({ view, names: {}, devices: {}, formatDate: String, accountId: '', status: '', canErase: () => false }).section, linked);
 
 describe('web_held_ui_cards_fixture_conformance', () => {
   it('loads all 25 ui_cards fixture cases', () => {
@@ -129,6 +135,7 @@ describe('web_held_ui_cards_fixture_conformance', () => {
             actions: card.actions,
             more: card.more,
             disabled: card.disabled,
+            ...(card.deleting && { deleting: true }), ...(card.problem && { problem: card.problem }),
           })),
         }));
         expect(gotGroups, `${c.why}: groups`).toEqual(c.expect.groups);
@@ -142,40 +149,28 @@ describe('web_held_ui_cards_fixture_conformance', () => {
           return id;
         };
 
-        if (press.press === 'Apply' && press.op_id) {
-          const res = buildApplyOpOps('acct', cardById(model, press.op_id), c.input.status, nextId);
-          expect(res.ops, `${c.name}: Apply ops`).toEqual(press.ops);
-          if (press.toast !== undefined) expect(res.toast).toBe(press.toast);
-        } else if (press.press === 'Set aside' && press.op_id) {
-          const card = cardById(model, press.op_id);
-          if (press.sheet) {
-            expect(card.discardSheet, `${c.name}: discard sheet`).toEqual(press.sheet);
-          } else {
-            expect(card.discardSheet, `${c.name}: no discard sheet`).toBeNull();
-          }
-          const res = buildDiscardOpOps('acct', card, press.choice ?? 0, c.input.status, nextId);
-          expect(res.ops, `${c.name}: Set aside ops`).toEqual(press.ops);
-          if (press.toast !== undefined) expect(res.toast).toBe(press.toast);
-        } else if (press.press === 'Apply up to this remap' && press.op_id) {
-          const card = cardById(model, press.op_id);
-          if (press.confirm) expect(card.applyUpToConfirm, `${c.name}: apply up to confirm`).toEqual(press.confirm);
-          const res = buildApplyUpToOps('acct', card, c.input.status, nextId);
-          expect(res.ops, `${c.name}: Apply up to ops`).toEqual(press.ops);
-        } else if (press.press === 'Apply all') {
-          const res = buildApplyAllOps('acct', model, c.input.status, nextId);
-          expect(res.ops, `${c.name}: Apply all ops`).toEqual(press.ops);
-        } else if (press.press.startsWith('Apply ') && press.press.endsWith("'s")) {
-          const dev = press.press.slice('Apply '.length, -2);
-          const group = model.groups.find((g) => g.device === dev)!;
-          const res = buildApplyDeviceOps('acct', group, c.input.status, nextId);
-          expect(res.ops, `${c.name}: ${press.press} ops`).toEqual(press.ops);
-        } else if (press.press === 'Discard all') {
-          if (press.confirm) expect(model.discardAllConfirm).toEqual(press.confirm);
-          const res = buildDiscardAllOps('acct', model, c.input.status, nextId);
-          expect(res.ops, `${c.name}: Discard all ops`).toEqual(press.ops);
-        } else {
-          throw new Error(`Unhandled press in fixture: ${press.press}`);
+        const batch = vi.fn();
+        const desk = new HeldDesk({ account: 'acct', view: () => view, words: () => model.words,
+          reach: () => ({ live: c.input.status === 'live', leader: true }), remapTimes: () => [], canErase: id => erasable.has(id),
+          newId: nextId, batch, unit: vi.fn(), refused: () => null, taken: async () => false, configured: () => true });
+        desk.show(view);
+        const cards = ui.cardsOf(desk.screen.section);
+        const card = cards.find(x => x.id === press.op_id) ?? null;
+        const group = desk.screen.section?.groups.find(g => g.apply === press.press);
+        desk.press(press.press, card, card ? [card] : group?.cards ?? cards);
+        const ask = desk.screen.ask;
+        if (press.sheet) {
+          expect(ask?.kind === 'aside' && ask.question).toEqual(press.sheet);
+          if (ask?.kind === 'aside') desk.choose({ ...ask, release: press.choice === 1 });
+        } else if (press.press === ui.SET_ASIDE) expect(ask).toBeNull();
+        if (press.confirm) {
+          expect(ask?.kind).toBe(card ? 'upTo' : 'discardAll');
+          const q = card ? ui.upToAsk(card) : ui.DISCARD_ASK;
+          expect([q.title, ...q.lines]).toEqual(press.confirm);
         }
+        if (ask) desk.confirm();
+        expect(batch.mock.calls).toEqual([[press.ops]]);
+        if (press.toast !== undefined) expect(desk.screen.said).toBe(press.toast);
       }
     });
   }
@@ -214,6 +209,7 @@ describe('web_held_badge_and_notification', () => {
 
     const rows = needsYou([], [], [], false, () => undefined, 5000, () => null, notif);
     expect(rows).toHaveLength(1);
+    expect(rows[0].untimed).toBe(true);
     expect(rows[0]).toMatchObject({
       id: 'held_waiting',
       kind: 'held_waiting',
@@ -241,16 +237,12 @@ describe('web_held_badge_and_notification', () => {
   });
 
   it('builds single-op and multi-op erase units with entity_id null', () => {
-    const one = buildEraseOpOps('acct', ['held:rm-1'], () => 'op-1');
-    expect(one).toEqual({
-      unit: false,
-      ops: [{ id: 'op-1', kind: 'front.review_resolve', scope: 'account:acct', entity_id: null, payload: { review_id: 'held:rm-1', resolution: 'erase' } }],
-    });
+    const one = ui.eraseOps('acct', { erase: ['held:rm-1'] } as ui.HeldCard, () => 'op-1');
+    expect(one).toEqual([{ id: 'op-1', kind: 'front.review_resolve', scope: 'account:acct', entity_id: null, payload: { review_id: 'held:rm-1', resolution: 'erase' } }]);
     let n = 0;
-    const two = buildEraseOpOps('acct', ['held:sw-1', 'held:sw-1#lineage'], () => `op-${++n}`);
-    expect(two.unit).toBe(true);
-    expect(two.ops).toHaveLength(2);
-    expect(two.ops.every((o) => o.entity_id === null)).toBe(true);
+    const two = ui.eraseOps('acct', { erase: ['held:sw-1', 'held:sw-1#lineage'] } as ui.HeldCard, () => `op-${++n}`);
+    expect(two).toHaveLength(2);
+    expect(two.every((o) => o.entity_id === null)).toBe(true);
   });
 });
 
@@ -520,8 +512,8 @@ describe('two_devices_answering_differently_converge', () => {
       accountId: ACCT, view: viewB0, status: 'live', names: { [KIT]: 'Kit' }, devices: { phone: 'Phone' },
       formatDate: () => '3 Nov', canErase: () => false,
     });
-    const applyBatch = buildApplyOpOps(ACCT, modelA0.groups[0].cards[0], 'live', () => RES_A);
-    const discardBatch = buildDiscardOpOps(ACCT, modelB0.groups[0].cards[0], 0, 'live', () => RES_B);
+    const applyBatch = { ops: ui.applyOps(ACCT, [modelA0.groups[0].cards[0]], () => RES_A) };
+    const discardBatch = { ops: ui.asideOps(ACCT, [modelB0.groups[0].cards[0]], () => RES_B) };
 
     devA.createBatch(JSON.stringify(applyBatch.ops), JSON.stringify({ now: 4000, tz_offset_min: 0 }));
     devB.createBatch(JSON.stringify(discardBatch.ops), JSON.stringify({ now: 5000, tz_offset_min: 0 }));
@@ -588,6 +580,8 @@ describe('held-ui D-443 choke point', () => {
   const ALLOWED = new Set([
     'held-ui.ts',
     'held-watch.ts',
+    'held-place.ts',
+    'held-app.ts',
     'sync-issues.ts',
     'sync/client.ts',
     'ui/WaitingForYou.svelte',
@@ -603,6 +597,10 @@ describe('held-ui D-443 choke point', () => {
   const HELD_RULES = /\bheldView\(|['"`]held:|['"`]front\.review_resolve['"`]/;
   const SECOND_RULE = /\boutcomes\[|\b\.reason\s*===\s*['"`](late|lineage|restored|unsettled|locked)['"`]|\bcanEraseHeld\(/;
 
+  it('recognizes planted bypasses', () => {
+    expect(SECOND_RULE.test('view.outcomes[id]')).toBe(true);
+    expect(HELD_RULES.test("kind: 'front.review_resolve'")).toBe(true);
+  });
   it('keeps held outcome/reason rules exclusively in held-ui.ts and client.ts', () => {
     const root = fileURLToPath(new URL('../', import.meta.url));
     const files: string[] = [];
@@ -622,7 +620,7 @@ describe('held-ui D-443 choke point', () => {
       const rel = f.slice(root.length).replaceAll('\\', '/').replace(/^lib\//, '');
       const text = readFileSync(f, 'utf8');
       if (SECOND_RULE.test(text)) {
-        expect(['held-ui.ts', 'sync/client.ts', 'ui/WaitingForYou.svelte'].includes(rel), `unexpected held rule in ${rel}`).toBe(true);
+        expect(['held-ui.ts', 'sync/client.ts', 'held-app.ts'].includes(rel), `unexpected held rule in ${rel}`).toBe(true);
       }
       if (HELD_RULES.test(text) && rel !== 'ui/FrontReview.svelte') {
         expect(ALLOWED.has(rel), `unexpected heldView/review_resolve caller in ${rel}`).toBe(true);
@@ -632,4 +630,74 @@ describe('held-ui D-443 choke point', () => {
     expect(SECOND_RULE.test('if (view.outcomes[id]?.state === "waiting") {}')).toBe(true);
     expect(SECOND_RULE.test('if (item.reason === "lineage") {}')).toBe(true);
   });
+});
+
+function setupDesk() {
+  const input = fixture.cases.find(c => c.input.can_erase.length && c.expect.groups?.[0].cards[0].actions.includes('Apply'))!.input;
+  let view = expandView(input);
+  const model = heldUi({ ...input, accountId: 'acct', formatDate: String, canErase: () => true });
+  const app = { account: 'acct', view: () => view, words: () => model.words, reach: () => ({ live: true, leader: true }),
+    remapTimes: vi.fn(() => []), canErase: vi.fn(() => true), newId: () => 'answer', batch: vi.fn(), unit: vi.fn(),
+    refused: vi.fn<() => string | null>(() => null), taken: async () => false, configured: () => true } satisfies HeldApp;
+  const desk = new HeldDesk(app);
+  desk.show(view);
+  const cards = () => ui.cardsOf(desk.screen.section);
+  return { app, desk, view, cards, card: cards()[0], show(v: HeldView) { view = v; desk.show(v); } };
+}
+
+it('Review reaches the heading once, including a late first answer', () => {
+  const { app, view } = setupDesk();
+  const desk = new HeldDesk(app);
+  desk.linked(1);
+  desk.show(view);
+  expect(desk.screen.focus).toEqual({ card: null, top: true });
+  desk.focused();
+  desk.show(view);
+  expect(desk.screen.focus).toBeNull();
+});
+it('does not repeat heavy reads for messages', () => {
+  const { desk, view, app } = setupDesk();
+  const reads = app.canErase.mock.calls.length;
+  desk.show(view);
+  expect(app.canErase).toHaveBeenCalledTimes(reads);
+  expect(app.remapTimes).toHaveBeenCalledTimes(1);
+});
+it('Discard all answers only the changes shown when asked, despite another frame', () => {
+  const { desk, view, app, card, show } = setupDesk();
+  desk.press(ui.DISCARD_ALL, null, [card]);
+  show({ ...view, outcomes: { ...view.outcomes, unseen: { state: 'waiting' } },
+    ops: { ...view.ops, unseen: { ...view.ops[card.id]!, id: 'unseen' } },
+    items: [...view.items, { ...view.items[0], op_id: 'unseen', item_id: 'held:unseen' }] });
+  desk.confirm();
+  expect(app.batch.mock.calls[0][0].map((o: {payload: {review_id: string}}) => o.payload.review_id)).toEqual(card.items);
+});
+it('paused keeps Apply and disables Delete forever', () => {
+  const { desk, view, cards, show, app } = setupDesk();
+  show({ ...view, paused: true });
+  const c = cards()[0];
+  expect(c.eraseOff && !c.disabled && ui.more(c).includes(ui.ERASE)).toBe(true);
+  desk.press(ui.APPLY, c);
+  expect(app.batch).toHaveBeenCalledOnce();
+  expect(desk.screen.said).toContain('paused');
+});
+it('does not claim deletion on an unavailable ledger, even after refusal', () => {
+  const { desk, view, card, app, show } = setupDesk();
+  desk.press(ui.APPLY, card);
+  app.refused.mockReturnValue('already_erased');
+  show({ ...view, quarantined: true });
+  expect(desk.screen.error).not.toBe(ui.ERASED_ELSEWHERE);
+});
+it('waits for proof of deletion and blocks a second press', () => {
+  const { desk, view, card, app, show } = setupDesk();
+  app.unit.mockImplementation(() => { view.ops[card.id]!.erase = { refused: null }; });
+  desk.press(ui.ERASE, card);
+  desk.confirm();
+  expect(app.unit).toHaveBeenCalledOnce();
+  expect(desk.screen.said).toBe(ui.DELETING);
+  desk.press(ui.APPLY, card);
+  expect(app.batch).not.toHaveBeenCalled();
+  show({ ...view, checking: true, outcomes: {} });
+  expect(desk.screen.said).not.toBe(ui.DELETED);
+  show({ ...view, checking: false, outcomes: {} });
+  expect(desk.screen.said).toBe(ui.DELETED);
 });

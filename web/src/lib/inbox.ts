@@ -208,7 +208,7 @@ export function needsYou(followers: FollowRow[], alerts: Json[], reviews: { id: 
   }
   if (heldWaiting && !person) {
     out.push({ id: 'held_waiting', kind: 'held_waiting', category: 'system', shows: null, at: heldWaiting.at || now, actor: null,
-      title: heldWaiting.title, needsYou: true, untimed: !(heldWaiting.at > 0) });
+      title: heldWaiting.title, needsYou: true, untimed: true });
   }
   return out;
 }
@@ -218,7 +218,7 @@ export function withHeldWaiting(items: InboxItem[], heldWaiting: { title: string
   const rest = items.filter((i) => i.kind !== 'held_waiting');
   if (!heldWaiting) return rest;
   return [...rest, { id: 'held_waiting', kind: 'held_waiting', category: 'system', shows: null, at: heldWaiting.at, actor: null,
-    title: heldWaiting.title, needsYou: true, untimed: !(heldWaiting.at > 0) }];
+    title: heldWaiting.title, needsYou: true, untimed: true }];
 }
 
 export function isRead(read: InboxRead, item: InboxItem): boolean {

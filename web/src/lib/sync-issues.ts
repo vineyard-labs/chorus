@@ -171,5 +171,5 @@ export function syncIssueCards(input: SyncIssueCardInput): SyncIssueCard[] {
 }
 
 /** A long list shows four of its lines, and how many there are (`all`) until it is opened. */
-export const folded = (lines: string[], open: boolean): { shown: string[]; all: number | null } =>
-  open || lines.length <= 4 ? { shown: lines, all: null } : { shown: lines.slice(0, 4), all: lines.length };
+export const folded = (lines: string[], open: boolean): { visible: string[]; all: number | null } =>
+  open || lines.length <= 4 ? { visible: lines, all: null } : { visible: lines.slice(0, 4), all: lines.length };

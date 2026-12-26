@@ -17,6 +17,7 @@
   import { inbox, refreshInbox } from '../inbox-state.svelte';
   import { chips, isRead, mark, readMarks, readPayload, section, SHOWS, shows, showsPayload, showsPref, unmark, unread, visible, withHeldWaiting, type InboxItem, type InboxRead } from '../inbox';
   import { heldNotification } from '../held-ui';
+  import { held } from '../held-state.svelte';
   import { shortAgo } from '../journal-presentation';
   import AvatarImage from './AvatarImage.svelte';
   import Icon from './Icon.svelte';
@@ -40,7 +41,7 @@
   const devices = $derived(new Map(Object.entries(projection.rows.device ?? {}).map(([id, row]) => [id, String(row.fields.name ?? '')])));
   const heldRow = $derived.by(() => {
     void projection;
-    return person ? null : heldNotification(sync.heldView?.() ?? null, devices, sync.device?.device_id);
+    return person ? null : heldNotification(held.view, devices, sync.device?.device_id);
   });
   const items = $derived(withHeldWaiting(inbox.account === sync.accountId ? inbox.items : [], heldRow));
   let chip = $state('all');

@@ -82,7 +82,7 @@
         <span class="tile"><Icon name="target" size={20} /></span>
         <div class="titles">
           <strong>{card.title}</strong>
-          {#each [...card.lines, ...list.shown] as line, idx (idx)}<span>{line}</span>{/each}
+          {#each [...card.lines, ...list.visible] as line, idx (idx)}<span>{line}</span>{/each}
           {#if list.all}
             <button class="more" onclick={() => (expanded = new Set([...expanded, card.ids[0]]))}>Show all {list.all}</button>
           {/if}

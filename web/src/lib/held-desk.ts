@@ -12,7 +12,7 @@ export interface HeldApp {
   reach(): HeldReach;
   /** Core's answer now. */
   view(): HeldView | null;
-  remaps(): { id: string; effective_at: number }[];
+  remapTimes(): { id: string; effective_at: number }[];
   words(): HeldWords;
   canErase(item: string): boolean;
   /** Whether the account has a front system. */
@@ -121,7 +121,7 @@ export class HeldDesk {
       this.read = {
         view, reach: JSON.stringify(reach),
         erasable: new Set(view.items.filter((i) => listed.has(i.op_id)).map((i) => i.item_id).filter((i) => this.app.canErase(i))),
-        remaps: listed.size ? this.app.remaps() : [],
+        remaps: listed.size ? this.app.remapTimes() : [],
       };
     }
     const erasable = compare ? new Set<string>() : this.read!.erasable;
@@ -137,7 +137,7 @@ export class HeldDesk {
     if (codes.length) {
       this.sent = null;
       this.left = null;
-      this.set({ said: null, error: codes.includes('already_erased') ? ui.ERASED_ELSEWHERE : this.trash ? ui.STILL_ASIDE : ui.HELD_REFUSED });
+      this.set({ said: null, error: view.on && !view.quarantined && codes.includes('already_erased') ? ui.ERASED_ELSEWHERE : this.trash ? ui.STILL_ASIDE : ui.HELD_REFUSED });
     } else if (s.taken) {
       // said again of each newer answer until it was there long enough: what is stored can be ahead of this tab's list
       const words = ui.became(s.press, view, s.changes);
@@ -153,7 +153,7 @@ export class HeldDesk {
    *  a moment after the list does. */
   async follow(): Promise<void> {
     const s = this.sent;
-    if (!s || s.taken || !(await this.app.taken(s.ops)) || this.sent !== s || s.taken) return;
+    if (!s || s.taken || !(await this.app.taken(s.ops).catch(() => false)) || this.sent !== s || s.taken) return;
     s.taken = true;
     this.newest = this.app.view() ?? this.newest;
     if (this.newest) this.tell(this.newest);
@@ -245,7 +245,10 @@ export class HeldDesk {
   private erase(card: HeldCard): void {
     this.attempt({ card: card.id, top: false }, () => {
       const view = this.app.view();
-      const able = !!view && !view.quarantined && !view.paused && card.erase.length > 0 && card.erase.every((i) => this.app.canErase(i));
+      const now = view && ui.cardsOf(this.list(view, true)).find(c => c.id === card.id);
+      const reach = this.app.reach();
+      const able = now && !off(now) && !now.eraseOff && reach.live && reach.leader && !view?.checking &&
+        ui.changeOf(now) === ui.changeOf(card) && card.erase.length > 0 && card.erase.every((i) => this.app.canErase(i));
       if (!able) throw new Stop(ui.notErased(view, card.id, this.app.reach()) ?? ui.CHANGED);
       this.app.unit(ui.eraseOps(this.app.account, card, () => this.app.newId()));
       this.set({ said: ui.DELETING, focus: { card: card.id, top: false } });

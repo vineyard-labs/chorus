@@ -86,7 +86,7 @@ it('an edit of a later kind and one that cannot be named never go unsaid', () =>
 
 it('a long list folds to four, and says how many there are', () => {
   const lines = ['a', 'b', 'c', 'd', 'e'];
-  expect(folded(lines, false)).toEqual({ shown: ['a', 'b', 'c', 'd'], all: 5 });
-  expect(folded(lines, true)).toEqual({ shown: lines, all: null });
-  expect(folded(lines.slice(1), false)).toEqual({ shown: lines.slice(1), all: null });
+  expect(folded(lines, false)).toEqual({ visible: ['a', 'b', 'c', 'd'], all: 5 });
+  expect(folded(lines, true)).toEqual({ visible: lines, all: null });
+  expect(folded(lines.slice(1), false)).toEqual({ visible: lines.slice(1), all: null });
 });

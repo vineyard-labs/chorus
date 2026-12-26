@@ -302,7 +302,7 @@ function heading(op: HeldOp | undefined, change: HeldChange | undefined, words: 
       ?? Object.values(view.ops).find((o) => o.kind === 'remap.create' && o.entity_id === op.entity_id)?.payload.effective_at;
     return (p.reversed === true ? 'Reverse' : 'Apply') + (at == null ? ' a remap' : ` remap from ${words.date(Number(at))}`);
   }
-  const who = (e: { subject_type?: unknown; subject_id?: unknown }) => words.subject(String(e.subject_type), String(e.subject_id));
+  const who = (e: Record<string, unknown>) => words.subject(String(e.subject_type), String(e.subject_id));
   const placed = (e: { subject_type?: unknown; subject_id?: unknown; layer_id?: unknown }) => `${who(e)} (${words.layer(String(e.layer_id))})`;
   switch (change?.action) {
     case 'switch': return `Switch to ${names(named(change).map(placed)) || 'no one'}`;
@@ -432,4 +432,14 @@ export const notErased = (view: HeldView | null, id: string, reach: HeldReach): 
 export function focusAfter(before: string[], gone: string[], now: string[]): string | null {
   const at = before.reduce((last, id, i) => (gone.includes(id) ? i : last), -1);
   return before.slice(at + 1).find((id) => now.includes(id)) ?? null;
+}
+
+export function heldBadge(view: HeldView | null) {
+  const count = waiting(view).length;
+  return count ? { count, badge: badge(count)!, label: badgeLabel(count)! } : null;
+}
+export const heldFrontBanner = (view: HeldView | null) => frontBanner(waiting(view).length);
+export function heldNotification(view: HeldView | null, devices: ReadonlyMap<string, string> | Record<string, string>, me?: string) {
+  const title = notification(view, { devices: devices instanceof Map ? devices : new Map(Object.entries(devices)), me });
+  return title ? { title, at: newest(view) } : null;
 }
