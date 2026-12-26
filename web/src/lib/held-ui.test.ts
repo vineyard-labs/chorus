@@ -587,6 +587,7 @@ describe('two_devices_answering_differently_converge', () => {
 describe('held-ui D-443 choke point', () => {
   const ALLOWED = new Set([
     'held-ui.ts',
+    'held-watch.ts',
     'sync-issues.ts',
     'sync/client.ts',
     'ui/WaitingForYou.svelte',

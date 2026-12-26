@@ -33,6 +33,8 @@
   import Notifications from './lib/ui/Notifications.svelte';
   import { inbox, refreshInbox } from './lib/inbox-state.svelte';
   import { readMarks, showsPref, unread as unreadCount, withHeldWaiting } from './lib/inbox';
+  import { held } from './lib/held-state.svelte';
+  import { heldWatch } from './lib/held-watch';
   import { heldBadge, heldNotification } from './lib/held-ui';
   import { bodyAuthors } from './lib/front-view';
   import Switcher from './lib/ui/Switcher.svelte';
@@ -121,6 +123,7 @@
       projection = sync.projection();
     }),
   );
+  $effect(() => heldWatch(sync, (view) => (held.view = view)));
 
   // a person account has one member, themself, and no front to switch (D-003)
   const person = $derived(!!projection && !!selfMember(projection));
@@ -151,13 +154,13 @@
   const heldSummary = $derived.by(() => {
     void projection;
     if (!projection || person) return null;
-    return heldBadge(sync.heldView?.() ?? null);
+    return heldBadge(held.view);
   });
   const inboxUnread = $derived.by(() => {
     if (!projection) return 0;
     const base = inbox.account === sync.accountId ? inbox.items : [];
     const devices = new Map(Object.entries(projection.rows.device ?? {}).map(([id, row]) => [id, String(row.fields.name ?? '')]));
-    const heldRow = person ? null : heldNotification(sync.heldView?.() ?? null, devices, sync.device?.device_id);
+    const heldRow = person ? null : heldNotification(held.view, devices, sync.device?.device_id);
     const items = withHeldWaiting(base, heldRow);
     const reader = selfMember(projection)?.id ?? bodyAuthors(projection, sync.accountId)[0] ?? members(projection)[0]?.id;
     const read = (reader && readMarks(projection.rows.pref, sync.accountId).get(reader)) || { until: 0, ids: [] };

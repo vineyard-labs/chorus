@@ -1,16 +1,18 @@
 <script lang="ts">
-  // Sync issues (Figma F10.4; REMAP_SHEET §10; I2b S1W): what the server refused, why, and the text
-  // so nothing is lost. A refused *upload* keeps its bytes and can be retried here; held/remap
-  // issues come through `syncIssueCards` (D-443) so grouped unit refusals show as one card.
+  // Sync issues (Figma F10.4; REMAP_SHEET §10): what the server refused, why, and the text so nothing is lost. What a
+  // card says is `syncIssueCards`'. Retry needs a core export the web build does not have yet for ops; Copy text and
+  // Discard are here. A refused *upload* (a quota, a suspension) keeps its bytes and can be retried
+  // here instead of the uploader retrying it every ten seconds.
   import Button from '../kit/Button.svelte';
   import Icon from '../Icon.svelte';
   import ConfirmSheet from '../kit/ConfirmSheet.svelte';
   import EmptyState from '../kit/EmptyState.svelte';
   import PageHeader from '../kit/PageHeader.svelte';
   import { groups } from '../../data';
+  import { held } from '../../held-state.svelte';
   import { remapPlans } from '../../remap-input';
   import { memberNames } from '../../remap-words';
-  import { syncIssueCards, type SyncIssueCard } from '../../sync-issues';
+  import { folded, syncIssueCards, type SyncIssueCard } from '../../sync-issues';
   import { sync, type Projection } from '../../sync/client';
   import { blockedBlobs } from '../../sync/persist';
   import { retryUpload } from '../../sync/uploads';
@@ -19,13 +21,12 @@
   const cards = $derived.by(() => {
     if (!projection) return [];
     const names = Object.fromEntries(memberNames(projection, sync.accountId));
-    const groupMap = Object.fromEntries(groups(projection).map((g) => [g.id, g.name]));
+    const issues = sync.syncIssues();
+    if (!issues.length) return [];
+    // only a remap's card needs to look its plan up
     return syncIssueCards({
-      issues: sync.syncIssues(),
-      names,
-      groups: groupMap,
-      remaps: remapPlans(sync),
-      held_ops: sync.heldView?.()?.ops ?? {},
+      issues, names, groups: Object.fromEntries(groups(projection).map((g) => [g.id, g.name])),
+      remaps: issues.some((i) => i.code === 'remap_unpacked') ? remapPlans(sync) : [], held_ops: held.view?.ops ?? {}, held_on: held.view?.on ?? false,
     });
   });
 
@@ -57,13 +58,6 @@
     if (card.confirm) confirming = card;
     else dismissAll(card.ids);
   };
-  const cardKey = (card: SyncIssueCard) => card.ids.join(',');
-  const visibleLines = (card: SyncIssueCard) => {
-    if (card.allChangeLines && card.prefixLines && expanded.has(cardKey(card))) {
-      return [...card.prefixLines, ...card.allChangeLines];
-    }
-    return card.lines;
-  };
   const totalCount = $derived(cards.length + uploads.length);
 </script>
 
@@ -81,17 +75,16 @@
       </div>
     </div>
   {/each}
-  {#each cards as card (cardKey(card))}
-    {@const key = cardKey(card)}
-    {@const lines = visibleLines(card)}
+  {#each cards as card (card.ids[0])}
+    {@const list = folded(card.more, expanded.has(card.ids[0]))}
     <div class="card">
       <div class="head">
         <span class="tile"><Icon name="target" size={20} /></span>
         <div class="titles">
           <strong>{card.title}</strong>
-          {#each lines as line, idx (idx)}<span>{line}</span>{/each}
-          {#if card.allChangeLines && card.allChangeLines.length > 4 && !expanded.has(key)}
-            <button class="more" onclick={() => (expanded = new Set([...expanded, key]))}>Show all {card.allChangeLines.length}</button>
+          {#each [...card.lines, ...list.shown] as line, idx (idx)}<span>{line}</span>{/each}
+          {#if list.all}
+            <button class="more" onclick={() => (expanded = new Set([...expanded, card.ids[0]]))}>Show all {list.all}</button>
           {/if}
         </div>
       </div>
@@ -99,7 +92,7 @@
       <div class="actions">
         {#if card.copyText}<Button size="sm" class="pill" onclick={() => copy(card.copyText!)}><Icon name="copy" size={16} />Copy text</Button>{/if}
         <span class="grow"></span>
-        <Button variant="danger-soft" size="sm" class="pill danger" onclick={() => onDismiss(card)}>{card.dismissLabel ?? 'Dismiss'}</Button>
+        <Button variant="danger-soft" size="sm" class="pill danger" onclick={() => onDismiss(card)}>{card.button}</Button>
       </div>
     </div>
   {:else}

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { issueNote, issueText, issueTitle, syncIssueCards, type SyncIssueCardInput } from './sync-issues';
-import type { HeldOp, SyncIssue } from './sync/client';
+import { folded, issueNote, issueText, issueTitle, syncIssueCards, type SyncIssueCardInput } from './sync-issues';
+import type { SyncIssue } from './sync/client';
 
 const issue = (kind: string, payload: Record<string, unknown> = {}): SyncIssue => ({ id: 'i', kind, scope: 's', entity_id: null, payload, at: 0, code: 'x', message: 'Too long' });
 
@@ -18,69 +18,75 @@ it('titles a refused op in plain words and finds the text to copy', () => {
 interface IssueFixtureCase {
   name: string;
   why: string;
-  core?: { log: { id: string; kind: string; entity_id?: string; device_id?: string; at?: number; payload: Record<string, unknown> }[] };
-  input: SyncIssueCardInput;
-  expect: {
-    cards: { ids: string[]; title: string; lines: string[]; confirm: [string, string] | null; retry: boolean }[];
-  };
+  input: Omit<SyncIssueCardInput, 'held_on'>;
+  expect: { cards: { ids: string[]; title: string; lines: string[]; confirm: [string, string] | null; retry: boolean }[] };
 }
 
-const fixturePath = new URL('../../../fixtures/identity/held/sync_issues.json', import.meta.url);
-const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as { cases: IssueFixtureCase[] };
+const fixture = JSON.parse(readFileSync(new URL('../../../fixtures/identity/held/sync_issues.json', import.meta.url), 'utf8')) as { cases: IssueFixtureCase[] };
+const none = { names: {}, groups: {}, remaps: [], held_ops: {}, held_on: true };
 
 describe('web_sync_issues_held_fixture_conformance', () => {
-  it('loads all sync_issues fixture cases', () => {
-    expect(fixture.cases.length).toBeGreaterThanOrEqual(12);
+  it('has the cases', () => expect(fixture.cases.length).toBeGreaterThanOrEqual(21));
+
+  it.each(fixture.cases.map((c) => [c.name, c] as const))('%s', (_, c) => {
+    const cards = syncIssueCards({ ...c.input, held_on: true });
+    expect(cards.map(({ ids, title, lines, more, confirm, retry }) => ({ ids, title, lines: [...lines, ...more], confirm, retry })), c.why).toEqual(c.expect.cards);
+    expect(cards.every((card) => card.button === 'Dismiss')).toBe(true);
   });
+});
 
-  for (const c of fixture.cases) {
-    it(c.name, () => {
-      // Fixture note (S0 2583af3f): case "the remap waits or is in Trash" has `input.held_ops: {}`
-      // on disk (identical to "the remap is nowhere"), while its `core.log` defines `rm-1` with
-      // `entity_id: "r1"` and the plan. Test the held_ops fallback with `rm-1` from `core.log`,
-      // and also confirm empty held_ops falls back to the generic line.
-      let input = c.input;
-      if (c.core && Object.keys(c.input.held_ops).length === 0) {
-        const fallback = syncIssueCards(c.input).map(({ ids, title, lines, confirm, retry }) => ({ ids, title, lines, confirm, retry }));
-        expect(fallback[0].lines).toEqual(["Some edits of a remap weren't made."]);
-        const heldOps: Record<string, HeldOp> = {};
-        for (const op of c.core.log) {
-          if (op.kind === 'remap.create' && op.payload.plan) {
-            heldOps[op.id] = {
-              id: op.id,
-              kind: op.kind,
-              entity_id: op.entity_id ?? null,
-              device_id: op.device_id ?? null,
-              at: op.at ?? 0,
-              payload: op.payload,
-            };
-          }
-        }
-        input = { ...c.input, held_ops: heldOps };
-      }
+it('a held change refused in several ways is one card, in the first one\'s place, titled by the worst', () => {
+  const answer = (id: string, code = 'forbidden') => ({ ...issue('front.review_resolve', { review_id: 'held:sw#late', resolution: 'apply' }), id, code });
+  const placed = (id: string, code = 'forbidden') => ({ ...issue('front.change', { action: 'switch', replaces: ['held:sw#lineage'] }), id, code });
+  const title = (issues: SyncIssue[]) => syncIssueCards({ ...none, issues }).map((c) => [c.ids.join(), c.title]);
+  expect(title([answer('1'), issue('message.create'), placed('2')])).toEqual([['1,2', 'Change not saved'], ['i', 'Message not sent']]);
+  expect(title([answer('1'), placed('2', 'already_applied')])).toEqual([['1,2', 'Change not deleted']]);
+  expect(title([answer('1', 'already_applied'), placed('2', 'already_erased')])).toEqual([['1,2', 'Change not placed']]);
+  // two devices switched together, and a front.change that takes nothing's place, are not of a held change
+  expect(title([{ ...issue('front.review_resolve', { review_id: 'a:b' }), id: '3' }, { ...issue('front.change'), id: '4' }]))
+    .toEqual([['3', 'front review_resolve not saved'], ['4', 'front change not saved']]);
+});
 
-      const cards = syncIssueCards(input).map(({ ids, title, lines, confirm, retry }) => ({ ids, title, lines, confirm, retry }));
-      expect(cards, c.why).toEqual(c.expect.cards);
-    });
-  }
+it('a body defined on the spot goes with the change it was placed for', () => {
+  const at = (id: string, kind: string, code: string, payload: Record<string, unknown>) => ({ ...issue(kind, payload), id, code, entity_id: 'acct' });
+  const define = (id: string, code: string) => at(id, 'front.define', code, { name: 'Body' });
+  const placed = (id: string, code: string) => at(id, 'front.change', code, { action: 'switch', replaces: ['held:sw#lineage'] });
+  const cards = (issues: SyncIssue[]) => syncIssueCards({ ...none, issues }).map((c) => [c.ids.join(), c.title, c.retry]);
+  expect(cards([define('1', 'unit_refused'), placed('2', 'already_erased')])).toEqual([['1,2', 'Change not placed', false]]);
+  expect(cards([define('1', 'forbidden'), placed('2', 'unit_refused')])).toEqual([['1,2', 'Change not saved', false]]);
+  // one refused for itself, with a placing refused for itself later, are two things
+  expect(cards([define('1', 'forbidden'), placed('2', 'forbidden')])).toEqual([['1', 'front define not saved', true], ['2', 'Change not saved', false]]);
+});
 
-  it('caps made_before_update change lines at 4 with allChangeLines available for Show all', () => {
-    const entries = Array.from({ length: 6 }, (_, i) => ({
-      id: `e${i}`, from: [`m${i}`], to: [], mode: 'dormant', past: 'keep', counts: 'merged', handles: 'keep',
-    }));
-    const names = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`m${i}`, `M${i}`]));
-    const cards = syncIssueCards({
-      issues: [{
-        id: 'i-1', kind: 'remap.create', scope: 'account:acct', entity_id: 'r1',
-        payload: { entries, partial_sent: false, new_members: 0 }, at: 1000, code: 'made_before_update', message: '',
-      }],
-      names, groups: {}, remaps: [], held_ops: {},
-    });
-    expect(cards).toHaveLength(1);
-    expect(cards[0].lines).toEqual([
-      'Made before the update: make this remap again.',
-      'M0 · Goes dormant', 'M1 · Goes dormant', 'M2 · Goes dormant', 'M3 · Goes dormant',
-    ]);
-    expect(cards[0].allChangeLines).toHaveLength(6);
+it('without held review the list is as it was', () => {
+  const refused = { ...issue('remap.create', { companion_ids: [], entries: [{ from: ['a'], to: ['b'] }] }), message: 'too long' };
+  const [card, other] = syncIssueCards({ ...none, held_on: false, issues: [refused, { ...issue('message.create', { text: 'hi' }), id: 'j' }] });
+  expect(card).toEqual({
+    ids: ['i'], title: 'Remap not recorded', lines: ['too long', 'Nobody reads as anyone else. Members it created or archived stay that way.'], more: [],
+    confirm: ['Discard this?', 'It is deleted from this device too.'], retry: true, button: 'Discard',
   });
+  expect(other).toEqual({
+    ids: ['j'], title: 'Message not sent', lines: ['Too long'], more: [], confirm: ['Discard this?', 'It is deleted from this device too.'], retry: true, button: 'Discard', copyText: 'hi',
+  });
+});
+
+it('a refused remap says the server\'s reason as a sentence, and never its code', () => {
+  const refused = (message: string) => syncIssueCards({ ...none, issues: [{ ...issue('remap.create', { plan: { edits: [], trash: ['s'] }, companion_ids: ['c'] }), code: 'forbidden', message }] })[0].lines;
+  expect(refused('the channel was deleted')).toEqual(['Nobody reads as anyone else. New members it created stay.', 'The channel was deleted.']);
+  expect(refused('')).toEqual(['Nobody reads as anyone else. New members it created stay.']);
+});
+
+it('an edit of a later kind and one that cannot be named never go unsaid', () => {
+  const unpacked = (indexes: number[]) => ({ ...issue('remap.unpacked', { unpacked: [{ part: 'edits', outcomes: [{ result: 'refused', why: 'gone', indexes }] }] }), entity_id: 'r', code: 'remap_unpacked' });
+  const remaps = [{ id: 'r', plan: { edits: [{ kind: 'member.archive', entity_id: 'gone', payload: {} }, { kind: 'member.paint', entity_id: 'x', payload: {} }], trash: [] } }] as unknown as SyncIssueCardInput['remaps'];
+  const lines = (indexes: number[]) => syncIssueCards({ ...none, names: { gone: 'Wren' }, remaps, issues: [unpacked(indexes)] })[0].more;
+  expect(lines([0, 1])).toEqual(["Couldn't archive Wren: Wren is no longer here.", "Couldn't apply an edit: it can't be made as things are now."]);
+  expect(lines([0, 7])).toEqual(["Some edits of a remap weren't made."]);
+});
+
+it('a long list folds to four, and says how many there are', () => {
+  const lines = ['a', 'b', 'c', 'd', 'e'];
+  expect(folded(lines, false)).toEqual({ shown: ['a', 'b', 'c', 'd'], all: 5 });
+  expect(folded(lines, true)).toEqual({ shown: lines, all: null });
+  expect(folded(lines.slice(1), false)).toEqual({ shown: lines.slice(1), all: null });
 });

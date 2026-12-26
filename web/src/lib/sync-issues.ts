@@ -1,8 +1,7 @@
-// What the Sync issues page says about an op the server refused (Figma F10.4; Android SyncIssues;
-// REMAP_SHEET §10; I2b S1W). One pure helper builds every card so copy, grouping and retry rules
-// match `fixtures/identity/held/sync_issues.json` on both clients (D-443).
+// What the Sync issues page says about an op the server refused (Figma F10.4; Android `SyncIssues`; REMAP_SHEET §10).
+// `syncIssueCards` makes every card, as `fixtures/identity/held/sync_issues.json` has them for both apps.
 import { changeLine, type Entry } from './remap';
-import type { RecordedRemap, RemapPlan, RemapPlanEdit, RemapUnpackedPart } from './remap-input';
+import type { RecordedRemap, RemapPlan, RemapUnpackedPart } from './remap-input';
 import type { HeldOp, SyncIssue } from './sync/client';
 
 const TITLES: Record<string, string> = {
@@ -30,253 +29,147 @@ export const issueText = (issue: SyncIssue): string => (typeof issue.payload.tex
 
 export interface SyncIssueCardInput {
   issues: SyncIssue[];
+  /** Our members by id, deleted ones too. */
   names: Record<string, string>;
   groups: Record<string, string>;
-  remaps: Pick<RecordedRemap, 'id' | 'plan' | 'unpacked'>[];
+  /** The recorded ones and those of the held view: a remap whose edits weren't all made is in one or the other. */
+  remaps: Pick<RecordedRemap, 'id' | 'plan'>[];
   held_ops: Record<string, HeldOp>;
+  held_on: boolean;
 }
 
 export interface SyncIssueCard {
-  /** One or more SyncIssue ids dismissed together when the card is dismissed. */
+  /** The issues it stands for, which go together. */
   ids: string[];
   title: string;
-  /** Visible body lines in order (up to 4 remap change lines on `made_before_update`). */
+  /** Each its own sentence. */
   lines: string[];
-  /** Confirmation [title, message] before dismissing, or null for immediate Dismiss. */
+  /** A list that can be long (`folded`): a remap's changes, or its edits that weren't made. */
+  more: string[];
+  /** Asked before it goes: title and message. */
   confirm: [string, string] | null;
-  /** Whether Try again is offered on clients that support op retry. */
+  /** Sending it again as it is could help (the web app has no button for that). */
   retry: boolean;
-  /** Copyable message/post text when present. */
+  /** Dismiss: nothing of ours is thrown away with it. */
+  button: 'Dismiss' | 'Discard';
   copyText?: string;
-  /** For `made_before_update` cards with > 4 entries: prefix lines and full change lines for "Show all <N>". */
-  prefixLines?: string[];
-  allChangeLines?: string[];
-  /** True for held/remap issues whose action button reads "Dismiss" rather than "Discard". */
-  dismissLabel?: 'Dismiss' | 'Discard';
 }
 
-const HELD_PREFIX = 'held:';
-const MADE_BEFORE_CONFIRM: [string, string] = ['Discard this remap?', 'It is removed from this device. Any new members stay.'];
-const DEFAULT_CONFIRM: [string, string] = ['Discard this?', 'It is deleted from this device too.'];
+const LET_GO: [string, string] = ['Discard this remap?', 'It is removed from this device. Any new members stay.'];
+const DISCARD: [string, string] = ['Discard this?', 'It is deleted from this device too.'];
+const SENT_STAYS = 'Members it created or archived stay that way.';
+const CANT = "it can't be made as things are now.";
 
-/** Extract target op id from a `held:<op_id>[#<part>]` review id, or null. */
-function heldTargetOp(reviewId: unknown): string | null {
-  if (typeof reviewId !== 'string' || !reviewId.startsWith(HELD_PREFIX)) return null;
-  const rest = reviewId.slice(HELD_PREFIX.length);
-  const hash = rest.indexOf('#');
-  return hash === -1 ? rest : rest.slice(0, hash);
-}
+/** What a held change's card says when the change became something else meanwhile. The cards of Waiting for you say the same. */
+export const ERASED_ELSEWHERE = 'This change was deleted forever on another device.';
+export const NOT_ERASED = 'It became part of your history on another device.';
+export const HELD_REFUSED = 'Not saved. Look at it again in Waiting for you.';
 
-function isReplacesChange(issue: SyncIssue): boolean {
-  return issue.kind === 'front.change' && Array.isArray(issue.payload.replaces) && issue.payload.replaces.length > 0;
-}
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
-function unpackedEditLine(
-  edit: RemapPlanEdit,
-  why: string | undefined,
-  name: (id: string) => string,
-  group: (id: string) => string,
-): string {
-  if (edit.kind === 'handle.move') {
-    const h = edit.payload.handle;
-    const to = name(edit.payload.to);
-    if (why === 'taken') return `Couldn't move @${h} to ${to}: @${h} is taken.`;
-    if (why === 'gone') return `Couldn't move @${h} to ${to}: ${to} is no longer here.`;
-    return `Couldn't apply moving @${h} to ${to}: it can't be made as things are now.`;
-  }
-  if (edit.kind === 'member.archive') {
-    const m = name(edit.entity_id);
-    if (why === 'deleted') return `Couldn't archive ${m}: ${m} was deleted.`;
-    if (why === 'gone') return `Couldn't archive ${m}: ${m} is no longer here.`;
-    return `Couldn't apply archiving ${m}: it can't be made as things are now.`;
-  }
-  const m = name(edit.payload.member_id);
-  const g = group(edit.entity_id);
-  if (why === 'deleted') return `Couldn't add ${m} to ${g}: ${m} was deleted.`;
-  if (why === 'gone') return `Couldn't add ${m} to ${g}: ${m} is no longer here.`;
-  return `Couldn't apply adding ${m} to ${g}: it can't be made as things are now.`;
-}
+/** The held change an item is of: a held item's id is `held:<op>`, or `held:<op>#<reason>`. */
+const heldOp = (item: unknown): string | null => (typeof item === 'string' && item.startsWith('held:') ? item.slice('held:'.length).split('#')[0] : null);
 
-function findRemapPlan(
-  remapId: string | null,
-  remaps: SyncIssueCardInput['remaps'],
-  heldOps: Record<string, HeldOp>,
-): RemapPlan | null {
-  if (!remapId) return null;
-  const fromList = remaps.find((r) => r.id === remapId)?.plan;
-  if (fromList) return fromList;
-  for (const op of Object.values(heldOps)) {
-    if (op.kind === 'remap.create' && op.entity_id === remapId && op.payload?.plan) {
-      return op.payload.plan as RemapPlan;
-    }
-  }
+/** The held change an issue is about: an answer to it, or what was to take its place. */
+function about(issue: SyncIssue): string | null {
+  if (issue.kind === 'front.review_resolve') return heldOp(issue.payload.review_id);
+  if (issue.kind === 'front.change') return strings(issue.payload.replaces).map(heldOp).find((op) => op !== null) ?? null;
   return null;
 }
 
-function unpackedLines(
-  issue: SyncIssue,
-  remaps: SyncIssueCardInput['remaps'],
-  heldOps: Record<string, HeldOp>,
-  name: (id: string) => string,
-  group: (id: string) => string,
-): string[] {
-  const plan = findRemapPlan(issue.entity_id, remaps, heldOps);
-  if (!plan) return ["Some edits of a remap weren't made."];
-
-  const parts = (issue.payload.unpacked as RemapUnpackedPart[] | undefined) ?? [];
-  const lines: string[] = [];
-  for (const part of parts) {
-    for (const outcome of part.outcomes ?? []) {
-      if (outcome.result !== 'refused') continue;
-      if (part.part === 'trash') {
-        const n = outcome.indexes.length;
-        if (n === 1) {
-          lines.push(
-            outcome.why === 'gone'
-              ? "Couldn't move a switch to Trash: it's no longer here."
-              : "Couldn't apply moving a switch to Trash: it can't be made as things are now.",
-          );
-        } else if (n > 1) {
-          lines.push(
-            outcome.why === 'gone'
-              ? `Couldn't move ${n} switches to Trash: they're no longer here.`
-              : `Couldn't apply moving ${n} switches to Trash: it can't be made as things are now.`,
-          );
-        }
-      } else if (part.part === 'edits') {
-        for (const idx of outcome.indexes) {
-          const edit = plan.edits[idx];
-          if (edit) lines.push(unpackedEditLine(edit, outcome.why, name, group));
-        }
-      }
-    }
-  }
-  return lines.length ? lines : ["Some edits of a remap weren't made."];
+/** The same, for one among the others: placing a change can define the account's body on the spot, in one unit with what
+ *  takes the change's place (D-547). Core lists the two one after the other, and only one of a unit has a reason of its own. */
+function aboutAmong(issues: SyncIssue[], n: number): string | null {
+  const issue = issues[n];
+  if (issue.kind !== 'front.define') return about(issue);
+  const next = issues.slice(n + 1).find((i) => i.kind === 'front.change' && i.entity_id === issue.entity_id);
+  return next && [issue.code, next.code].includes('unit_refused') ? about(next) : null;
 }
 
-/** Build the ordered cards shown on Sync issues, grouping held `front.review_resolve` ops per target op (M6). */
+/** The server's own words, if it gave any, as a sentence: a code is not one of them. */
+function sentence(message: string): string[] {
+  const text = message.trim().replace(/\.+$/, '');
+  return text ? [`${text[0].toUpperCase()}${text.slice(1)}.`] : [];
+}
+
+function notMoved(n: number, why: string | undefined): string {
+  const what = n === 1 ? 'a switch' : `${n} switches`;
+  return why === 'gone' ? `Couldn't move ${what} to Trash: ${n === 1 ? "it's" : "they're"} no longer here.` : `Couldn't apply moving ${what} to Trash: ${CANT}`;
+}
+
+type AnyEdit = { kind: string; entity_id?: string | null; payload?: Record<string, unknown> };
+
+function notMade(edit: AnyEdit, why: string | undefined, name: (id: unknown) => string, group: (id: unknown) => string): string {
+  const p = edit.payload ?? {};
+  const lost = why === 'deleted' ? 'was deleted.' : why === 'gone' ? 'is no longer here.' : null;
+  if (edit.kind === 'handle.move') {
+    const handle = `@${p.handle}`;
+    const to = name(p.to);
+    if (why === 'taken') return `Couldn't move ${handle} to ${to}: ${handle} is taken.`;
+    return why === 'gone' ? `Couldn't move ${handle} to ${to}: ${to} is no longer here.` : `Couldn't apply moving ${handle} to ${to}: ${CANT}`;
+  }
+  if (edit.kind === 'member.archive') {
+    const who = name(edit.entity_id);
+    return lost ? `Couldn't archive ${who}: ${who} ${lost}` : `Couldn't apply archiving ${who}: ${CANT}`;
+  }
+  if (edit.kind === 'group.add_member') {
+    const who = name(p.member_id);
+    const into = group(edit.entity_id);
+    return lost ? `Couldn't add ${who} to ${into}: ${who} ${lost}` : `Couldn't apply adding ${who} to ${into}: ${CANT}`;
+  }
+  return `Couldn't apply an edit: ${CANT}`;
+}
+
+/** What of a remap's plan the server refused, an entry at a time (REMAP_SHEET §10); what was only changed since says
+ *  nothing. A line that can't name its edit can't be left out: then one line covers them all. */
+function unpackedLines(issue: SyncIssue, input: SyncIssueCardInput, name: (id: unknown) => string, group: (id: unknown) => string): string[] {
+  const plan = input.remaps.find((r) => r.id === issue.entity_id)?.plan
+    ?? (Object.values(input.held_ops).find((op) => op.kind === 'remap.create' && op.entity_id === issue.entity_id)?.payload?.plan as RemapPlan | undefined);
+  const edits = (plan?.edits ?? []) as AnyEdit[];
+  const lines = ((issue.payload.unpacked as RemapUnpackedPart[] | undefined) ?? []).flatMap((done) =>
+    (done.outcomes ?? []).filter((o) => o.result === 'refused').flatMap((o) =>
+      done.part === 'trash' ? [notMoved(o.indexes.length, o.why)] : o.indexes.map((i) => (edits[i] ? notMade(edits[i], o.why, name, group) : null))));
+  return !plan || !lines.length || lines.includes(null) ? ["Some edits of a remap weren't made."] : (lines as string[]);
+}
+
+/** The cards in the order core lists the issues. One for a held change, whatever of it was refused: its answers, what was
+ *  to take its place, and the answer that said so. They are let go of as one. */
 export function syncIssueCards(input: SyncIssueCardInput): SyncIssueCard[] {
-  const name = (id: string) => input.names[id] ?? 'Someone';
-  const group = (id: string) => input.groups[id] ?? 'A group';
-
-  const cards: SyncIssueCard[] = [];
-  const heldResolveGroups = new Map<string, { index: number; issues: SyncIssue[] }>();
-
-  for (const issue of input.issues) {
+  const name = (id: unknown) => input.names[String(id)] ?? 'Someone';
+  const group = (id: unknown) => input.groups[String(id)] ?? 'a group';
+  const grouped = new Map<string, { op: string | null; issues: SyncIssue[] }>();
+  input.issues.forEach((issue, n) => {
+    const op = aboutAmong(input.issues, n);
+    const key = op === null ? `issue ${issue.id}` : `change ${op}`;
+    grouped.set(key, { op, issues: [...(grouped.get(key)?.issues ?? []), issue] });
+  });
+  return [...grouped.values()].map(({ op, issues }) => {
+    const issue = issues[0];
+    const p = issue.payload;
+    const card = (title: string, lines: string[], more: string[] = [], confirm: [string, string] | null = null): SyncIssueCard =>
+      ({ ids: issues.map((i) => i.id), title, lines, more, confirm, retry: false, button: 'Dismiss' });
+    const changes = () => (Array.isArray(p.entries) ? (p.entries as Entry[]).map((e) => changeLine(e, name)) : []);
     if (issue.code === 'made_before_update') {
-      const prefixLines = ['Made before the update: make this remap again.'];
-      if (issue.payload.partial_sent === true) {
-        prefixLines.push('Members it created or archived stay that way.');
-      } else if (typeof issue.payload.new_members === 'number' && issue.payload.new_members > 0) {
-        prefixLines.push('New members it created are already saved and ready to pick.');
-      }
-      const entries = Array.isArray(issue.payload.entries) ? (issue.payload.entries as Entry[]) : [];
-      const allChangeLines = entries.map((e) => changeLine(e, name));
-      const shownChanges = allChangeLines.length > 4 ? allChangeLines.slice(0, 4) : allChangeLines;
-      cards.push({
-        ids: [issue.id],
-        title: 'Remap not recorded',
-        lines: [...prefixLines, ...shownChanges],
-        confirm: MADE_BEFORE_CONFIRM,
-        retry: false,
-        prefixLines,
-        allChangeLines,
-        dismissLabel: 'Dismiss',
-      });
-      continue;
+      const made = p.partial_sent === true ? [SENT_STAYS] : Number(p.new_members) > 0 ? ['New members it created are already saved and ready to pick.'] : [];
+      return card(issueTitle(issue), ['Made before the update: make this remap again.', ...made], changes(), LET_GO);
     }
-
-    if (issue.kind === 'remap.unpacked' || issue.code === 'remap_unpacked') {
-      cards.push({
-        ids: [issue.id],
-        title: "Some remap edits weren't made",
-        lines: unpackedLines(issue, input.remaps, input.held_ops, name, group),
-        confirm: null,
-        retry: false,
-        dismissLabel: 'Dismiss',
-      });
-      continue;
+    if (issue.code === 'remap_unpacked') return card("Some remap edits weren't made", [], unpackedLines(issue, input, name, group));
+    // with held review a remap is made again in its sheet, where what changed since is seen first
+    if (issue.kind === 'remap.create' && (p.plan != null || input.held_on)) return card(issueTitle(issue), [issueNote(issue), ...sentence(issue.message)], changes(), LET_GO);
+    if (op !== null) {
+      // a change that is gone can't be looked at again
+      if (issues.some((i) => i.code === 'already_erased')) return card('Change not placed', [ERASED_ELSEWHERE]);
+      if (issues.some((i) => i.code === 'already_applied')) return card('Change not deleted', [NOT_ERASED]);
+      return card('Change not saved', [HELD_REFUSED]);
     }
-
-    if (issue.kind === 'remap.create') {
-      const lines = [issueNote(issue)];
-      if (issue.message) lines.push(issue.message);
-      cards.push({
-        ids: [issue.id],
-        title: 'Remap not recorded',
-        lines,
-        confirm: null,
-        retry: false,
-        dismissLabel: 'Dismiss',
-      });
-      continue;
-    }
-
-    if (issue.kind === 'front.review_resolve') {
-      const target = heldTargetOp(issue.payload.review_id);
-      if (target) {
-        const existing = heldResolveGroups.get(target);
-        if (existing) {
-          existing.issues.push(issue);
-          const card = cards[existing.index];
-          card.ids.push(issue.id);
-          if (issue.payload.resolution === 'erase' && issue.code === 'already_applied') {
-            card.title = 'Change not deleted';
-            card.lines = ['It became part of your history on another device.'];
-          }
-        } else {
-          const alreadyApplied = issue.payload.resolution === 'erase' && issue.code === 'already_applied';
-          const index = cards.length;
-          heldResolveGroups.set(target, { index, issues: [issue] });
-          cards.push({
-            ids: [issue.id],
-            title: alreadyApplied ? 'Change not deleted' : 'Change not saved',
-            lines: [
-              alreadyApplied
-                ? 'It became part of your history on another device.'
-                : 'Not saved. Look at it again in Waiting for you.',
-            ],
-            confirm: null,
-            retry: false,
-            dismissLabel: 'Dismiss',
-          });
-        }
-        continue;
-      }
-    }
-
-    if (isReplacesChange(issue)) {
-      const erased = issue.code === 'target_erased';
-      cards.push({
-        ids: [issue.id],
-        title: erased ? 'Change not placed' : 'Change not saved',
-        lines: [
-          erased
-            ? 'This change was deleted forever on another device.'
-            : 'Not saved. Look at it again in Waiting for you.',
-        ],
-        confirm: null,
-        retry: false,
-        dismissLabel: 'Dismiss',
-      });
-      continue;
-    }
-
-    const lines: string[] = [];
-    if (issue.message) lines.push(issue.message);
-    const note = issueNote(issue);
-    if (note) lines.push(note);
     const copyText = issueText(issue);
-    cards.push({
-      ids: [issue.id],
-      title: issueTitle(issue),
-      lines,
-      confirm: DEFAULT_CONFIRM,
-      retry: issue.kind !== 'front.review_resolve',
-      ...(copyText ? { copyText } : {}),
-      dismissLabel: 'Discard',
-    });
-  }
-
-  return cards;
+    return {
+      ...card(issueTitle(issue), [issue.message, issueNote(issue)].filter(Boolean), [], DISCARD),
+      retry: true, button: 'Discard', ...(copyText ? { copyText } : {}),
+    };
+  });
 }
+
+/** A long list shows four of its lines, and how many there are (`all`) until it is opened. */
+export const folded = (lines: string[], open: boolean): { shown: string[]; all: number | null } =>
+  open || lines.length <= 4 ? { shown: lines, all: null } : { shown: lines.slice(0, 4), all: lines.length };

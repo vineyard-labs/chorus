@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from '@playwright/test';
 import { rolldown } from 'rolldown';
+import { transformSync } from 'rolldown/utils';
 import { compile, compileModule } from 'svelte/compiler';
 
 export const WEB_ROOT = fileURLToPath(new URL('../../../', import.meta.url)).replaceAll('\\', '/').replace(/\/$/, '');
@@ -40,6 +41,7 @@ export async function bundleMounted(options: BundleMountedOptions): Promise<stri
         return options.load(id);
       },
       transform(code, id) {
+        if (id.endsWith('.svelte.ts')) return compileModule(transformSync(id, code).code, { filename: id, generate: 'client' }).js.code;
         if (id.endsWith('.svelte.js')) return compileModule(code, { filename: id.replace(/^test:/, ''), generate: 'client' }).js.code;
         if (id.endsWith('.svelte')) return compile(code, { filename: id.replace(/^test:/, ''), generate: 'client', css: 'injected' }).js.code;
       },
