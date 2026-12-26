@@ -614,6 +614,12 @@ retryable errors stay pending and go again with the next pump, as before. A clos
 deadline for every deferred op except answers to held changes and the ops in their units (`review` in
 `held()`, read by `HeldMessages.nextWakeAt`). A paused server puts those off for another minute each time,
 so they go with the periodic sync or when the app is opened.
+
+D-557 uses the usual retry answer (`held_paused`, 60,000 ms). Companions can get `unit_waiting`.
+Only a matching batch and still-pending op count. The pause indication lasts through a retry in flight,
+until the last such op gets another answer or leaves the queue. A new account starts clear. The reason
+lives in memory, so after a restart or tab takeover the indication can wait for the next answer.
+
 The deadline is saved with the outbox (`MemStore::held`, D-468): a tab taking over and a restart send nothing before the time
 the server gave (`a_retry_deadline_survives_a_takeover_and_a_restart`). Cancelling a held op pumps at
 once on both hosts (the web's `cancelHeld`, Android's `cancelHeld` call `tick`), so a dependent that

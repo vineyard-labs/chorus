@@ -22,7 +22,7 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- [~] I2a2c step 10 slice 3, Astra, 2026-12-26 (parallel lane). Next, prove pause and resume across ingest and client retries.
+- [x] I2a2c step 10 slice 3, Astra, 2026-12-27. Pause and resume implemented (D-557). Next, integrate the server lane and run both suites.
 
 - **In progress:** I2a2c (Delete forever of a held change; plan steps 6-11; `CAP_IDENT3` off) with the held-changes screens I2b/I2c, on `t3/i2a2c-step6-neon`: step 6 and S-pre (handle swaps, D-552) are built and get their review fixes, then S0 (core view and client wrappers). I2a2b (a remap's plan is unpacked by the server; the device's turn-on barrier; D-548 to D-551; migration 0050) is complete on integration: reviewed at 1810fe9b, full gate `--android` and `--perf` passed on 49180306 (2026-12-25). It also carries follower fixes that are live without the cap (D-549, D-550, extra delays through undos); they ship with the next release. `main` = 9ac90aa4. Live on ns2: Deploy R2 = 35618aee.
 - **Owner:** the orchestrator (Claude), 2026-12-25
@@ -217,6 +217,8 @@ UI4, UI5, UI8, UI9, UI10, UI11a–c, UI12a–d, UI13.
 ---
 
 ## Log
+
+- 2026-12-27 Astra, I2a2c step 10 slice 3. Local held pause/resume, atomic live holds and device retry indication (D-557). 17 focused tests passed. ident3 remains off.
 
 Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries before 2026-11-03 are in
 `git show a9c3c2e:PROGRESS.md`.

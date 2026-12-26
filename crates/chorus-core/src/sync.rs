@@ -1551,6 +1551,8 @@ pub struct ClientEngine {
     /// may be sent again. [`ClientEngine::pump`] skips them until then; `now` is the device
     /// time of the latest event, set by the caller (`Replica::on_frame`, `tick`, `create`).
     pub held: BTreeMap<String, i64>,
+    /// D-557. Last correlated answer was a pause. Unlike the deadline it lasts through a retry flight.
+    paused_reviews: BTreeSet<String>,
     /// Pending ops (of either queue) this engine found waiting on an entity it has not had
     /// accepted, with the `(table, entity)` dependency that blocks each and whether the op is a
     /// restore copy. They are skipped without spending the scan budget, so a head of blocked ops
@@ -1602,6 +1604,7 @@ impl ClientEngine {
             fence: None,
             caps: Vec::new(),
             held: BTreeMap::new(),
+            paused_reviews: BTreeSet::new(),
             blocked_pending: BTreeMap::new(),
             too_heavy: BTreeSet::new(),
             parked: BTreeSet::new(),
@@ -2322,6 +2325,12 @@ impl ClientEngine {
         out
     }
 
+    /// A delivery, a cancelled unit or another tab can settle an op without an ack.
+    pub(crate) fn review_paused(&mut self, store: &dyn ClientStore) -> bool {
+        self.paused_reviews.retain(|id| store.unaccepted(id));
+        !self.paused_reviews.is_empty()
+    }
+
     /// Refuse on the device every op of a unit the pump found too heavy for one push (Astra d547
     /// H3): it shows in Sync issues as a change that was not sent, instead of waiting forever.
     fn refuse_too_heavy(&mut self, store: &mut dyn ClientStore) {
@@ -2343,6 +2352,9 @@ impl ClientEngine {
         match frame {
             Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
                 self.last_offset_ms = offset_ms;
+                if self.account_id.as_ref() != Some(&account_id) {
+                    self.paused_reviews.clear();
+                }
                 store.set_account(&account_id);
                 self.account_id = Some(account_id);
                 self.read_only = read_only;
@@ -2410,6 +2422,7 @@ impl ClientEngine {
                     if !store.takes_answer(&r.id, sent(&r.id)) {
                         continue;
                     }
+                    self.paused_reviews.remove(&r.id);
                     // a retry of a row no longer on its way (confirmed meanwhile, refused, given up)
                     // holds and counts nothing; a hold it had goes (r17, M2)
                     if r.error.as_ref().is_some_and(|e| e.retry) && !store.unaccepted(&r.id) {
@@ -2417,6 +2430,9 @@ impl ClientEngine {
                         self.unknown_parent_since.remove(&r.id);
                         self.unknown_parent_retries.remove(&r.id);
                         continue;
+                    }
+                    if r.error.as_ref().is_some_and(|e| e.retry && e.code == "held_paused") {
+                        self.paused_reviews.insert(r.id.clone());
                     }
                     match (r.seq, r.occurred_at, r.error) {
                         (Some(seq), Some(at), None) => {

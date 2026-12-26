@@ -294,6 +294,67 @@ impl Account {
     }
 }
 
+#[test]
+fn paused_refuses_resolutions_and_erase_retryably_and_keeps_masks() {
+    let a = Account::new();
+    let deleted = a.held_switch();
+    let done = a.erase(&lineage(&deleted));
+    a.take(2, done.clone());
+    let change = a.held_switch();
+    let item = lineage(&change);
+    let erase = a.erase(&item);
+    let ahead =
+        ingest::PushErases::read_ahead(&a.f.s.db.read(Class::Other), &id(1), std::slice::from_ref(&erase)).unwrap();
+    let sess = ingest::Session {
+        caps: [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4].map(String::from).to_vec(),
+        account_id: id(1),
+        device_id: id(2),
+        sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let pause = |value| crate::db::set_meta(&a.f.s.db.write(Class::Other), "held_paused", value).unwrap();
+    pause("1");
+    let before = a.state();
+    let check = |r: &AckResult| {
+        let e = r.error.as_ref().expect("should wait");
+        assert_eq!((e.code.as_str(), e.retry, e.retry_after_ms), ("held_paused", true, Some(60_000)));
+    };
+    {
+        let conn = a.f.s.db.write(Class::Other);
+        let push = ingest::InPush { erases: &ahead, unit: None };
+        check(&ingest::accept_uncounted(&conn, &sess, erase.clone(), BASE + 90_000, false, push).unwrap().0);
+    }
+    for op in [a.resolve(&item, "discard"), a.resolve(&item, "hold"), a.placement(3, &item), erase.clone()] {
+        check(&a.push(2, vec![op])[0]);
+    }
+    let body = a.op("front.define", 1, Some(id(1)), json!({"name":"Body"}));
+    let place = a.placement(2, &item);
+    let mut by = a.resolve(&item, "replaced");
+    by.payload["by"] = json!([place.id]);
+    let placement = unit(vec![body, place, by]);
+    let results = a.push(2, placement);
+    assert_eq!(codes(&results), ["unit_waiting", "held_paused", "unit_waiting"]);
+    assert!(results.iter().all(|r| r.error.as_ref().is_some_and(|e| e.retry && e.retry_after_ms == Some(60_000))));
+    assert_eq!(a.codes(2, vec![done]), ["ok"]);
+    assert_eq!(a.codes(2, vec![a.placement(2, &lineage(&deleted))]), [ALREADY_ERASED]);
+    assert!(a.erased(&deleted.id));
+    assert_eq!(before, a.state());
+    pause("0");
+    a.take(2, erase);
+    assert!(a.erased(&change.id));
+}
+
+#[test]
+fn every_hold_answers_through_the_one_mode_gate() {
+    let a = Account::new();
+    let item = lineage(&a.held_switch());
+    crate::db::set_meta(&a.f.s.db.write(Class::Other), "held_paused", "1").unwrap();
+    let decision = a.resolve(&item, "discard");
+    assert_eq!(codes(&a.push_back(vec![decision.clone()])), ["held_paused"], "flag alone");
+    crate::reconcile::start(&a.f.s.db.write(Class::Other), crate::now_ms()).unwrap();
+    assert_eq!(codes(&a.push_back(vec![decision])), ["ok"], "preserved");
+    assert_eq!(codes(&a.push_back(vec![a.erase(&item)])), ["forbidden"], "standing refusal");
+}
+
 /// [`Account::held_twice`]: a second item for `o`, in evidence that is signed.
 fn hold_twice(conn: &Connection, o: &Op) {
     conn.execute(

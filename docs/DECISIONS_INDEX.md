@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 412 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 413 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -433,3 +433,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-553** *(Claude Opus 5.6 (design and review))*: The marker of a change deleted for good: what it is, where it counts, who may write it…
 - **D-554** *(A friend saw somebody up to the whole extra delay early when a mistake was corrected instead of undone.)*: Correcting a mistaken switch keeps the extra delay it had replaced (OWNER 2026-12-26; amends…
 - **D-555** *(Claude Opus 5.6 (design and review))*: A restore and what was deleted for good since its backup: the server's own record decides…
+- **D-557** *(Claude Opus (orchestrator), GPT-6.3 Astra (implementation))*: Pausing held review (2026-12-26, I2a2c step 10, IDENTITY §8). A local operator can pause new…

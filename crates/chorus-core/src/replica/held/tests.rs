@@ -1014,6 +1014,59 @@ mod purged {
             .collect()
     }
 
+    #[test]
+    fn pause_survives_a_retry_and_clears_on_the_last_answer() {
+        let before = history();
+        let mut r = holding(&before);
+        let decision = |n| Op {
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+            ..resolve(n, 5, &before[3], "discard")
+        };
+        let (a, b) = (decision(5), decision(6));
+        let paused = |r: &mut Replica| serde_json::from_str::<Value>(&r.held_answer()).unwrap()["paused"] == true;
+        let batch = |out: Vec<Frame>| {
+            out.into_iter()
+                .find_map(|f| match f {
+                    Frame::Push { batch, .. } => Some(batch),
+                    _ => None,
+                })
+                .expect("sent")
+        };
+        let wait = |r: &mut Replica, batch: String, op: &Op, code: &str, now| {
+            let later = AckResult::later(op.id.clone(), code, "wait".into(), 60_000);
+            r.on_frame(Frame::Ack { batch, results: vec![later] }, now);
+        };
+        let first = batch(r.adopt_local(vec![a.clone()], 0));
+        let second = batch(r.adopt_local(vec![b.clone()], 1));
+        assert!(!paused(&mut r));
+        wait(&mut r, "stale".into(), &a, "held_paused", 1);
+        assert!(!paused(&mut r));
+        wait(&mut r, first, &a, "held_paused", 2);
+        assert!(paused(&mut r));
+        assert!(r.take_record_changes().meta.is_some());
+        wait(&mut r, second, &b, "held_paused", 3);
+        let mut restarted = reopened(&mut r);
+        assert!(!paused(&mut restarted));
+        assert_eq!(restarted.held().len(), 2);
+        let retry = batch(r.tick(60_002));
+        assert!(paused(&mut r));
+        wait(&mut r, retry, &a, "slow_mode", 60_002);
+        assert!(paused(&mut r), "the other decision");
+        let last = batch(r.tick(60_003));
+        assert!(paused(&mut r), "even in flight");
+        wait(&mut r, last, &b, "unit_waiting", 60_003);
+        assert!(!paused(&mut r), "other waits alone");
+        let retry = batch(r.tick(120_002));
+        wait(&mut r, retry, &a, "held_paused", 120_002);
+        assert!(paused(&mut r));
+        assert!(r.cancel_held(&a.id));
+        assert!(!paused(&mut r));
+    }
+
     fn reopened(r: &mut Replica) -> Replica {
         let saved = r.take_record_changes();
         let rows = r.store.ops.values().cloned().collect();

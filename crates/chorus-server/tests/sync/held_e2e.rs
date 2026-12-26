@@ -1202,3 +1202,39 @@ async fn e2e_release_gate_cap_off_backup_verifies_restores_and_nothing_visible_d
     drop((phone, laptop));
     drop(s);
 }
+
+#[tokio::test]
+async fn e2e_held_pause_and_resume() {
+    let dir = common::TestDir::new("held-pause");
+    let s = serve(config(dir.join("data"), &dir.join("backups")), true).await;
+    let sys = enrol(&s, auth::InviteKind::System, 61, "stars").await;
+    let mut d = Dev::new("phone", &sys, 1);
+    d.connect(&s).await;
+    d.drain().await;
+    let set = held_account(&mut d, ["Zed", "Zia", "Zoe", "Kit"]).await;
+    let change = switch(&mut d, set.id("Zed")).await;
+    d.drain().await;
+    let item = held_items(&s, &d.account())[0].item_id.clone();
+    let cli = common::ServerProc::with_data(dir.join("cli"), s.cfg.server.data_dir.clone(), "");
+    assert!(cli.cli(&["held", "pause"]).contains("paused"));
+    let scope = d.own_scope();
+    let erase = d.write("front.review_resolve", &scope, None, json!({"review_id": item, "resolution":"erase"})).await;
+    d.drain().await;
+    let wait = d.replica.held().into_iter().find(|h| h.id == erase).expect("held for resume");
+    assert!(wait.review);
+    assert!(!chorus_core::op::is_held_erased(&d.rows[&change].payload));
+    let ordinary = switch(&mut d, set.id("Kit")).await;
+    d.drain().await;
+    assert!(d.rows[&ordinary].seq.is_some());
+    d.reload();
+    assert!(cli.cli(&["held", "resume"]).contains("resumed"));
+    d.connect(&s).await;
+    d.drain().await;
+    assert!(d.replica.tick(wait.until - 1).is_empty());
+    let frames = d.replica.tick(wait.until);
+    d.send(frames).await;
+    d.drain().await;
+    assert!(d.rows[&erase].seq.is_some());
+    assert!(chorus_core::op::is_held_erased(&d.rows[&change].payload));
+    agree(&s, &mut d, "resumed");
+}

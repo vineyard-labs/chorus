@@ -87,10 +87,10 @@ pub struct Replica {
     held_view: Option<held::View>,
     /// The held view must be recomputed: evidence was adopted, or an op it depends on changed.
     held_dirty: bool,
-    /// The last [`Replica::held_answer`], and whether the account scope was being pulled then: until the held view
+    /// The last [`Replica::held_answer`], and the pulling and pause flags then: until the held view
     /// is folded again. All it shows is of ops the view depends on ([`held::concerns`]), what the server made of a plan
     /// too.
-    held_screen: Option<(bool, String)>,
+    held_screen: Option<((bool, bool), String)>,
 }
 
 /// What to persist after a call.
@@ -1028,17 +1028,18 @@ impl Replica {
     /// All the held-changes screens show ([`held::answer`]), as JSON. Without held evidence nothing is folded.
     pub(crate) fn held_answer(&mut self) -> String {
         let pulling = self.own_scope_pulling();
+        let paused = self.engine.review_paused(&self.store);
         if self.store.held_sync.is_some() {
             self.refresh();
             if let Some((was, text)) = &self.held_screen
-                && *was == pulling
+                && *was == (pulling, paused)
             {
                 return text.clone();
             }
         }
         let view = self.held_view.as_ref().filter(|_| self.store.held_sync.is_some());
-        let text = held::answer(&self.store, &self.engine.device_id, view, pulling).to_string();
-        self.held_screen = Some((pulling, text.clone()));
+        let text = held::answer(&self.store, &self.engine.device_id, view, pulling, paused).to_string();
+        self.held_screen = Some(((pulling, paused), text.clone()));
         text
     }
 

@@ -30,6 +30,8 @@ const DEVICE: &str = "crates/chorus-core/src/replica/held.rs";
 type Rule = (&'static str, &'static [(&'static str, &'static str)]);
 
 const RULES: &[Rule] = &[
+    ("pause_denial", &[(ERASE, "pause_denial"), (INGEST, "judge")]),
+    ("PAUSE_KEY", &[(SERVER_HELD, ""), (ERASE, "pause_denial"), ("crates/chorus-server/src/main.rs", "main")]),
     (
         "never_applied",
         &[
@@ -175,7 +177,10 @@ fn violations(rel: &str, text: &str) -> Vec<String> {
     // the deny-list's key, and the log's path (`main.rs` prints it)
     for s in strings(text).iter().filter(|_| server) {
         let deny = s.contains("held_erase_deny") && ![RECORD, REGISTRY].contains(&rel);
-        if deny || (s == "purge.log" && ![PURGES, REGISTRY, "crates/chorus-server/src/main.rs"].contains(&rel)) {
+        if (s == "held_paused" && rel != SERVER_HELD)
+            || deny
+            || (s == "purge.log" && ![PURGES, REGISTRY, "crates/chorus-server/src/main.rs"].contains(&rel))
+        {
             out.push(format!("{rel} names `{s}`"));
         }
     }
@@ -248,7 +253,7 @@ fn a_held_erase_is_admitted_in_one_place() {
             assert!(seen.iter().any(|(w, r, g)| w == word && r == file && g == f), "no `{word}` in {file} `{f}`");
         }
     }
-    for word in ["admit_erase_group", "erase_never_applied_held_op"] {
+    for word in ["pause_denial", "admit_erase_group", "erase_never_applied_held_op"] {
         let calls = seen.iter().filter(|(w, r, f)| *w == word && r == INGEST && f == "judge").count();
         assert_eq!(calls, 1, "`judge` asks `{word}` once");
     }
@@ -284,6 +289,8 @@ fn planted_bypass() {
     }
     let again = "fn f() -> Admitted { let it = Admitted { account, op_id }; it }";
     for (rel, planted) in [
+        (INGEST, "fn early() { push.erases.pause_denial(conn, o, false); }"),
+        (ERASE, r#"fn ahead() { meta(conn, "held_paused"); }"#),
         ("crates/chorus-server/src/purge.rs", "fn may(l: &Ledger, op: &str) -> bool { l.never_applied.contains(op) }"),
         (
             "crates/chorus-server/src/ingest.rs",

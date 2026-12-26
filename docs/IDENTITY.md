@@ -2397,6 +2397,11 @@ compares every surface of two other accounts before, while a remap with a plan w
 
 ### 8.5 Resolving
 
+- **While paused (D-557)** the device shows the pause when it learns of it from a waiting answer
+  (SYNC §6). Quarantine takes precedence. Apply, Place, Set aside and Restore still queue. Disable
+  Delete forever and check again at confirmation. An already confirmed deletion retries automatically
+  with the other choices, subject to §8.7 at that time. A device can first learn by trying.
+
 - **Where**: "Waiting for you" on Fronting › History, with a badge on Fronting and one own-account
   notification ("2 switches from Phone are waiting for you"), which replaces the review-card row of
   NOTIFICATIONS §7 for accounts past T. Items are grouped by device and time.

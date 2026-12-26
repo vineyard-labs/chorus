@@ -853,3 +853,16 @@ updates). What differs from the PC:
 - **Coexisting with the selfhost VPS bundle** (memos, ntfy, Arbor, …): that bundle's Caddyfile
   imports `/etc/caddy/sites/*.caddy`, so Chorus's site survives its reinstalls. Chorus can use
   that ntfy as its push distributor (`ntfy_url`).
+
+## Pause or resume held review (D-557)
+
+Run `chorus-server --config chorus.toml held pause` locally with the service's configuration.
+The command confirms after committing. A push already writing can finish first. No restart is needed.
+To resume, run `chorus-server --config chorus.toml held resume`. Either command can be repeated,
+including while the service is stopped. Check the setting after restoring a backup by reapplying
+the intended command before starting the service. The backup carries the setting it captured.
+
+New decisions, placements and deletions wait on devices. Ordinary switches, remaps, evidence,
+notifications, backups and cleanup of recorded deletions continue. Devices retry automatically,
+including confirmed deletions that still qualify. Resuming does not enable held review on a build
+that has it off.

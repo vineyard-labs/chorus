@@ -962,6 +962,7 @@ CREATE TABLE export_job (                           -- the export bundle (0008, 
   error TEXT, file_name TEXT, download_key TEXT,     -- the key is the download URL's credential
   created_at INTEGER NOT NULL, finished_at INTEGER, expires_at INTEGER, downloaded_at INTEGER
 );
+-- held_paused (D-557) is '1' during an operator pause, '0' or absent otherwise.
 CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- schema_version, instance_id, …
 ```
 

@@ -549,7 +549,13 @@ fn erases(store: &MemStore) -> serde_json::Value {
 ///   purged since isn't here, whatever this device still holds of it (D-463). A switch has `at` and `change` as
 ///   it counts, and `retracted`; a remap `unpacked`, what the server made of its plan. One that was to be deleted for
 ///   good has `erase` ([`erases`]): `refused` is null until the server has answered, then why it was refused.
-pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pulling: bool) -> serde_json::Value {
+pub(super) fn answer(
+    store: &MemStore,
+    device: &str,
+    view: Option<&View>,
+    pulling: bool,
+    paused: bool,
+) -> serde_json::Value {
     #[cfg(test)]
     ANSWERS.with(|n| n.set(n.get() + 1));
     let hs = store.held_sync.as_ref();
@@ -641,8 +647,7 @@ pub(super) fn answer(store: &MemStore, device: &str, view: Option<&View>, pullin
         "checking": hs.is_some() && (settling || pulling),
         "settling": settling,
         "quarantined": ledger.quarantined || newest.is_some_and(|s| s.evidence.quarantined),
-        // the server says so from I2a2c step 10 on
-        "paused": false,
+        "paused": paused,
         "waiting_remaps": waiting_remaps,
         "items": items,
         "outcomes": ledger.outcomes,

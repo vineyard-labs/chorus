@@ -59,6 +59,7 @@ const NEXT_PUSH_MS: i64 = 1_000;
 /// [`Ledger::never_applied`]: chorus_core::identity::held::Ledger::never_applied
 #[derive(Default)]
 pub struct PushErases {
+    paused: Cell<Option<bool>>,
     asked: Cell<usize>,
     answer: RefCell<Option<Answer>>,
     read_under_lock: Cell<bool>,
@@ -122,6 +123,31 @@ impl Answer {
 }
 
 impl PushErases {
+    /// Only judge asks, after standing refusals, under the writer. Never cache this in read_ahead.
+    pub(super) fn pause_denial(
+        &self,
+        conn: &Connection,
+        o: &Op,
+        preserved: bool,
+    ) -> anyhow::Result<Option<WriteDenial>> {
+        if o.v != 2 || !(o.kind == "front.review_resolve" || core_held::replaced_ops(o).next().is_some()) {
+            return Ok(None);
+        }
+        let paused = match self.paused.get() {
+            Some(value) => value,
+            None => {
+                let value = crate::db::meta(conn, crate::held::PAUSE_KEY)?.as_deref() == Some("1");
+                self.paused.set(Some(value));
+                value
+            }
+        };
+        Ok(if paused {
+            WriteDenial::hold(preserved, crate::held::PAUSE_KEY, "Held changes are paused on your server.", 60_000)
+        } else {
+            None
+        })
+    }
+
     /// What the push `ops` of `account` will ask the whole log, read on `conn` before the push takes the write
     /// lock. Nothing is read if it won't ask: it deletes nothing, or only what its ledger refuses anyhow.
     pub fn read_ahead(conn: &Connection, account: &str, ops: &[Op]) -> anyhow::Result<PushErases> {

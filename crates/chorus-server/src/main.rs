@@ -26,7 +26,18 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum HeldCmd {
+    Pause,
+    Resume,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Pause or resume new decisions about held changes on this server.
+    Held {
+        #[command(subcommand)]
+        action: HeldCmd,
+    },
     /// Run the server (what the service runs).
     Serve,
     /// Run pending schema migrations (also done automatically by `serve`).
@@ -263,6 +274,14 @@ fn main() -> anyhow::Result<()> {
             let conn = chorus_server::open_for_cli(&cfg)?;
             println!("schema version {}", db::schema_version(&conn)?);
             conn.execute_batch("PRAGMA optimize")?;
+        }
+        Cmd::Held { action } => {
+            let mut conn = chorus_server::open_live_existing(&cfg)?;
+            let tx = conn.transaction()?;
+            let paused = matches!(action, HeldCmd::Pause);
+            db::set_meta(&tx, chorus_server::held::PAUSE_KEY, if paused { "1" } else { "0" })?;
+            tx.commit()?;
+            println!("Held review {}.", if paused { "paused" } else { "resumed" });
         }
         Cmd::Check => {
             let conn = chorus_server::open_live_existing(&cfg)?;

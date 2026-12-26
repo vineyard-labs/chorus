@@ -28,6 +28,9 @@ pub use repair::{RepairReport, repair_account};
 #[cfg(test)]
 mod tests;
 
+/// The operator's live switch (D-557). The CLI commits before confirming the change.
+pub const PAUSE_KEY: &str = "held_paused";
+
 /// `server_meta` key storing the restore erase fence (`seq <= fence` is ineligible for D-262 erase).
 pub const ERASE_FENCE_KEY: &str = "held_erase_fence_seq";
 

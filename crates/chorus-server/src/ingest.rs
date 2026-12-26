@@ -63,6 +63,12 @@ pub struct Session {
     pub caps: Vec<String>,
 }
 
+impl Session {
+    fn by_server(&self) -> bool {
+        self.device_id == SERVER_DEVICE || self.device_id.starts_with("token:")
+    }
+}
+
 pub fn can_access(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<bool> {
     if scope == "server" {
         return Ok(true); // everyone reads the server scope (custom emoji)
@@ -225,7 +231,7 @@ fn accept_op(
     let mut id_taken = false;
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
         let own = existing.account_id.as_deref() == Some(s.account_id.as_str());
-        let by_server = s.device_id == SERVER_DEVICE || s.device_id.starts_with("token:");
+        let by_server = s.by_server();
         if own || by_server || (restore && restore_copy_readable(conn, s, &existing)?) {
             return Ok((AckResult::ok(&existing), None));
         }
@@ -245,7 +251,7 @@ fn accept_op(
     // REST handler that writes for the caller already checks the caller's own suspension
     // (`writing`/`writing_principal` in app/http.rs), and an API token's pseudo-device comes only
     // from those handlers; derived and background server ops must never be refused.
-    let by_server = s.device_id == SERVER_DEVICE || s.device_id.starts_with("token:");
+    let by_server = s.by_server();
     if !by_server && crate::accounts::suspended(conn, &s.account_id)? {
         return Ok((
             AckResult::later(
@@ -363,6 +369,11 @@ fn judge(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     if let Some(ack) = refusal_of(conn, s, &o, now, mode)? {
         return Ok((ack, None));
+    }
+    if !s.by_server()
+        && let Some(denial) = push.erases.pause_denial(conn, &o, mode.preserved)?
+    {
+        return Ok(refused(&o, denial));
     }
     let erase = match admit_erase_group(conn, &o, push, mode.flagged)? {
         Ok(erase) => erase,
