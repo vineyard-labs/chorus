@@ -2900,7 +2900,7 @@ impl MemStore {
     }
 
     /// The one place a row enters `ops`, wherever it comes from: the server, the disk, another tab, a
-    /// takeover. So here, and only here, a change deleted for good stays deleted (I2a2c E2): a copy of
+    /// takeover. So here a change deleted for good stays deleted (I2a2c E2): a copy of
     /// an op whose row is its tombstone ([`MemStore::erased_for_good`]), or which the adopted held
     /// evidence lists as erased, comes in as that tombstone, without its content.
     pub(crate) fn put_row(&mut self, mut record: Record) {
@@ -2918,6 +2918,29 @@ impl MemStore {
             self.planned.insert(record.id.clone());
         }
         self.ops.insert(record.id.clone(), record);
+    }
+
+    /// Whether `o` only says that a change was deleted for good: its tombstone, or the decision to. A restored
+    /// server that has neither on its own record refuses both copies for good. There is nothing in them for the
+    /// person to read or send again, so they are no sync issue: they go, and what the server has counts.
+    fn tells_of_an_erase(&self, o: &Op) -> bool {
+        self.erased_for_good(o)
+            || (crate::identity::held::is_erase(o) && crate::identity::held::erase_reaches(o, self.account.as_deref()))
+    }
+
+    /// Give up an op for good, in every tab (r7 O0): out of both queues, and a tombstone saved with the
+    /// outbox, so a tab that missed this removal cannot send its copy after taking over.
+    pub(crate) fn give_up(&mut self, id: &str) {
+        self.ops.remove(id);
+        self.local_order.retain(|x| x != id);
+        self.restoring.remove(id);
+        // nor a sync issue for it (a companion an older server refused alone: Helium r3 #4)
+        self.rejected.remove(id);
+        self.dropped.insert(id.into());
+        self.dirty.remove(id);
+        self.touched.insert(id.into());
+        self.removed.insert(id.into());
+        self.meta_dirty = true;
     }
 
     /// The rows the adopted held evidence lists as erased lose their content ([`MemStore::put_row`]).
@@ -2941,8 +2964,18 @@ impl MemStore {
 
     /// Replace the whole server record under its ID: the authoritative delivery, the one way an
     /// awaiting copy is settled with content (its marker goes in the same change).
+    ///
+    /// So it is also the one way a change deleted for good comes back: the server was restored to before the
+    /// erase, and its own record does not name it (IDENTITY §8.7). Only the evidence of this epoch says that
+    /// the server has it as deleted ([`MemStore::put_row`] asks it again); a tombstone from another is a copy
+    /// like any other, or this device alone would go on without a change that everybody else has.
     fn put_remote_record(&mut self, record: Record) {
         let id = &record.id;
+        if self.ops.get(id).is_some_and(|r| self.erased_for_good(r.op()))
+            && !self.held_sync.as_ref().is_some_and(|h| h.erases(&record))
+        {
+            self.ops.remove(id);
+        }
         if self.rejected.remove(id).is_some()
             | self.restoring.remove(id)
             | self.dropped.remove(id)
@@ -3404,6 +3437,10 @@ impl ClientStore for MemStore {
     fn reject_sent(&mut self, id: &str, error: AckError, sent: Option<Sent<'_>>) {
         let Some(record) = self.ops.get(id).filter(|r| r.seq.is_none()) else { return };
         if protected_record(record) && !self.answers_restore_copy(record, sent) {
+            return;
+        }
+        if error.code != UPGRADE_REQUIRED && self.is_restoring(id) && self.tells_of_an_erase(record) {
+            self.give_up(id);
             return;
         }
         self.rejected.insert(id.into(), error);

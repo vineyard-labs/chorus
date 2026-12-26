@@ -835,6 +835,7 @@ mod purged {
     use super::*;
     use crate::op::{held_erased_payload, is_held_erased, is_purged};
     use crate::replica::Record;
+    use crate::sync::AckResult;
 
     /// `log` with op `i` purged as the server stores it: marked, or by an operator.
     fn purge(log: &[Op], i: usize, marked: bool) -> Vec<Op> {
@@ -975,8 +976,8 @@ mod purged {
         r.adopt_local(vec![unsent], 0);
         gone(&mut r, "adopted from another tab");
 
-        // a restore: the copy that goes back carries no content, and a server restored to before the
-        // erase, whose evidence lists nothing, does not bring it back
+        // a restore: the copy that goes back carries no content, and the new epoch's server, whose own
+        // record has the erase too, sends none (one that has not: the test after this one)
         let mut r = erased();
         let out = r.on_frame(welcome("E2", true, true), 0);
         let pushed = out.iter().find_map(|f| match f {
@@ -984,9 +985,178 @@ mod purged {
             _ => None,
         });
         assert!(is_held_erased(&pushed.expect("sent back").payload));
-        r.on_frame(ops_frame(&before), 0);
-        evidence(&mut r, &snapshot("E2", &before));
-        gone(&mut r, "a server restored to before the erase");
+        r.on_frame(ops_frame(&after), 0);
+        evidence(&mut r, &sent("E2", &after));
+        gone(&mut r, "a restored server that has the erase on record");
+        for copy in [full.clone(), Op { seq: None, ..full.clone() }] {
+            r.absorb(vec![copy.clone()], vec![]);
+            r.adopt_local(vec![copy], 0);
+            gone(&mut r, "a tab's copy, in the new epoch");
+        }
+    }
+
+    /// The push of the restore copies: its batch, and what it carries.
+    fn copies(out: Vec<Frame>) -> (String, Vec<Op>) {
+        let push = out.into_iter().find_map(|f| match f {
+            Frame::Push { batch, ops, restore: true, .. } => Some((batch, ops)),
+            _ => None,
+        });
+        push.expect("the copies go back")
+    }
+
+    /// The restored server's answer to each copy: `ok` where its log has the op, else refused for good.
+    fn answers(ops: &[Op], log: &[Op]) -> Vec<AckResult> {
+        ops.iter()
+            .map(|o| match log.iter().find(|l| l.id == o.id) {
+                Some(stored) => AckResult::ok(stored),
+                None => AckResult::err(o.id.clone(), "forbidden", "not on this server's record".into(), false),
+            })
+            .collect()
+    }
+
+    fn reopened(r: &mut Replica) -> Replica {
+        let saved = r.take_record_changes();
+        let rows = r.store.ops.values().cloned().collect();
+        let mut again = Replica::restore("tab", 3, Some(r.store.clone_meta()), rows, Some(saved.hlc_last));
+        again.set_caps(vec![CAP_IDENT3.into()]);
+        again
+    }
+
+    /// The server was restored to before the erase, and its own record does not name it: what the server
+    /// delivers is the change, and a marker must not outlive its erase (step 9, M2). Whatever comes first,
+    /// this device shows what every other device shows, and holds nothing back.
+    #[test]
+    fn a_marker_the_restored_server_does_not_confirm_gives_way_to_its_content() {
+        let (before, after) = erased_split();
+        let id = before[3].id.as_str();
+        for order in ["ack, ops, evidence", "ops, ack, evidence", "evidence, ack, ops", "ack, reopen, ops, evidence"] {
+            let mut r = holding(&before);
+            evidence(&mut r, &sent("E", &after));
+            r.on_frame(ops_frame(&after[4..]), 0);
+            let (batch, ops) = copies(r.on_frame(welcome("E2", true, true), 0));
+            assert!(ops.iter().any(|o| o.id == id && is_held_erased(&o.payload)), "{order}: no content goes back");
+            for what in order.split(", ") {
+                match what {
+                    "ack" => {
+                        r.on_frame(Frame::Ack { batch: batch.clone(), results: answers(&ops, &before) }, 0);
+                    }
+                    "ops" => {
+                        r.on_frame(ops_frame(&before), 0);
+                    }
+                    "evidence" => evidence(&mut r, &snapshot("E2", &before)),
+                    _ => {
+                        r = reopened(&mut r);
+                        r.on_frame(welcome("E2", false, true), 0);
+                    }
+                }
+            }
+            caught(&mut r, &before);
+            assert_eq!(payload(&r, id), &before[3].payload, "{order}: the server's word");
+            assert_eq!(r.store.ops[id].seq, Some(4), "{order}");
+            assert!(r.sync_issues().is_empty(), "{order}: {:?}", r.sync_issues());
+            let shown = items(r.held_view());
+            assert_eq!(shown.len(), 1, "{order}: it waits for the person again");
+            assert_eq!((shown[0].op_id.as_str(), shown[0].resolution), (id, None), "{order}");
+            // and once the person deletes it again, it is gone again
+            let mut again = purge(&before, 3, true);
+            again.push(resolve(6, 5, &before[3], "erase"));
+            evidence(&mut r, &sent("E2", &again));
+            r.on_frame(ops_frame(&again[4..]), 0);
+            assert!(is_held_erased(payload(&r, id)), "{order}: deleted again");
+            r.on_frame(ops_frame(std::slice::from_ref(&before[3])), 0);
+            assert!(is_held_erased(payload(&r, id)), "{order}: and final");
+        }
+    }
+
+    /// The server was restored to before the change was made, and its record does not name it: it refuses the
+    /// tombstone and the decision. Neither says anything a person could act on, so neither becomes a sync
+    /// issue or waits in the outbox (step 9, L1); another device's copy of the change still comes.
+    #[test]
+    fn a_refused_copy_of_a_deletion_is_let_go() {
+        let (before, after) = erased_split();
+        let (id, erase) = (before[3].id.as_str(), after[4].id.as_str());
+        for reopen in [false, true] {
+            let mut r = holding(&before);
+            evidence(&mut r, &sent("E", &after));
+            r.on_frame(ops_frame(&after[4..]), 0);
+            let (batch, ops) = copies(r.on_frame(welcome("E2", true, true), 0));
+            assert!([id, erase].iter().all(|i| ops.iter().any(|o| &o.id == i)), "both go back");
+            r.on_frame(Frame::Ack { batch, results: answers(&ops, &before[..3]) }, 0);
+            assert!(r.sync_issues().is_empty(), "{:?}", r.sync_issues());
+            assert!(!r.store.restore_pending(), "nothing waits");
+            assert!([id, erase].iter().all(|i| !r.store.ops.contains_key(*i)));
+            let saved = r.take_record_changes();
+            assert!([id, erase].iter().all(|i| saved.removed.iter().any(|gone| gone == i)), "nor on the disk");
+            assert!(saved.meta.is_some_and(|m| [id, erase].iter().all(|i| m.dropped.contains(*i))));
+            if reopen {
+                r = reopened(&mut r);
+                r.on_frame(welcome("E2", false, true), 0);
+            }
+            // a tab of this device that still has the content sends none of it
+            let unsent = Op {
+                seq: None,
+                account_id: None,
+                device_id: None,
+                occurred_at: None,
+                received_at: None,
+                ..before[3].clone()
+            };
+            r.adopt_local(vec![unsent], 0);
+            assert!(!r.store.ops.contains_key(id));
+            // the second device had the content still, and the server took it: one device's word was not enough
+            r.on_frame(ops_frame(&before), 0);
+            evidence(&mut r, &snapshot("E2", &before));
+            caught(&mut r, &before);
+            assert_eq!(payload(&r, id), &before[3].payload);
+            assert_eq!(items(r.held_view()).len(), 1, "it waits for the person again");
+            assert!(r.sync_issues().is_empty());
+        }
+    }
+
+    /// Only that: a deletion the person makes now and the server refuses is told to them, and what is refused
+    /// for now, or until an update, stays to be sent.
+    #[test]
+    fn only_a_final_no_to_a_restore_copy_of_a_deletion_is_let_go() {
+        let (before, after) = erased_split();
+        let (id, erase) = (before[3].id.as_str(), after[4].id.as_str());
+        let answer = |code: &str, retry| {
+            let mut r = holding(&before);
+            evidence(&mut r, &sent("E", &after));
+            r.on_frame(ops_frame(&after[4..]), 0);
+            let (batch, ops) = copies(r.on_frame(welcome("E2", true, true), 0));
+            let results = ops.iter().map(|o| AckResult::err(o.id.clone(), code, "no".into(), retry)).collect();
+            r.on_frame(Frame::Ack { batch, results }, 0);
+            r
+        };
+        // every other copy that is refused is still shown
+        let r = answer("forbidden", false);
+        let shown: Vec<String> = r.sync_issues().into_iter().map(|i| i.id).collect();
+        assert_eq!(shown, [&before[0].id, &before[1].id, &before[2].id].map(String::clone));
+        for (code, retry) in [("suspended", true), ("upgrade_required", false)] {
+            let r = answer(code, retry);
+            assert!([id, erase].iter().all(|i| r.store.ops.contains_key(*i)), "{code}: kept");
+            assert!(is_held_erased(payload(&r, id)), "{code}");
+        }
+
+        // the person's own decision, sent now
+        let mut r = holding(&before);
+        let decision = Op {
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+            ..after[4].clone()
+        };
+        let out = r.adopt_local(vec![decision], 0);
+        let batch = out.iter().find_map(|f| match f {
+            Frame::Push { batch, restore: false, .. } => Some(batch.clone()),
+            _ => None,
+        });
+        let no = AckResult::err(erase.into(), "forbidden", "no".into(), false);
+        r.on_frame(Frame::Ack { batch: batch.expect("sent"), results: vec![no] }, 0);
+        assert_eq!(r.sync_issues().into_iter().map(|i| i.id).collect::<Vec<_>>(), [erase]);
+        assert!(r.dismiss_issue(erase) && r.sync_issues().is_empty(), "and the person can let it go");
     }
 
     /// The content can also come after the evidence: a pull of an op the device did not hold.

@@ -738,18 +738,7 @@ impl Replica {
 
     /// [`Replica::drop_local_op`], but what names the entity it would have made still goes.
     fn withdraw_local_op(&mut self, id: &str) {
-        self.store.ops.remove(id);
-        // given up for good, in every tab (r7 O0): out of both queues, and a tombstone saved with
-        // the outbox, so a tab that missed this removal cannot send its copy after taking over
-        self.store.local_order.retain(|x| x != id);
-        self.store.restoring.remove(id);
-        // nor a sync issue for it (a companion an older server refused alone: Helium r3 #4)
-        self.store.rejected.remove(id);
-        self.store.dropped.insert(id.into());
-        self.store.dirty.remove(id);
-        self.store.touched.insert(id.into());
-        self.store.removed.insert(id.into());
-        self.store.meta_dirty = true;
+        self.store.give_up(id);
     }
 
     /// Cancel a held op before it goes out (D-076): it's dropped here and never sent. Only held
