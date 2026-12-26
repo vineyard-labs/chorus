@@ -262,7 +262,7 @@ fn accept_op(
     // copy is, with the device's own stamp where it carries none.
     let mut o = o;
     let mut mode = Replay::of(conn, &o, now, restore)?;
-    if !id_taken && crate::purge::as_recorded(conn, &mut o)? {
+    if !id_taken && crate::purge::as_recorded(conn, &s.account_id, &mut o)? {
         if !mode.preserved {
             stamp(&mut o, s, now);
         }

@@ -998,6 +998,11 @@ fn export_work(cfg: &Config) -> PathBuf {
 fn purge_log(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join("purge.log")
 }
+/// What a restore told the operator, in the directory it made.
+pub const RESTORE_REPORT: &str = "restore-report.txt";
+fn restore_report(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join(RESTORE_REPORT)
+}
 fn upload_lock(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join(crate::blobs::UploadPurgeGuard::FILE)
 }
@@ -1095,6 +1100,13 @@ pub const FILES: &[Location] = &[
         shape: Shape::File(&[]),
         erase: FileErase::NoContent("what was asked, op ids and file hashes: the audit D-053 keeps"),
         backup: InBackup::No("an audit beside the data"),
+    },
+    Location {
+        name: "restore report",
+        path: Some(restore_report),
+        shape: Shape::File(&[]),
+        erase: FileErase::NoContent("what the restore that made this directory told the operator: op ids and run ids"),
+        backup: InBackup::No("about the restore, not the data"),
     },
     Location {
         name: "TLS certificate",
@@ -1271,7 +1283,7 @@ pub const FILES: &[Location] = &[
         path: Some(old_data_dir),
         shape: Shape::Named("import-work"),
         erase: FileErase::OutOfReach(
-            "`deploy/linux/install.sh --import` copies the snapshot to import-work/in and restores it to import-work/restored (0700, the chorus user); install.sh removes it when the import ends, on any exit, and a leftover at its next start",
+            "`deploy/linux/install.sh --import` copies the snapshot to import-work/in and restores it to import-work/restored (0700, the chorus user); install.sh removes it when the import ends, on any exit, and a leftover at its next start; only a run stopped between its two moves of the data directories leaves it, with import-swap beside it, and the next run says what to do",
         ),
         backup: InBackup::No("a copy of a backup being imported"),
     },

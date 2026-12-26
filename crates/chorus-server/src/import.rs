@@ -448,7 +448,7 @@ pub fn import_account(
             // and carries `unproven = 1` (I2a2a, D-544).
             // A change its owner deleted for good arrives as any purged op: that it was deleted is this
             // server's word only where this server did it (IDENTITY §8.7), and then only its tombstone does.
-            if !crate::purge::as_recorded(&tx, &mut o)? && op::is_held_erased(&o.payload) {
+            if !crate::purge::as_recorded(&tx, &b.account, &mut o)? && op::is_held_erased(&o.payload) {
                 o.payload = serde_json::json!({"purged": true});
             }
             let seq = oplog::insert(&tx, &o, false, true)?;

@@ -1297,6 +1297,9 @@ fn stage(
             Purpose::Restore(Some(old)) => crate::purge::replay_held_erases(&conn, old, &staging)?,
             _ => Default::default(),
         };
+        if matches!(purpose, Purpose::Restore(_)) {
+            write_report(&staging, &held)?;
+        }
         // I2a2a (L1, D-544): generate the 128-bit random branch BEFORE writing epoch and reuse
         // that exact branch for BRANCH_ID so restoring the same backup twice yields distinct epochs.
         let restored = Restored { branch: format!("{:032x}", rand::random::<u128>()), from: branch(&conn)?, held };
@@ -1327,6 +1330,21 @@ fn stage(
             .map_err(StageFailure::Infra)?;
     }
     Ok((scratch, checked, restored))
+}
+
+/// What the restore tells the operator, also in the tree it publishes: a stop between that and the command's
+/// output must not take it back.
+fn write_report(staging: &Path, held: &crate::purge::Replayed) -> anyhow::Result<()> {
+    let mut lines = held.report();
+    if lines.is_empty() {
+        lines.push(
+            "nothing was deleted for good after this backup was taken, as far as the old data directory says".into(),
+        );
+    }
+    let mut file = private_fs::create_private_file(&staging.join(data_locations::RESTORE_REPORT))?;
+    file.write_all(format!("{}\n", lines.join("\n")).as_bytes())?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// [`stage`], clearing a stale `verified.json` when staging proves the snapshot's data defective.

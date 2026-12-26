@@ -13,7 +13,8 @@
 
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::{SCRUB, blobs_of, bump_generation, step};
 use crate::config::Config;
@@ -21,6 +22,9 @@ use crate::data_locations::{self, TargetKind};
 
 /// `server_meta` key: the deletions `purge.log` does not have yet, oldest first (JSON; ids and seqs only).
 const AUDIT: &str = "held_erase_audit";
+
+/// What its line in `purge.log` says was asked. No operator's purge says so.
+pub(super) const ASKED: &str = "delete a held change for good";
 
 /// One deletion, as `purge.log` keeps it. A restore reads it back ([`super::on_record`]): a snapshot of this
 /// `instance_id` and `branch_id` from before `group` was stored must not bring the change back.
@@ -44,15 +48,33 @@ pub struct HeldErase {
 }
 
 impl HeldErase {
-    pub(super) fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
+        self.as_line().to_string()
+    }
+
+    /// The line's `sum` is over the whole record: a restore deletes by it, on nobody's word but the line's, so a
+    /// damaged one must not name another change. It is taken of this struct as it is written in the database: a
+    /// field that is added later has to be left out of that when it is empty, or the lines before it are lost.
+    fn as_line(&self) -> Value {
+        let record = serde_json::to_string(&Self { durable: false, ..self.clone() }).unwrap_or_default();
         json!({
-            "run": self.run, "at": self.at, "asked": "delete a held change for good", "ops": [self.op],
+            "run": self.run, "at": self.at, "asked": ASKED, "ops": [self.op],
             "held_change": {
                 "account": self.account, "seq": self.seq, "group": self.group,
                 "instance_id": self.instance_id, "branch_id": self.branch_id,
             },
+            "sum": format!("{:x}", Sha256::digest(record)),
         })
-        .to_string()
+    }
+
+    /// The record of a line that is exactly as [`HeldErase::line`] wrote it. `None`: anything else.
+    pub(super) fn of_line(line: &Value) -> Option<HeldErase> {
+        let mut record = line.get("held_change")?.as_object()?.clone();
+        for (key, value) in [("run", line.get("run")), ("at", line.get("at")), ("op", line.get("ops")?.get(0))] {
+            record.insert(key.into(), value?.clone());
+        }
+        let record: HeldErase = serde_json::from_value(Value::Object(record)).ok()?;
+        (record.as_line() == *line).then_some(HeldErase { durable: true, ..record })
     }
 }
 
@@ -170,7 +192,7 @@ impl Unlogged {
             self.records.iter().map(|r| (r.account.as_str(), Some(r.at))).collect();
         data_locations::erase_exports(cfg, conn, &accounts)?;
         step(22)?;
-        let lines: Vec<(&str, String)> = self.records.iter().map(|r| (r.run.as_str(), r.line())).collect();
+        let lines: Vec<String> = self.records.iter().map(HeldErase::line).collect();
         super::append_once(cfg, &lines)?;
         step(23)
     }

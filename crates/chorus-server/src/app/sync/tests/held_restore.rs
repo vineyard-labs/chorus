@@ -4,7 +4,7 @@
 use super::held_erase::*;
 use super::*;
 use crate::config::Config;
-use crate::purge::{OldLog, Replayed, crashes_after};
+use crate::purge::{HeldErase, OldLog, Replayed, crashes_after};
 use chorus_core::identity::held::{ALREADY_ERASED, NO_SUCH_CHANGE, NOT_DELETED_HERE};
 use chorus_core::sync::{AckResult, CAP_IDENT2, CAP_IDENT3, CAP_IDENT4};
 use std::cell::Cell;
@@ -200,45 +200,50 @@ fn restore_reapplies_held_erase_same_branch_only() {
     assert!(d.erased(&held.id) && d.erased(&after.id) && replayed.report().is_empty());
 
     // the line of another history or another server names a change this backup has
-    for (from, to) in [
-        ("\"branch_id\":\"legacy\"".to_string(), "\"branch_id\":\"other\""),
-        (instance_field(&line), "\"instance_id\":\"other\""),
-        (instance_field(&line), "\"instance_id\":null"),
-    ] {
-        assert!(line.contains(&from), "{line}");
-        write_log(&data(&a), &line.replace(&from, to));
+    type Change = fn(&mut HeldErase);
+    let elsewhere: [(&str, Change); 3] = [
+        ("another branch", |r| r.branch_id = "other".into()),
+        ("another server", |r| r.instance_id = Some("other".into())),
+        ("no server", |r| r.instance_id = None),
+    ];
+    for (to, change) in elsewhere {
+        let misfit = line_of(&a, &held, change);
+        write_log(&data(&a), &misfit);
         let (e, replayed) = restore_over(&a, &snapshot);
         assert_eq!(replayed.kept.keys().collect::<Vec<_>>(), [&held.id], "{to}");
         assert_eq!(e.stored(&held.id).unwrap().payload, held.payload, "{to}");
         // beside one that fits, it takes nothing back, and there is nothing to tell
-        write_log(&data(&a), &format!("{}{line}", line.replace(&from, to)));
+        write_log(&data(&a), &format!("{misfit}{line}"));
         let (e, replayed) = restore_over(&a, &snapshot);
         assert!(replayed.kept.is_empty() && e.erased(&held.id), "{to}: {replayed:?}");
     }
 }
 
-fn instance_field(line: &str) -> String {
-    let line: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
-    format!("\"instance_id\":{}", line["held_change"]["instance_id"])
-}
-
-/// A line of `purge.log` about `o`.
-fn line_of(a: &Account, o: &Op, change: impl Fn(&mut serde_json::Value)) -> String {
+/// A line of `purge.log` about `o`, as the server that `change` describes would have written it.
+fn line_of(a: &Account, o: &Op, change: impl Fn(&mut HeldErase)) -> String {
     let conn = a.f.s.db.read(Class::Other);
     let top: i64 = conn.query_row("SELECT max(seq) FROM op", [], |r| r.get(0)).unwrap();
-    let mut line = json!({"run": format!("{:x}", rand::random::<u64>()), "at": 1, "asked": "x", "ops": [o.id],
-        "held_change": {"account": id(1), "seq": o.seq, "group": [top + 7], "branch_id": "legacy",
-            "instance_id": crate::backup::instance(&conn).unwrap()}});
-    change(&mut line);
-    format!("{line}\n")
+    let mut record = HeldErase {
+        run: format!("{:x}", rand::random::<u64>()),
+        at: 1,
+        account: id(1),
+        op: o.id.clone(),
+        seq: o.seq.unwrap(),
+        group: vec![top + 7],
+        instance_id: crate::backup::instance(&conn).unwrap(),
+        branch_id: "legacy".into(),
+        durable: false,
+    };
+    change(&mut record);
+    format!("{}\n", record.line())
 }
 
 /// Whatever a line says, the change is judged on the backup's own log: only one that never applied, is held, and
 /// that nothing is built on is deleted. Everything else keeps its content, and the operator is told.
 #[test]
 fn restore_replay_rejudges_and_refuses_applied() {
-    fn as_it_is(_: &mut serde_json::Value) {}
-    type Case = (&'static str, fn(&Account) -> Op, fn(&mut serde_json::Value), Option<&'static str>);
+    fn as_it_is(_: &mut HeldErase) {}
+    type Case = (&'static str, fn(&Account) -> Op, fn(&mut HeldErase), Option<&'static str>);
     let cases: &[Case] = &[
         ("one that may be", noted, as_it_is, None),
         ("a remap that may be", |a| a.held_remap(json!({})), as_it_is, None),
@@ -278,10 +283,10 @@ fn restore_replay_rejudges_and_refuses_applied() {
             as_it_is,
             Some(""),
         ),
-        ("another account's", noted, |l| l["held_change"]["account"] = json!(id(9)), Some("another change")),
-        ("another seq", noted, |l| l["held_change"]["seq"] = json!(1), Some("another change")),
-        ("deleted before the backup", noted, |l| l["held_change"]["group"] = json!([1]), Some("disagree")),
-        ("deleted by nothing", noted, |l| l["held_change"]["group"] = json!([]), Some("disagree")),
+        ("another account's", noted, |r| r.account = id(9), Some("another change")),
+        ("another seq", noted, |r| r.seq = 1, Some("another change")),
+        ("deleted before the backup", noted, |r| r.group = vec![1], Some("disagree")),
+        ("deleted by nothing", noted, |r| r.group = vec![], Some("disagree")),
     ];
     // a change the backup should have, by its seq, and doesn't: no copy of it is refused for that
     let a = on_disk();
@@ -351,7 +356,7 @@ fn a_replay_that_cannot_judge_keeps_the_content() {
     let branch = crate::backup::branch(&b.f.s.db.read(Class::Other)).unwrap();
     let old = b.dir.0.join("old");
     std::fs::create_dir(&old).unwrap();
-    write_log(&old, &line_of(&b, &held, |l| l["held_change"]["branch_id"] = json!(branch)));
+    write_log(&old, &line_of(&b, &held, |r| r.branch_id = branch.clone()));
     let (c, replayed) = restore(&b, &second, Some(&old));
     assert!(replayed.kept[&held.id].contains("came back from a backup"), "{replayed:?}");
     assert_eq!(c.stored(&held.id).unwrap().payload, held.payload);
@@ -527,7 +532,8 @@ fn a_purge_log_that_is_missing_torn_older_or_newer() {
     delete(&a, &two);
     std::fs::remove_file(data(&a).join("purge.log")).unwrap();
     let (b, replayed) = restore_over(&a, &snapshot);
-    assert_eq!(replayed, Replayed { log: OldLog::Missing, ..Default::default() });
+    let named = BTreeSet::from([one.id.clone(), two.id.clone()]);
+    assert_eq!(replayed, Replayed { log: OldLog::Missing, uncovered: named, ..Default::default() });
     assert!(warned(&replayed, "no purge.log"));
     assert!(!b.erased(&one.id) && !b.erased(&two.id));
 
@@ -666,4 +672,241 @@ fn an_import_brings_the_tombstone_of_a_change_on_record() {
     let payload = |o: &Op| crate::oplog::by_id(&empty, &o.id).unwrap().unwrap().payload;
     assert_eq!(payload(&deleted), chorus_core::op::held_erased_payload());
     assert_eq!(payload(&kept), kept.payload);
+}
+
+/// A log that ends early, or is from between two deletions, looks whole. What is replaced knows better: each
+/// deletion there that the restored copy does not have is named. Without a warning both agree.
+#[test]
+fn a_deletion_that_the_log_lacks_is_told() {
+    let a = on_disk();
+    let (one, two) = (noted(&a), noted(&a));
+    let snapshot = backup(&a);
+    let three = noted(&a);
+    delete(&a, &one);
+    let early = log_text(&data(&a));
+    delete(&a, &two);
+    delete(&a, &three);
+    let whole = log_text(&data(&a));
+    let warnings = |r: &Replayed| r.report().into_iter().filter(|l| l.starts_with("warning")).collect::<Vec<_>>();
+    let ids = |of: &[&Op]| of.iter().map(|o| o.id.clone()).collect::<BTreeSet<_>>();
+
+    let (b, replayed) = restore_over(&a, &snapshot);
+    assert_eq!((warnings(&replayed), replayed.uncovered.len()), (vec![], 0), "{replayed:?}");
+    for (log, lacks) in [(early.as_str(), vec![&two, &three]), ("", vec![&one, &two, &three])] {
+        // the server itself, and one restored before that has some of them on its deny-list only
+        for old in [&a, &b] {
+            write_log(&data(old), log);
+            let (c, replayed) = restore_over(old, &snapshot);
+            assert_eq!(replayed.uncovered, ids(&lacks), "{log}");
+            let said = warnings(&replayed);
+            assert!(said.len() == 1 && lacks.iter().all(|o| said[0].contains(&o.id)), "{said:?}");
+            assert_eq!(c.stored(&two.id).unwrap().payload, two.payload, "the content stays");
+            assert!(c.stored(&three.id).is_none() && deny_list(&c).is_empty());
+        }
+    }
+    // what a line names and does not fit is told once, with the reason
+    write_log(&data(&a), &format!("{early}{}", line_of(&a, &two, |r| r.branch_id = "other".into())));
+    let (_, replayed) = restore_over(&a, &snapshot);
+    assert_eq!((replayed.uncovered, replayed.kept.len()), (ids(&[&three]), 1));
+    write_log(&data(&a), &whole);
+    assert_eq!(warnings(&restore_over(&a, &snapshot).1), Vec::<String>::new());
+}
+
+/// Whether the log is whole can only be told by the database it is beside. One that is no help is a warning, and
+/// what the log says still counts.
+#[test]
+fn an_old_database_that_says_nothing_is_told() {
+    let a = on_disk();
+    let (one, two) = (noted(&a), noted(&a));
+    let snapshot = backup(&a);
+    delete(&a, &one);
+    let log = log_text(&data(&a));
+    delete(&a, &two);
+    let now = backup(&a);
+    let meta = |key: &'static str, value: &'static str| {
+        move |db: &Path| {
+            std::fs::copy(now.join("chorus.db"), db).unwrap();
+            crate::db::set_meta(&Connection::open(db).unwrap(), key, value).unwrap();
+        }
+    };
+    type Make = Box<dyn Fn(&Path)>;
+    let cases: [(&str, Make, bool); 5] = [
+        ("missing", Box::new(|_| {}), false),
+        ("no database", Box::new(|db| std::fs::write(db, "no database at all").unwrap()), false),
+        ("another server's", Box::new(meta.clone()("instance_id", "other")), false),
+        ("no server's", Box::new(meta.clone()("instance_id", "")), false),
+        ("its waiting records can't be read", Box::new(meta("held_erase_audit", "[{")), true),
+    ];
+    for (how, make, compared) in cases {
+        let old = a.dir.0.join(format!("old-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&old).unwrap();
+        make(&old.join("chorus.db"));
+        write_log(&old, &log);
+        let (b, replayed) = restore(&a, &snapshot, Some(&old));
+        assert!(replayed.unchecked.is_some(), "{how}: {replayed:?}");
+        let said = replayed.report();
+        assert!(said.iter().any(|l| l.starts_with("warning") && l.contains("purge.log is whole")), "{how}: {said:?}");
+        assert_eq!(replayed.deleted, std::slice::from_ref(&one.id), "{how}");
+        assert_eq!(b.stored(&two.id).unwrap().payload, two.payload, "{how}");
+        assert_eq!(replayed.uncovered.contains(&two.id), compared, "{how}: what can be read is compared");
+    }
+}
+
+/// A line counts only as it was written: one changed character, and it names nothing. What is no held line and not
+/// clearly an operator's is damaged too.
+#[test]
+fn a_line_that_was_changed_counts_as_damaged() {
+    let a = on_disk();
+    let (x, y) = (noted(&a), noted(&a));
+    let snapshot = backup(&a);
+    let later = noted(&a);
+    delete(&a, &x);
+    let line = log_text(&data(&a));
+    let without = |key: &str| {
+        let mut line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        line.as_object_mut().unwrap().remove(key);
+        line.to_string()
+    };
+    let digit = |n: &str| format!("{}{}", &n[..n.len() - 1], if n.ends_with('7') { '6' } else { '7' });
+    let group = |l: &str| l.split("\"group\":[").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let operator = |more: &str| format!("{{\"at\":1,\"asked\":\"op x\",\"ops\":[\"x\"]{more}}}");
+    let cases = [
+        ("it names another change", line.replace(&x.id, &y.id), 1),
+        ("one that nobody has", line.replace(&x.id, &digit(&x.id)), 1),
+        ("one from after the backup", line.replace(&x.id, &later.id), 1),
+        ("other seqs", line.replace(&group(&line), &digit(&group(&line))), 1),
+        ("no checksum", without("sum"), 1),
+        ("a key is damaged", line.replace("held_change", "held_changf"), 1),
+        ("a key is gone", without("held_change"), 1),
+        (
+            "only what an operator's has",
+            operator(&format!(",\"run\":\"{}\"", "r")).replace("op x", "delete a held change for good"),
+            1,
+        ),
+        ("one key too many", line.replacen('{', "{\"note\":1,", 1), 1),
+        ("an operator's with one too many", operator(",\"blobs_delete\":[]"), 1),
+        ("an operator's whose ops are none", operator("").replace("[\"x\"]", "\"x\""), 1),
+        ("no object", "null".into(), 1),
+        ("nothing in it", "{}".into(), 1),
+        ("an operator's", operator(",\"run\":\"r\",\"blobs_deleted\":[]"), 0),
+        ("an operator's from before runs had ids", operator(",\"blobs_deleted\":[\"h\"]"), 0),
+    ];
+    for (how, text, damaged) in cases {
+        let old = a.dir.0.join(format!("old-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&old).unwrap();
+        write_log(&old, &format!("{}\n", text.trim_end()));
+        let (b, replayed) = restore(&a, &snapshot, Some(&old));
+        assert_eq!(replayed.unreadable, damaged, "{how}: {replayed:?}");
+        assert!(replayed.deleted.is_empty() && replayed.denied.is_empty(), "{how}: {replayed:?}");
+        assert!([&x, &y].iter().all(|o| b.stored(&o.id).unwrap().payload == o.payload), "{how}");
+        assert_eq!(deny_list(&b), [], "{how}");
+    }
+}
+
+/// A line that is damaged keeps the id of its run. The whole one is written all the same, and the next restore of
+/// this backup finds it.
+#[test]
+fn a_damaged_line_does_not_stand_for_the_whole_one() {
+    let a = on_disk();
+    let one = noted(&a);
+    let snapshot = backup(&a);
+    crashes_after(21);
+    delete(&a, &one);
+    crashes_after(0);
+    let waits = crate::purge::held_erases_unlogged(&a.f.s.db.read(Class::Other)).unwrap();
+    write_log(&data(&a), &format!("{}\n", waits[0].line().replace(&one.id, "no-such-op")));
+    let (b, replayed) = restore_over(&a, &snapshot);
+    assert_eq!((&replayed.deleted, replayed.unreadable), (&vec![one.id.clone()], 1));
+    assert_eq!(b.log().len(), 2);
+    let (_, replayed) = restore_over(&b, &snapshot);
+    assert_eq!((&replayed.deleted, replayed.unreadable), (&vec![one.id.clone()], 1), "by the line alone");
+}
+
+/// An account is answered about another's change as about one that nobody has: it can't ask what is on the record.
+#[test]
+fn another_account_cannot_ask_the_record() {
+    let a = on_disk();
+    let snapshot = backup(&a);
+    let held = noted(&a);
+    let erase = delete(&a, &held);
+    let (b, _) = restore_over(&a, &snapshot);
+    let unknown = new_id(9_998, [7; 10]);
+    let bare = |o: Op| Op { account_id: None, device_id: None, occurred_at: None, received_at: None, ..o };
+    let ways: [(&str, Op); 6] = [
+        ("its tombstone", marked(&held)),
+        ("its content", copy(&held)),
+        ("an operator's tombstone", Op { payload: json!({"purged": true}), ..copy(&held) }),
+        ("no payload of its kind", Op { payload: json!({"x": 1}), ..copy(&held) }),
+        ("another kind", Op { kind: "member.set".into(), entity_id: Some(member(1)), ..copy(&held) }),
+        ("a decision about it", copy(&erase)),
+    ];
+    for (how, o) in ways {
+        for restore in [false, true] {
+            for o in [o.clone(), bare(o.clone())] {
+                let said = |target: &str| {
+                    let id = if o.id == held.id { target.to_string() } else { o.id.clone() };
+                    let payload = o.payload.to_string().replace(&held.id, target);
+                    let o = Op { id, payload: serde_json::from_str(&payload).unwrap(), ..o.clone() };
+                    let answers = b.push_as(9, 4, &CAPS, vec![o], restore);
+                    serde_json::to_string(&answers).unwrap().replace(target, "<id>")
+                };
+                assert_eq!(said(&held.id), said(&unknown), "{how}, restore: {restore}");
+                assert!(b.stored(&held.id).is_none() && b.stored(&unknown).is_none(), "{how}");
+            }
+        }
+    }
+}
+
+/// An operator's own purges are not done again. Those the backup doesn't have are named, by run.
+#[test]
+fn the_operators_purges_that_the_backup_lacks_are_named() {
+    let a = on_disk();
+    let [early, shown, waiting] = [1, 2, 3].map(|_| noted(&a));
+    let purge = |o: &Op| {
+        let target = crate::purge::Target::Op(o.id.clone());
+        crate::purge::run(&a.f.s.cfg, &mut a.f.s.db.write(Class::Other), &target, "op")
+    };
+    purge(&early).unwrap();
+    let snapshot = backup(&a);
+    purge(&shown).unwrap();
+    let old_line = json!({"at": 77, "asked": "op", "ops": ["made-later"], "blobs_deleted": []});
+    write_log(&data(&a), &format!("{}{old_line}\n", log_text(&data(&a))));
+    crashes_after(1);
+    assert!(purge(&waiting).is_err(), "its line is still to be written");
+    crashes_after(0);
+    let run = serde_json::from_str::<serde_json::Value>(&a.log()[1]).unwrap()["run"].as_str().unwrap().to_string();
+    let conn = a.f.s.db.read(Class::Other);
+    let pending: String = conn
+        .query_row("SELECT value ->> 'run' FROM server_meta WHERE key = 'purge_pending'", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    let (b, replayed) = restore_over(&a, &snapshot);
+    assert_eq!(replayed.operator, [run.clone(), "at 77".to_string(), pending.clone()]);
+    let said = replayed.report();
+    let line = said.iter().find(|l| l.contains("3 of the operator's own purges")).unwrap_or_else(|| panic!("{said:?}"));
+    assert!(line.starts_with("warning") && [&run, &pending].iter().all(|r| line.contains(*r)), "{line}");
+    assert_eq!(b.stored(&shown.id).unwrap().payload, shown.payload, "named, not done again");
+    // the backup has them all: nothing to name
+    crate::purge::finish_pending(&a.f.s.cfg, &a.f.s.db.write(Class::Other)).unwrap();
+    write_log(&data(&a), &log_text(&data(&a)).replace(&format!("{old_line}\n"), ""));
+    let (_, replayed) = restore_over(&a, &backup(&a));
+    assert_eq!(replayed, Replayed { log: OldLog::Read, ..Default::default() });
+}
+
+/// What the operator is told is also in the restored directory before that has its name, so a stop just after
+/// can't take it back.
+#[test]
+fn what_a_restore_says_stays_beside_the_data() {
+    let a = on_disk();
+    let one = noted(&a);
+    let snapshot = backup(&a);
+    delete(&a, &one);
+    write_log(&data(&a), "");
+    for old in [None, Some(data(&a))] {
+        let (b, replayed) = restore(&a, &snapshot, old.as_deref());
+        let kept = std::fs::read_to_string(data(&b).join("restore-report.txt")).unwrap();
+        assert_eq!(kept.lines().collect::<Vec<_>>(), replayed.report());
+        assert_eq!(kept.contains(&one.id), old.is_some());
+        assert!(!kept.contains(SAID));
+    }
 }

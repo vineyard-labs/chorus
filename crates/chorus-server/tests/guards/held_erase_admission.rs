@@ -93,7 +93,7 @@ const RULES: &[Rule] = &[
     ("replay_held_erases", &[(PURGES, ""), (BACKUP, "stage")]),
     ("log_path", &[(PURGES, "log_path"), (PURGES, "copy_log"), (PURGES, "append_once")]),
     ("copy_log", &[(PURGES, "copy_log"), (RECORD, "replay")]),
-    ("deny_key", &[(RECORD, "deny_key"), (RECORD, "deleted_on_record"), (RECORD, "again")]),
+    ("deny_key", &[(RECORD, "deny_key"), (RECORD, "deleted_on_record"), (RECORD, "again"), (RECORD, "deleted_there")]),
     // the registry's rules for it, and what is run by them
     ("NeverAppliedHeldOp", &[(REGISTRY, ""), (REGISTRY, "erase_table"), (PURGE, "erase_never_applied_held_op")]),
     ("select_held", &[(REGISTRY, "select_held"), (PURGE, "erase_never_applied_held_op")]),

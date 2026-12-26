@@ -2626,7 +2626,9 @@ Older evidence without the lists parses as none, and an older client reads past 
 **After a restore (D-555, I2a2c E5).** A backup from before the erase has O's content, or never saw O, and a
 device that was offline has it still. O must not come back by itself, and one device's word that it was
 deleted must not take content away from anybody. So the server's own **durable record** decides: O's line in
-`purge.log`, or the audit record that still waits in the old database for that line. It names ids and seqs only.
+`purge.log`, or the audit record that still waits in the old database for that line. It names ids and seqs only,
+and a checksum (`sum`) over all of them: a line that is not exactly as it was written counts for nothing
+(`HeldErase::of_line`), and what is no held line and not clearly an operator's is damaged too.
 
 `chorus-server restore --old-data <dir>` reads it once, before the restored database is served
 (`purge::on_record::replay`), and brings the log over whole. A line counts if it is of the backup's own
@@ -2639,18 +2641,26 @@ be read, does not have O's content. Then
 
 Whatever doesn't fit keeps its content, and the command says so, op by op, with the reason. It also says when
 there was no `--old-data`, no `purge.log`, or a damaged line: then a deletion made since the backup may be undone.
+The log can't say that it is whole, so the old database is asked: every marked op there, and every id on its
+deny-list, that no line names and the restored database doesn't have as deleted is named in a warning. Nothing is
+deleted by that. An old database that is missing, unreadable or another server's is a warning itself. So a restore
+that warns of nothing means that the log and the old database agree. An operator's own purges that the backup
+doesn't have are named by run, and not done again. All of it is also in `restore-report.txt` in the new directory,
+written before that has its name.
 
 From then on `purge::on_record::deleted_on_record` is the one answer to "was this deleted here, though the log
 doesn't have it" (D-443). A copy of such an O, whoever sends it, with content or without, in the window or
 after it, is stored as the marked tombstone (`as_recorded`) and acknowledged; the log refuses anything else under
-that id. An erase of it is acknowledged like a second device's; a placement for it is `already_erased`.
+that id. Whoever sends it from the account itself: another account is answered as for any id it doesn't own, and
+learns nothing about the record. An erase of it is acknowledged like a second device's; a placement for it is `already_erased`.
 
 **A device** that has the marker sends it back like any copy. If the restored server's record names O, nothing
 changes. If not, the marker does not outlive its erase:
 - the server has O's content: its delivery in the new epoch replaces the marker (`MemStore::put_remote_record`;
   evidence of this epoch that lists O still wins), and O waits for the person again;
 - the server doesn't have O: it refuses the marker, and the decision, for good. There is nothing in either for
-  the person to read or do, so the device lets both go and shows no sync issue (`MemStore::reject_sent`). Another
+  the person to read or do, so the device lets both go and shows no sync issue (`MemStore::reject_sent`); a decision
+  whose payload is not a sound one (`held::resolution_problem`) is shown as any refused op. Another
   device's full copy still comes in.
 
 An O that came back this way can't be deleted for good again ("came back from a backup"), only set aside.

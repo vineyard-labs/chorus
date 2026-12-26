@@ -554,14 +554,14 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     Ok(())
 }
 
-/// Append this purge's audit line unless it is already there. The line's run id is what makes the
-/// write idempotent: a crash between the append and the key's removal must not write it twice.
+/// Append this purge's audit line unless it is already there: a crash between the append and the key's
+/// removal must not write it twice.
 fn log_once(cfg: &Config, pending: &Pending) -> anyhow::Result<()> {
     let line = json!({
         "run": pending.run, "at": pending.at, "asked": pending.asked, "ops": pending.ids,
         "blobs_deleted": pending.deleted,
     });
-    append_once(cfg, &[(pending.run.as_str(), line.to_string())])
+    append_once(cfg, &[line.to_string()])
 }
 
 fn log_path(cfg: &Config) -> std::path::PathBuf {
@@ -584,10 +584,10 @@ fn copy_log(from: &Config, into: &Config) -> anyhow::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Append the lines `purge.log` does not have, each known by its run id, and wait for the disk: what is
-/// recorded in the database for them is dropped next. A line that a crash cut short is no line: it is
-/// closed, and the whole one follows it.
-fn append_once(cfg: &Config, lines: &[(&str, String)]) -> anyhow::Result<()> {
+/// Append the lines `purge.log` does not have, and wait for the disk: what is recorded in the database for
+/// them is dropped next. Only the whole line counts as there. One that a crash cut short is closed, one that
+/// was damaged stays as it is, and the whole one follows it.
+fn append_once(cfg: &Config, lines: &[String]) -> anyhow::Result<()> {
     let path = log_path(cfg);
     let known = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
@@ -595,14 +595,9 @@ fn append_once(cfg: &Config, lines: &[(&str, String)]) -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     };
     let have = String::from_utf8_lossy(known.as_deref().unwrap_or_default());
-    let runs: BTreeSet<String> = have
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|l| l["run"].as_str().map(String::from))
-        .collect();
+    let there: BTreeSet<&str> = have.lines().collect();
     let mut text = String::new();
-    for (run, line) in lines.iter().filter(|(run, _)| !runs.contains(*run)) {
-        tracing::debug!(run, "purge.log");
+    for line in lines.iter().filter(|line| !there.contains(line.as_str())) {
         text.push_str(line);
         text.push('\n');
     }

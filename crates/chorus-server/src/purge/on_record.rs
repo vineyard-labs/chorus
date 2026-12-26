@@ -10,17 +10,20 @@
 //! - one the backup has not seen goes on the **deny-list**, one key of `server_meta` for each op ([`deny_key`]);
 //! - where the record does not fit the backup, the content is kept, and the operator is told so ([`Replayed`]).
 //!
+//! The log is not taken at its word that it is whole: the database it is beside is asked what was deleted there
+//! ([`Old`]), and what the log lacks is named. So nothing told means that both agree.
+//!
 //! From then on [`deleted_on_record`] is the one answer to "was this deleted here, though the log doesn't have
 //! it" (D-443), and [`as_recorded`] the one way such an op is stored: as its tombstone, whoever sends it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chorus_core::op::{self, Op};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
-use super::held_change::{HeldErase, erase_never_applied_held_op, unlogged};
+use super::held_change::{ASKED, HeldErase, erase_never_applied_held_op, unlogged};
 use crate::config::Config;
 use crate::ingest::PushErases;
 
@@ -36,9 +39,12 @@ pub(crate) fn deleted_on_record(conn: &Connection, scope: &str, id: &str) -> any
     Ok(crate::db::meta(conn, &deny_key(id))?.is_some_and(|owner| owner == account))
 }
 
-/// If `o`, which is about to be stored, was deleted for good: it is its tombstone from here on. True then.
-pub(crate) fn as_recorded(conn: &Connection, o: &mut Op) -> anyhow::Result<bool> {
-    let deleted = deleted_on_record(conn, &o.scope, &o.id)?;
+/// If `o`, which `account` sends and which is about to be stored, was deleted for good: it is its tombstone from
+/// here on. True then. Asked of the sender's own account only: the answers to a push must not tell another one what
+/// is on record.
+pub(crate) fn as_recorded(conn: &Connection, account: &str, o: &mut Op) -> anyhow::Result<bool> {
+    let own = o.scope.strip_prefix("account:") == Some(account);
+    let deleted = own && deleted_on_record(conn, &o.scope, &o.id)?;
     if deleted {
         o.payload = op::held_erased_payload();
     }
@@ -57,6 +63,12 @@ pub struct Replayed {
     pub kept: BTreeMap<String, String>,
     /// Lines that are none: cut short by a crash, or damaged.
     pub unreadable: usize,
+    /// Why nobody can tell whether the log is whole: the database it is beside can't be compared with it.
+    pub unchecked: Option<String>,
+    /// Deleted for good in the replaced database, and neither in the restored copy nor named by a line.
+    pub uncovered: BTreeSet<String>,
+    /// The operator's own purges that the restored copy does not have, by run: they are not done again.
+    pub operator: Vec<String>,
 }
 
 /// The `purge.log` of the data directory that is replaced.
@@ -85,6 +97,24 @@ impl Replayed {
         if self.unreadable > 0 {
             out.push(format!("warning: {} damaged line(s) in purge.log were passed over: {may}", self.unreadable));
         }
+        if let Some(why) = &self.unchecked {
+            out.push(format!("warning: nobody can tell whether the old purge.log is whole ({why}): {may}"));
+        }
+        if !self.uncovered.is_empty() {
+            out.push(format!(
+                "warning: deleted for good in the database that is replaced, but not named by its purge.log, so what \
+                 the backup or a device has of them is not deleted: {}",
+                self.uncovered.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !self.operator.is_empty() {
+            out.push(format!(
+                "warning: {} of the operator's own purges are not in this backup and were not done again. Look them up \
+                 in purge.log and purge again what must go: {}",
+                self.operator.len(),
+                self.operator.join(", ")
+            ));
+        }
         if !self.deleted.is_empty() {
             out.push(format!("deleted for good again: {}", self.deleted.join(", ")));
         }
@@ -98,75 +128,106 @@ impl Replayed {
     }
 }
 
-/// The part of a `purge.log` line that this reads ([`HeldErase::line`]).
+/// An operator's own purge in the log ([`super::log_once`]). Lines from before runs had ids have none.
 #[derive(Deserialize)]
-struct Line {
-    run: String,
+#[serde(deny_unknown_fields)]
+struct Purge {
+    run: Option<String>,
     at: i64,
+    asked: String,
     ops: Vec<String>,
-    held_change: Named,
+    #[serde(default, rename = "blobs_deleted")]
+    _blobs: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct Named {
-    account: String,
-    seq: i64,
-    group: Vec<i64>,
-    instance_id: Option<String>,
-    branch_id: String,
+/// What the log's text says.
+#[derive(Default)]
+struct Lines {
+    held: Vec<HeldErase>,
+    operator: Vec<Purge>,
+    /// The lines that are neither, exactly as they are written.
+    unreadable: usize,
 }
 
-/// The deletions the log's text names, and how many lines are damaged. Another purge's line is passed over.
-fn read(text: &str) -> (Vec<HeldErase>, usize) {
-    let (mut found, mut unreadable) = (Vec::new(), 0);
+fn read(text: &str) -> Lines {
+    let mut out = Lines::default();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            unreadable += 1;
-            continue;
-        };
-        if value.get("held_change").is_none() {
+        let line = serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+        if let Some(held) = HeldErase::of_line(&line) {
+            out.held.push(held);
             continue;
         }
-        match serde_json::from_value::<Line>(value) {
-            Ok(Line { run, at, ops, held_change: h }) if ops.len() == 1 => found.extend(ops.into_iter().map(|op| {
-                let (account, group) = (h.account.clone(), h.group.clone());
-                let (instance_id, branch_id) = (h.instance_id.clone(), h.branch_id.clone());
-                HeldErase {
-                    run: run.clone(),
-                    at,
-                    account,
-                    op,
-                    seq: h.seq,
-                    group,
-                    instance_id,
-                    branch_id,
-                    durable: true,
-                }
-            })),
-            _ => unreadable += 1,
+        match serde_json::from_value::<Purge>(line) {
+            Ok(purge) if purge.asked != ASKED => out.operator.push(purge),
+            _ => out.unreadable += 1,
         }
     }
-    (found, unreadable)
+    out
 }
 
 /// The database that is replaced, if it can still be read: it may be why there is a restore.
 struct Old {
     conn: Connection,
-    /// The deletions its `purge.log` may not have yet.
+    /// The deletions its `purge.log` may not have yet, and the operator's purge that is not finished.
     unlogged: Vec<HeldErase>,
+    pending: Option<super::Pending>,
+    /// Every change that was deleted for good there: (op, scope).
+    deleted: Vec<(String, String)>,
+    /// Why that says nothing, or not all, about the log.
+    unsure: Option<String>,
 }
 
 impl Old {
-    fn open(cfg: &Config) -> Option<Old> {
-        let conn = Connection::open_with_flags(cfg.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        let unlogged = unlogged(&conn).ok()?;
-        Some(Old { conn, unlogged })
+    fn open(cfg: &Config, here: &Here) -> anyhow::Result<Old> {
+        let conn = Connection::open_with_flags(cfg.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let instance = crate::backup::instance(&conn)?;
+        let mut old = Old { conn, unlogged: Vec::new(), pending: None, deleted: Vec::new(), unsure: None };
+        let mut unsure = Vec::new();
+        match unlogged(&old.conn) {
+            Ok(waiting) => old.unlogged = waiting,
+            Err(_) => unsure.push("its database's list of the lines still to be written can't be read"),
+        }
+        if instance.is_none() || instance != here.instance {
+            unsure.push("the database beside it is not this server's");
+        } else {
+            match super::read_pending(&old.conn) {
+                Ok(pending) => old.pending = pending,
+                Err(_) => unsure.push("its database's record of an unfinished purge can't be read"),
+            }
+            match deleted_there(&old.conn) {
+                Ok(deleted) => old.deleted = deleted,
+                Err(_) => unsure.push("the database beside it can't be read"),
+            }
+        }
+        old.unsure = (!unsure.is_empty()).then(|| unsure.join("; "));
+        Ok(old)
     }
 
     /// Whether it has the content of a change that a line says was deleted: the database is older than the log.
-    fn still_has(&self, op: &str) -> bool {
-        matches!(crate::oplog::by_id(&self.conn, op), Ok(Some(o)) if !op::is_purged(&o.payload))
+    fn still_has(&self, op: &str) -> anyhow::Result<bool> {
+        Ok(crate::oplog::by_id(&self.conn, op)?.is_some_and(|o| !op::is_purged(&o.payload)))
     }
+}
+
+/// Every change that `conn`'s database says was deleted for good, by its tombstone or on the deny-list.
+fn deleted_there(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT o.id, o.scope, o.payload FROM op o WHERE {}",
+        crate::data_locations::is_purged_sql("o")
+    ))?;
+    let mut out = Vec::new();
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        if op::is_held_erased(&serde_json::from_str(&r.get::<_, String>(2)?)?) {
+            out.push((r.get(0)?, r.get(1)?));
+        }
+    }
+    let mut st = conn.prepare("SELECT substr(key, ?1), 'account:' || value FROM server_meta WHERE key GLOB ?2")?;
+    let listed = st.query_map((deny_key("").len() as i64 + 1, deny_key("*")), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for one in listed {
+        out.push(one?);
+    }
+    Ok(out)
 }
 
 /// Read the record of the data directory `old`, which `conn`'s restored database is to replace, and do again
@@ -179,30 +240,34 @@ pub(crate) fn replay(conn: &Connection, old: &Path, into: &Path) -> anyhow::Resu
         cfg
     };
     let (old, into) = (dir(old), dir(into));
-    let database = Old::open(&old);
-    let text = super::copy_log(&old, &into)?;
-    let mut out = Replayed { log: if text.is_some() { Log::Read } else { Log::Missing }, ..Default::default() };
-    let (mut records, unreadable) = read(text.as_deref().unwrap_or_default());
-    out.unreadable = unreadable;
-    // the lines that were still to be written, now (one that is there is not written twice, and is settled below)
-    let late: Vec<HeldErase> = database.iter().flat_map(|d| &d.unlogged).cloned().collect();
-    if !late.is_empty() {
-        let lines: Vec<(&str, String)> = late.iter().map(|r| (r.run.as_str(), r.line())).collect();
-        super::append_once(&into, &lines)?;
-        records.extend(late);
-    }
-
     let here = Here {
         instance: crate::backup::instance(conn)?,
         branch: crate::backup::branch(conn)?,
         top: conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM op", [], |r| r.get(0))?,
     };
+    let database = Old::open(&old, &here);
+    let text = super::copy_log(&old, &into)?;
+    let mut out = Replayed { log: if text.is_some() { Log::Read } else { Log::Missing }, ..Default::default() };
+    out.unchecked = match &database {
+        Ok(old) => old.unsure.clone(),
+        Err(_) => Some("there is no database beside it that can be read".into()),
+    };
+    let database = database.ok();
+    let Lines { held: mut records, operator, unreadable } = read(text.as_deref().unwrap_or_default());
+    out.unreadable = unreadable;
+    // the lines that were still to be written, now (one that is there is not written twice, and is settled below)
+    let late: Vec<HeldErase> = database.iter().flat_map(|d| &d.unlogged).cloned().collect();
+    if !late.is_empty() {
+        super::append_once(&into, &late.iter().map(HeldErase::line).collect::<Vec<_>>())?;
+        records.extend(late);
+    }
+
     // the whole log of an account is read once for all of its changes
     records.sort_by(|a, b| (&a.account, a.group.iter().max()).cmp(&(&b.account, b.group.iter().max())));
     for of_account in records.chunk_by(|a, b| a.account == b.account) {
         let mut push = PushErases::default();
         for record in of_account {
-            if settled(conn, record)? {
+            if settled(conn, &format!("account:{}", record.account), &record.op)? {
                 continue;
             }
             match again(conn, record, &here, database.as_ref(), &push)? {
@@ -222,7 +287,31 @@ pub(crate) fn replay(conn: &Connection, old: &Path, into: &Path) -> anyhow::Resu
     for op in fit {
         out.kept.remove(&op);
     }
+
+    // what was deleted there and is not here, though no line says so
+    for (op, scope) in database.iter().flat_map(|d| &d.deleted) {
+        if !out.kept.contains_key(op) && !settled(conn, scope, op)? {
+            out.uncovered.insert(op.clone());
+        }
+    }
+    let logged = operator.into_iter().map(|p| (p.run.unwrap_or_else(|| format!("at {}", p.at)), p.ops));
+    let pending = database.and_then(|d| d.pending).map(|p| (p.run, p.ids));
+    for (run, ops) in logged.chain(pending) {
+        if !out.operator.contains(&run) && !all_purged(conn, &ops)? {
+            out.operator.push(run);
+        }
+    }
     Ok(out)
+}
+
+/// Whether the restored database has each of `ops` as a purge left it.
+fn all_purged(conn: &Connection, ops: &[String]) -> anyhow::Result<bool> {
+    for op in ops {
+        if !crate::oplog::by_id(conn, op)?.is_some_and(|o| op::is_purged(&o.payload)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The restored database: which history it is a copy of, and how far.
@@ -237,12 +326,12 @@ enum Done {
     Denied,
 }
 
-/// Whether the restored database has nothing left of the change: the backup is from after the deletion.
-fn settled(conn: &Connection, record: &HeldErase) -> anyhow::Result<bool> {
-    let scope = format!("account:{}", record.account);
-    match crate::oplog::by_id(conn, &record.op)? {
+/// Whether the restored database has nothing of the change `id` and takes none back: the backup is from after the
+/// deletion, or it was done again.
+fn settled(conn: &Connection, scope: &str, id: &str) -> anyhow::Result<bool> {
+    match crate::oplog::by_id(conn, id)? {
         Some(o) => Ok(o.scope == scope && op::is_purged(&o.payload)),
-        None => deleted_on_record(conn, &scope, &record.op),
+        None => deleted_on_record(conn, scope, id),
     }
 }
 
@@ -264,8 +353,10 @@ fn again(
     if record.group.iter().min().is_none_or(|first| *first <= here.top) {
         return no("the backup is from after the deletion and has the change: the log and the backup disagree");
     }
-    if old.is_some_and(|old| old.still_has(&record.op)) {
-        return no("the database that is replaced had it: it is older than the log");
+    match old.map(|old| old.still_has(&record.op)) {
+        Some(Ok(true)) => return no("the database that is replaced had it: it is older than the log"),
+        Some(Err(_)) => return no("the database that is replaced can't be asked whether it had it"),
+        Some(Ok(false)) | None => {}
     }
     let Some(change) = crate::oplog::by_id(conn, &record.op)? else {
         if record.seq <= here.top {

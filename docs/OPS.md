@@ -307,15 +307,19 @@ Three rules govern local backups (D-443, D-466, D-515):
 - **Restores and what people deleted for good.** A backup is older than some deletions. With `--old-data
   <old data dir>` the restore copies that directory's `purge.log` into the new one and deletes again the held
   changes that people deleted for good in the app after the backup (IDENTITY §8.7, D-555). It prints what it did, by
-  op id, and a `warning:` line for all it could not:
+  op id, and a `warning:` line for all it could not. The same lines are in `restore-report.txt` in the new directory.
+  No `warning:` means that the old log and the old database agree, and that the new one has all they say:
   - no `--old-data`, or no `purge.log` there: nothing is known, and such a change may be back;
-  - damaged lines (a crash can cut the last one short): passed over, the others count;
+  - damaged lines (a crash can cut the last one short; a line that was changed by hand counts as damaged): passed
+    over, the others count;
+  - deleted in the old database, but not named by its `purge.log`: the ids, and nothing is deleted for them;
+  - an old database that is missing, can't be read or is another server's: nobody can tell whether the log is whole;
   - `purge.log` older than the old database: the lines it lacks are read from the database, and written;
   - `purge.log` newer than the old database (which somebody put back by other means), a line of another server or
     of the history after another restore, or one that does not fit the backup: the content is kept.
   Nothing is lost by restoring again with other arguments into another directory. An operator's own purges
-  (`chorus-server purge`) are **not** done again: look them up in the copied `purge.log` (the lines without
-  `held_change`) and run them again if the backup is older. What a restore deleted is still in the new database's
+  (`chorus-server purge`) are **not** done again: those that the backup doesn't have are named by their `run`. Look
+  them up in the copied `purge.log` and run them again. What a restore deleted is still in the new database's
   free pages until its first start, which rewrites the file.
 - **Pre-migration copies.** Before every schema migration or automatic projection rebuild
   (`project::PROJECTION_VERSION`), Chorus takes a `VACUUM INTO` copy into
@@ -787,7 +791,11 @@ updates). What differs from the PC:
   Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
   (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer. With
-  `--replace-data` the data that was there is its `--old-data`.
+  `--replace-data` the data that was there is its `--old-data`: it stays in place, with the server stopped, until the
+  copy is whole. Then two moves follow: `data` to `data.before-import-<time>`, the copy to `data`. While they run,
+  `/opt/chorus/import-swap` names the first folder. If the script is stopped between them there is no `data`; the
+  next `install.sh`, whatever its options, sees that file, prints the two commands to choose from (finish, or go
+  back) and does nothing else.
   Keep the same domain and move its DNS record; devices remember the address.
   `pack-linux.ps1 -WithData` leaves three plaintext copies of the database: the staging directory
   beside the bundle (removed by the script once the bundle exists), the tar.gz itself, and
