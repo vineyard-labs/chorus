@@ -2538,7 +2538,7 @@ Refused, nothing of the unit is stored:
 | O was applied, or something in its place | `already_applied` |
 | O is not the account's (one text for another account's and for none); the operator purged it; a part is missing or too much; O has companions, is named by another op, or came back from a backup; its edits were made without it (`companion_action: "release"`, D-548), or are still to be, also when the operator purged the record of it since; the ledger is quarantined | `forbidden` |
 | the person decided about O again after the erase was made (below) | `forbidden` |
-| a restore copy of an erase whose O is not marked here, in the window or after it (a copy is no decision, D-544) | `forbidden` |
+| a restore copy of an erase whose O is not marked here, in the window or after it (a copy is no decision, D-544), nor on the server's record as deleted ("After a restore" below) | `forbidden`; the device lets the copy go |
 | held review is off on the server | `upgrade_required`: the device keeps it for a later welcome |
 | a `front.change` v2 whose `replaces` names a marked op (live only; the `replaced` that came with it is `unit_refused`) | `already_erased` |
 
@@ -2600,17 +2600,18 @@ precedence over every other resolution of O's items (§8.1's combination never s
 **The marker (D-553, I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
 exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is
 never taken for it. **Only an admitted erase writes it**: `purge::erase_never_applied_held_op` takes an
-`Admitted`, which only `admit_erase_group` makes. A pushed marker is refused whatever the kind and whoever
-wrote the op (`ServerOnlyMarker`; a restore copy too, so another device's full copy can still come in),
-the log takes no new row with one (`oplog::insert_with_unproven`), and an import stores it as a plain
-`{"purged":true}`. The held fold counts an `erase` register only on a marked O; on any other op, a
+`Admitted`, which only `admit_erase_group` makes, and for a restore `admit_on_record`. A pushed marker is
+refused whatever the kind and whoever wrote the op (`ServerOnlyMarker`; a restore copy too, so another device's
+full copy can still come in), the log takes no new row with one (`oplog::insert_with_unproven`), and an import
+stores it as a plain `{"purged":true}`. The one exception is an op that the server's own record names (below). The held fold counts an `erase` register only on a marked O; on any other op, a
 decision from an old client included, it has no effect. **The person's devices** learn of it from the
 held evidence (§8.3; no digest changes with a purge), whose snapshot lists the account's own purged
 ledger-moving ops:
 
 - `erased`, the marked ones: once a device adopts that evidence it replaces its copy with the marked
   tombstone, in what it saved too. This is the only word on which it drops content, and it is final:
-  no copy from anywhere (the server, the disk, another tab, a restore) puts the content back.
+  no copy from anywhere (the disk, another tab, the server in the same epoch) puts the content back. Only
+  a restored server that does not have the erase does (below).
 - `purged`, the others: the device folds them as purged and leaves them out of its view, as the server
   does, and **keeps its copy** (D-463). That holds for a switch that had come into effect too (Q75).
   It needs held review: a device folds no evidence while the account has it off, so such a switch
@@ -2621,6 +2622,38 @@ The marker is final only on the ops an erase can reach, the account's own ledger
 server's content over it, and a server refuses one that a device sends back in a restore window.
 
 Older evidence without the lists parses as none, and an older client reads past them.
+
+**After a restore (D-555, I2a2c E5).** A backup from before the erase has O's content, or never saw O, and a
+device that was offline has it still. O must not come back by itself, and one device's word that it was
+deleted must not take content away from anybody. So the server's own **durable record** decides: O's line in
+`purge.log`, or the audit record that still waits in the old database for that line. It names ids and seqs only.
+
+`chorus-server restore --old-data <dir>` reads it once, before the restored database is served
+(`purge::on_record::replay`), and brings the log over whole. A line counts if it is of the backup's own
+`instance_id` and `branch_id`, its group's seqs are above the backup's top seq, and the old database, if it can
+be read, does not have O's content. Then
+- **the backup has O**: it is judged again on the backup's own whole log (`ingest::admit_on_record`: held, never
+  applied, nothing built on it, the account's own, the same seq) and deleted by the same purge. This comes
+  before the restore moves the erase fence;
+- **the backup never saw O**: O's id goes on the deny-list (`server_meta`, a key for each op).
+
+Whatever doesn't fit keeps its content, and the command says so, op by op, with the reason. It also says when
+there was no `--old-data`, no `purge.log`, or a damaged line: then a deletion made since the backup may be undone.
+
+From then on `purge::on_record::deleted_on_record` is the one answer to "was this deleted here, though the log
+doesn't have it" (D-443). A copy of such an O, whoever sends it, with content or without, in the window or
+after it, is stored as the marked tombstone (`as_recorded`) and acknowledged; the log refuses anything else under
+that id. An erase of it is acknowledged like a second device's; a placement for it is `already_erased`.
+
+**A device** that has the marker sends it back like any copy. If the restored server's record names O, nothing
+changes. If not, the marker does not outlive its erase:
+- the server has O's content: its delivery in the new epoch replaces the marker (`MemStore::put_remote_record`;
+  evidence of this epoch that lists O still wins), and O waits for the person again;
+- the server doesn't have O: it refuses the marker, and the decision, for good. There is nothing in either for
+  the person to read or do, so the device lets both go and shows no sync issue (`MemStore::reject_sent`). Another
+  device's full copy still comes in.
+
+An O that came back this way can't be deleted for good again ("came back from a backup"), only set aside.
 
 ---
 

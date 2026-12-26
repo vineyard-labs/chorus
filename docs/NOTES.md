@@ -1122,3 +1122,15 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.
+
+## A restore and the held ledger (I2a2c step 9, 2026-12-26, Claude Opus)
+
+- `purge::on_record::replay` runs before the restore moves the erase fence and gives the database its new branch.
+  After the fence nothing in the backup may be deleted for good, and a line's `branch_id` is compared with the backup's own.
+- A held change that came back from a device is held with `at_ingest = false`, as one that was applied and held later.
+  `Ledger::was_applied` tells them apart by `decided_by`: its own op decided it, so it was never let in.
+- A backup taken while `ident3` was on doesn't restore in a build that has it off: the check that rebuilds and compares says
+  `projection mismatch after rebuild: named_front_presence`. It publishes nothing. So after the cap is on, going back
+  to a release without it needs a backup from before.
+- `purge_stores` and `identity_held` leave their databases in `<target>/tmp` (1 to 2 MB each, some thousands after a
+  few whole runs). They can be deleted when F: is short.

@@ -124,7 +124,11 @@ chorus-server account quota <account> <MiB>|none           # stored-file quota; 
                                                            # 0 = no limit for this account
 chorus-server account show <account>                       # suspension, quota, bytes and files used, the log
 chorus-server backup [--to path]        # online backup (VACUUM INTO: no free pages, D-457) + blob manifest
-chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
+chorus-server restore --from <snapshot> --into <new dir> [--old-data <old data dir>]
+                                        # verifies, bumps epoch (SYNC.md §7.3). --old-data: the data
+                                        # directory it replaces, server stopped; it is only read. Give it
+                                        # whenever that directory still exists: see "Restores and
+                                        # history branches"
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a
                                         # fresh file (no journal), checked, swapped in (R19); --in-place: the old way
                                         # Both keep legacy post history the log can't rebuild, and refuse (changing
@@ -300,6 +304,19 @@ Three rules govern local backups (D-443, D-466, D-515):
   writable, and atomically publishes `--into` (never overwriting an existing destination). Copies from
   before a restore stay on disk until you delete them; `/admin/health` reports how many in
   `backups_before_restore`.
+- **Restores and what people deleted for good.** A backup is older than some deletions. With `--old-data
+  <old data dir>` the restore copies that directory's `purge.log` into the new one and deletes again the held
+  changes that people deleted for good in the app after the backup (IDENTITY §8.7, D-555). It prints what it did, by
+  op id, and a `warning:` line for all it could not:
+  - no `--old-data`, or no `purge.log` there: nothing is known, and such a change may be back;
+  - damaged lines (a crash can cut the last one short): passed over, the others count;
+  - `purge.log` older than the old database: the lines it lacks are read from the database, and written;
+  - `purge.log` newer than the old database (which somebody put back by other means), a line of another server or
+    of the history after another restore, or one that does not fit the backup: the content is kept.
+  Nothing is lost by restoring again with other arguments into another directory. An operator's own purges
+  (`chorus-server purge`) are **not** done again: look them up in the copied `purge.log` (the lines without
+  `held_change`) and run them again if the backup is older. What a restore deleted is still in the new database's
+  free pages until its first start, which rewrites the file.
 - **Pre-migration copies.** Before every schema migration or automatic projection rebuild
   (`project::PROJECTION_VERSION`), Chorus takes a `VACUUM INTO` copy into
   `.staging-pre-migrate-<ms>.db` and renames it to `pre-migrate-<ms>.db` (recording the live
@@ -769,7 +786,8 @@ updates). What differs from the PC:
   stops, it prints the journal and how to go back. No binary watcher (`CHORUS_RESTART_ON_CHANGE` is a
   Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
-  (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer.
+  (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer. With
+  `--replace-data` the data that was there is its `--old-data`.
   Keep the same domain and move its DNS record; devices remember the address.
   `pack-linux.ps1 -WithData` leaves three plaintext copies of the database: the staging directory
   beside the bundle (removed by the script once the bundle exists), the tar.gz itself, and

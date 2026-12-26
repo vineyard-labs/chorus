@@ -1120,6 +1120,9 @@ user action
    Until its last restore copy is answered it compares, repairs and sweeps nothing (§6.5,
    D-467); then each scope gets one check from its cursor. A web tab that takes over meanwhile
    carries the restore on from what was saved (§6.5, D-469).
+   A held change deleted for good (IDENTITY §8.7 "After a restore", D-555) follows the server's own record: the
+   copies that only say it was deleted (its tombstone, the decision) are let go if they are refused for good,
+   and the server's content replaces a tombstone that its new epoch does not confirm.
 5. Files: the restored server's blobs are as old as its backup, so a file uploaded since (for an
    op the device restores, or one still in its outbox) is gone. After a `welcome` with
    `reconcile: true` the device asks core which blobs those ops name (`restoring_blobs()`:
