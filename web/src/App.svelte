@@ -25,17 +25,13 @@
   import Profile from './lib/ui/Profile.svelte';
   import FriendProfiles from './lib/ui/FriendProfiles.svelte';
   import FriendPage from './lib/ui/FriendPage.svelte';
-  import FriendSharing from './lib/ui/FriendSharing.svelte';
-  import FriendNotify from './lib/ui/FriendNotify.svelte';
-  import BucketPage from './lib/ui/BucketPage.svelte';
-  import AdvancedSharing from './lib/ui/AdvancedSharing.svelte';
   import More from './lib/ui/More.svelte';
   import Notifications from './lib/ui/Notifications.svelte';
   import { inbox, refreshInbox } from './lib/inbox-state.svelte';
   import { readMarks, showsPref, unread as unreadCount, withHeldWaiting } from './lib/inbox';
   import { held } from './lib/held-state.svelte';
   import { heldWatch } from './lib/held-watch';
-  import { heldBadge, heldNotification } from './lib/held-ui';
+  import { heldBadge, heldNotification } from './lib/held-badge';
   import { bodyAuthors } from './lib/front-view';
   import Switcher from './lib/ui/Switcher.svelte';
   import Fronts from './lib/ui/Fronts.svelte';
@@ -297,13 +293,13 @@
       {:else if router.route.name === 'settings'}
         <Lazy load={screens.settings} {projection} page={router.route.id} />
       {:else if router.route.name === 'people' && router.route.id === 'share' && router.route.memberId}
-        <FriendSharing followId={router.route.memberId} {projection} {dark} />
+        <Lazy load={screens.friendSharing} atOnce followId={router.route.memberId} {projection} {dark} />
       {:else if router.route.name === 'people' && router.route.id === 'notify' && router.route.memberId}
-        <FriendNotify followId={router.route.memberId} />
+        <Lazy load={screens.friendNotify} atOnce followId={router.route.memberId} />
       {:else if router.route.name === 'people' && router.route.id === 'bucket'}
-        {#key router.route.memberId}<BucketPage bucketId={router.route.memberId === 'new' ? null : router.route.memberId ?? null} {projection} {dark} />{/key}
+        {#key router.route.memberId}<Lazy load={screens.bucket} atOnce bucketId={router.route.memberId === 'new' ? null : router.route.memberId ?? null} {projection} {dark} />{/key}
       {:else if router.route.name === 'people' && router.route.id === 'advanced'}
-        <AdvancedSharing {projection} />
+        <Lazy load={screens.advancedSharing} atOnce {projection} />
       {:else if router.route.name === 'people'}
         <People {projection} {dark} />
       {:else if router.route.name === 'trash'}

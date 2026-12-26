@@ -856,6 +856,8 @@ struct Origin {
     cause: Option<String>,
     also: Vec<String>,
     released: Option<String>,
+    /// every form the held switch had before, if it was let in until now and is placed as something else
+    instead: Vec<String>,
 }
 
 impl Origin {
@@ -865,7 +867,8 @@ impl Origin {
             Trigger::Released(c, _) => {
                 let mut ops = c.folds.iter().map(|id| cause_of(id));
                 let released = Some(cause_of(&format!("released:{}:{}", c.item_id, c.resolution_op_id)));
-                Origin { cause: ops.next(), also: ops.collect(), released }
+                let instead = c.instead.iter().map(|id| cause_of(id)).collect();
+                Origin { cause: ops.next(), also: ops.collect(), released, instead }
             }
             _ => Origin::default(),
         }
@@ -1109,9 +1112,8 @@ enum Trigger<'a> {
 /// waits, appears only through a real switch on that front and from that switch's time, or when
 /// the op itself puts them there (then they alone). Everything else only narrows.
 enum How {
-    /// A switch, add or remove that reached this front: everyone the rules allow now. If something newer was known, also
-    /// who was in front before it: they didn't come by this one.
-    Switch(Latest, Vec<Presence>),
+    /// A switch, add or remove that reached this front: everyone the rules allow now.
+    Switch(Latest, Was),
     /// Another op put these in the front, or took some out (a move to another layer, following
     /// another front).
     Placed(Vec<Presence>, Latest),
@@ -1125,6 +1127,14 @@ enum How {
     Redo(String),
     /// Nobody comes or goes: the sharing rules or only a state changed.
     Same,
+}
+
+/// The front before a switch.
+struct Was {
+    /// who was in it: they didn't come by this one
+    there: Vec<Presence>,
+    /// something newer was known already
+    older: bool,
 }
 
 /// [`How`] for `front`, whose people went from `was` to `is`. `edited` keeps [`edited_since`]'s
@@ -1175,7 +1185,7 @@ fn how(
                 notify: cause.notify,
             };
             return Ok(if direct {
-                How::Switch(at, was)
+                How::Switch(at, Was { there: was, older: true })
             } else {
                 How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
             });
@@ -1221,7 +1231,7 @@ fn how(
     };
     Ok(if real {
         let older = event.occurred_at < now && newer_known(conn, account, event.occurred_at)?;
-        How::Switch(at, if older { was } else { Vec::new() })
+        How::Switch(at, Was { there: was, older })
     } else {
         How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
     })
@@ -1355,6 +1365,97 @@ fn release_told(conn: &Connection, f: &Follow, front: &str, key: &str) -> anyhow
                AND coalesce(json_extract(payload, '$.undone'), 0) = 0)"
         ))?
         .query_row(params![f.follower, f.id, front, key], |r| r.get(0))?)
+}
+
+/// Somebody who is news to a follower, and not by the switch that is told now: who they are, and whether they came or went.
+struct News {
+    who: Seen,
+    here: bool,
+    /// A held switch is placed as somebody else, and that turned them: they wait on for what its last placement took
+    /// the place of. But if another switch had turned them back before, they came or went by this one.
+    placed: bool,
+    /// a switch that turned them is found
+    found: bool,
+}
+
+/// **D-550 and D-554, the extra delays that somebody still waits for** when no switch of their own tells them now: a
+/// mistake that had turned them back is undone or corrected (its time, its list, whom it was placed as), and maybe
+/// another op came since. For each, what the last standing switch that turned them so was sent with or carried, and what
+/// the corrections after it carry. (After an undo that can be several in a row, each of which has them gone. The longest
+/// delay of these counts: a row doesn't say which one it was.) Not if a `now` that stands told it since. [`Queued::keep`] asks whether it counts.
+///
+/// `instead`: the placements that no longer count ([`Origin::instead`]).
+///
+/// [`undo`] finds the same extra delays itself, for the rows it hands them to. One answer would do: see docs/NOTES.md,
+/// "Two answers to who still waits for an extra delay".
+fn waits_on(
+    conn: &Connection,
+    f: &Follow,
+    front: &str,
+    mut news: Vec<News>,
+    instead: &[String],
+    now: i64,
+) -> anyhow::Result<Vec<Carried>> {
+    let mut out = Vec::new();
+    if news.is_empty() {
+        return Ok(out);
+    }
+    // (only the places are put in order: SQLite would sort the payloads too)
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT rowid FROM notification
+          WHERE {OF_FRONT_SQL} AND coalesce(json_extract(payload, '$.undone'), 0) = 0 ORDER BY rowid DESC"
+    ))?;
+    let rows = st.query_map(params![f.follower, f.id, front], |r| r.get(0))?;
+    let rows: Vec<i64> = rows.collect::<Result<_, _>>()?;
+    let mut one = conn.prepare_cached("SELECT id, due_at, payload FROM notification WHERE rowid = ?1")?;
+    // of the `now`s that stand, all that came after the row that is read: when the newest of them happened
+    let mut told = i64::MIN;
+    for rowid in rows {
+        if news.is_empty() {
+            break;
+        }
+        let (id, due, payload): (String, i64, String) =
+            one.query_row([rowid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let Some(q) = read_row::<Queued>(&id, &payload) else { continue };
+        if q.cause.iter().chain(&q.also).any(|cause| instead.contains(cause)) {
+            continue;
+        }
+        let (since, own) = (told, q.cause.clone());
+        if q.notify == Notify::Now {
+            told = told.max(q.happened());
+        }
+        let (mut came, mut went) = turns(&q.before, &q.view);
+        // (its view may have lost some of them for a while)
+        came.extend(q.came.iter().cloned());
+        went.extend(q.went.iter().cloned());
+        // (Once it is told, nothing of it waits any more: `due` is then when the alert is, with a digest or at the end of
+        // quiet hours. A row that another took the place of is still pending.)
+        let waiting = q.state == QueueState::Pending;
+        let row = Row { id, due, accepted_at: 0, q, stored: None };
+        news.retain_mut(|n| {
+            let one = |all: &[Seen]| all.iter().any(|e| same_one(e, &n.who));
+            let (so, back) = if n.here { (&came, &went) } else { (&went, &came) };
+            if !one(so) {
+                return !(n.found || n.placed && one(back));
+            }
+            let mut waits = if waiting { row.tells() } else { Vec::new() };
+            if row.q.notify == Notify::ExtraDelay
+                && let Some(c) = waits.last_mut()
+                && !one(if n.here { &c.came } else { &c.went })
+            {
+                // who came or went by an earlier one, undone since, did so by this one
+                (if n.here { &mut c.came } else { &mut c.went }).push(n.who.clone());
+            }
+            waits.retain(|c| {
+                let over = if c.cause == own { since } else { told };
+                c.due > now && one(if n.here { &c.came } else { &c.went }) && over < c.newest()
+            });
+            merge(&mut out, waits);
+            n.found |= own.is_some();
+            true
+        });
+    }
+    Ok(out)
 }
 
 /// What an undo gives back ([`undo`]).
@@ -1689,11 +1790,14 @@ fn undo(conn: &Connection, f: &Follow, front: &str, ops: &TakenBack, now: i64) -
     if !came.is_empty() || !went.is_empty() {
         // (a correction says nothing of its own)
         let says = |m: &&usize| chain[**m].own.cause.is_some() && told.last().is_none_or(|last| *m > last);
-        for r in stands.iter().filter(says).map(|m| &chain[*m]) {
-            let (here, gone) = turns_of(r, &r.had);
-            came.retain(|e| !has(&here, e));
-            went.retain(|e| !has(&gone, e));
-        }
+        let turned: Vec<_> = stands.iter().filter(says).map(|m| turns_of(&chain[*m], &chain[*m].had)).collect();
+        // the last one that turned them counts: another may have turned them back since
+        let tells = |e: &Seen, came: bool| {
+            let last = turned.iter().rev().find(|(here, gone)| has(here, e) || has(gone, e));
+            last.is_some_and(|(here, gone)| has(if came { here } else { gone }, e))
+        };
+        came.retain(|e| !tells(e, true));
+        went.retain(|e| !tells(e, false));
     }
     again.retain(|m| !chain[*m].undone);
     back.extend(again.iter().map(|m| (*m, Some((chain[*m].due, String::new())))));
@@ -2118,6 +2222,42 @@ fn queue_for_front(
         };
         notify::due_at(ceiling, &at)
     };
+    // whom of `view` neither this op turned nor what is planned tells ([`waits_on`]); an undo may give back more to who
+    // is planned
+    let untold_by = |view: &[Seen]| -> Vec<News> {
+        let (came, went) = turns(&shown.view, view);
+        let own = match &ctx.how {
+            How::Switch(_, was) => turns(&notify::plan(&[], &was.there, &was.there, audience), view),
+            How::Placed(placed, _) => {
+                let placed = notify::plan(&[], placed, placed, audience);
+                (placed, went.clone())
+            }
+            How::Redo(_) => redo.as_ref().map(|(q, _)| turns(&q.before, &q.view)).unwrap_or_default(),
+            _ => Default::default(),
+        };
+        let one = |all: &[Seen], e: &Seen| all.iter().any(|o| same_one(o, e));
+        let placed = !origin.instead.is_empty();
+        let news = |who: Seen, here: bool, planned: bool| {
+            let own = one(if here { &own.0 } else { &own.1 }, &who);
+            let planned = planned && !matches!(ctx.how, How::Undo(_));
+            (if own { placed } else { !planned }).then_some(News { who, here, placed: own, found: false })
+        };
+        let came = came.into_iter().filter_map(|e| {
+            let planned = one(&known, &e);
+            news(e, true, planned)
+        });
+        let went = went.into_iter().filter_map(|e| {
+            let planned = !has(&known, &e);
+            news(e, false, planned)
+        });
+        came.chain(went).collect()
+    };
+    // Who left, and may not be seen any more, waits for no extra delay that is given back, and nobody waits for them. Who
+    // came and may not be seen does wait: allowed again in time, they come when they would have (NOTIFICATIONS §3).
+    let given_back = |mut c: Carried| {
+        c.went.retain(|e| !s.narrow(&ctx.id, std::slice::from_ref(e), audience).is_empty());
+        c
+    };
     let corrects = matches!(ctx.how, How::Undo(_) | How::Redo(_) | How::Narrow);
     let mut source = None;
     if !matches!(ctx.how, How::Same) {
@@ -2131,10 +2271,12 @@ fn queue_for_front(
         }
         let view = notify::plan(&from, placed, ctx.here, audience);
         let seen = s.narrow(&ctx.id, &view, audience);
+        waited.extend(waits_on(conn, f, &ctx.id, untold_by(&view), &origin.instead, now)?);
+        waited = waited.into_iter().map(given_back).collect();
         if seen != base && (at.is_some() || queued.is_empty()) {
             let mut q = plan(view, at.unwrap_or(&quiet));
             let from = redo.map(|(_, origin)| origin).or_else(|| at.map(|_| origin.clone()));
-            let Origin { cause, also, released } = from.unwrap_or_default();
+            let Origin { cause, also, released, .. } = from.unwrap_or_default();
             (q.cause, q.also, q.released) = (cause, also, released);
             if q.notify == Notify::ExtraDelay {
                 (q.came, q.went) = turns(&q.before, &q.view);
@@ -2152,7 +2294,7 @@ fn queue_for_front(
             }
             // Somebody the follower was never told of (D-531), and an older change that syncs late tells it: not by its
             // time, which can be before they came (D-549).
-            if let How::Switch(_, there) = &ctx.how
+            if let How::Switch(_, Was { there, older: true }) = &ctx.how
                 && notify::plan(&[], there, there, audience)
                     .iter()
                     .any(|e| has(&seen, e) && !has(&base, e) && !has(&shown.view, e))
@@ -2180,19 +2322,22 @@ fn queue_for_front(
                     r.q.view.sort();
                 }
             }
+            // whom the friend sees just before each of them
+            let mut sees_then = shown.view.clone();
             for r in earlier.iter_mut() {
                 r.q.view.retain(|e| has(&view, e) || !has(&known, e) || has(&shown.view, e));
                 for Knew { came, left, place, .. } in &undone {
                     if place.as_ref().is_none_or(|at| *at < (r.due, r.id.clone())) {
                         // (Who is gone all the same goes with the last, and who is there all the same comes with it:
-                        // that one's delay may be the longer.)
-                        r.q.view.retain(|e| !has(came, e) || has(&shown.view, e));
+                        // that one's delay may be the longer. So does who is shown, but goes with one before this.)
+                        r.q.view.retain(|e| !has(came, e) || has(&sees_then, e));
                         let back = left.iter().filter(|e| has(&shown.view, e));
                         let back: Vec<Seen> = back.filter(|e| !has(&r.q.view, e)).cloned().collect();
                         r.q.view.extend(back);
                         r.q.view.sort();
                     }
                 }
+                sees_then.clone_from(&r.q.view);
             }
             let sees = earlier.last().map_or(&shown.view, |r| &r.q.view);
             // so may who is as an undone switch had them, by one that had nothing to tell then (D-550); but who may not
@@ -2208,8 +2353,9 @@ fn queue_for_front(
             // an extra delay that somebody the undo gives back had, or whose leave it gives back (D-550), by this undo
             // or by one before it
             if matches!(ctx.how, How::Undo(_)) {
-                waited.extend(last.q.handed.iter().filter(|c| c.due > now).cloned());
+                waited.extend(last.q.handed.iter().filter(|c| c.due > now).cloned().map(given_back));
             }
+            waited.retain(|c| c.cause.is_none() || c.cause != last.q.cause);
             last.due = last.due.max(last.q.keep(waited, &shown.view).unwrap_or(last.due));
         }
     }

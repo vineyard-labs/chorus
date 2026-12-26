@@ -16,7 +16,7 @@
   import { longPress } from '../long-press';
   import { inbox, refreshInbox } from '../inbox-state.svelte';
   import { chips, isRead, mark, readMarks, readPayload, section, SHOWS, shows, showsPayload, showsPref, unmark, unread, visible, withHeldWaiting, type InboxItem, type InboxRead } from '../inbox';
-  import { heldNotification } from '../held-ui';
+  import { heldNotification } from '../held-badge';
   import { held } from '../held-state.svelte';
   import { shortAgo } from '../journal-presentation';
   import AvatarImage from './AvatarImage.svelte';

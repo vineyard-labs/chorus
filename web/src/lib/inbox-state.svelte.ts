@@ -5,7 +5,7 @@ import { apiBase } from './sync/device';
 import { sync, type Projection } from './sync/client';
 import { selfMember, members } from './data';
 import { deviceName, summary } from './front-reviews';
-import { heldNotification } from './held-ui';
+import { heldNotification } from './held-badge';
 import { held } from './held-state.svelte';
 import { whoKey, whoMap } from './fronting-subjects';
 import { fromActivity, fromNotifications, needsYou, withReactors, type FollowRow, type InboxItem, type JournalActivity } from './inbox';

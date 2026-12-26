@@ -21,7 +21,7 @@
 //!   only, while the sharer is still in it and still sharing. Switching it off, leaving or being
 //!   removed deletes the view at once; switching it on again starts from a fresh reveal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chorus_core::front::Notify;
 use chorus_core::front_history::{Action, Change, Event};
@@ -111,6 +111,8 @@ pub struct Cause {
     switch: Option<(String, Notify, i64)>,
     /// the ops that no longer count
     undone: Vec<String>,
+    /// of those, what a held switch was placed as, and what it is placed as now
+    placed: BTreeMap<String, String>,
     /// a switch, not one sent with `now`, whose time or list is corrected
     corrected: Option<String>,
 }
@@ -143,7 +145,11 @@ impl Cause {
     pub fn released(causes: &[crate::held::ReleasedCause]) -> Cause {
         let first = causes.iter().max_by_key(|c| (c.notify == Notify::ExtraDelay, c.occurred_at));
         let name = |c: &crate::held::ReleasedCause| c.folds.first().unwrap_or(&c.target_op_id).clone();
-        Cause { switch: first.map(|c| (name(c), c.notify, c.occurred_at)), ..Cause::default() }
+        // (what one was placed as before counts no more, D-554)
+        let placed: BTreeMap<_, _> =
+            causes.iter().flat_map(|c| c.instead.iter().map(|was| (was.clone(), name(c)))).collect();
+        let undone = placed.keys().cloned().collect();
+        Cause { switch: first.map(|c| (name(c), c.notify, c.occurred_at)), undone, placed, ..Cause::default() }
     }
 
     pub fn undone(ops: Vec<String>) -> Cause {
@@ -260,11 +266,17 @@ pub fn on_change(conn: &Connection, account: &str, cause: &Cause, now: i64) -> a
         let (shown_seen, pending_seen) = (entries.as_deref().map(seen_in), pending.as_deref().map(seen_in));
         let known = shown_seen.as_deref().unwrap_or_default();
         let mut waits = waits_in(stored.as_deref());
+        let planned = pending_seen.as_ref().or(shown_seen.as_ref());
+        // a held switch placed again so that nothing changes: what it asked for waits on, by its new name
+        for w in waits.iter_mut().filter(|_| planned == Some(&view)) {
+            if let Some(now) = cause.placed.get(&w.op) {
+                w.op.clone_from(now);
+            }
+        }
         waits.retain(|w| w.due > now && !cause.undone.contains(&w.op));
         for w in &mut waits {
             w.ended.retain(|(op, _)| !cause.undone.contains(op));
         }
-        let planned = pending_seen.as_ref().or(shown_seen.as_ref());
         if let Some(op) = &cause.corrected {
             for w in &mut waits {
                 w.resume(op, (planned.map(Vec::as_slice).unwrap_or_default(), &view), known);

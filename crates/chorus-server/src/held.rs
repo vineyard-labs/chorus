@@ -178,6 +178,9 @@ pub struct ReleasedCause {
     /// The ops that fold for it: the target itself, or those it was placed as. Undoing the release
     /// undoes one of these.
     pub folds: Vec<String>,
+    /// If it was let in until now in another form: every other form it ever had ([`other_forms`]), since what followers
+    /// were told of an earlier one may still stand in their rows.
+    pub instead: Vec<String>,
     pub front_id: String,
     pub occurred_at: i64,
     pub tz_offset_min: i32,
@@ -219,9 +222,11 @@ pub fn released_causes(
     for (op_id, outcome) in &after.outcomes {
         let Some(now) = folds_as(after, op_id) else { continue };
         // placed again by other replacements is a release too: followers have the old placement
-        if before.is_some_and(|prev| folds_as(prev, op_id) == Some(now)) {
+        let was = before.and_then(|prev| folds_as(prev, op_id));
+        if was == Some(now) {
             continue;
         }
+        let forms = |by: &[String]| if by.is_empty() { vec![op_id.clone()] } else { by.to_vec() };
         let Some(target_op) = crate::oplog::by_id(conn, op_id)? else { continue };
         if !target_op.kind.starts_with("front.") || target_op.kind == "front.review_resolve" {
             continue;
@@ -252,11 +257,18 @@ pub fn released_causes(
             })
             .map(|i| (i.item_id.clone(), i.resolution_op.clone().unwrap_or_else(|| trigger_op_id.to_string())))
             .unwrap_or_else(|| (op_id.clone(), trigger_op_id.to_string()));
+        // (placed again and again, followers may only have been told of the first)
+        let items: Vec<&str> = after.items.iter().filter(|i| i.op_id == *op_id).map(|i| i.item_id.as_str()).collect();
+        let instead = match was {
+            Some(_) => other_forms(conn, account, after, &items, &BTreeSet::new())?.into_iter().collect(),
+            None => Vec::new(),
+        };
         out.push(ReleasedCause {
             item_id,
             resolution_op_id,
             target_op_id: op_id.clone(),
-            folds: if now.is_empty() { vec![op_id.clone()] } else { now.to_vec() },
+            folds: forms(now),
+            instead,
             front_id: ev.front_id,
             occurred_at: ev.occurred_at,
             tz_offset_min: ev.tz_offset_min,
@@ -280,10 +292,24 @@ pub fn taken_back(
     let placed: BTreeSet<&String> = before.mask.selected.difference(&after.mask.selected).collect();
     let items: Vec<&str> = after.items.iter().filter(|i| went.contains(&i.op_id)).map(|i| i.item_id.as_str()).collect();
     let mut out: BTreeSet<String> = went.into_iter().cloned().collect();
+    out.extend(other_forms(conn, account, after, &items, &placed)?);
+    Ok(out.into_iter().collect())
+}
+
+/// Every form that `items`, and the items that were placed as one of `placed`, have or had, and that doesn't count
+/// `after`: each placement, and the held switch itself.
+fn other_forms(
+    conn: &Connection,
+    account: &str,
+    after: &Ledger,
+    items: &[&str],
+    placed: &BTreeSet<&String>,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
     if placed.is_empty() && items.is_empty() {
-        return Ok(out.into_iter().collect());
+        return Ok(out);
     }
-    // the placements of those items, and of the items that were placed so; and what each was placed for
+    // the placements, and what each was placed for
     let mut st = conn.prepare_cached(
         "WITH item(id) AS (SELECT value FROM json_each(?3) UNION
                            SELECT r.value FROM op, json_each(op.payload, '$.replaces') r
@@ -292,7 +318,7 @@ pub fn taken_back(
           WHERE scope = 'account:' || ?1 AND kind = 'front.change' AND v = 2 AND status = 'applied'
             AND r.value IN (SELECT id FROM item)",
     )?;
-    let named = rusqlite::params![account, serde_json::to_string(&placed)?, serde_json::to_string(&items)?];
+    let named = rusqlite::params![account, serde_json::to_string(placed)?, serde_json::to_string(items)?];
     let forms = st.query_map(named, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for form in forms {
         let (placement, item) = form?;
@@ -300,7 +326,7 @@ pub fn taken_back(
         out.extend(switch.filter(|id| after.mask.out.contains(id)));
         out.extend(Some(placement).filter(|id| !after.mask.selected.contains(id)));
     }
-    Ok(out.into_iter().collect())
+    Ok(out)
 }
 
 /// Whether an op kind/payload can affect an account's held ledger.

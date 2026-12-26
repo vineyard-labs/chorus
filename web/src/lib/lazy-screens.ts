@@ -1,3 +1,5 @@
+import { fetchScreen } from './fetched-screens';
+
 // The screens kept out of the script that opens the app (SPEC §9, D-156): each is its own file,
 // fetched when first shown (ui/Lazy.svelte) or, sooner, once the page is idle.
 export const screens = {
@@ -13,6 +15,11 @@ export const screens = {
   channelEditor: () => import('./ui/ChannelEditor.svelte'),
   chatFolders: () => import('./ui/ChatFolders.svelte'),
   chatExclusions: () => import('./ui/ChatExclusions.svelte'),
+  waiting: () => import('./ui/WaitingForYou.svelte'),
+  friendSharing: () => import('./ui/FriendSharing.svelte'),
+  friendNotify: () => import('./ui/FriendNotify.svelte'),
+  bucket: () => import('./ui/BucketPage.svelte'),
+  advancedSharing: () => import('./ui/AdvancedSharing.svelte'),
   trash: () => import('./ui/Trash.svelte'),
   lineage: () => import('./ui/ProfileLineage.svelte'),
   dual: () => import('./ui/DualSheet.svelte'),
@@ -30,5 +37,5 @@ export const screens = {
  */
 export function warmScreens(): void {
   const idle = window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 200));
-  idle(() => { for (const load of Object.values(screens)) load().catch(() => {}); });
+  idle(() => { for (const load of Object.values(screens)) fetchScreen(load).catch(() => {}); });
 }

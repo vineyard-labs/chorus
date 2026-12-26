@@ -31,6 +31,10 @@ struct Turn {
     /// an undo or another correction did it
     corrected: bool,
     op: String,
+    /// when it happened, if it is a switch with an extra delay (when it was redone, if it is the redo of one)
+    extra: Option<i64>,
+    /// the switch that did it is corrected since
+    amended: bool,
 }
 
 /// Why somebody is here, or gone: the switch that did it, among those that stand. Undoing one takes it out of the list
@@ -84,8 +88,19 @@ struct Person {
 }
 
 impl Person {
-    /// `op` is undone at `at`, or `corrected`: that gives a friend no extra delay back (D-550).
-    fn without(&mut self, op: &str, at: i64, corrected: bool) {
+    /// Until when the friend waits for them to be `here`, or gone, by an extra delay that a mistake had taken the place
+    /// of, which is undone or corrected since (D-550, D-554): not once they were told, or a `now` that stands told it,
+    /// or a switch that stands turned them.
+    fn waits(&self, here: bool, nows: &[Now]) -> Option<i64> {
+        let mut turns = self.turns.iter().rev().filter(|t| !t.undone && !t.corrected);
+        let t = turns.find(|t| t.here == here || !t.amended).filter(|t| t.here == here && !t.amended)?;
+        let happened = t.extra?;
+        let told = self.since >= t.told_at || nows.iter().any(|n| n.told_at >= t.told_at && n.happened >= happened);
+        (!told).then_some(t.due)
+    }
+
+    /// `op` is undone at `at`.
+    fn without(&mut self, op: &str, at: i64) {
         for r in &mut self.why {
             r.others.retain(|o| o.op != op);
             r.unsaid |= r.said_by == op;
@@ -104,8 +119,13 @@ impl Person {
                 if self.why[n - 1].here == self.why[n].here {
                     let mut same = self.why.remove(n);
                     let others = std::mem::take(&mut same.others);
-                    if corrected {
-                        self.why[n - 1].due = self.why[n - 1].due.min(same.due);
+                    // (one without news has no row: the other's stands, with its own time)
+                    let first = &mut self.why[n - 1];
+                    if first.no_news {
+                        first.due = first.due.min(same.due);
+                        if let Some(asked) = &mut first.asked {
+                            asked[0] = asked[0].min(same.due);
+                        }
                     }
                     self.why[n - 1].others.push(same);
                     self.why[n - 1].others.extend(others);
@@ -115,7 +135,9 @@ impl Person {
                 let mut next = others.remove(0);
                 next.others = others;
                 if next.no_news {
-                    next.due = next.usual;
+                    // (or as another that had news, which has its row)
+                    let told = next.others.iter().filter(|o| !o.no_news).map(|o| o.due).min();
+                    next.due = next.usual.min(told.unwrap_or(next.usual));
                     next.unsaid = next.here;
                 }
                 // (a space doesn't know which change its view waits for: one that this undo leaves alone keeps its time)
@@ -178,6 +200,12 @@ struct History {
     /// the switch it was placed as until now
     placed_before: Option<String>,
     log: Log,
+    /// the switches that stand and asked for an extra delay, and until when
+    asked: Vec<(String, i64)>,
+    /// the latest time that a reveal was ever due
+    longest: i64,
+    /// the friend's alerts wait for a digest or the end of quiet hours
+    alerts_wait: bool,
     /// how often the friend saw somebody come or go
     seen: usize,
     /// how many alerts they got
@@ -192,8 +220,9 @@ impl History {
     }
 
     /// The front is what an op accepted at `at` made of it: whoever came or went did so by this op. `about`: whom it is
-    /// about, if not everybody.
-    fn told(&mut self, op: &str, kind: &Kind, about: Option<&str>, at: i64) {
+    /// about, if not everybody, and whether it adds them. (One that a newer switch had overtaken by then does nothing:
+    /// it is no reason why they are gone, or here.)
+    fn told(&mut self, op: &str, kind: &Kind, about: Option<(&str, bool)>, at: i64) {
         let front = self.front();
         let whole = at + WHOLE;
         // (a held switch that is let in and changes nothing tells nothing)
@@ -244,9 +273,13 @@ impl History {
                 t.undone = true;
             }
             for t in p.turns.iter_mut().filter(|t| t.op == op) {
+                t.amended |= matches!(kind, Kind::Amend);
+                // (redone, it asks anew, and only if it has something to tell)
+                t.extra = t.extra.filter(|_| !matches!(kind, Kind::Undo(_)));
                 t.undone = matches!(kind, Kind::Undo(_)) || (t.undone && !matches!(kind, Kind::Redo(..)));
             }
             let was = p.turns.last().is_some_and(|t| t.here);
+            let mut asks_again = false;
             let by = p.why.last().map(|r| r.op.clone());
             let mut r = Reason {
                 here,
@@ -272,10 +305,11 @@ impl History {
                 }
                 Kind::Redo(happened, notify) => {
                     // it asks again for what it had asked for, if the friend was not told of it, and gives back only
-                    // whom it told of itself
+                    // whom it told of itself (not whom only a correction of it brought or took)
                     let mine = |t: &&Turn| t.op == op && t.here == here;
                     let first = p.turns.iter().rev().find(mine);
-                    let waited = first.is_some_and(|t| p.shown != here && p.since < t.told_at);
+                    let waited = first.is_some_and(|t| !t.corrected && p.shown != here && p.since < t.told_at);
+                    asks_again = waited && *notify == "extra_delay";
                     r.happened = *happened;
                     r.due = match *notify {
                         "now" => at + SETTLE,
@@ -285,16 +319,15 @@ impl History {
                     r.space += if *notify == "extra_delay" { EXTRA } else { 0 };
                     r.unsaid = here && !p.shown && !self.told_of.get(op).is_some_and(|front| front.contains(id));
                 }
-                Kind::Undo(target) => p.without(target, at, false),
+                Kind::Undo(target) => p.without(target, at),
                 Kind::Amend => r.unsaid = here && !p.shown,
             }
             if let Some(op) = &gone {
-                p.without(op, at, !matches!(kind, Kind::Undo(_)));
+                p.without(op, at);
             }
             let known = p.why.last().is_some_and(|r| r.here) == here;
             if !matches!(kind, Kind::Undo(_)) {
-                // (a corrected list is a reason only for whom it turned)
-                if !placed && (!known || about.is_none_or(|one| one == id) && !matches!(kind, Kind::Amend)) {
+                if !placed && (!known || about.is_none_or(|one| one == (id.as_str(), here))) {
                     p.because(r);
                 }
             } else if !known || p.why.is_empty() {
@@ -313,6 +346,19 @@ impl History {
             let new = was != here;
             let corrected = matches!(kind, Kind::Undo(_) | Kind::Amend);
             let op = op.to_string();
+            // whom no switch of their own turned wait for the extra delay they had
+            let by_itself = matches!(kind, Kind::Real(..) | Kind::Redo(..)) && new && gone.is_none();
+            let waits = if by_itself { None } else { p.waits(here, nows) };
+            let extra = match kind {
+                Kind::Real(happened, "extra_delay") if tells => Some(*happened),
+                Kind::Redo(..) if tells && asks_again => Some(at),
+                _ => None,
+            };
+            let amended = false;
+            // a correction that had turned them so waits again as it was, if all that came after it is undone
+            let turns = p.turns.iter().rev().skip_while(|t| t.undone || t.corrected && t.here != here);
+            let before = turns.take(1).find(|t| t.here == here && t.corrected && p.since < t.told_at);
+            let before = before.filter(|_| new && matches!(kind, Kind::Undo(_))).map(|t| (t.due, t.space));
             // the switch that turned them last is undone: is another why they are as they are?
             let turned = |t: &&Turn| matches!(kind, Kind::Undo(target) if t.op == *target);
             let turned = !new && p.turns.last().filter(turned).is_some();
@@ -321,14 +367,16 @@ impl History {
                 [.., first, redo] if new && first.op == op && redo.op == op && p.since < first.told_at => {
                     matches!(kind, Kind::Undo(_)).then_some((first.due, first.space))
                 }
-                _ => None,
+                _ => before.map(|(due, _)| (due, i64::MAX)),
             };
             let again = |(due, space): (i64, i64)| first.map_or((due, space), |f| (f.0.min(due), f.1.min(space)));
             let Some(r) = p.why.last_mut() else {
                 if new {
                     let own = if let Kind::Real(happened, notify) = kind { due(*happened, notify, at) } else { whole };
                     let (due, space) = again((own, at + SPACE));
-                    p.turns.push(Turn { here, told_at: at, due, space, unsaid: false, undone: false, corrected, op });
+                    let due = waits.map_or(due, |waits| due.max(waits));
+                    let (unsaid, undone) = (false, false);
+                    p.turns.push(Turn { here, told_at: at, due, space, unsaid, undone, corrected, op, extra, amended });
                 } else if let Some(t) = p.turns.last_mut().filter(|_| turned) {
                     (t.due, t.space) = (t.told_at + WHOLE, t.told_at + SPACE);
                 }
@@ -350,7 +398,9 @@ impl History {
                     r.space = r.space.max(at + SPACE);
                 }
                 if p.shown == here || p.since >= r.told_at {
-                    (r.due, r.told_at) = (stands.map_or(turned_at + WHOLE, |t| t.due), turned_at);
+                    // (a correction gave them back what another op asked for, which can be the one undone now)
+                    let due = |t: &Turn| if t.corrected { t.due.min(whole) } else { t.due };
+                    (r.due, r.told_at) = (stands.map_or(turned_at + WHOLE, due), turned_at);
                 } else if turn.is_some_and(|t| t.corrected) && r.told_at > turned_at {
                     // (the correction that turned them did so before that switch, which only says the same)
                     r.due = r.due.min(turned_at + WHOLE);
@@ -373,8 +423,10 @@ impl History {
             {
                 due = due.min(self::due(*happened, notify, at));
             }
+            due = waits.map_or(due, |waits| due.max(waits));
             if new {
-                p.turns.push(Turn { here, told_at: at, due, space, unsaid, undone: false, corrected, op });
+                let undone = false;
+                p.turns.push(Turn { here, told_at: at, due, space, unsaid, undone, corrected, op, extra, amended });
             } else if let Some(t) = p.turns.last_mut() {
                 (t.unsaid, t.due, t.space) = (unsaid, due, space);
             }
@@ -400,7 +452,9 @@ impl History {
         let space: Option<String> =
             self.w.c.query_row("SELECT entries FROM space_front_view", [], |r| r.get(0)).unwrap_or_default();
         let view = self.w.view();
-        self.alerted(&view, at);
+        if !self.alerts_wait {
+            self.alerted(&view, at);
+        }
         for (id, p) in &mut self.people {
             let name = NAMES.iter().find(|n| self.w.id_of(n) == *id).unwrap();
             let shown = view.iter().any(|n| n == name);
@@ -475,6 +529,35 @@ impl History {
         }
     }
 
+    /// When the last reveal is due that waits for the friend.
+    fn latest(&self) -> i64 {
+        let last = "SELECT max(due_at) FROM notification WHERE delivered_at IS NULL AND cancelled_at IS NULL
+                      AND json_extract(payload, '$.state') = 'pending'";
+        self.w.c.query_row(last, [], |r| r.get::<_, Option<i64>>(0)).unwrap().unwrap_or(0)
+    }
+
+    /// Nothing waits longer, after an op at `at`, than it did until `then`, than the usual delay from now, or than the
+    /// latest extra delay that a switch asked for which stands. (A second for each before it in line.) An undo can give
+    /// a reveal back as it was, whenever that was.
+    fn waits_no_longer(&mut self, op: &str, kind: &Kind, at: i64, then: i64) {
+        match kind {
+            Kind::Real(happened, "extra_delay") => {
+                // (told late, and the rules were edited in between: it counts from now)
+                let from = if *happened < NOW { at } else { *happened };
+                self.asked.push((op.into(), due(from, "extra_delay", at)));
+            }
+            Kind::Redo(_, "extra_delay") => self.asked.push((op.into(), at + WHOLE + EXTRA)),
+            Kind::Undo(target) => self.asked.retain(|(op, _)| op != target),
+            _ => {}
+        }
+        let asked = self.asked.iter().map(|(_, due)| *due).max().unwrap_or(0);
+        let then = if matches!(kind, Kind::Undo(_)) { self.longest } else { then };
+        let (last, until) = (self.latest(), then.max(at + WHOLE).max(asked) + MINUTE);
+        self.longest = self.longest.max(last);
+        let log = self.log.said();
+        assert!(last <= until, "somebody waits too long, until {} not {}\n{log}", minutes(last), minutes(until));
+    }
+
     /// Everything is told: the space sees who is in front, and the friend too, but for who was not to be told (D-531).
     fn ends(&self) {
         let front = self.front();
@@ -506,7 +589,7 @@ struct Told {
     id: String,
     at: i64,
     notify: &'static str,
-    about: Option<String>,
+    about: Option<(String, bool)>,
     undone: bool,
 }
 
@@ -527,6 +610,14 @@ const UNDO: usize = 5;
 const AGAIN: usize = 6;
 const LATER: usize = 7;
 const UNDO_LAST: usize = 8;
+/// the mistake is corrected to who was in front before it
+const CORRECT: usize = 9;
+/// the mistake is made again, when the friend was told of it
+const TWICE: usize = 10;
+/// the switch with the extra delay is undone, or redone
+const AFTER_ALL: usize = 11;
+/// the mistake is only made when the friend was told of the switch with the extra delay
+const LONG_AFTER: usize = 12;
 
 fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> History {
     let _g = held.then(held::enable_ident3_for_test);
@@ -534,7 +625,15 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
     let [rin, lee, old] = ["Rin", "Lee", "Old"].map(|name| w.member(name, json!({"announce": "everyone"})));
     let stacking = if collapse { "collapse" } else { "sequence" };
     let hour = json!({"min_s": EXTRA / 1000, "max_s": EXTRA / 1000});
-    w.rules(json!({"stacking": stacking, "allow_now": true, "extra_delay": hour}), NOW - 1_500);
+    // what alerts wait for: nothing, the day's digest, or the end of quiet hours
+    let wait = seed % 3;
+    let rules = json!({"stacking": stacking, "allow_now": true, "extra_delay": hour, "digest_only": wait == 1});
+    w.rules(rules, NOW - 1_500);
+    if wait == 2 {
+        let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+        let prefs = json!({"quiet_hours": {"from": "15:00", "to": "08:00"}, "tz_offset_min": 0});
+        follows::set_prefs(&w.c, &w.friend, &follow, prefs, NOW - 1_450).unwrap();
+    }
     let rules = json!({"device": "", "key": "follow_ceiling", "value": {"levels": ["front"], "extra_delay": hour}});
     w.push_v("phone", ("pref.set", 1), None, rules, NOW - 1_400);
     w.shares_with_a_space();
@@ -559,6 +658,9 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
         released: false,
         placed_before: None,
         log: Log::default(),
+        asked: Vec::new(),
+        longest: 0,
+        alerts_wait: wait > 0,
         seen: 0,
         alerts: 0,
     };
@@ -573,8 +675,8 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
     let entry = |m: &str| json!({"subject_type": "member", "subject_id": m, "level": "front"});
     let (mut told, mut items): (Vec<Told>, Vec<Item>) = (Vec::new(), Vec::new());
     let (mut t, mut live, mut scene) = (NOW, NOW, Vec::new());
-    // who was in front before a switch with an extra delay, and the switch that brought them back by mistake
-    let (mut prior, mut asked, mut mistake) = (Vec::new(), Vec::new(), 0);
+    // who was in front before a switch with an extra delay, that switch, and the one that brought them back by mistake
+    let (mut prior, mut asked, mut first, mut mistake) = (Vec::new(), Vec::new(), 0, 0);
     for step in 0..steps {
         // mostly while something waits; now and then all of it is told first, and then often what a late change
         // may not cut short: a switch, a correction beside it, and a tablet's from between the two. Or an extra delay
@@ -582,40 +684,53 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
         let from = t;
         let gap = next(5) == 0 && scene.is_empty();
         t += if gap { 3 * HOUR } else { (1 + next(9) as i64) * MINUTE };
-        t += if scene.last() == Some(&LATER) { (40 + next(15) as i64) * MINUTE } else { 0 };
+        t += match scene.last() {
+            Some(&(LATER | TWICE)) => (40 + next(15) as i64) * MINUTE,
+            Some(&LONG_AFTER) => 95 * MINUTE,
+            _ => 0,
+        };
         if gap && next(3) > 0 {
-            scene = match next(8) {
+            scene = match next(14) {
                 0..3 => vec![LATE, FIX, LIVE],
                 3 => vec![UNDO, MISTAKE, EXTRA_DELAY],
                 4 => vec![UNDO, LIVE, MISTAKE, EXTRA_DELAY],
                 5 => vec![UNDO_LAST, UNDO, LIVE, LIVE, MISTAKE, EXTRA_DELAY],
                 6 => vec![UNDO_LAST, UNDO_LAST, UNDO, LIVE, AGAIN, MISTAKE, EXTRA_DELAY],
+                7 => vec![LIVE, CORRECT, MISTAKE, EXTRA_DELAY],
+                8 => vec![LIVE, LIVE, CORRECT, LATER, MISTAKE, EXTRA_DELAY],
+                9 => vec![LIVE, UNDO_LAST, UNDO, TWICE, MISTAKE, EXTRA_DELAY],
+                10 => vec![UNDO, MISTAKE, AFTER_ALL, AFTER_ALL, EXTRA_DELAY],
+                11 => vec![LIVE, CORRECT, MISTAKE, AFTER_ALL, AFTER_ALL, EXTRA_DELAY],
+                12 => vec![LIVE, UNDO, LATER, LONG_AFTER, EXTRA_DELAY],
                 // the friend was told the mistake by then
                 _ => vec![UNDO_LAST, UNDO, LATER, MISTAKE, EXTRA_DELAY],
             };
         }
         h.runs(from, t);
+        let waited = h.latest();
         let one = &who[next(4)];
         let some: Vec<&str> = who.iter().filter(|_| next(2) == 0).map(String::as_str).collect();
         let notify = ["default", "default", "default", "silent", "now", "extra_delay"][next(6)];
         let part = scene.pop();
         let notify = if part == Some(EXTRA_DELAY) { "extra_delay" } else { notify };
         let roll = match part {
-            Some(LIVE | EXTRA_DELAY | MISTAKE | AGAIN | LATER) => 0,
+            Some(LIVE | EXTRA_DELAY | MISTAKE | AGAIN | LATER | TWICE | LONG_AFTER) => 0,
+            Some(CORRECT) => 13,
             Some(LATE) => 5,
-            Some(UNDO | UNDO_LAST) => 9,
+            Some(UNDO | UNDO_LAST | AFTER_ALL) => 9,
             Some(_) => 9 + next(5),
             None if step == 0 => 0,
             None => next(if held { 20 } else { 14 }),
         };
         let recent = match part {
-            Some(UNDO) => Some(mistake),
+            Some(UNDO | CORRECT) => Some(mistake),
+            Some(AFTER_ALL) => Some(first),
             Some(UNDO_LAST) => (mistake + 1..told.len()).rev().find(|n| !told[*n].undone),
             _ => told.len().checked_sub(1 + next(5)),
         };
         match part {
-            Some(EXTRA_DELAY) => prior = h.front(),
-            Some(MISTAKE) => (mistake, asked) = (told.len(), h.front()),
+            Some(EXTRA_DELAY) => (prior, first) = (h.front(), told.len()),
+            Some(MISTAKE | LONG_AFTER) => (mistake, asked) = (told.len(), h.front()),
             Some(AGAIN) => prior.clone_from(&asked),
             _ => {}
         }
@@ -624,14 +739,14 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
             // a switch, live or from a tablet that was offline (no two of them at the very same time)
             0..=8 => {
                 let (action, mut payload) = match next(4) {
-                    _ if matches!(part, Some(MISTAKE | AGAIN)) => {
+                    _ if matches!(part, Some(MISTAKE | AGAIN | TWICE | LONG_AFTER)) => {
                         ("switch", json!({"entries": prior.iter().map(|m| entry(m)).collect::<Vec<_>>()}))
                     }
                     0 | 1 => ("add", json!({"entry": entry(one)})),
                     2 => ("remove", json!({"subject_type": "member", "subject_id": one})),
                     _ => ("switch", json!({"entries": some.iter().map(|m| entry(m)).collect::<Vec<_>>()})),
                 };
-                about = matches!(action, "add" | "remove").then(|| one.clone());
+                about = matches!(action, "add" | "remove").then(|| (one.clone(), action == "add"));
                 payload["notify"] = json!(notify);
                 let what = format!("{action} {payload}");
                 let ago = if part.is_some() { (t - live) / MINUTE } else { 45 };
@@ -654,8 +769,11 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
             }
             13 => {
                 let Some(n) = recent else { continue };
+                let some = if part == Some(CORRECT) { asked.iter().map(String::as_str).collect() } else { some };
                 let entries: Vec<Value> = some.iter().map(|m| entry(m)).collect();
                 let id = told[n].id.clone();
+                // (a list says nothing of an add or a remove)
+                about = told[n].about.is_some().then(|| (String::new(), false));
                 h.w.body(named, "amend", json!({"target_op_id": id, "entries": entries}), t);
                 (id.clone(), Kind::Amend, format!("amend {id} to {some:?}"))
             }
@@ -682,6 +800,7 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
                 items.push(Item { id, op: o.id.clone(), at, placed: None });
                 // (what is not held of it is a switch)
                 let kind = if h.front() == h.before { Kind::Amend } else { Kind::Real(at, "default") };
+                about = matches!(kind, Kind::Amend).then(|| (String::new(), false));
                 (o.id, kind, what)
             }
             // …let in as it was, placed as somebody else, or set aside again
@@ -718,10 +837,11 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
                 }
             }
         };
-        h.told(&op, &kind, about.as_deref(), t);
-        h.log.names.push((op, format!("#{step}")));
+        h.told(&op, &kind, about.as_ref().map(|(one, adds)| (one.as_str(), *adds)), t);
+        h.log.names.push((op.clone(), format!("#{step}")));
         let front = h.front();
         h.log.lines.push(format!("{} #{step}: {what}; in front: {front:?}", minutes(t)));
+        h.waits_no_longer(&op, &kind, t, waited);
     }
     h.runs(t, t + 30 * HOUR);
     h.ends();
@@ -729,7 +849,7 @@ fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> 
 }
 
 /// A front op of a named account calls a layer by its id.
-fn rename_levels(payload: &mut Value) {
+pub(super) fn rename_levels(payload: &mut Value) {
     for e in payload["entries"].as_array_mut().unwrap() {
         let level = e.as_object_mut().unwrap().remove("level").unwrap();
         e["layer_id"] = level;
