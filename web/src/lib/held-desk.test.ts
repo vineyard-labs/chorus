@@ -196,6 +196,12 @@ it('"deleted forever" is said only of a list that is whole: held review on, noth
   }
 });
 
+it('absence needs a change to check and no contrary evidence', () => {
+  const view = open('a').app.view()!;
+  expect(ui.became(ui.APPLY, view, [])).toBeNull();
+  expect(ui.elsewhere({ ...view, outcomes: { a: { state: 'unknown' as never } } }, 'a')).toBe(ui.CHANGED);
+});
+
 it('an answer to what was deleted meanwhile says so, until the page is left', () => {
   const { app, desk, again, tap } = open('a');
   tap(ui.APPLY, 'a');

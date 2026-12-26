@@ -123,6 +123,8 @@ export const waiting = (view: HeldView | null): string[] => within(view, 'waitin
 export const trashed = (view: HeldView | null): string[] => within(view, 'trash');
 /** Core's list is whole, so what isn't in it is gone. */
 const whole = (view: HeldView): boolean => view.on && !view.checking && !view.quarantined;
+const deleted = (view: HeldView, states: (string | undefined)[]): boolean =>
+  whole(view) && states.length > 0 && states.every((s) => s === undefined || s === 'erased');
 
 const count = (n: number): string => `${n} ${n === 1 ? 'change' : 'changes'}`;
 export const badge = (n: number): string | null => (n <= 0 ? null : n > 99 ? '99+' : String(n));
@@ -419,8 +421,8 @@ export function became(press: string, view: HeldView, changes: string[]): string
   const [fits, words] = press === SET_ASIDE || press === DISCARD_ALL ? ['trash', ASIDE_NOW]
     : press === RESTORE ? ['waiting', WAITS_NOW] : press === PLACE ? ['replaced', 'Applied.'] : ['applied', 'Applied.'];
   const states = changes.map((id) => stateOf(view, id));
-  if (states.every((s) => s === fits)) return words;
-  return whole(view) && states.every((s) => !s || s === 'erased') ? ERASED_ELSEWHERE : null;
+  if (states.length && states.every((s) => s === fits)) return words;
+  return deleted(view, states) ? ERASED_ELSEWHERE : null;
 }
 
 /** What became of one that was being deleted here: it is gone, or something else came first. Undefined while it is still
@@ -428,7 +430,7 @@ export function became(press: string, view: HeldView, changes: string[]): string
 export function goneSince(view: HeldView, id: string): 'deleted' | 'counts' | undefined {
   if (!whole(view)) return undefined;
   const s = stateOf(view, id);
-  return !s || s === 'erased' ? 'deleted' : s === 'applied' || s === 'replaced' ? 'counts' : undefined;
+  return deleted(view, [s]) ? 'deleted' : s === 'applied' || s === 'replaced' ? 'counts' : undefined;
 }
 
 /** What became of one that left the list while its "More" was open: answered on another device, or in another tab. */
@@ -437,7 +439,7 @@ export function elsewhere(view: HeldView, id: string): string {
     case 'applied': case 'replaced': return NOT_ERASED;
     case 'trash': return ASIDE_NOW;
     case 'waiting': return WAITS_NOW;
-    default: return whole(view) ? ERASED_ELSEWHERE : CHANGED;
+    default: return deleted(view, [stateOf(view, id)]) ? ERASED_ELSEWHERE : CHANGED;
   }
 }
 
