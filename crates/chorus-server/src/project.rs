@@ -2380,10 +2380,20 @@ pub fn recover_set_aside(path: &std::path::Path) -> anyhow::Result<()> {
         return Ok(());
     }
     if !path.exists() {
+        crate::held::may_use_file(&aside)?;
         std::fs::rename(&aside, path)?;
         crate::private_fs::sync_dir(db_parent_dir(path))?;
         tracing::warn!("put back the database an interrupted rebuild had set aside");
         return Ok(());
+    }
+    // Neither is moved, and nobody is told to remove one, if this program may use one of them only when it is newer
+    // (D-556). What can't be read at all is what the checks below are for.
+    for file in [path, &aside] {
+        if let Err(error) = crate::held::may_use_file(file)
+            && error.is::<crate::held::CannotUse>()
+        {
+            return Err(error);
+        }
     }
     let valid_live_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
     anyhow::ensure!(
@@ -2419,6 +2429,9 @@ pub fn rebuild_swap_timed(
     let aside = set_aside_path(path);
     if !path.exists() && aside.exists() {
         recover_set_aside(path)?;
+    }
+    if path.exists() {
+        crate::held::may_use_file(path)?;
     }
     for stale in [
         fresh.clone(),

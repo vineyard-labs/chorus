@@ -15,6 +15,7 @@ mod handles_choke_point;
 mod held_erase_admission;
 mod held_erase_choke_point;
 mod held_evidence_choke_point;
+mod held_key_choke_point;
 mod identity_release_writers;
 mod remap_unpack_choke_point;
 mod saved_state_choke_point;

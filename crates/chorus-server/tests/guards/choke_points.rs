@@ -24,12 +24,12 @@ const BLOBS_PREFIX_ALLOWED: &[&str] = &["backup.rs", "export_job.rs", "import.rs
 const MANIFEST_ALLOWED: &[&str] = &["backup.rs", "export_job.rs", "import.rs"];
 const DATABASE_ALLOWED: &[&str] = &["backup.rs", "config.rs"];
 
-fn source_root() -> PathBuf {
+pub(super) fn source_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
 /// Every `.rs` file under `root`, as (relative path with `/`, production text).
-fn production_sources(root: &Path) -> Vec<(String, String)> {
+pub(super) fn production_sources(root: &Path) -> Vec<(String, String)> {
     fn walk(dir: &Path, root: &Path, found: &mut Vec<(String, String)>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
@@ -335,7 +335,7 @@ fn code_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 /// `file:line: needle` for every occurrence of `needle` in a file that is not allow-listed.
-fn occurrences(files: &[(String, String)], needle: &str, allowed: &[&str]) -> Vec<String> {
+pub(super) fn occurrences(files: &[(String, String)], needle: &str, allowed: &[&str]) -> Vec<String> {
     let mut found = Vec::new();
     for (file, text) in files {
         if allowed.contains(&file.as_str()) {
@@ -806,7 +806,7 @@ fn writes_a_marker(body: &str, _literals: &str) -> bool {
 /// body with comments and string contents blanked (for braces and identifiers), and the same body
 /// with only comments blanked (so an SQL string is still readable). A declaration (`fn f();`) has no
 /// body and is skipped; a function's own body ends at its closing brace.
-fn functions_in_the_sources(files: &[(String, String)]) -> Vec<(String, String, String, String)> {
+pub(super) fn functions_in_the_sources(files: &[(String, String)]) -> Vec<(String, String, String, String)> {
     let mut found = Vec::new();
     for (file, source) in files {
         // comments are already blanked; blank the string contents too so a brace or an `fn` inside a
@@ -950,6 +950,7 @@ const CLI_OPEN_MODULE_ALLOWED: &[&str] = &["lib.rs"];
 const CLI_OPEN_FN_ALLOWED: &[(&str, &str)] = &[("lib.rs", "open_live_existing")];
 const SET_ASIDE_CALLER_ALLOWED: &[(&str, &str)] = &[
     ("lib.rs", "open_live_existing"),
+    ("lib.rs", "may_use_data"),
     ("project.rs", "archived_set_aside_copies"),
     ("project.rs", "recover_set_aside"),
     ("project.rs", "rebuild_swap_timed"),

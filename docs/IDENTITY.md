@@ -2363,6 +2363,15 @@ where time(x) is x's effective time (effective_at, else occurred_at) as amended 
     by the clash test and D-037's review cards are computed as now (`front_history::own_reviews`,
     `front::reviews`). Holding switches needs Body on named fronts: the first `ident6` feature
     configures Body with a `front.define`, asking first, as FRONTS says the first added front does.
+  - **Which program may use the data (D-556).** The first release that runs held review writes
+    `server_meta.held_activated_seq` at its first start, in one transaction with the first evidence. It is the
+    server's, not an account's: neither a watermark nor a switch, and never taken away. A program with held review
+    off refuses data that has it, whatever it says, before it writes, copies, checks or restores anything;
+    `held::may_use` alone answers (D-443). While held review is off, a server stores nothing that only held review
+    understands: a turn-on or its tombstone, a `remap.create` v2, a `front.review_resolve` v2, a `front.change` v2.
+    It answers `upgrade_required`, to a restore copy too, and refuses an import that has one
+    (`held::waits_for_held_review`). The device keeps the op and sends it again at a later Welcome. So the first
+    start with held review finds none of them.
 - Not judged: ops without a `seq` (they show provisionally on the device that wrote them and move
   to "Waiting for you" if their ack says held).
 

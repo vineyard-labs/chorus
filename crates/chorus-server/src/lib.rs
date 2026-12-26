@@ -113,6 +113,24 @@ pub fn open_for_rebuild(
     Ok((conn, rebuilt))
 }
 
+/// Whether this program may use the data directory (or backup) `dir`: its database, and the one an interrupted
+/// rebuild set aside, need no newer program ([`held::may_use`], D-556) and no newer schema. Only reads. Returns
+/// how many databases there are to use.
+pub fn may_use_data(dir: &std::path::Path) -> anyhow::Result<usize> {
+    let mut cfg = config::Config::default();
+    cfg.server.data_dir = dir.to_path_buf();
+    let mut found = 0;
+    for file in [cfg.db_path(), project::set_aside_path(&cfg.db_path())] {
+        if file.exists() {
+            let conn = db::look_at(&file)?;
+            held::may_use(&conn, &file)?;
+            db::check_migratable(&conn)?;
+            found += 1;
+        }
+    }
+    Ok(found)
+}
+
 /// D-443 choke point: open the live database for a CLI command that does not hold `.server.lock`
 /// (`check`, `backup`, `export`, `purge`, and [`open_for_cli`]). Refuses when
 /// `chorus.db.before-rebuild` is present, when the file is missing, when `schema_version == 0`

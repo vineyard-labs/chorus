@@ -17,9 +17,11 @@ use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+mod activation;
 pub mod evidence;
 pub(crate) mod publication;
 mod repair;
+pub use activation::{ACTIVATED_SEQ, CannotUse, NEEDS_UPGRADE, may_use, may_use_file};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use publication::{
     builds_for_test as publication_builds_for_test, row_is_current_for_test as publication_row_is_current_for_test,
