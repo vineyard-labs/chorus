@@ -841,7 +841,7 @@ pub const TABLES: &[Table] = &[
             (
                 "value",
                 "server settings and counters: instance id, epoch, schema version, projection version, \
-                 since which op number held review has run (held_activated_seq), \
+                 since which op number held review has run (held_activated_seq), its pause (held_paused), \
                  VAPID key, last error, and the identity cache's generation token (ACCESS-0, D-448) \
                  (no content); legacy keys \
                  from the parked offsite uploader (D-466) - `offsite_receipts`, \

@@ -288,13 +288,18 @@ fn main() -> anyhow::Result<()> {
             let paused = matches!(action, HeldCmd::Pause);
             db::set_meta(&tx, chorus_server::held::PAUSE_KEY, if paused { "1" } else { "0" })?;
             tx.commit()?;
-            println!("Held review {}.", if paused { "paused" } else { "resumed" });
+            println!(
+                "Held review {}. Database: {}",
+                if paused { "paused" } else { "resumed" },
+                cfg.db_path().display()
+            );
         }
         Cmd::Check => {
             let conn = chorus_server::open_live_existing(&cfg)?;
             let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             let ops: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap_or(0);
             println!("integrity: {ok}\nschema version: {}\nops: {ops}", db::schema_version(&conn)?);
+            println!("Held review paused: {}", chorus_server::held::review_paused(&conn)?);
             if chorus_server::reconcile::open(&conn, chorus_server::now_ms())? {
                 println!("restore window: open (see chorus-server reconcile-status)");
             }

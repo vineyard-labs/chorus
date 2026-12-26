@@ -70,6 +70,7 @@ pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Resul
         "suspended_accounts": crate::accounts::suspended_count(conn)?,
         "remaps_waiting_to_unpack": crate::remap::plan::waiting(conn)?,
         // the last op number before held changes began here; null: they never did (D-558)
+        (crate::held::PAUSE_KEY): crate::held::review_paused(conn)?,
         "held_changes_since_seq": crate::held::began_at(conn)?,
         "purge": crate::purge::state(conn)?,
         "last_error": last_error,

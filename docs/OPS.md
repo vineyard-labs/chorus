@@ -892,11 +892,18 @@ updates). What differs from the PC:
 
 ## Pause or resume held review (D-557)
 
-Run `chorus-server --config chorus.toml held pause` locally with the service's configuration.
-The command confirms after committing. A push already writing can finish first. No restart is needed.
-To resume, run `chorus-server --config chorus.toml held resume`. Either command can be repeated,
-including while the service is stopped. Check the setting after restoring a backup by reapplying
-the intended command before starting the service. The backup carries the setting it captured.
+On the service host, run the appropriate command as the service user.
+
+```sh
+sudo -u chorus /opt/chorus/app/chorus-server --config /etc/chorus/chorus.toml held pause
+sudo -u chorus /opt/chorus/app/chorus-server --config /etc/chorus/chorus.toml held resume
+```
+
+The command prints the database path after committing. A push already writing can finish first.
+No restart is needed. Either command can be repeated, including while the service is stopped.
+A backup carries the setting it captured. After a restore, check before reopening the service with
+`sudo -u chorus /opt/chorus/app/chorus-server --config /etc/chorus/chorus.toml check`.
+The startup log warns when paused. Admin health reports `held_paused`.
 
 New decisions, placements and deletions wait on devices. Ordinary switches, remaps, evidence,
 notifications, backups and cleanup of recorded deletions continue. Devices retry automatically,

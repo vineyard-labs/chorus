@@ -737,6 +737,7 @@ GET  /admin/health                      admin device session only; DB/WAL bytes,
                                         (maintained, not scanned per request), connected devices,
                                         pending notifications, remaps_waiting_to_unpack (plans the
                                         last start left, or that failed, D-548),
+                                        held_paused (operator pause, boolean),
                                         held_changes_since_seq (the last op number before held
                                         changes began on this data; null: they never did, D-558),
                                         latest backup

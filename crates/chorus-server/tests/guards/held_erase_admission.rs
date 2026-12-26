@@ -31,7 +31,16 @@ type Rule = (&'static str, &'static [(&'static str, &'static str)]);
 
 const RULES: &[Rule] = &[
     ("pause_denial", &[(ERASE, "pause_denial"), (INGEST, "judge")]),
-    ("PAUSE_KEY", &[(SERVER_HELD, ""), (ERASE, "pause_denial"), ("crates/chorus-server/src/main.rs", "main")]),
+    (
+        "PAUSE_KEY",
+        &[
+            (SERVER_HELD, ""),
+            (SERVER_HELD, "review_paused"),
+            ("crates/chorus-server/src/health.rs", "snapshot_db"),
+            (ERASE, "pause_denial"),
+            ("crates/chorus-server/src/main.rs", "main"),
+        ],
+    ),
     (
         "never_applied",
         &[

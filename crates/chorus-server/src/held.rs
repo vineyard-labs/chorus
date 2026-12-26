@@ -34,6 +34,11 @@ mod tests;
 /// The operator's live switch (D-557). The CLI commits before confirming the change.
 pub const PAUSE_KEY: &str = "held_paused";
 
+/// The same setting for admission, startup, check and admin health.
+pub fn review_paused(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(crate::db::meta(conn, PAUSE_KEY)?.as_deref() == Some("1"))
+}
+
 /// `server_meta` key storing the restore erase fence (`seq <= fence` is ineligible for D-262 erase).
 pub const ERASE_FENCE_KEY: &str = "held_erase_fence_seq";
 

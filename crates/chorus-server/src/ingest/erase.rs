@@ -136,7 +136,7 @@ impl PushErases {
         let paused = match self.paused.get() {
             Some(value) => value,
             None => {
-                let value = crate::db::meta(conn, crate::held::PAUSE_KEY)?.as_deref() == Some("1");
+                let value = crate::held::review_paused(conn)?;
                 self.paused.set(Some(value));
                 value
             }

@@ -1245,7 +1245,14 @@ async fn held_cli_changes_the_live_setting() {
     let s = serve(config(dir.join("data"), &dir.join("backups")), held::is_enabled()).await;
     let cli = common::ServerProc::with_data(dir.join("cli"), s.cfg.server.data_dir.clone(), "");
     for (action, value) in [("pause", "1"), ("resume", "0")] {
-        assert!(cli.cli(&["held", action]).contains(action));
+        let output = cli.cli(&["held", action]);
+        assert!(
+            output.contains(action) && output.replace('\\', "/").contains(&common::toml_path(&s.cfg.db_path())),
+            "{output}"
+        );
+        let paused = value == "1";
+        assert!(cli.cli(&["check"]).contains(&format!("Held review paused: {paused}")));
+        assert_eq!(chorus_server::health::snapshot_db(&s.conn(), 0).unwrap()["held_paused"], paused);
         assert_eq!(db::meta(&s.conn(), held::PAUSE_KEY).unwrap().as_deref(), Some(value));
     }
 }

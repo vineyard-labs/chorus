@@ -92,6 +92,9 @@ pub fn serve_until_stopped(config: &std::path::Path) -> anyhow::Result<()> {
 /// schema migrations and automatically rebuilding projections if `projection_version` is behind.
 pub fn open_for_server(cfg: &config::Config, lock: &server_lock::ServerLock) -> anyhow::Result<Connection> {
     let conn = open_and_migrate(cfg, Some(lock), true, true, None)?;
+    if held::review_paused(&conn)? {
+        tracing::warn!("Held review is paused. Run held resume when ready.");
+    }
     // Last: over final checkpoints and projections, and only where a server is about to serve (D-548).
     // A failure is logged, and the plans wait: it never stops the server from starting.
     if let Err(e) = remap::plan::catch_up(&conn, now_ms(), remap::plan::Budget::default()) {
