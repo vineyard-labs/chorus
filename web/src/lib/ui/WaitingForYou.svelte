@@ -1,5 +1,6 @@
 <script lang="ts">
-  // "Waiting for you" at the top of Front history (IDENTITY §8.5; Android WaitingForYou.kt). What it says comes from
+  // "Waiting for you" at the top of Front history, or the "Set-aside changes" of Trash (IDENTITY §8.5; Android
+  // WaitingForYou.kt). What it says comes from
   // `held-ui.ts`, what a press does from `held-desk.ts`; here are only the list, the focus and the timer.
   import { onDestroy, tick } from 'svelte';
   import { heldApp, heldWords } from '../held-app';
@@ -11,12 +12,21 @@
   import HeldQuestions from './HeldQuestions.svelte';
   import Button from './kit/Button.svelte';
 
-  let { projection, deepLinked = false, onback }: { projection: Projection; deepLinked?: boolean; onback?: () => void } = $props();
+  let { projection, deepLinked = false, onback, aside, onscreen }: {
+    projection: Projection; deepLinked?: boolean; onback?: () => void;
+    /** in Trash: what of it the page shows (`asideList`), from what `onscreen` told it */
+    aside?: ReturnType<typeof ui.asideList>; onscreen?: (screen: HeldScreen) => void;
+  } = $props();
+  // svelte-ignore state_referenced_locally (one page never becomes the other)
+  const trash = !!aside;
   const words = $derived(heldWords(projection));
   let screen = $state.raw<HeldScreen | null>(null);
-  const desk = new HeldDesk(heldApp(() => words), false, (s) => (screen = s));
+  const desk = new HeldDesk(heldApp(() => words), trash, (s) => { screen = s; onscreen?.(s); });
   const section = $derived(screen?.section ?? null);
-  const cards = $derived(ui.cardsOf(section));
+  const cards = $derived(aside?.rows ?? ui.cardsOf(section));
+  const groups = $derived(trash ? [{ device: null, apply: null, cards }] : section?.groups ?? []);
+  const empty = $derived(aside ? aside.empty : section?.empty);
+  const shown = $derived(aside ? aside.visible : ui.appears(section, deepLinked || !!screen?.acted));
   let heading = $state<HTMLElement>();
   let expanded = $state<string[]>([]);
 
@@ -55,12 +65,12 @@
   });
 </script>
 
-{#if section && ui.appears(section, deepLinked || !!screen?.acted)}
+{#if section && shown}
   <section class="held" aria-labelledby="held-heading">
-    <h2 id="held-heading" tabindex="-1" bind:this={heading}>{ui.TITLE}</h2>
+    <h2 id="held-heading" tabindex="-1" bind:this={heading}>{trash ? ui.ASIDE : ui.TITLE}</h2>
     {#each section.banners as line (line)}<p class="note">{line}</p>{/each}
-    {#if section.empty}<p class="quiet">{section.empty}</p>{/if}
-    {#if !cards.length && !section.quarantined}
+    {#if empty}<p class="quiet">{empty}</p>{/if}
+    {#if !trash && !cards.length && !section.quarantined}
       <div class="actions"><Button size="sm" onclick={() => { desk.leave(); onback?.(); }}>Back to Front history</Button></div>
     {/if}
     {#if section.bulk}
@@ -70,8 +80,8 @@
       </div>
       {#if section.bulk.note}<p class="quiet">{section.bulk.note}</p>{/if}
     {/if}
-    {#each section.groups as group (group.cards[0].id)}
-      <h3>{group.device}</h3>
+    {#each groups as group (group.cards[0]?.id)}
+      {#if group.device}<h3>{group.device}</h3>{/if}
       {#if group.apply}
         <div class="actions"><Button size="sm" aria-label="{group.apply}, {group.device}" onclick={() => desk.press(group.apply!, null, group.cards)}>{group.apply}</Button></div>
       {/if}
@@ -87,7 +97,7 @@
           {#if card.deleting}<p>{ui.DELETING}</p>{:else if card.problem}<p class="problem">{card.problem}</p>{/if}
           <div class="actions">
             {#each ui.actions(card) as label, i (label)}
-              <Button size="sm" variant={i ? 'neutral' : 'soft'} disabled={off(card)} aria-label="{label}, {card.title}" onclick={() => desk.press(label, card)}>{label}</Button>
+              <Button size="sm" variant={i || trash ? 'neutral' : 'soft'} disabled={off(card)} aria-label="{label}, {card.title}" onclick={() => desk.press(label, card)}>{label}</Button>
             {/each}
             {#if ui.hasMore(card)}<Button size="sm" variant="quiet" disabled={card.deleting} aria-label="{ui.MORE}, {card.title}" onclick={() => desk.press(ui.MORE, card)}>{ui.MORE}</Button>{/if}
           </div>
@@ -99,7 +109,7 @@
   </section>
 {/if}
 
-{#if screen?.ask}<HeldQuestions {desk} ask={screen.ask} />{/if}
+{#if screen?.ask}<HeldQuestions {desk} {words} {projection} ask={screen.ask} />{/if}
 
 <style>
   .held { display: grid; gap: var(--s-2); min-width: 0; overflow-wrap: anywhere; }

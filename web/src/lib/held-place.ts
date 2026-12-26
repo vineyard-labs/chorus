@@ -21,6 +21,18 @@ export interface HeldPlacing { item: string; others: string[]; front: string | n
 type Entry = Record<string, unknown> & { subject_type?: string; subject_id?: string; layer_id?: string; is_primary?: boolean };
 
 export const WHO = 'Pick who this was.';
+export const NO_ONE_TO_PICK = 'There is no one to pick. It goes into your history as it reads here.';
+export const SOMEONE_ELSE = 'Someone else';
+export const STAYS = 'Stays as it is';
+export const PRIMARY = 'Primary';
+
+type Names = { name: (id: string) => string; subject: (type: string, id: string) => string; layer: (id: string) => string };
+export const asks = (a: Pick<HeldAsked, 'member'>, words: Pick<Names, 'name'>): string => `Who was ${words.name(a.member)}?`;
+export const leaves = (a: Pick<HeldAsked, 'member'>, words: Pick<Names, 'name'>): string => `Leave ${words.name(a.member)} out`;
+export const layerOf = (id: string, words: Pick<Names, 'name'>): string => `Layer of ${words.name(id)}`;
+/** An entry that stays, and whether it will be the primary one. */
+export const stays = (k: HeldKept, first: { type: string; id: string } | null, words: Names): string =>
+  `${words.subject(k.type, k.id)} (${words.layer(k.layer)})${first && first.type === k.type && first.id === k.id ? ` · ${PRIMARY}` : ''}`;
 
 /** The parts of a change that name somebody; one that adds, moves or removes somebody names them itself. */
 export function named(change: HeldChange | undefined): Entry[] {

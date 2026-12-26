@@ -3,14 +3,18 @@
   // change as it was when it opened. `held-desk.ts` decides; this only shows it.
   import { off, type HeldAsk, type HeldDesk } from '../held-desk';
   import * as ui from '../held-ui';
+  import type { Projection } from '../sync/client';
   import Button from './kit/Button.svelte';
+  import PlaceHeldSheet from './PlaceHeldSheet.svelte';
   import Sheet from './Sheet.svelte';
 
-  let { desk, ask }: { desk: HeldDesk; ask: HeldAsk } = $props();
+  let { desk, ask, words, projection }: { desk: HeldDesk; ask: HeldAsk; words: ui.HeldWords; projection: Projection } = $props();
   const close = () => desk.close();
 </script>
 
-{#if ask.kind === 'more'}
+{#if ask.kind === 'place'}
+  <PlaceHeldSheet {ask} {words} {projection} onchoose={(a) => desk.choose(a)} onclose={close} onconfirm={() => desk.confirm()} />
+{:else if ask.kind === 'more'}
   {@const card = ask.card}
   <Sheet title={card.title} subtitle={card.meta} onclose={close}>
     {#if card.planAll.length}<ul>{#each card.planAll as line, i (i)}<li>{line[0].toUpperCase() + line.slice(1)}</li>{/each}</ul>{/if}
@@ -20,7 +24,7 @@
     {/each}
     {#if card.whyNot}<p>{card.whyNot}</p>{/if}
   </Sheet>
-{:else if ask.kind !== 'place'}
+{:else}
   {@const q = ask.kind === 'aside' ? ask.question : ask.kind === 'discardAll' ? ui.DISCARD_ASK : ask.kind === 'erase' ? ui.ERASE_ASK : ui.upToAsk(ask.card)}
   {@const label = ask.kind === 'aside' ? ui.SET_ASIDE : ask.kind === 'discardAll' ? ui.DISCARD_ALL : ask.kind === 'erase' ? ui.ERASE : ui.APPLY}
   <Sheet title={q.title} onclose={close}>

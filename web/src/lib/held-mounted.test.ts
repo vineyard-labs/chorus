@@ -18,6 +18,7 @@ beforeAll(async () => {
       if (source.startsWith('test:')) return source;
       if (source.endsWith('/sync/client')) return 'test:client';
       if (source.endsWith('/held-app')) return 'test:app';
+      for (const m of ['data', 'front-view', 'fronting-subjects', 'chat-visible']) if (source.endsWith(`/${m}`)) return `test:${m}`;
     },
     load(id) {
       if (id === 'test:client') return "export const sync = { accountId: 'acct', status: 'live', isLeader: true, subscribe: () => () => {} }";
@@ -28,14 +29,19 @@ beforeAll(async () => {
         export const heldApp = (words) => ({ account: 'acct', words, reach: () => ({ live: true, leader: true }), remapTimes: () => [], view: () => window.view,
           canErase: (id) => window.input.can_erase.includes(id), configured: () => true, refused: () => [], taken: async () => false, newId: () => 'op-' + Math.random(),
           batch: (ops) => { window.batches.push(ops); window.answer(); }, unit: (ops) => { window.units.push(ops); window.answer(); } });`;
+      if (id === 'test:data') return 'export const fuzzy = (q, t) => (t.toLowerCase().includes(q.toLowerCase()) ? 0 : null); export const channels = () => []; export const members = () => []; export const groups = () => []; export const trashItems = () => window.items ?? [];';
+      if (id === 'test:front-view') return "export const frontLayers = () => [{ id: 'front', name: 'Fronting' }, { id: 'cocon', name: 'Co-conscious' }]; export const frontList = () => []";
+      if (id === 'test:fronting-subjects') return "export const ownMembers = () => Object.entries(window.input.names).map(([id, name]) => ({ id, name })); export const whoMap = () => new Map(); export const whoKey = String;";
+      if (id === 'test:chat-visible') return 'export const chatShown = () => () => true;';
       if (id === 'test:entry') return `
         import { mount } from 'svelte';
+        import Trash from '${root}/src/lib/ui/Trash.svelte';
         import Waiting from '${root}/src/lib/ui/WaitingForYou.svelte';
         import { held } from '${root}/src/lib/held-state.svelte.ts';
         Object.assign(window, { batches: [], units: [], view: window.input.view });
         // as core does: the answer shows at once
         window.answer = () => { window.view = { ...window.view, outcomes: {} }; held.view = window.view; };
-        mount(Waiting, { target: document.querySelector('main'), props: { projection: {}, deepLinked: window.linked } });
+        mount(window.trash ? Trash : Waiting, { target: document.querySelector('main'), props: { projection: {}, deepLinked: window.linked } });
         setTimeout(() => (held.view = window.view), 10);`;
     },
   })]);
@@ -43,14 +49,14 @@ beforeAll(async () => {
 afterAll(() => browser?.close(), 30_000);
 
 /** 320 px wide with text twice as large, as somebody has it who can't read the small one. */
-async function open(of: Input, linked: boolean, test: (page: Page) => Promise<void>) {
+async function open(of: Input, linked: boolean, test: (page: Page) => Promise<void>, trash = false) {
   const page = await browser.newPage({ viewport: { width: 320, height: 600 } });
   page.setDefaultTimeout(5000);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   try {
     await page.setContent('<!doctype html><style>html{font-size:200%}body{height:4000px;margin:8px}</style><main></main>');
-    await page.evaluate(([input, linked]) => { Object.assign(window, { input, linked }); scrollTo(0, linked ? 2200 : 0); }, [of, linked] as const);
+    await page.evaluate(([input, linked, trash]) => { Object.assign(window, { input, linked, trash }); scrollTo(0, linked ? 2200 : 0); }, [of, linked, trash] as const);
     await page.addScriptTag({ content: script });
     await page.waitForSelector('#held-heading');
     await test(page);
@@ -89,3 +95,46 @@ it('a question is closed with Escape, and the focus is back on its card', () => 
   await page.waitForFunction(() => document.activeElement?.tagName === 'ARTICLE');
   expect(await page.evaluate(() => (window as never as { units: unknown[] }).units)).toEqual([]);
 }));
+
+const units = (page: Page) => page.evaluate(() => (window as never as { units: { kind: string; payload: { entry?: unknown; entries?: { subject_id: string; layer_id: string }[] } }[][] }).units);
+
+const withMoss = (i: Input): Input => ({ ...i, names: { ...i.names, moss: 'Moss' } });
+
+it('placing a change with the keyboard: rows, a layer, someone else, and the reason why the button is off', () => open(withMoss(input('place_trash', 'a switch, both heirs, beside someone')), false, async (page) => {
+  await page.getByRole('button', { name: /^Place this change,/ }).focus();
+  await page.keyboard.press('Enter');
+  const sheet = page.getByRole('dialog', { name: 'Place this change' });
+  const go = sheet.getByRole('button', { name: 'Place this change' });
+  const boxes = sheet.getByRole('checkbox');
+  expect([await boxes.count(), await boxes.first().isChecked(), await go.isEnabled()]).toEqual([2, true, true]);
+  for (const i of [0, 1]) { await boxes.nth(i).focus(); await page.keyboard.press('Space'); }
+  expect([await sheet.getByRole('status').textContent(), await go.isDisabled()]).toEqual(['Pick who this was.', true]);
+  // somebody else, over the sheet; the focus comes back into it
+  await sheet.getByRole('button', { name: /^Someone else/ }).click();
+  const over = page.getByRole('dialog', { name: 'Someone else' });
+  expect(await over.getByRole('button', { name: 'Kb', exact: true }).count()).toBe(0); // has a row already
+  await over.getByRole('button', { name: 'Moss', exact: true }).click();
+  await page.waitForFunction(() => !!document.activeElement?.closest('[aria-label="Place this change"]'));
+  expect([await boxes.count(), await boxes.nth(2).isChecked(), await sheet.getByRole('status').textContent()]).toEqual([3, true, '']);
+  await sheet.getByRole('combobox', { name: /^Layer of / }).selectOption('cocon');
+  expect(await page.evaluate(() => { const d = document.querySelector('[role=dialog]')!; return d.scrollWidth <= d.clientWidth; })).toBe(true);
+  await go.click();
+  const [ops] = await units(page);
+  expect(ops.map((o) => o.kind)).toEqual(['front.change', 'front.review_resolve']);
+  expect(ops[0].payload.entries!.map((e) => [e.subject_id, e.layer_id])).toEqual([['moss', 'cocon'], ['fern', 'front']]); // in Kit's place
+  await page.waitForFunction(() => document.activeElement?.id === 'held-heading');
+}));
+
+it('Trash: set-aside changes first, restored with the keyboard, and the heading stays with a line under it', () => open(input('place_trash', 'a remap that can be deleted'), false, async (page) => {
+  expect(await page.locator('.page-header p').textContent()).toBe('1 item');
+  expect(await page.getByText('Trash is empty').count()).toBe(0);
+  await page.getByRole('tab', { name: 'Posts' }).click();
+  expect([await page.locator('.held').count(), await page.getByText('Nothing here').count()]).toEqual([0, 1]);
+  await page.getByRole('tab', { name: 'All' }).click();
+  await page.getByRole('button', { name: /^Restore, Remap from / }).focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.activeElement?.id === 'held-heading');
+  expect(await page.locator('.held').textContent()).toContain('Nothing set aside.');
+  expect(await page.getByText('Trash is empty').count()).toBe(0);
+  expect(await page.locator('.held [role=status]').textContent()).toBe('Saving…');
+}, true));

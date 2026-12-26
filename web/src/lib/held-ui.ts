@@ -90,6 +90,7 @@ export const CHANGED = 'Something changed while you were looking. Nothing was ch
 /** Core's: more ops than this can't stand or fall together. */
 export const MAX_UNIT = 64;
 export const TOO_LARGE = 'This change is too large to place in one go.';
+const NOTHING_HERE = 'Nothing here';
 const ASIDE_EMPTY = 'Nothing set aside.';
 const EMPTY = 'Nothing waiting for you.';
 const RETURNS = 'Returns to Waiting for you in Front history.';
@@ -223,10 +224,18 @@ const outOfReach = (view: HeldView | null, reach: HeldReach): string | null => (
 /** What Trash says with nothing to list; `any`: something is there that isn't shown. Null: nothing yet, until core has
  *  answered (`view` is null until then). */
 export const trashEmpty = (view: HeldView | null, any: boolean): string | null =>
-  (any ? 'Nothing here' : !view ? null : view.on && view.checking ? CHECKING_HELD : 'Trash is empty');
+  (any ? NOTHING_HERE : !view ? null : view.on && view.checking ? CHECKING_HELD : 'Trash is empty');
 
 /** For Trash's search: `needle` in lower case. */
 export const matches = (c: HeldCard, needle: string): boolean => [c.title, c.meta, ...c.changes, ...c.reasons].some((t) => t.toLowerCase().includes(needle));
+
+/** What of `s` the page Trash shows on the tab `tab` for a search. `acted`: something was pressed, so the heading stays,
+ *  for the focus and for what is said; it is never there with nothing under it (`empty`). */
+export function asideList(s: HeldSection | null, acted: boolean, tab: string, query: string): { rows: HeldCard[]; visible: boolean; empty: string | null } {
+  const needle = query.trim().toLowerCase();
+  const rows = tab === 'all' ? cardsOf(s).filter((c) => matches(c, needle)) : [];
+  return { rows, visible: tab === 'all' && !!s && (rows.length > 0 || acted), empty: rows.length ? null : s?.empty ?? NOTHING_HERE };
+}
 
 /** Every item of it is answered, whichever of them core still waits for: it doesn't say which, and answering one again
  *  changes nothing. Only who it was isn't asked twice. Out of Trash come only those that were set aside. */
