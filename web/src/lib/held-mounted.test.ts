@@ -28,7 +28,7 @@ beforeAll(async () => {
         export const heldWords = () => ({ name, subject: (_, id) => name(id), layer: () => 'Fronting', front: () => null, devices: new Map([['phone', 'Phone']]), time: String, date: String });
         export const heldApp = (words) => ({ account: 'acct', words, reach: () => ({ live: true, leader: true }), remapTimes: () => [], view: () => window.view,
           canErase: (id) => window.input.can_erase.includes(id), configured: () => true, refused: () => [], taken: async () => false, newId: () => 'op-' + Math.random(),
-          batch: (ops) => { window.batches.push(ops); window.answer(); }, unit: (ops) => { window.units.push(ops); window.answer(); } });`;
+          batch: (ops) => { window.batches.push(ops); window.answer(); }, unit: (ops) => { window.units.push(ops); if (!window.wait) window.answer(); } });`;
       if (id === 'test:data') return 'export const fuzzy = (q, t) => (t.toLowerCase().includes(q.toLowerCase()) ? 0 : null); export const channels = () => []; export const members = () => []; export const groups = () => []; export const trashItems = () => window.items ?? [];';
       if (id === 'test:front-view') return "export const frontLayers = () => [{ id: 'front', name: 'Fronting' }, { id: 'cocon', name: 'Co-conscious' }]; export const frontList = () => []";
       if (id === 'test:fronting-subjects') return "export const ownMembers = () => Object.entries(window.input.names).map(([id, name]) => ({ id, name })); export const whoMap = () => new Map(); export const whoKey = String;";
@@ -41,6 +41,8 @@ beforeAll(async () => {
         Object.assign(window, { batches: [], units: [], view: window.input.view });
         // as core does: the answer shows at once
         window.answer = () => { window.view = { ...window.view, outcomes: {} }; held.view = window.view; };
+        // the server's word on one of them, a while after the press or from another device
+        window.became = (id, state) => { window.view = { ...window.view, outcomes: { ...window.view.outcomes, [id]: state && { state } } }; held.view = window.view; };
         mount(window.trash ? Trash : Waiting, { target: document.querySelector('main'), props: { projection: {}, deepLinked: window.linked } });
         setTimeout(() => (held.view = window.view), 10);`;
     },
@@ -94,6 +96,25 @@ it('a question is closed with Escape, and the focus is back on its card', () => 
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => document.activeElement?.tagName === 'ARTICLE');
   expect(await page.evaluate(() => (window as never as { units: unknown[] }).units)).toEqual([]);
+}));
+
+const became = (page: Page, id: string, state?: string) => page.evaluate(([id, state]) => (window as never as { became(id: string, state?: string): void }).became(id!, state), [id, state]);
+
+it('a deleted card gives the focus to the next one when it goes, and takes it from nowhere else', () => open(input('ui_cards', 'two devices, one to place'), false, async (page) => {
+  await page.evaluate(() => Object.assign(window, { wait: true }));
+  const ids = await page.locator('article').evaluateAll((all) => all.map((a) => a.id));
+  const at = await page.locator('article').evaluateAll((all) => all.findIndex((a) => /More/.test(a.textContent!)));
+  expect(at).toBeLessThan(ids.length - 1);
+  await page.locator('article').nth(at).getByRole('button', { name: /^More,/ }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete forever' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete forever' }).click();
+  await page.waitForFunction((id) => document.activeElement?.id === id, ids[at]);
+  await became(page, ids[at].slice(5));
+  await page.waitForFunction((id) => document.activeElement?.id === id, ids[at + 1]);
+  await page.locator('article').last().getByRole('button').first().focus();
+  const on = await focused(page);
+  if (ids.length > 2) await became(page, ids[at ? 0 : 1].slice(5), 'applied');
+  expect([await page.locator('article').count(), await focused(page)]).toEqual([ids.length - 2, on]);
 }));
 
 const units = (page: Page) => page.evaluate(() => (window as never as { units: { kind: string; payload: { entry?: unknown; entries?: { subject_id: string; layer_id: string }[] } }[][] }).units);

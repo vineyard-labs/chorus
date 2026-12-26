@@ -240,6 +240,27 @@ it('Deleted is said only once it is gone, and nothing can be pressed until then'
   expect(fresh.screen.said).toBeNull(); // not news to who wasn't there
 });
 
+it('a card that goes by itself gives the focus on, if it has it: deleted here, or answered elsewhere', () => {
+  for (const [how, ids, gone, focus] of [
+    ['deleted', ['a', 'b', 'c'], 'b', { card: 'c', top: false }], ['deleted', ['a'], 'a', { card: null, top: true }],
+    ['elsewhere', ['a', 'b', 'c'], 'b', { card: 'c', top: false }], ['elsewhere', ['a'], 'a', { card: null, top: true }],
+  ] as const) {
+    for (const there of [true, false]) {
+      const app = new App(...ids);
+      const desk = new HeldDesk(app, false, undefined, (id) => there && id === gone);
+      desk.show(app.view());
+      if (how === 'deleted') { desk.press(ui.ERASE, ui.cardsOf(desk.screen.section).find((c) => c.id === gone)!); desk.confirm(); }
+      desk.focused();
+      desk.show(app.view());
+      expect(desk.screen.focus).toBeNull();
+      app.states[gone] = how === 'deleted' ? undefined : 'applied';
+      desk.show(app.view());
+      expect([how, there, desk.screen.focus]).toEqual([how, there, there ? focus : null]);
+      expect(ui.appears(desk.screen.section, desk.screen.acted)).toBe(how === 'deleted' || there || ids.length > 1); // the heading is there to get it
+    }
+  }
+});
+
 it('applied or placed elsewhere while it was being deleted', () => {
   for (const state of ['applied', 'replaced'] as const) {
     const { app, desk, again, tap } = open('a', 'b');

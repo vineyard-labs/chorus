@@ -69,7 +69,8 @@ export class HeldDesk {
   private link = 0;
   private arrived = 0;
 
-  constructor(private app: HeldApp, private trash = false, private publish: (s: HeldScreen) => void = () => {}) {}
+  /** `holds`: whether the focus is in that card now. */
+  constructor(private app: HeldApp, private trash = false, private publish: (s: HeldScreen) => void = () => {}, private holds: (card: string) => boolean = () => false) {}
 
   private set(patch: Partial<HeldScreen>): void {
     this.screen = { ...this.screen, ...patch };
@@ -92,6 +93,8 @@ export class HeldDesk {
     if (!view) return;
     const section = this.list(view);
     const cards = ui.cardsOf(section);
+    const before = ui.cardsOf(this.screen.section).map((c) => c.id);
+    const holder = before.find((id) => this.holds(id)); // asked while the page still shows them
     this.set({ section });
     this.tell(view, codes);
     for (const id of [...this.going]) {
@@ -105,11 +108,16 @@ export class HeldDesk {
     for (const c of cards) if (c.deleting) this.going.add(c.id);
     const now = cards.map((c) => c.id);
     if (this.left && !this.left.about.some((id) => now.includes(id))) {
-      const card = ui.focusAfter(this.left.before, this.left.about, now);
+      this.onward(this.left.before, this.left.about, now);
       this.left = null;
-      this.set({ focus: { card, top: card === null } });
-    }
+    } else if (holder && !now.includes(holder)) this.onward(before, [holder], now); // deleted, or answered elsewhere
     this.arrive();
+  }
+
+  /** The focus goes on to the next card, else to the heading, which has to be there for it. */
+  private onward(before: string[], gone: string[], now: string[]): void {
+    const card = ui.focusAfter(before, gone, now);
+    this.set({ focus: { card, top: card === null }, acted: true });
   }
 
   /** The cards, or the rows of Trash. `compare`: only to see whether they are still what they were. */

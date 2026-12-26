@@ -21,7 +21,8 @@
   const trash = !!aside;
   const words = $derived(heldWords(projection));
   let screen = $state.raw<HeldScreen | null>(null);
-  const desk = new HeldDesk(heldApp(() => words), trash, (s) => { screen = s; onscreen?.(s); });
+  const desk = new HeldDesk(heldApp(() => words), trash, (s) => { screen = s; onscreen?.(s); },
+    (id) => !!document.getElementById(`held-${id}`)?.contains(document.activeElement));
   const section = $derived(screen?.section ?? null);
   const cards = $derived(aside?.rows ?? ui.cardsOf(section));
   const groups = $derived(trash ? [{ device: null, apply: null, cards }] : section?.groups ?? []);
