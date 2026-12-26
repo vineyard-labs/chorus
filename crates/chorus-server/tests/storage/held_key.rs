@@ -244,12 +244,12 @@ fn an_interrupted_swap_is_left_as_it_is() {
 
 /// Every command, the server's own and the question itself too.
 #[test]
-fn every_command_says_it_and_changes_nothing() {
+fn every_command_refuses_a_damaged_key_and_changes_nothing() {
     let dir = Dir::new();
     let ask = ["may-use".to_string()];
     let (ok, said) = dir.cli(&ask);
     assert!(ok && said.contains("can use the data"), "{said}");
-    dir.set_key("'0'");
+    dir.set_key("'broken'");
     let before = dir.everything();
     let out = slashes(&dir.root.join("out"));
     let new = slashes(&dir.root.join("new"));
@@ -273,7 +273,7 @@ fn every_command_says_it_and_changes_nothing() {
         "account quota alice 10",
     ] {
         let (ok, said) = dir.cli(&args.split(' ').map(String::from).collect::<Vec<_>>());
-        assert!(!ok && said.contains(NEEDS_UPGRADE) && said.contains("chorus.db"), "{args}: {said}");
+        assert!(!ok && said.contains("is damaged") && said.contains("chorus.db"), "{args}: {said}");
         assert_eq!(dir.everything(), before, "{args}: something was written");
     }
     let (ok, said) = dir.cli(&[ask[0].clone(), "--data".into(), new.clone()]);
@@ -312,8 +312,7 @@ fn a_backup_that_needs_a_newer_program_is_refused_and_stays_verified() {
     refused("restore over", backup::restore_over(&snapshot, &into, Some(&dir.cfg.server.data_dir)).map(drop), &has_it);
     refused("may_use_data", chorus_server::may_use_data(&snapshot).map(drop), &has_it);
     let args = ["restore", "--from", &slashes(&snapshot), "--into", &slashes(&into)].map(String::from);
-    let (ok, said) = dir.cli(&args);
-    assert!(!ok && said.contains(NEEDS_UPGRADE), "{said}");
+
     assert_eq!(dir.everything(), before, "verified.json stays byte for byte, and nothing else appears");
 
     // one that nobody has verified yet is not certified either
@@ -326,7 +325,8 @@ fn a_backup_that_needs_a_newer_program_is_refused_and_stays_verified() {
     let _on = held::enable_ident3_for_test();
     backup::check_restorable(&snapshot, &work).unwrap();
     assert!(snapshot.join("verified.json").exists());
-    backup::restore(&snapshot, &into).unwrap();
+    let (ok, said) = dir.cli(&args);
+    assert!(ok, "{said}");
     assert_eq!(key(&Connection::open(into.join("chorus.db")).unwrap()).as_deref(), Some("5"));
 }
 

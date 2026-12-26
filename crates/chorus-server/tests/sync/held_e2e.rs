@@ -55,7 +55,7 @@ pub(crate) async fn serve(cfg: Config, ident3: bool) -> Srv {
     std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
     let lock = ServerLock::hold(&cfg).unwrap();
     let conn = {
-        let _g = ident3.then(held::enable_ident3_for_test);
+        let _g = held::set_ident3_for_test(ident3);
         chorus_server::open_for_server(&cfg, &lock).unwrap()
     };
     if db::meta(&conn, "instance_id").unwrap().is_none() {
@@ -382,7 +382,7 @@ pub(crate) async fn held_account(d: &mut Dev, names: [&'static str; 4]) -> Setup
 /// every item.
 pub(crate) fn agree(s: &Srv, d: &mut Dev, tag: &str) {
     let acct = d.account();
-    let _g = s.ident3().then(held::enable_ident3_for_test);
+    let _g = held::set_ident3_for_test(s.ident3());
     let conn = s.conn();
     let ledger = held::load_whole_ledger(&conn, &acct).unwrap();
     let want = ledger.as_ref().map(|l| l.items.clone()).unwrap_or_default();
@@ -409,7 +409,7 @@ pub(crate) fn agree(s: &Srv, d: &mut Dev, tag: &str) {
 /// A device may never offer to erase what the server would refuse (at any step, settled or not).
 fn never_erases_more(s: &Srv, d: &mut Dev, tag: &str) {
     let acct = d.account();
-    let _g = s.ident3().then(held::enable_ident3_for_test);
+    let _g = held::set_ident3_for_test(s.ident3());
     let conn = s.conn();
     let ledger = held::load_whole_ledger(&conn, &acct).unwrap();
     let pulling = d.replica.own_scope_pulling();
@@ -429,7 +429,7 @@ pub(crate) fn own_view_holds(s: &Srv, d: &mut Dev, tag: &str) {
     let acct = d.account();
     let scope = d.own_scope();
     {
-        let _g = s.ident3().then(held::enable_ident3_for_test);
+        let _g = held::set_ident3_for_test(s.ident3());
         let ledger = held::load_ledger(&s.conn(), &acct).unwrap();
         let (out, chosen) = match &ledger {
             Some(l) => (
@@ -514,7 +514,7 @@ pub(crate) struct Watch {
 /// what the follower reads (`notifier::follower_view`, its revealed history) and every row kept for
 /// it are searched. When `sees` names a member the follower must see, the check is not vacuous.
 pub(crate) fn follower_never_sees(s: &Srv, w: &Watch, held: &[&str], sees: Option<&str>, tag: &str) {
-    let _g = s.ident3().then(held::enable_ident3_for_test);
+    let _g = held::set_ident3_for_test(s.ident3());
     let conn = s.conn();
     chorus_server::notifier::process_due(&conn, chorus_server::now_ms() + 86_400_000).unwrap();
     let mut rows = follower_rows(&conn, &w.follower);
@@ -602,7 +602,7 @@ pub(crate) async fn caught_up(s: &Srv, d: &mut Dev, ids: &[String]) {
 }
 
 pub(crate) fn held_items(s: &Srv, account: &str) -> Vec<chorus_core::identity::held::HeldItem> {
-    let _g = s.ident3().then(held::enable_ident3_for_test);
+    let _g = held::set_ident3_for_test(s.ident3());
     held::load_whole_ledger(&s.conn(), account).unwrap().map(|l| l.items).unwrap_or_default()
 }
 
@@ -832,7 +832,7 @@ async fn two_hundred_held_erases_get_through_by_themselves() {
 async fn restored(snap: &std::path::Path, root: &common::TestDir, name: &str, ident3: bool) -> Srv {
     let data = root.join(name);
     {
-        let _g = ident3.then(held::enable_ident3_for_test);
+        let _g = held::set_ident3_for_test(ident3);
         backup::restore(snap, &data).unwrap();
     }
     serve(config(data, &root.join("backups")), ident3).await
@@ -840,13 +840,13 @@ async fn restored(snap: &std::path::Path, root: &common::TestDir, name: &str, id
 
 /// A backup of the running server, as `chorus-server backup` makes one (the release gate as the server's).
 pub(crate) fn backup_now(s: &Srv) -> std::path::PathBuf {
-    let _g = s.ident3().then(held::enable_ident3_for_test);
+    let _g = held::set_ident3_for_test(s.ident3());
     backup::create(&s.cfg, None).unwrap()
 }
 
 /// `chorus-server check-backup`: the backup restores and verifies in a scratch directory.
 pub(crate) fn check(s: &Srv, snap: &std::path::Path, root: &common::TestDir) {
-    let _g = s.ident3().then(held::enable_ident3_for_test);
+    let _g = held::set_ident3_for_test(s.ident3());
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     backup::check_restorable(snap, &work).unwrap();
@@ -1142,12 +1142,11 @@ fn visible(s: &Srv, w: &Watch, devices: &mut [&mut Dev]) -> Vec<String> {
     out
 }
 
-/// With `CAP_IDENT3` off, a server whose database has 0049's tables backs up, verifies, restores and
+/// As the release before held review (`CAP_IDENT3` off), a server whose database has 0049's tables backs up, verifies, restores and
 /// serves again, and nothing anyone sees differs: the owner's front, history and lineage, a
 /// follower's view, and every device's (which states `ident3` and gets no held evidence).
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_release_gate_cap_off_backup_verifies_restores_and_nothing_visible_differs() {
-    assert!(!chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&CAP_IDENT3), "the cap is off in this release");
     let root = common::TestDir::new("held-e2e-gate");
     let mut s = serve(config(root.join("a"), &root.join("backups")), false).await;
     let sys = enrol(&s, auth::InviteKind::System, 81, "stars").await;

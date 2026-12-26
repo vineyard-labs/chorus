@@ -42,7 +42,7 @@ fn switch(n: u8) -> serde_json::Value {
 fn live_evidence_reaches_the_own_devices_before_their_ops_and_no_one_else() {
     // devices 2 and 3 are account 1's, 4 is account 9's
     let run = |enabled: bool, caps: [Vec<String>; 3]| {
-        let _g = enabled.then(crate::held::enable_ident3_for_test);
+        let _g = crate::held::set_ident3_for_test(enabled);
         let mut f = Fixture::new(&[1, 9], &[(1, 2), (1, 3), (9, 4)]);
         for (device, caps) in [2, 3, 4].into_iter().zip(caps) {
             set_caps(&f, device, caps);

@@ -2650,7 +2650,7 @@ fn held_review_shows_a_leave_no_sooner() {
                     continue;
                 }
                 let at = format!("{how:?} {stacking} named={named} {held:?}");
-                let _g = held.map(|_| chorus_server::held::enable_ident3_for_test());
+                let _g = chorus_server::held::set_ident3_for_test(held.is_some());
                 let (mut w, kai, june) = slow_world(named);
                 w.rules(json!({"stacking": stacking}), NOW - 1_500);
                 if let Some(waiting) = held {
@@ -2991,7 +2991,7 @@ fn a_late_change_brings_no_redo_forward() {
 fn a_corrected_switch_is_revealed_alike_with_held_review_that_holds_nothing() {
     for named in [false, true] {
         for held in [false, true] {
-            let _g = held.then(chorus_server::held::enable_ident3_for_test);
+            let _g = chorus_server::held::set_ident3_for_test(held);
             let (mut w, kai, june) = slow_world(named);
             w.rules(json!({"stacking": "sequence"}), NOW - 1_500);
             if held {
@@ -3016,7 +3016,7 @@ fn a_corrected_switch_is_revealed_alike_with_held_review_that_holds_nothing() {
 #[test]
 fn held_review_that_holds_nothing_changes_nothing() {
     let run = |seed: u64, stacking: &str, named: bool, held: Option<bool>, corrections: bool| {
-        let _g = held.map(|_| chorus_server::held::enable_ident3_for_test());
+        let _g = chorus_server::held::set_ident3_for_test(held.is_some());
         let (mut w, kai, june) = slow_world(named);
         w.rules(json!({"stacking": stacking}), NOW - 1_500);
         let rin = w.member("Rin", json!({"announce": "everyone"}));

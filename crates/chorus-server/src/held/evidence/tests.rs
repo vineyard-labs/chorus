@@ -169,6 +169,7 @@ fn an_account_without_held_review_sends_no_turn_on() {
 
 #[test]
 fn only_a_device_that_states_ident3_on_a_release_that_enables_it_is_sent_any() {
+    let _off = crate::held::disable_ident3_for_test();
     let ident3 = vec![CAP_IDENT3.to_string()];
     let a = Account::new();
     assert!(!wanted(&ident3), "the release does not enable ident3");

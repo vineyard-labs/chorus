@@ -484,7 +484,7 @@ pub const CAP_IDENT6: &str = "ident6";
 /// `needs_for` choke point without activating `ident4`; R2a2 adds `CAP_IDENT4` atomically with its
 /// server loader and the startup backfill (`accounts::ensure_release_needs`); S1a adds
 /// `CAP_IDENT1`, I2a2c adds `CAP_IDENT3`, I3m adds `CAP_IDENT4M`.
-pub const ENABLED_CAPS_FOR_RELEASE: &[&str] = &[CAP_SEAL1, CAP_IDENT2, CAP_IDENT4];
+pub const ENABLED_CAPS_FOR_RELEASE: &[&str] = &[CAP_SEAL1, CAP_IDENT2, CAP_IDENT3, CAP_IDENT4];
 
 /// Sorted exact capability names a server running this release acknowledges in `welcome` (D-536,
 /// IDENTITY §11.1, SYNC §6.2). The one canonical source for server emission, so no host or server

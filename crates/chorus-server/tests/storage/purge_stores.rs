@@ -530,13 +530,20 @@ fn world() -> World {
     w
 }
 
-/// [`world`] with held review on in A's account, KAI split in two and a switch to KAI after it: held, and what
-/// it says is in every kind of file A exported since.
-fn held_world() -> World {
-    let mut w = world();
+/// Purge coverage plants deliberately inconsistent ledger rows. A restorable
+/// snapshot needs the actual ledger of this account, which has never turned on.
+fn backup_world() -> World {
+    let w = world();
     exec(&w.c, "DELETE FROM front_held", []);
     exec(&w.c, "DELETE FROM identity_ledger_win", []);
     exec(&w.c, "DELETE FROM identity_ledger_checkpoint", []);
+    w
+}
+
+/// [`world`] with held review on in A's account, KAI split in two and a switch to KAI after it: held, and what
+/// it says is in every kind of file A exported since.
+fn held_world() -> World {
+    let mut w = backup_world();
     let at = |n: i64| NOW + 200_000 + n * 1000;
     let entries = json!([{"subject_type": "member", "subject_id": KAI, "layer_id": "front"}]);
     let remap = json!({"effective_at": at(0), "scope": "partial", "entries":
@@ -713,7 +720,7 @@ fn purge_leaves_nothing_in_free_pages_the_wal_or_the_next_backup() {
 /// space; a backup or a pre-migration snapshot must not copy them.
 #[test]
 fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
-    let w = world();
+    let w = backup_world();
     let junk = "zqxjunk ".repeat(600);
     db::set_meta(&w.c, "zqxjunk", &junk).unwrap();
     w.c.execute("DELETE FROM server_meta WHERE key = 'zqxjunk'", []).unwrap();
@@ -1878,7 +1885,7 @@ fn a_scrub_restores_temp_store_even_when_the_previous_directory_is_gone() {
 /// one that predates a purge that already committed, and the purge waits instead of slipping in.
 #[test]
 fn a_purge_cannot_commit_between_the_checks_and_the_publication_of_a_backup() {
-    let w = world();
+    let w = backup_world();
     let live = w.cfg.db_path();
     let attempted = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let seen = attempted.clone();
@@ -1912,7 +1919,7 @@ fn a_purge_cannot_commit_between_the_checks_and_the_publication_of_a_backup() {
 /// the purge immediately deletes the live attachment.
 #[test]
 fn a_pre_purge_snapshot_keeps_its_attachment_until_rotation_while_live_bytes_go() {
-    let mut w = world();
+    let mut w = backup_world();
     let body: &[u8] = b"zqxmblob the attached bytes";
     let hash = format!("{:x}", Sha256::digest(body));
     let backups = w.scratch().join("pre-purge-backups");
@@ -1939,7 +1946,7 @@ fn a_pre_purge_snapshot_keeps_its_attachment_until_rotation_while_live_bytes_go(
 /// directory.
 #[test]
 fn a_backup_that_straddles_a_purge_copies_no_blob_of_it() {
-    let w = world();
+    let w = backup_world();
     let body: &[u8] = b"zqxmblob the attached bytes";
     let hash = format!("{:x}", Sha256::digest(body));
     let pool = w.scratch().join("straddle-pool");
@@ -1959,7 +1966,7 @@ fn a_backup_that_straddles_a_purge_copies_no_blob_of_it() {
 /// entire `.staging-*` directory and hard links) and retried cleanly.
 #[test]
 fn a_purge_during_blob_copy_does_not_leave_purged_bytes_in_backups() {
-    let w = world();
+    let w = backup_world();
     let body: &[u8] = b"zqxmblob the attached bytes";
     let hash = format!("{:x}", Sha256::digest(body));
     let pool = w.scratch().join("during-blob-pool");
@@ -1984,7 +1991,7 @@ fn a_purge_during_blob_copy_does_not_leave_purged_bytes_in_backups() {
 /// failed. An attachment missing without any purge is still an error.
 #[test]
 fn a_purge_unlinking_a_live_attachment_during_the_copy_retries_the_backup() {
-    let w = world();
+    let w = backup_world();
     let body: &[u8] = b"zqxmblob the attached bytes";
     let hash = format!("{:x}", Sha256::digest(body));
     let live_file = w.cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
@@ -3188,7 +3195,7 @@ fn a_purged_message_visibility_keeps_only_mode_not_member_ids() {
 /// backups, a pre-migration snapshot) is under a registered location.
 #[test]
 fn every_file_the_server_writes_is_registered() {
-    let mut w = world();
+    let mut w = backup_world();
     backup::create(&w.cfg, None).unwrap();
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.post_op.clone()), "walk").unwrap();
     // something for the scratch location to hold again after the purge cleared it

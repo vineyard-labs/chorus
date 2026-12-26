@@ -161,6 +161,8 @@ impl Account {
             sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
         };
         let (queue, mut rx) = queue::Queue::new(0, 0);
+        // This synchronous push stands in for both the socket and the writer lane.
+        self.f.s.ident3_for_test.store(crate::held::is_enabled(), Relaxed);
         let ahead = match asks_the_log(&self.f.s, &sess, &ops, restore) {
             true => read_erases_ahead(&self.f.s, &sess, "b", &ops),
             false => Default::default(),
@@ -631,17 +633,17 @@ fn a_quarantined_ledger_admits_no_erase() {
 #[test]
 fn a_push_that_is_refused_anyhow_reads_nothing_ahead() {
     let taken = || crate::db::SNAPSHOTS_TAKEN.get();
-    let mut a = Account::new();
+    let a = Account::new();
     let held = a.held_switch();
     let before = taken();
     let many = (0..=4 * chorus_core::sync::BATCH_OPS).map(|_| a.erase(&lineage(&held))).collect();
     assert!(a.codes(2, many).iter().all(|c| c == "rate_limited"));
     assert_eq!(taken(), before, "too big");
     let erase = a.erase(&lineage(&held));
-    a._ident3 = None;
+    let _off = crate::held::disable_ident3_for_test();
     assert_eq!(a.codes(2, vec![erase.clone()]), ["upgrade_required"]);
     assert_eq!(taken(), before, "off");
-    a._ident3 = Some(crate::held::enable_ident3_for_test());
+    drop(_off);
     assert_eq!(a.codes(2, vec![erase]), ["ok"]);
     assert_eq!(taken(), before + 1, "precondition: it is counted");
 }
@@ -795,9 +797,9 @@ fn erase_of_plan_only_remap_refused_after_release() {
 /// later. (One that is admitted and can't be carried out: `held_purge.rs`.)
 #[test]
 fn unadmitted_erase_refused_cap_off() {
-    let mut a = Account::new();
+    let a = Account::new();
     let (one, two) = (a.held_switch(), a.held_twice());
-    a._ident3 = None;
+    let _off = crate::held::disable_ident3_for_test();
     let state = a.state();
     let answers = a.push(2, vec![a.erase(&lineage(&one))]);
     assert_eq!(codes(&answers), [UPGRADE_REQUIRED]);
@@ -937,7 +939,7 @@ fn every_caller_gets_the_one_answer_about_every_change() {
     ];
     for (what, want) in rows {
         for (by, want) in callers.into_iter().zip(want) {
-            let mut a = Account::new();
+            let a = Account::new();
             let held = a.held_switch();
             let mut item = lineage(&held);
             let write = |sql: &str, op: &str| {
@@ -960,9 +962,7 @@ fn every_caller_gets_the_one_answer_about_every_change() {
             if by == CopyOpen {
                 crate::reconcile::start(&a.f.s.db.write(Class::Other), crate::now_ms()).unwrap();
             }
-            if by == CapOff {
-                a._ident3 = None;
-            }
+            let _off = (by == CapOff).then(crate::held::disable_ident3_for_test);
             let state = a.state();
             let erase = a.erase(&item);
             let got = match by {

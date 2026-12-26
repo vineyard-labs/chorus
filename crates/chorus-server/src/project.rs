@@ -42,8 +42,8 @@ use crate::oplog;
 /// - `4`: projects system.set v2 schedules and recognizes relationship conditions (R2b, 0045).
 /// - `5`: stores every present relationship `condition` value as type-preserving JSON text, so
 ///   v4 databases whose booleans were stored as numeric text `'1'`/`'0'` rebuild on startup (R2b).
-/// - `6`: adds durable held-evidence ledger tables (`0049_identity_held`, I2a2a, D-544; inactive
-///   while `CAP_IDENT3` is off in `ENABLED_CAPS_FOR_RELEASE`).
+/// - `6`: adds durable held-evidence ledger tables (`0049_identity_held`, I2a2a, D-544; active
+///   since release B enabled `CAP_IDENT3`).
 pub const PROJECTION_VERSION: u32 = 6;
 pub const PROJECTION_VERSION_KEY: &str = "projection_version";
 pub const NEEDS_REBUILD_MESSAGE: &str =
@@ -82,9 +82,9 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// Version 5 JSON-encodes every present relationship condition value (v4 stored booleans as
 /// numeric text `'1'`/`'0'` and malformed strings as raw text); it also pins a boolean-conditioned row.
 /// Version 6 adds `identity_ledger_checkpoint`, `front_held`, and `identity_ledger_win` to
-/// `DERIVED`/`RETAINED` (0049, I2a2a, D-544; empty while `CAP_IDENT3` stays off). Re-pinned at 6 when
-/// `front_publication_cache` joined `DERIVED` (I2a2a S2): 0049 is not deployed, and the table is empty
-/// while `CAP_IDENT3` stays off; hashed without it the digest is the old pin (`7d2e43b8`).
+/// `DERIVED`/`RETAINED` (0049, I2a2a, D-544; empty before held review). Re-pinned at 6 when
+/// `front_publication_cache` joined `DERIVED` (I2a2a S2): 0049 was not yet deployed and the table was empty
+/// before held review; hashed without it the digest is the old pin (`7d2e43b8`).
 #[cfg(test)]
 const PROJECTION_GOLDEN_PIN: (u32, &str) = (6, "58a3882709cb71c83479dc81691caf491b26ba196e72de5a6e8edc5c6c10e473");
 

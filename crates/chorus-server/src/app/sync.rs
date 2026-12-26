@@ -1711,7 +1711,7 @@ const MAX_PUSH_OPS: usize = 4 * chorus_core::sync::BATCH_OPS;
 /// and is not refused or held as a whole anyhow. Nothing is read to say so.
 fn asks_the_log(s: &AppState, sess: &ingest::Session, ops: &[Op], restore: bool) -> bool {
     // (the server's switch, as its lanes have it)
-    let on = crate::held::is_enabled() || s.lanes_have_ident3();
+    let on = s.lanes_have_ident3();
     on && !restore
         && ops.len() <= MAX_PUSH_OPS
         && ops.iter().any(chorus_core::identity::held::is_erase)

@@ -38,7 +38,10 @@ async fn e2e_what_an_older_server_refuses_comes_with_the_upgrade() {
 
     // a release without held review, twice, and the app closed in between
     let data = root.join("b");
-    backup::restore(&snap, &data).unwrap();
+    {
+        let _off = held::disable_ident3_for_test();
+        backup::restore(&snap, &data).unwrap();
+    }
     let mut s = serve(config(data, &root.join("backups")), false).await;
     for tag in ["at first", "opened again"] {
         phone.reload();

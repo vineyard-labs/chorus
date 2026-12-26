@@ -61,13 +61,13 @@ fn state(at: &Path) -> State {
 }
 
 fn not_begun() -> State {
-    let caps = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect();
+    let _off = held::disable_ident3_for_test();
+    let caps = held::enabled_caps().into_iter().map(String::from).collect();
     State { key: None, needs: vec![], caps }
 }
 
 fn begun() -> State {
-    let mut caps = not_begun().caps;
-    caps.push("ident3".into());
+    let caps = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect();
     State { key: Some("3".into()), needs: vec!["ident4".into()], caps }
 }
 
@@ -90,7 +90,7 @@ fn older_projections(conn: &Connection) {
 }
 
 /// (the last migration can run twice)
-fn older_schema(conn: &Connection) {
+pub(super) fn older_schema(conn: &Connection) {
     let applied = db::MIGRATIONS.len() - 1;
     db::set_meta(conn, "schema_version", &applied.to_string()).unwrap();
     db::set_meta(conn, "last_migration", db::MIGRATIONS[applied - 1].0).unwrap();

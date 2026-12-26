@@ -27,8 +27,7 @@ fn purge_erases_a_message_its_edits_attachment_and_file() {
     let hash = format!("{:x}", Sha256::digest(body));
     let file = data.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
     {
-        let mut c = db::open(&data.join("chorus.db")).unwrap();
-        db::migrate(&mut c).unwrap();
+        let c = super::started(&data);
         c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
         let (acct, space) = (format!("account:{SYS}"), format!("space:{SPACE}"));
         chorus_server::access::scope::grant(&c, SYS, &acct).unwrap();
@@ -149,8 +148,7 @@ fn purge_removes_a_test_account_and_refuses_an_admin() {
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
     {
-        let mut c = db::open(&data.join("chorus.db")).unwrap();
-        db::migrate(&mut c).unwrap();
+        let c = super::started(&data);
         for (id, admin, handle) in [(ADMIN, true, "owner"), (TEST, false, "tester")] {
             c.execute(
                 "INSERT INTO account(id,kind,handle,is_admin,created_at) VALUES (?1,'system',?2,?3,0)",
@@ -262,8 +260,7 @@ fn purge_refuses_a_database_that_needs_migrating() {
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
     {
-        let mut c = db::open(&data.join("chorus.db")).unwrap();
-        db::migrate(&mut c).unwrap();
+        let c = super::started(&data);
         c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
         let acct = format!("account:{SYS}");
         chorus_server::access::scope::grant(&c, SYS, &acct).unwrap();
@@ -312,8 +309,7 @@ fn purge_lists_archived_before_rebuild_copies_in_report() {
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
     let op_id = {
-        let mut c = db::open(&data.join("chorus.db")).unwrap();
-        db::migrate(&mut c).unwrap();
+        let c = super::started(&data);
         c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
         let acct = format!("account:{SYS}");
         chorus_server::access::scope::grant(&c, SYS, &acct).unwrap();

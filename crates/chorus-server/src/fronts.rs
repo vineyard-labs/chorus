@@ -732,12 +732,15 @@ mod tests {
             conn.execute_batch(sql).unwrap();
         }
         crate::db::set_meta(&conn, "schema_version", "11").unwrap();
+        // Schema 11 predates the held ledger. Only seed it as the older release.
+        let off = crate::held::disable_ident3_for_test();
         let first = insert(
             &conn,
             op(1, BODY, CHORUS, "front.change", json!({"action":"switch","entries":[presence("own","quiet")]})),
             true,
         );
         let before = cached(&conn, BODY).unwrap();
+        drop(off);
         assert_eq!(crate::db::migrate(&mut conn).unwrap(), crate::db::MIGRATIONS.len() - 11);
         assert_eq!(cached(&conn, BODY).unwrap(), before);
         assert_current(&conn, BODY, &[first]);

@@ -2024,8 +2024,7 @@ fn the_cli_refuses_a_device_invite_for_a_suspended_account() {
     let data = root.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     {
-        let mut c = db::open(&data.join("chorus.db")).unwrap();
-        db::migrate(&mut c).unwrap();
+        let c = super::started(&data);
         for who in [ALICE, BOB] {
             c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
         }
@@ -2070,8 +2069,7 @@ fn the_cli_stores_the_id_a_device_invite_names() {
     std::fs::create_dir_all(&data).unwrap();
     let id = "018bcfe5-6800-74e4-a4a5-0c19156f8c3c";
     {
-        let mut c = db::open(&data.join("chorus.db")).unwrap();
-        db::migrate(&mut c).unwrap();
+        let c = super::started(&data);
         c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','alice',0)", [id]).unwrap();
     }
     std::fs::write(

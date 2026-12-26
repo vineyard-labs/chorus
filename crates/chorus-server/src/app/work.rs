@@ -101,12 +101,13 @@ impl Shared {
         .await?)
     }
 
-    /// Whether this server's lane tasks run with `ident3` on (tests only; always false otherwise).
+    /// Whether this server's lane tasks run with held review on: the release's own switch, which a test can set for
+    /// one server (`ident3_for_test`).
     pub(super) fn lanes_have_ident3(&self) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         return self.ident3_for_test.load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(any(test, feature = "test-hooks")))]
-        false
+        crate::held::is_enabled()
     }
 }
 
@@ -120,7 +121,7 @@ fn run_in_lane<T>(
     work: impl FnOnce() -> T,
 ) -> T {
     #[cfg(any(test, feature = "test-hooks"))]
-    let _ident3 = ident3.then(crate::held::enable_ident3_for_test);
+    let _ident3 = crate::held::set_ident3_for_test(ident3);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = ident3;
     let mut held = Some(permit);

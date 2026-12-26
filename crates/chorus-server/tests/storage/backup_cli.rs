@@ -425,16 +425,11 @@ fn a_restore_of_a_snapshot_with_a_broken_schema_row_publishes_nothing() {
 /// plain path so the operator can find it if a migration fails.
 #[test]
 fn the_backup_before_a_migration_logs_the_copy_and_writes_it() {
-    let fixture = Fixture::at_schema(3);
+    let fixture = Fixture::new();
     // This test exercises pre-migration backup during schema migration without a projection rebuild.
     {
         let conn = db::open(&fixture.root.join("data").join("chorus.db")).unwrap();
-        db::set_meta(
-            &conn,
-            chorus_server::project::PROJECTION_VERSION_KEY,
-            &chorus_server::project::PROJECTION_VERSION.to_string(),
-        )
-        .unwrap();
+        super::held_begin::older_schema(&conn);
     }
     let marker = "synthetic-backup-dir-marker";
     let backups = fixture.root.join(format!("backups-{marker}"));

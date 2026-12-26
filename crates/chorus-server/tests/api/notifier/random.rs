@@ -620,7 +620,7 @@ const AFTER_ALL: usize = 11;
 const LONG_AFTER: usize = 12;
 
 fn history(seed: u64, named: bool, collapse: bool, held: bool, steps: usize) -> History {
-    let _g = held.then(held::enable_ident3_for_test);
+    let _g = held::set_ident3_for_test(held);
     let (mut w, kai, june) = slow_world(named);
     let [rin, lee, old] = ["Rin", "Lee", "Old"].map(|name| w.member(name, json!({"announce": "everyone"})));
     let stacking = if collapse { "collapse" } else { "sequence" };

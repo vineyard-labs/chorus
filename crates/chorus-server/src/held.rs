@@ -90,8 +90,8 @@ fn is_suppressed_for_import() -> bool {
     SUPPRESS_IMPORTING.with(Cell::get)
 }
 
-/// Whether held-evidence processing is active (`CAP_IDENT3` in `ENABLED_CAPS_FOR_RELEASE`, or
-/// enabled via `enable_ident3_for_test` in tests while `CAP_IDENT3` remains off for deploy #1/#2).
+/// Whether held-evidence processing is active: `CAP_IDENT3` in `ENABLED_CAPS_FOR_RELEASE`, unless this thread judges
+/// data of the release before ([`as_it_was_written`]) or a test says otherwise ([`set_ident3_for_test`]).
 pub fn is_enabled() -> bool {
     if OFF_HERE.with(Cell::get) {
         return false;
@@ -143,6 +143,12 @@ impl Drop for Ident3Guard {
 pub fn enable_ident3_for_test() -> Ident3Guard {
     let prev = IDENT3_OVERRIDE.with(|c| c.replace(Some(true)));
     Ident3Guard { prev, _not_send: std::marker::PhantomData }
+}
+
+/// Held review on, or off as in the release before, on the current thread until the guard is dropped.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_ident3_for_test(on: bool) -> Ident3Guard {
+    if on { enable_ident3_for_test() } else { disable_ident3_for_test() }
 }
 
 /// The other way round: as a release that does not run held review.

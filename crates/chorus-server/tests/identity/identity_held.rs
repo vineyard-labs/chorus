@@ -1448,6 +1448,7 @@ fn d546_unrelated_purged_pref_and_pre0049_tombstone_do_not_quarantine_and_repair
 
     // Phase 1: cap OFF — purge an unrelated pref ("theme") + plant a pre-0049 bare pref tombstone.
     {
+        let _off = held::disable_ident3_for_test();
         let (_l, mut conn) = env.open_server();
         let (s1, _) = make_account(&conn, &acct, "alice");
         seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin")], 20);
@@ -2174,7 +2175,8 @@ fn restored_front_rename_does_not_leak_to_notification_or_follower_view() {
 
 #[test]
 fn cap_off_post_window_restore_end_of_front_clears_follower_and_space() {
-    // CAP_IDENT3 stays OFF (production today)!
+    // as in the release before held review
+    let _off = held::disable_ident3_for_test();
     let env = Env::new("m2-cap-off-restore");
     let (_l, conn) = env.open_server();
     let (acct, follower, space_id) = (uid(1), uid(2), uid(3));
@@ -2216,7 +2218,8 @@ fn cap_off_post_window_restore_end_of_front_clears_follower_and_space() {
 
 #[test]
 fn holds_on_refused_while_cap_off() {
-    // CAP_IDENT3 stays OFF!
+    // as in the release before held review
+    let _off = held::disable_ident3_for_test();
     let env = Env::new("m4-holds-on-refused");
     let (_l, conn) = env.open_server();
     let acct = uid(1);
@@ -2233,6 +2236,7 @@ fn holds_on_refused_while_cap_off() {
 /// where the server has it off: none was accepted there (D-556).
 #[test]
 fn remap_with_a_plan_refused_until_held_review_is_on() {
+    let _off = held::disable_ident3_for_test();
     let env = Env::new("plan-refused-cap-off");
     let (_l, conn) = env.open_server();
     let acct = uid(1);
@@ -2471,7 +2475,7 @@ fn held_hot_path_long_history_budget() {
     // switch p50, read p50, switch p95, read p95, ledger p50 (µs), and how often the 100 rounds folded the
     // whole history, for the ledger or for the publication row
     let measure = |kind: &str, history: u64, cap: bool| -> [u128; 6] {
-        let _g = cap.then(held::enable_ident3_for_test);
+        let _g = held::set_ident3_for_test(cap);
         let env = Env::new(&format!("bench-{history}-{kind}-{cap}"));
         let (_l, conn) = env.open_server();
         let acct = uid(1);
@@ -2610,7 +2614,7 @@ fn held_hot_path_long_history_budget() {
         let limit = limited.contains(&kind);
         let sizes: &[u64] = if limit { &[1_000, 10_000] } else { &[10_000] };
         for &history in sizes {
-            // the same account with held review off: what it pays today
+            // the same account with held review off: what it paid before held review
             for cap in if limit { [false, true].as_slice() } else { &[true] } {
                 let [sw, rd, sw95, rd95, led, whole] = measure(kind, history, *cap);
                 if kind == "push500" {

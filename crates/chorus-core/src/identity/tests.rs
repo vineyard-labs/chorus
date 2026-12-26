@@ -1246,12 +1246,13 @@ fn a_release_caps_change_rebuilds_the_graph() {
         !reused_equals_fresh(&reuse_config(1, Some(DEPLOY5_RELEASE)), "c1", 300, "sol", &mut cache),
         "and so does a rollback"
     );
-    // The default is the shipped release, which carries ident4 since R2a2: the same caps as
-    // IDENT4_RELEASE, so it rebuilds after the rollback and is then reused by the explicit set.
-    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache), "the shipped release");
+    // The default and the explicit shipped set agree, including held review.
+    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache));
+    let shipped = reuse_config(1, Some(crate::sync::ENABLED_CAPS_FOR_RELEASE));
+    assert!(reused_equals_fresh(&shipped, "c1", 300, "sol", &mut cache));
     assert!(
-        reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache),
-        "the shipped release is ident4's"
+        !reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache),
+        "rolling back ident3 rebuilds"
     );
 }
 

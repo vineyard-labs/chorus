@@ -178,6 +178,7 @@ fn cli_exports_each_format_for_only_the_requested_account() {
     let source = seed();
     db::backup_to(&source, &root.join("chorus.db")).unwrap();
     drop(source);
+    drop(super::started(&root));
     let config = format!("[server]\ndata_dir = '{}'\n", root.to_string_lossy().replace('\\', "/"));
     std::fs::write(root.join("chorus.toml"), config).unwrap();
     for kind in ["full", "csv", "sqlite"] {
