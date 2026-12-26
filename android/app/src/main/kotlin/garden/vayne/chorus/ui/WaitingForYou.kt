@@ -1,5 +1,13 @@
 package garden.vayne.chorus.ui
 
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.toSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -119,8 +127,43 @@ internal class HeldSession : androidx.lifecycle.ViewModel() {
     }
 }
 
+/** Query the old rows immediately before the desk publishes a shorter list. TalkBack can move
+ * independently of input focus, including to a button inside the card. */
+internal class HeldRowFocus {
+    private val rows = mutableMapOf<String, LayoutCoordinates>()
+    private var keyboard: String? = null
+
+    fun holder(root: View): String? {
+        val node = root.accessibilityNodeProvider?.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            ?: return keyboard
+        val bounds = android.graphics.Rect()
+        node.getBoundsInScreen(bounds)
+        @Suppress("DEPRECATION")
+        node.recycle()
+        if (bounds.isEmpty) return null
+        val center = Offset(bounds.exactCenterX(), bounds.exactCenterY())
+        return rows.entries.firstOrNull { (_, coordinates) ->
+            coordinates.isAttached && coordinates.screenToLocal(center) in
+                androidx.compose.ui.geometry.Rect(Offset.Zero, coordinates.size.toSize())
+        }?.key
+    }
+
+    @Composable
+    fun row(id: String): Modifier {
+        DisposableEffect(id) {
+            onDispose {
+                rows.remove(id)
+                if (keyboard == id) keyboard = null
+            }
+        }
+        return Modifier.onGloballyPositioned { rows[id] = it }.onFocusChanged {
+            if (it.hasFocus) keyboard = id else if (keyboard == id) keyboard = null
+        }.focusGroup()
+    }
+}
+
 /** A list of held changes: what its desk shows, where the focus can go, and what a press does. */
-internal class HeldPage(val screen: HeldScreen, val heading: FocusTargetHandle, val card: (String) -> FocusTargetHandle,
+internal class HeldPage(val screen: HeldScreen, val rows: HeldRowFocus, val heading: FocusTargetHandle, val card: (String) -> FocusTargetHandle,
     val press: (String, HeldCard?, List<HeldCard>) -> Unit, val leave: () -> Unit)
 
 /** "Waiting for you" on Front history. [leave]: back to the history alone. */
@@ -133,12 +176,12 @@ internal class WaitingForYou(val appears: Boolean, val page: HeldPage, val leave
 @Composable
 internal fun rememberWaiting(chorus: Chorus, model: Model, link: Long, list: LazyListState, leave: () -> Unit): WaitingForYou {
     val page = rememberHeld(chorus, model, trash = false, list, link)
-    return WaitingForYou(page.screen.section?.appears(link != 0L || page.screen.acted) == true, page) { page.leave(); leave() }
+    return WaitingForYou(page.screen.acted || page.screen.section?.appears(link != 0L) == true, page) { page.leave(); leave() }
 }
 
 /** The desk of one of the two lists, with everything it asks. [list]: what the focus scrolls. */
 @Composable
-internal fun rememberHeld(chorus: Chorus, model: Model, trash: Boolean, list: LazyListState, link: Long = 0): HeldPage {
+internal fun rememberHeld(chorus: Chorus, model: Model, trash: Boolean, list: LazyListState, link: Long = 0, needle: String = ""): HeldPage {
     val view = LocalHeldView.current
     val context = LocalContext.current
     val host = remember(context) {
@@ -163,12 +206,29 @@ internal fun rememberHeld(chorus: Chorus, model: Model, trash: Boolean, list: La
     val input = LocalInputModeManager.current
     val focus = LocalFocusManager.current
     val root = LocalView.current
+    val rows = remember(desk) { HeldRowFocus() }
+    DisposableEffect(desk, root, needle) {
+        desk.focusedCard = { rows.holder(root) }
+        desk.visibleCard = { !trash || it.matches(needle) }
+        onDispose { desk.focusedCard = { null }; desk.visibleCard = { true } }
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(screen.focus, screen.ask) {
         val to = screen.focus?.takeIf { screen.ask == null } ?: return@LaunchedEffect
         // not in this effect, which starts again once the desk forgets it
         scope.launch {
             if (to.top) list.scrollToItem(0)
+            else if (to.card != null) {
+                // Lazy rows beyond the viewport have no focus target until scrolled into view.
+                val key = if (trash) "aside:${to.card}" else "held:${to.card}"
+                if (list.layoutInfo.visibleItemsInfo.none { it.key == key }) {
+                    val items = screen.section?.groups.orEmpty().flatMap { group ->
+                        (if (trash) emptyList() else listOf(null)) + group.cards.filter(desk.visibleCard).map { it.opId }
+                    }
+                    val at = items.indexOf(to.card)
+                    if (at >= 0) list.scrollToItem(1 + at)
+                }
+            }
             returnFocus({ to.card?.let(::handle) ?: heading }, focus, root, lifecycle, context, input.inputMode == InputMode.Keyboard)
         }
         desk.focused()
@@ -197,7 +257,7 @@ internal fun rememberHeld(chorus: Chorus, model: Model, trash: Boolean, list: La
         is HeldAsk.Erase -> HeldConfirm(HeldUi.ERASE_ASK, HeldUi.ERASE, true, desk::close, { act(desk::confirm) })
         is HeldAsk.DiscardAll -> HeldConfirm(HeldUi.DISCARD_ASK, HeldUi.DISCARD_ALL, true, desk::close, { act(desk::confirm) })
     }
-    return HeldPage(screen, heading, ::handle, { label, card, cards -> act { desk.press(label, card, cards) } }, desk::leave)
+    return HeldPage(screen, rows, heading, ::handle, { label, card, cards -> act { desk.press(label, card, cards) } }, desk::leave)
 }
 
 @Composable
@@ -286,7 +346,7 @@ private fun HeldRow(card: HeldCard, w: HeldPage) {
     val p = LocalChorusPalette.current
     var all by rememberSaveable { mutableStateOf(false) }
     FormCard {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(w.rows.row(card.opId).fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(Modifier.fillMaxWidth().focusReturnTarget(w.card(card.opId)).focusable().semantics(mergeDescendants = true) {},
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(card.title, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)

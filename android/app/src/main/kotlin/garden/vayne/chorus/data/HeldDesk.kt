@@ -68,6 +68,8 @@ internal data class HeldScreen(
 internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = false) {
     private val state = MutableStateFlow(HeldScreen())
     val screen: StateFlow<HeldScreen> = state
+    var focusedCard: () -> String? = { null }
+    var visibleCard: (HeldCard) -> Boolean = { true }
 
     private class Seen(val view: JSONObject, val people: Set<String>, val known: HeldKnown, val erasable: Set<String>)
     private class Sent(val press: String, val ops: List<String>, val changes: Set<String>)
@@ -102,18 +104,28 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         val tell = sent?.let { said(it, view) }
         if (mine != turn) return
         val now = section.cards.map { it.opId }
+        val previous = state.value
+        val before = previous.section?.cards.orEmpty().map { it.opId }
+        val holder = if (previous.ask == null && before.any { it !in now }) focusedCard()?.takeIf { it in before && it !in now } else null
         gone(view)
         val refused = section.cards.firstOrNull { it.problem != null && going.remove(it.opId) }
         section.cards.filter { it.deleting }.forEach { going += it.opId }
         state.update { it.copy(section = section) }
         tell?.invoke()
         if (refused != null) state.update { it.copy(said = null, error = refused.problem) }
-        left?.takeIf { (_, about) -> now.none { it in about } }?.let { (before, about) ->
+        val departed = left?.takeIf { (_, about) -> now.none { it in about } }
+        if (departed != null) {
             left = null
-            val next = HeldUi.focusAfter(before, about, now)
-            state.update { it.copy(focus = HeldFocus(next, top = next == null)) }
+            onward(departed.first, departed.second, section)
+        } else if (holder != null) {
+            onward(before, setOf(holder), section)
         }
         arrive()
+    }
+
+    private fun onward(before: List<String>, about: Set<String>, section: HeldSection) {
+        val next = HeldUi.focusAfter(before, about, section.cards.filter(visibleCard).map { it.opId })
+        state.update { it.copy(focus = HeldFocus(next, top = next == null), acted = true) }
     }
 
     /** A banner or a row in Notifications led here, the time [at] (0: nothing did). Once: not again after a rotation. */

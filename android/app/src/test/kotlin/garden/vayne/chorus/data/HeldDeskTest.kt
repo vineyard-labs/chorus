@@ -361,6 +361,22 @@ class HeldDeskTest {
         assertEquals("a press compares the cards, and asks once for the list it leaves", listOf("held:b"), app.asked)
     }
 
+    @Test fun onlyTheCardHoldingFocusPassesItOn() = desk("a", "b", "c") { desk, app ->
+        desk.focusedCard = { "b" }
+        app.states.remove("a")
+        desk.again(app)
+        assertNull(desk.now.focus)
+        app.states.remove("b")
+        desk.again(app)
+        assertEquals(HeldFocus("c"), desk.now.focus)
+        desk.focused()
+        desk.focusedCard = { "c" }
+        app.states.remove("c")
+        desk.again(app)
+        assertEquals(HeldFocus(top = true), desk.now.focus)
+        assertTrue(desk.now.acted)
+    }
+
     @Test fun aQuestionStaysAndTheFocusGoesBack() = desk("a", "b") { desk, app ->
         desk.press(HeldUi.MORE, desk.card("a"), emptyList())
         desk.again(app)
