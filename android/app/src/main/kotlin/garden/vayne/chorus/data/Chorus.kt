@@ -673,6 +673,7 @@ class Chorus private constructor(private val ctx: Context) {
         if (!r.dismissIssue(id)) return@withContext
         try { store.save(r.takeRecordChanges()) } catch (e: Exception) { storageFailed(e); throw e }
         refreshIssues(r)
+        rebuild() // the held card may have lost its deletion refusal
         // a retry refused again and then discarded was never fixed
         if (_fixedIssues.value.any { it.opId == id }) {
             _fixedIssues.value = _fixedIssues.value.filter { it.opId != id }

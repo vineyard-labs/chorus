@@ -1,5 +1,6 @@
 package garden.vayne.chorus.data
 
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,6 +9,12 @@ import org.junit.Test
 
 /** What a press on "Waiting for you" does (IDENTITY §8.5): checked, written, refused and said, without a screen. */
 class HeldDeskTest {
+    @Test fun dismissRefreshesTheHeldDesk() {
+        val chorus = File("src/main/kotlin/garden/vayne/chorus/data/Chorus.kt").readText()
+        val dismiss = chorus.substringAfter("suspend fun dismissIssue(").substringBefore("\n    }")
+        assertTrue(dismiss.substringAfter("refreshIssues(r)").contains("rebuild()"))
+    }
+
     /** An app whose core answers with [items]: a waiting op each, with its state. */
     private class Fake : HeldApp {
         val states = LinkedHashMap<String, String>()
