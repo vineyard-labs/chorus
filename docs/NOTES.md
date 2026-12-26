@@ -1089,3 +1089,56 @@ Merge them before the next rule is added there, in a commit of its own:
 - keep only entries without `came` and `went` in `waited` and `handed` (D-549's newer changes, which `waits_on` leaves out);
 - drop `more`, `nows` and `over` from `undo`, and hand its sorted chain to `waits_on`, which saves the second read too;
 - first run the random test (`tests/api/notifier/random.rs`) with both, asserting that they agree.
+
+If the reveals are derived anew instead (next section), neither is needed.
+
+## A switch without news leaves no row: a simpler model for reveals (D-554, 2026-12-26, Claude Opus 5.6)
+
+**The fault.** A friend's reveals are rows, one for each switch that had something to tell them. A switch that had not
+(the same people again, or a redo of one that is there already) has no row. `notifier::undo` patches the rows, so it can't see
+such a switch, neither when it is undone nor when it is why somebody is still in front. Two things follow:
+
+- Too little: the friend doesn't see somebody who is in front, until the next switch that reaches them. Shortest: switch
+  to Kai, switch to Kai again within the delay, undo the first. Or two equal mistakes, undone oldest first.
+- Up to one delay early: switch to Rin twice, undo the first, add Kai, redo the first, undo the second. Rin comes with
+  Kai, not a whole delay after the redo (NOTIFICATIONS §3: a redo counts from when it was made).
+
+Undoing the newest first is right in the histories tried here, and neither kind was seen without equal switches or a
+redo. Two ignored tests hold the histories: `an_undo_after_a_switch_without_news_shows_who_is_in_front` (random seeds 891
+and 1402, and the shortest of each kind) and `who_is_left_by_a_redo_alone_waits_the_usual_delay_from_it` (seed 1386). The
+random model excuses the first kind in its short form (`unsaid`), so it finds few of them. Spaces have no rows and compare
+views, so they show the right people.
+
+**What doesn't work.** Both were built and taken out again:
+
+- Letting an undo also bring back whoever is in front and in the undone row, or in one that stands. It mended 891 and 1402,
+  but in 86 somebody came five minutes too soon, since the undone switch had no row and the reveal kept its old time; and
+  two equal mistakes still failed, since the row that brought them had been rewritten meanwhile.
+- Taking whom the undone switch brought out of the `before` of the rows after it. It mended 1386, but not the short history
+  above, and it is wrong when somebody left and came back by a switch that stands: they went missing from the `before` of
+  the row after that one. `unpack_one_pass_equals_n_passes` finds it (`Both`, seed 10); the notifier's own tests do not.
+
+**The simpler model.** Derive what waits, never patch it. For each friend and front keep one record for each switch, with
+news or not, written once: the op, when it happened and arrived, its alert, its random draws, and whom this friend might be
+told of then (D-531). After every op, build the waiting line anew:
+
+1. Take the front's history as it stands, without the undone switches.
+2. For each person who may be seen, and who differs from what the friend sees: the last standing switch that turned them.
+3. They are due when that switch asked; an extra delay lasts until then, a newer standing `now` ends it; an undo,
+   a redo or a correction that changed the answer gives a usual delay from when it was made.
+4. `collapse`: one reveal at the latest of these times. `sequence`: one for each switch, in order.
+
+What the friend sees in the end is then who is in front and may be seen, by construction. The order of undos can't matter,
+except for the delay in 3. The random test's own model (`Person`, `Reason`) already works like this, and is a start.
+
+**What it replaces.** `undo`, `waits_on`, `Queued::keep` and `carry`, the branch in `queue_for_front` that rewrites the last
+row, and the fields `before`, `base`, `carries`, `handed`, `lost`, `came`, `went` and `undone`; for spaces `Wait` with
+`ended`, if they use the same function with their own delay. What was told stays as it is, and so do alerts, digests and the rules at the time of the reveal
+(`Sharing::seen_now`).
+
+**What it costs.** A migration (a table of records; reveals that wait at the deploy keep their time as a floor until told). A
+record for each switch and friend, also without news. The history since the oldest thing still open is read after each op, so
+SPEC §9's budget for 5,000 queued ops and a remap that undoes thousands need measuring first. Two hard parts: a correction
+brings nobody in, so the history must say whether somebody is there by a switch or by a correction of one; and a held switch
+placed anew is still the same switch. Run both side by side under the random test before the switch-over, and let every
+difference be explained.

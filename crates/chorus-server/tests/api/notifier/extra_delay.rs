@@ -74,6 +74,17 @@ impl Waits {
         self.w.body(self.named, "retract", json!({"target_op_id": op}), at);
     }
 
+    fn redo(&mut self, op: &str, at: i64) {
+        self.w.body(self.named, "unretract", json!({"target_op_id": op}), at);
+    }
+
+    /// The worker looks every fifteen seconds until `to`.
+    fn runs(&self, from: i64, to: i64) {
+        for at in (from..=to).step_by(15_000) {
+            notifier::process_due(&self.w.c, at).unwrap();
+        }
+    }
+
     fn amend(&mut self, op: &str, mut to: Value, at: i64) {
         to["target_op_id"] = json!(op);
         self.w.body(self.named, "amend", to, at);
@@ -1044,4 +1055,100 @@ fn a_space_keeps_the_extra_delay_of_a_held_switch_placed_twice() {
         h.send("add", &["June"], "default", CAME + 8 * MINUTE);
         assert!(h.space().1.unwrap() < CAME + 8 * MINUTE + SETTLE + 24 * MINUTE, "{at}: June by another switch");
     }
+}
+
+/// **Known fault, not fixed** (docs/NOTES.md, "A switch without news leaves no row"): random history 1386, with
+/// `sequence`. Rin came by a switch that is undone and redone, and by another in between. That one undone too, they are
+/// there by the redo, which counts from when it was made (NOTIFICATIONS §3): they should come a whole delay after it, but
+/// come with Kai, ten minutes early.
+#[test]
+#[ignore = "known fault, see docs/NOTES.md"]
+fn who_is_left_by_a_redo_alone_waits_the_usual_delay_from_it() {
+    let mut wrong = Vec::new();
+    for named in [false, true] {
+        let mut h = known(named);
+        h.sequence();
+        h.send("switch", &[], "default", CAME);
+        notifier::process_due(&h.w.c, CAME + HOUR).unwrap();
+        assert!(h.w.sorted_view().is_empty(), "precondition");
+        let at = |minute: i64| CAME + 2 * HOUR + minute * MINUTE;
+        h.send("add", &["June"], "default", at(0));
+        let left = h.send("remove", &["June"], "default", at(2));
+        h.runs(at(2), at(182));
+        h.undo(&left, at(182));
+        let rin = h.send("add", &["Rin"], "default", at(183));
+        h.send("add", &["Lee"], "default", at(191));
+        let other = h.send("switch", &["Rin"], "default", at(192));
+        h.undo(&rin, at(204));
+        h.send("add", &["Kai"], "default", at(211));
+        h.runs(at(211), at(221));
+        h.redo(&rin, at(221));
+        h.runs(at(221), at(225));
+        h.undo(&other, at(225));
+        h.runs(at(225), at(221) + USUAL - 1);
+        if h.w.sorted_view().contains(&"Rin".to_string()) {
+            wrong.push(format!("named {named}: too soon"));
+        }
+        h.runs(at(221) + USUAL, at(225) + USUAL);
+        assert_eq!(h.w.sorted_view(), ["June", "Kai", "Lee", "Rin"], "named {named}");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// **Known faults, not fixed** (docs/NOTES.md, "A switch without news leaves no row"). Somebody in front isn't shown
+/// until the next switch, or comes a few minutes early, once a switch that had told the friend nothing is undone or
+/// redone. The first two are random histories 891 and 1402, and the next two the shortest of their kind.
+#[test]
+#[ignore = "known fault, see docs/NOTES.md"]
+fn an_undo_after_a_switch_without_news_shows_who_is_in_front() {
+    let shown = |what: &str, h: &Waits, at: i64, then: &[&str]| {
+        notifier::process_due(&h.w.c, at + USUAL).unwrap();
+        let seen = h.w.sorted_view();
+        if seen == then { None } else { Some(format!("{what}: {seen:?}, not {then:?}")) }
+    };
+    let mut wrong = Vec::new();
+    for named in [false, true] {
+        let mut h = known(named);
+        let first = h.send("add", &["Kai"], "default", CAME);
+        h.undo(&first, CAME + 7 * MINUTE);
+        let second = h.send("add", &["Kai"], "default", CAME + 8 * MINUTE);
+        let june = h.send("add", &["June"], "default", CAME + 15 * MINUTE);
+        h.redo(&first, CAME + 21 * MINUTE);
+        h.undo(&second, CAME + 33 * MINUTE);
+        h.send("add", &["June"], "default", CAME + 40 * MINUTE);
+        h.undo(&june, CAME + 53 * MINUTE);
+        wrong.extend(shown("891", &h, CAME + 53 * MINUTE, &["June", "Kai", "Lee", "Rin"]));
+
+        let mut h = known(named);
+        h.send("add", &["June"], "extra_delay", CAME);
+        let now = h.send("switch", &["Rin", "Lee"], "now", CAME + 6 * MINUTE);
+        notifier::process_due(&h.w.c, CAME + 7 * MINUTE).unwrap();
+        let same = h.send("switch", &["Rin", "Lee"], "default", CAME + 61 * MINUTE);
+        h.undo(&now, CAME + 65 * MINUTE);
+        h.undo(&same, CAME + 74 * MINUTE);
+        h.send("remove", &["Rin"], "default", CAME + 83 * MINUTE);
+        h.redo(&same, CAME + 89 * MINUTE);
+        h.undo(&same, CAME + 106 * MINUTE);
+        wrong.extend(shown("1402", &h, CAME + 106 * MINUTE, &["June", "Lee"]));
+
+        let mut h = known(named);
+        let first = h.send("switch", &["Kai"], "default", CAME);
+        h.send("switch", &["Kai"], "default", CAME + MINUTE);
+        h.undo(&first, CAME + 2 * MINUTE);
+        wrong.extend(shown("the same switch twice", &h, CAME + 2 * MINUTE, &["Kai"]));
+
+        let mut h = known(named);
+        let first = h.send("switch", &["Kai"], "default", CAME);
+        let second = h.send("switch", &["Kai"], "default", CAME + MINUTE);
+        h.undo(&first, CAME + 2 * MINUTE);
+        h.send("add", &["June"], "default", CAME + 3 * MINUTE);
+        let redone = CAME + 13 * MINUTE;
+        h.redo(&first, redone);
+        h.undo(&second, CAME + 14 * MINUTE);
+        notifier::process_due(&h.w.c, redone + USUAL - 1).unwrap();
+        if h.w.sorted_view().contains(&"Kai".to_string()) {
+            wrong.push("a redo: Kai comes too soon".into());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
