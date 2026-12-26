@@ -1141,6 +1141,7 @@
       "input": {
         "issues": [
           {
+            "held": "sw-9",
             "id": "i-1",
             "kind": "front.review_resolve",
             "scope": "account:acct",
@@ -1152,6 +1153,7 @@
             "message": ""
           },
           {
+            "held": "sw-9",
             "id": "i-2",
             "kind": "front.review_resolve",
             "scope": "account:acct",
@@ -1269,6 +1271,7 @@
       "input": {
         "issues": [
           {
+            "held": "sw-9",
             "id": "i-1",
             "kind": "front.review_resolve",
             "scope": "account:acct",
@@ -1280,6 +1283,7 @@
             "message": ""
           },
           {
+            "held": "sw-8",
             "id": "i-2",
             "kind": "front.review_resolve",
             "scope": "account:acct",
@@ -1387,6 +1391,7 @@
             "at": 2000,
             "code": "already_applied",
             "entity_id": null,
+            "held": "rm-1",
             "id": "i-1",
             "kind": "front.review_resolve",
             "member_id": null,
@@ -1482,6 +1487,7 @@
             "at": 2000,
             "code": "forbidden",
             "entity_id": null,
+            "held": "rm-1",
             "id": "i-1",
             "kind": "front.review_resolve",
             "member_id": null,
@@ -1493,6 +1499,7 @@
             "at": 2000,
             "code": "already_applied",
             "entity_id": null,
+            "held": "rm-1",
             "id": "i-2",
             "kind": "front.review_resolve",
             "member_id": null,
@@ -1551,6 +1558,7 @@
             "at": 2000,
             "code": "already_erased",
             "entity_id": "acct",
+            "held": "sw-9",
             "id": "i-1",
             "kind": "front.change",
             "member_id": null,
@@ -1639,6 +1647,7 @@
       "input": {
         "issues": [
           {
+            "held": "sw-9",
             "id": "i-1",
             "kind": "front.change",
             "scope": "account:acct",
@@ -1780,6 +1789,7 @@
             "at": 2000,
             "code": "forbidden",
             "entity_id": "acct",
+            "held": "sw-9",
             "id": "i-1",
             "kind": "front.change",
             "member_id": null,
@@ -1797,6 +1807,7 @@
             "at": 2000,
             "code": "unit_refused",
             "entity_id": "acct",
+            "held": "sw-9",
             "id": "i-2",
             "kind": "front.change",
             "member_id": null,
@@ -1814,6 +1825,7 @@
             "at": 2000,
             "code": "unit_refused",
             "entity_id": null,
+            "held": "sw-9",
             "id": "i-3",
             "kind": "front.review_resolve",
             "member_id": null,
@@ -1825,6 +1837,7 @@
             "at": 2000,
             "code": "unit_refused",
             "entity_id": null,
+            "held": "sw-9",
             "id": "i-4",
             "kind": "front.review_resolve",
             "member_id": null,
@@ -1907,6 +1920,7 @@
             "at": 2000,
             "code": "already_erased",
             "entity_id": "acct",
+            "held": "sw-9",
             "id": "i-1",
             "kind": "front.change",
             "member_id": null,
@@ -1924,6 +1938,7 @@
             "at": 2000,
             "code": "unit_refused",
             "entity_id": null,
+            "held": "sw-9",
             "id": "i-2",
             "kind": "front.review_resolve",
             "member_id": null,
@@ -1943,6 +1958,340 @@
             "ids": ["i-1", "i-2"],
             "title": "Change not placed",
             "lines": ["This change was deleted forever on another device."],
+            "confirm": null,
+            "retry": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "Body refused with a placement",
+      "why": "one card for the held change they are about, whatever of it was refused",
+      "core": {
+        "log": [
+          {
+            "id": "rm-9",
+            "kind": "remap.create",
+            "entity_id": "r9",
+            "payload": {
+              "effective_at": 1000,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "kit"
+                  ],
+                  "to": [
+                    "kb",
+                    "kc"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "visibility": {
+                "mode": "private"
+              },
+              "companion_ids": []
+            }
+          },
+          {
+            "id": "on",
+            "kind": "pref.set",
+            "payload": {
+              "device": "",
+              "key": "identity.holds_on",
+              "value": true
+            }
+          },
+          {
+            "id": "sw-9",
+            "kind": "front.change",
+            "entity_id": "acct",
+            "device_id": "phone",
+            "at": 2000,
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "kit",
+                  "layer_id": "front",
+                  "is_primary": true
+                }
+              ]
+            },
+            "restored": true
+          },
+          {
+            "id": "r-0",
+            "kind": "front.review_resolve",
+            "device_id": "tablet",
+            "restored": true,
+            "payload": {
+              "review_id": "held:sw-9#lineage",
+              "resolution": "discard"
+            }
+          }
+        ],
+        "wrote": [
+          {
+            "ops": [
+              {
+                "id": "i-0",
+                "kind": "front.define",
+                "scope": "account:acct",
+                "entity_id": "acct",
+                "payload": {
+                  "name": "Body"
+                }
+              },
+              {
+                "id": "i-1",
+                "kind": "front.change",
+                "scope": "account:acct",
+                "entity_id": "acct",
+                "payload": {
+                  "action": "add",
+                  "entry": {
+                    "subject_type": "member",
+                    "subject_id": "kb",
+                    "layer_id": "front",
+                    "is_primary": true
+                  },
+                  "effective_at": 2000,
+                  "history_only": true,
+                  "replaces": [
+                    "held:sw-9#lineage"
+                  ]
+                }
+              },
+              {
+                "id": "i-2",
+                "kind": "front.change",
+                "scope": "account:acct",
+                "entity_id": "acct",
+                "payload": {
+                  "action": "add",
+                  "entry": {
+                    "subject_type": "member",
+                    "subject_id": "kc",
+                    "layer_id": "front",
+                    "is_primary": false
+                  },
+                  "effective_at": 2000,
+                  "history_only": true,
+                  "replaces": [
+                    "held:sw-9#lineage"
+                  ]
+                }
+              },
+              {
+                "id": "i-3",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {
+                  "review_id": "held:sw-9#lineage",
+                  "resolution": "replaced",
+                  "by": [
+                    "i-1",
+                    "i-2"
+                  ]
+                }
+              },
+              {
+                "id": "i-4",
+                "kind": "front.review_resolve",
+                "scope": "account:acct",
+                "entity_id": null,
+                "payload": {
+                  "review_id": "held:sw-9#restored",
+                  "resolution": "apply"
+                }
+              }
+            ],
+            "refused": {
+              "i-0": {
+                "code": "forbidden",
+                "message": ""
+              }
+            }
+          }
+        ]
+      },
+      "input": {
+        "issues": [
+          {
+            "at": 2000,
+            "code": "forbidden",
+            "entity_id": "acct",
+            "held": "sw-9",
+            "id": "i-0",
+            "kind": "front.define",
+            "member_id": null,
+            "message": "",
+            "payload": {
+              "name": "Body"
+            },
+            "scope": "account:acct"
+          },
+          {
+            "at": 2000,
+            "code": "unit_refused",
+            "entity_id": "acct",
+            "held": "sw-9",
+            "id": "i-1",
+            "kind": "front.change",
+            "member_id": null,
+            "message": "A change it goes with was refused: ",
+            "payload": {
+              "action": "add",
+              "effective_at": 2000,
+              "entry": {
+                "is_primary": true,
+                "layer_id": "front",
+                "subject_id": "kb",
+                "subject_type": "member"
+              },
+              "history_only": true,
+              "replaces": [
+                "held:sw-9#lineage"
+              ]
+            },
+            "scope": "account:acct"
+          },
+          {
+            "at": 2000,
+            "code": "unit_refused",
+            "entity_id": "acct",
+            "held": "sw-9",
+            "id": "i-2",
+            "kind": "front.change",
+            "member_id": null,
+            "message": "A change it goes with was refused: ",
+            "payload": {
+              "action": "add",
+              "effective_at": 2000,
+              "entry": {
+                "is_primary": false,
+                "layer_id": "front",
+                "subject_id": "kc",
+                "subject_type": "member"
+              },
+              "history_only": true,
+              "replaces": [
+                "held:sw-9#lineage"
+              ]
+            },
+            "scope": "account:acct"
+          },
+          {
+            "at": 2000,
+            "code": "unit_refused",
+            "entity_id": null,
+            "held": "sw-9",
+            "id": "i-3",
+            "kind": "front.review_resolve",
+            "member_id": null,
+            "message": "A change it goes with was refused: ",
+            "payload": {
+              "by": [
+                "i-1",
+                "i-2"
+              ],
+              "resolution": "replaced",
+              "review_id": "held:sw-9#lineage"
+            },
+            "scope": "account:acct"
+          },
+          {
+            "at": 2000,
+            "code": "unit_refused",
+            "entity_id": null,
+            "held": "sw-9",
+            "id": "i-4",
+            "kind": "front.review_resolve",
+            "member_id": null,
+            "message": "A change it goes with was refused: ",
+            "payload": {
+              "resolution": "apply",
+              "review_id": "held:sw-9#restored"
+            },
+            "scope": "account:acct"
+          }
+        ],
+        "names": {
+          "kit": "Kit",
+          "kb": "Kb",
+          "kc": "Kc",
+          "kai": "Kai",
+          "fern": "Fern",
+          "moss": "Moss"
+        },
+        "groups": {
+          "g1": "Cats"
+        },
+        "remaps": [
+          {
+            "id": "r9",
+            "plan": null,
+            "unpacked": null
+          }
+        ],
+        "held_ops": {
+          "sw-9": {
+            "at": 2000,
+            "change": {
+              "action": "switch",
+              "based_on": null,
+              "entries": [
+                {
+                  "is_primary": true,
+                  "layer_id": "front",
+                  "subject_id": "kit",
+                  "subject_type": "member"
+                }
+              ],
+              "note": null,
+              "notify": "default"
+            },
+            "device_id": "phone",
+            "entity_id": "acct",
+            "id": "sw-9",
+            "kind": "front.change",
+            "payload": {
+              "action": "switch",
+              "entries": [
+                {
+                  "is_primary": true,
+                  "layer_id": "front",
+                  "subject_id": "kit",
+                  "subject_type": "member"
+                }
+              ]
+            },
+            "retracted": false
+          }
+        }
+      },
+      "expect": {
+        "cards": [
+          {
+            "ids": [
+              "i-0",
+              "i-1",
+              "i-2",
+              "i-3",
+              "i-4"
+            ],
+            "title": "Change not saved",
+            "lines": [
+              "Not saved. Look at it again in Waiting for you."
+            ],
             "confirm": null,
             "retry": false
           }

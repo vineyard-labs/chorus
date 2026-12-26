@@ -85,16 +85,6 @@ object SyncIssues {
     const val APPLIED = "already_applied"
     const val ERASED = "already_erased"
 
-    /** The held change an item is of: a held item's id is `held:<op>`, or `held:<op>#<reason>`. */
-    private fun heldOp(item: String): String? = item.takeIf { it.startsWith("held:") }?.removePrefix("held:")?.substringBefore('#')
-
-    /** The held change an issue is about: an answer to it, or what was to take its place. */
-    private fun about(issue: SyncIssue): String? = when (issue.kind) {
-        "front.review_resolve" -> heldOp(issue.payload.optString("review_id"))
-        "front.change" -> issue.payload.idsOf("replaces").firstNotNullOfOrNull(::heldOp)
-        else -> null
-    }
-
     /** Whether a card about this one needs the remap list or the held view to say what it is about. */
     fun needsRemaps(issue: SyncIssue): Boolean = issue.kind.startsWith("remap.")
 
@@ -108,7 +98,7 @@ object SyncIssues {
         fun changes(p: JSONObject) = p.rowsOf("entries").map { RemapChange.read(it).line(::name) }
         // one card for a held change, whatever of it was refused: its answers (D-547), what was to take its place, and the
         // answer that said so. Let go of as one
-        val groups = issues.groupBy { i -> about(i)?.let { "change $it" } ?: "issue ${i.id}" }
+        val groups = issues.groupBy { i -> i.held?.let { "change $it" } ?: "issue ${i.id}" }
         return groups.values.map { group ->
             val issue = group.first()
             val p = issue.payload
@@ -131,7 +121,7 @@ object SyncIssues {
                         Card(group, title(issue, model), listOfNotNull(line, sentence(issue.message)), more = changes(p), confirm = LET_GO)
                     else Card(group, title(issue, model), listOf(line), why(issue.code, issue.message), retry = true, dismiss = false)
                 }
-                about(issue) != null -> when {
+                issue.held != null -> when {
                     // the change is gone, so it can't be looked at again
                     group.any { it.code == ERASED } -> Card(group, "Change not placed", listOf(HeldUi.ERASED_ELSEWHERE))
                     group.any { it.code == APPLIED } -> Card(group, "Change not deleted", listOf(HeldUi.NOT_ERASED))
