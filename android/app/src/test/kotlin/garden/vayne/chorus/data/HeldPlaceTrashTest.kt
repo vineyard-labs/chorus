@@ -125,7 +125,8 @@ class HeldPlaceTrashTest {
     private fun ops(p: HeldPlacing, picks: Map<String, List<HeldPick>>) = "abcdefg".map { "$it" }.iterator().let { ids -> HeldPlace.ops(p, picks, "acct", true, ids::next) }
 
     @Test fun placementLimitMatchesCore() {
-        val core = File(System.getProperty("chorus.fixtures")).parentFile.resolve("crates/chorus-core/src/sync.rs").readText()
+        val fixtures = File(requireNotNull(System.getProperty("chorus.fixtures")))
+        val core = requireNotNull(fixtures.parentFile).resolve("crates/chorus-core/src/sync.rs").readText()
         val limit = Regex("""pub const MAX_UNIT: usize = (\d+);""").find(core)!!.groupValues[1]
         val source = File("src/main/kotlin/garden/vayne/chorus/data/HeldPlace.kt").readText()
         assertTrue(source.lineSequence().any { it.trim() == "private const val MAX_UNIT = $limit" })
