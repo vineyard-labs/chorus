@@ -2966,14 +2966,12 @@ impl MemStore {
     /// awaiting copy is settled with content (its marker goes in the same change).
     ///
     /// So it is also the one way a change deleted for good comes back: the server was restored to before the
-    /// erase, and its own record does not name it (IDENTITY §8.7). Only the evidence of this epoch says that
-    /// the server has it as deleted ([`MemStore::put_row`] asks it again); a tombstone from another is a copy
-    /// like any other, or this device alone would go on without a change that everybody else has.
+    /// erase, and its own record does not name it (IDENTITY §8.7). A tombstone this device has from before is a copy
+    /// like any other, or it alone would go on without a change that everybody else has. If the server does have it
+    /// as deleted, the evidence of this epoch says so, and [`MemStore::put_row`] asks that.
     fn put_remote_record(&mut self, record: Record) {
         let id = &record.id;
-        if self.ops.get(id).is_some_and(|r| self.erased_for_good(r.op()))
-            && !self.held_sync.as_ref().is_some_and(|h| h.erases(&record))
-        {
+        if self.ops.get(id).is_some_and(|r| self.erased_for_good(r.op())) {
             self.ops.remove(id);
         }
         if self.rejected.remove(id).is_some()
