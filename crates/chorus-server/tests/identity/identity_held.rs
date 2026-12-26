@@ -2226,7 +2226,8 @@ fn holds_on_refused_while_cap_off() {
 
 /// Step 1 review L1: while held review is off, on the server or for the account (step 2 review L1),
 /// nothing would unpack a remap's plan, so the header is refused where the turn-on is, with the code a
-/// device keeps the op for; a plain remap is as before, and a restore puts back what was accepted once.
+/// device keeps the op for; a plain remap is as before. A restore puts back what was accepted once, but not
+/// where the server has it off: none was accepted there (D-556).
 #[test]
 fn remap_with_a_plan_refused_until_held_review_is_on() {
     let env = Env::new("plan-refused-cap-off");
@@ -2250,12 +2251,21 @@ fn remap_with_a_plan_refused_until_held_review_is_on() {
     assert_eq!(rows(), 0, "nothing is projected from it");
     push(&conn, &s1, split_op(&s1, 32, &uid(132), &kit, &kb, &kc, 0), now, false);
     chorus_server::reconcile::start(&conn, now).unwrap();
-    push(&conn, &s1, header(33), now, true);
-    assert_eq!(rows(), 2, "a plain remap, and one a restore put back");
+    let copy = |n: u64| {
+        let mut o = header(n);
+        (o.account_id, o.occurred_at, o.received_at) = (Some(acct.clone()), Some(o.device_at), Some(o.device_at));
+        o
+    };
+    let (ack, accepted) = ingest::accept(&conn, &s1, copy(33), now, true).unwrap();
+    let error = ack.error.expect("a restore copy waits too (D-556)");
+    assert_eq!((error.code.as_str(), error.retry), (chorus_core::sync::UPGRADE_REQUIRED, false));
+    assert!(accepted.is_none());
+    assert_eq!(rows(), 1, "the plain remap");
     drop(conn);
     // where held review runs, the account's own turn-on comes first
     let _g = held::enable_ident3_for_test();
     let conn = chorus_server::db::open(&env.cfg.db_path()).unwrap();
+    push(&conn, &s1, header(33), now, true);
     let (ack, accepted) = ingest::accept(&conn, &s1, header(34), now, false).unwrap();
     let error = ack.error.expect("refused before the turn-on");
     assert_eq!((error.code.as_str(), error.retry), (chorus_core::sync::UPGRADE_REQUIRED, false));

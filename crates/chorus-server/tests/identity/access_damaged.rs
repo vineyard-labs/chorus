@@ -2699,6 +2699,13 @@ fn refusal_table(label: &str) -> RefusalTable {
     RefusalTable { w, rows, order, echo, now, replay_ids }
 }
 
+/// Held review on, for the rows whose op means something only there: with it off they are refused before their
+/// site is asked (`held::waits_for_held_review`, D-556).
+fn held_review_for(site: chorus_server::perms::RefusalSite) -> Option<impl Drop> {
+    use chorus_server::perms::RefusalSite::{HeldErase, ReplacesErased};
+    matches!(site, HeldErase | ReplacesErased).then(chorus_server::held::enable_ident3_for_test)
+}
+
 /// Review r8 (Kimi) high 1 widened, review r9 (Kimi) medium 3, `ACCESS.md` §2.2: every **classified
 /// refusal site** answers in a restore replay exactly what the reference's `Mode::Replay` answers.
 /// The rows are not a hand list: the loop iterates `perms::RefusalSite::ALL` (the registry the
@@ -2717,6 +2724,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     assert!(owner_questions.is_empty(), "no row waits on an owner question (Q60 is D-485): {owner_questions:?}");
 
     for (site, row) in rows {
+        let _on = held_review_for(site);
         let label = format!("{} ({})", row.label, site.label());
         let who = match row.who {
             "alpha" => a.clone(),
@@ -2808,6 +2816,7 @@ fn refusal_of_answers_as_judge_did() {
         if matches!(site, RefusalSite::SealGate | RefusalSite::LevelGate) {
             continue;
         }
+        let _on = held_review_for(*site);
         let label = format!("{} ({})", row.label, site.label());
         let who = t.account(row.who);
         let dev = row.device.unwrap_or_else(|| t.w.dev_for(&who)).to_string();
@@ -2940,6 +2949,7 @@ fn held_erased(w: &mut FixtureWorld, op: &str) {
 /// not or was never the account's; a copy of the tombstone itself is refused whoever wrote the op.
 #[test]
 fn restore_copies_of_a_held_erase_match_the_reference() {
+    let _on = chorus_server::held::enable_ident3_for_test();
     let mut w = FixtureWorld::new("herase");
     let (a, b) = (w.alpha.clone(), w.bravo.clone());
     let (sc_a, sc_b) = (format!("account:{a}"), format!("account:{b}"));

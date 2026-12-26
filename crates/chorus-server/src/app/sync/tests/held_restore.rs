@@ -887,7 +887,7 @@ fn the_operators_purges_that_the_backup_lacks_are_named() {
     assert!(line.starts_with("warning") && [&run, &pending].iter().all(|r| line.contains(*r)), "{line}");
     assert_eq!(b.stored(&shown.id).unwrap().payload, shown.payload, "named, not done again");
     // the unfinished one has a record now, which is not that of a finished one and says nothing of the content
-    assert_eq!(replayed.unfinished, [pending.clone()]);
+    assert_eq!(replayed.unfinished, std::slice::from_ref(&pending));
     assert!(said.iter().any(|l| l.contains("unfinished_run") && l.contains(&pending)), "{said:?}");
     let recorded = |a: &Account| {
         let log = log_text(&data(a));
