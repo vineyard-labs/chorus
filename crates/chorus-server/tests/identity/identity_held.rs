@@ -795,8 +795,8 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     drop((conn_d, lock_d));
 
     // Part B (Opus L3): Pre-0049 database (at migration 0048) upgraded to 0049 preserves existing
-    // front history for an inactive account AND handles an account with pre-existing `holds_on`
-    // cleanly via repair/backfill.
+    // front history for an inactive account AND handles an account with a `holds_on` that has no
+    // checkpoint cleanly via repair.
     let upg_env = Env::new("pre0049-upgrade");
     let db_path = upg_env.cfg.db_path();
     let acct_holds = uid(2);
@@ -811,6 +811,9 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
         }
         chorus_server::db::set_meta(&conn, "schema_version", &pre_count.to_string()).unwrap();
         chorus_server::db::set_meta(&conn, "projection_version", "5").unwrap();
+        // held review began here: a turn-on without its checkpoint is damage. (Without the key the start would
+        // refuse the data, D-558: `storage/held_begin.rs`.)
+        chorus_server::db::set_meta(&conn, held::ACTIVATED_SEQ, "0").unwrap();
         let (sa, _) = make_account(&conn, &acct, "alice");
         let (sb, _) = make_account(&conn, &acct_holds, "bob");
         // Inactive account: member.create + switch.
@@ -860,9 +863,9 @@ fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
     assert!(held::load_ledger(&conn_u, &acct).unwrap().is_none(), "pre-0049 account without t_held stays inactive");
     assert_eq!(own_body_ids(&conn_u, &acct), vec![kit.clone()], "Opus L3: pre-0049 inactive front history preserved");
     assert_eq!(published_body_ids(&conn_u, &acct), vec![kit], "Opus L3: pre-0049 inactive publication preserved");
-    // Account with pre-0049 holds_on (without checkpoint backfill) fails closed on publication while
+    // Account with pre-0049 holds_on (without its checkpoint) fails closed on publication while
     // preserving owner's front history (D-546), and repair restores full active checkpoint + publication.
-    assert!(is_quarantined(&conn_u, &acct_holds), "uncheckpointed holds_on fails closed until backfill/repair");
+    assert!(is_quarantined(&conn_u, &acct_holds), "uncheckpointed holds_on fails closed until repair");
     assert_eq!(own_body_ids(&conn_u, &acct_holds), vec![moss.clone()], "Opus L3 / D-546: owner history preserved");
     assert!(
         published_body_ids(&conn_u, &acct_holds).is_empty(),

@@ -460,7 +460,7 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
   step: rewrite the Android file for the deploy and build the web app as usual.
 - Migrations are forward-only, run automatically on start after the pre-migration backup.
 - **Data with held changes (D-556).** The first release that runs held changes writes `held_activated_seq` into the
-  database when it first starts. From then on **there is no way back to an older program or an older copy of the
+  database when its server first starts, before it serves anything. From then on **there is no way back to an older program or an older copy of the
   database**:
   - Never put back a `pre-migrate-<ms>.db` or another copy from before. What everybody wrote since would be gone from
     the server.
@@ -472,6 +472,15 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
     may-use --data /opt/chorus/data`.
   - A backup of such data that is refused with that sentence is a good backup. It stays marked as verified; restore it
     with a program that supports held changes.
+  - **Start the server first after that upgrade.** Until it has started once, `rebuild`, `check`, `backup`, `purge` and
+    the other commands say "held changes have not begun on this data yet: start the server once, then run this again"
+    and change nothing. A backup from before the upgrade is checked and restored as usual; the restored copy begins
+    when its server starts (D-558).
+  - "This data has N records of held changes, but held changes never began on it" means that the data is from a test
+    version, or damaged. The new program doesn't start on it and has changed nothing. Go on with the version that ran
+    before, and don't try to repair it by hand.
+  - `held_changes_since_seq` in `GET /admin/health` says whether held changes have begun here: `null` is no, a number
+    is the last op from before.
 
   The scripts ask by themselves. `deploy-linux.ps1` (also with `-NoBuild`) asks the program in the bundle it sends,
   before the bundle's `install.sh` runs (`scripts/ask-linux-bundle.sh`). A program without `may-use` is refused if the
@@ -490,7 +499,8 @@ scratch left by an older build's check is owner-only and safe to delete by hand.
 - `GET /admin/health`: DB/WAL size, op count (maintained on every insert, not counted per request),
   connected devices, pending notifications, suspended accounts, remaps whose plan the last start had no
   time to unpack or that failed (`remaps_waiting_to_unpack`; the next start goes on, and the log names
-  what failed), ntfy reachability, last backup,
+  what failed), whether held changes have begun here and after which op (`held_changes_since_seq`, §6), ntfy
+  reachability, last backup,
   last error, and the disk alarm (§7 below).
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so

@@ -2220,6 +2220,8 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         let held_table_allowed = matches!(
             rel,
             "crates/chorus-server/src/held.rs"
+                // counts their rows, on data that held review never ran on (D-558)
+                | "crates/chorus-server/src/held/activation.rs"
                 | "crates/chorus-server/src/project.rs"
                 | "crates/chorus-server/src/exports.rs"
                 | "crates/chorus-server/src/data_locations.rs"

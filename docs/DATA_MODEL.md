@@ -963,7 +963,8 @@ CREATE TABLE export_job (                           -- the export bundle (0008, 
   created_at INTEGER NOT NULL, finished_at INTEGER, expires_at INTEGER, downloaded_at INTEGER
 );
 CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- schema_version, instance_id, …
--- held_activated_seq: held review has run on this data, since this op number. A program without it refuses the data (D-556)
+-- held_activated_seq: held review has run on this data, since this op number. Written once, by the first server start
+-- with held review, together with every account's needs (D-558). A program without it refuses the data (D-556)
 ```
 
 ### 4.1 Visibility JSON

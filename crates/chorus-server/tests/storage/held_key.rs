@@ -14,9 +14,9 @@ use chorus_server::{backup, db, project, server_lock::ServerLock};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
-struct Dir {
-    root: PathBuf,
-    cfg: Config,
+pub(super) struct Dir {
+    pub(super) root: PathBuf,
+    pub(super) cfg: Config,
 }
 
 impl Drop for Dir {
@@ -35,7 +35,7 @@ fn slashes(path: &Path) -> String {
 
 impl Dir {
     /// A data directory a server has started on, with one account.
-    fn new() -> Dir {
+    pub(super) fn new() -> Dir {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("held-key-{:016x}", rand::random::<u64>()));
         let mut cfg = Config::default();
         cfg.server.data_dir = root.join("data");
@@ -54,12 +54,12 @@ impl Dir {
         dir
     }
 
-    fn serve(&self) -> anyhow::Result<Connection> {
+    pub(super) fn serve(&self) -> anyhow::Result<Connection> {
         let lock = ServerLock::hold(&self.cfg)?;
         chorus_server::open_for_server(&self.cfg, &lock)
     }
 
-    fn db(&self) -> PathBuf {
+    pub(super) fn db(&self) -> PathBuf {
         self.cfg.db_path()
     }
 
@@ -92,7 +92,7 @@ impl Dir {
 
     /// Every file and folder, with what is in it. Not the lock file and SQLite's index of the log, which only
     /// say who has the database open.
-    fn everything(&self) -> BTreeMap<String, Vec<u8>> {
+    pub(super) fn everything(&self) -> BTreeMap<String, Vec<u8>> {
         fn walk(at: &Path, found: &mut BTreeMap<String, Vec<u8>>) {
             for entry in fs::read_dir(at).unwrap().flatten() {
                 let path = entry.path();
@@ -120,13 +120,13 @@ fn set_key(db: &Path, value: &str) {
         .unwrap();
 }
 
-fn key(conn: &Connection) -> Option<String> {
+pub(super) fn key(conn: &Connection) -> Option<String> {
     db::meta(conn, ACTIVATED_SEQ).unwrap()
 }
 
 /// Refused because held review ran on it, with the sentence and the path.
 #[track_caller]
-fn refused<T>(what: &str, got: anyhow::Result<T>, path: &Path) {
+pub(super) fn refused<T>(what: &str, got: anyhow::Result<T>, path: &Path) {
     let Err(error) = got else { panic!("{what}: went on") };
     assert!(
         matches!(error.downcast_ref::<CannotUse>(), Some(CannotUse::NeedsUpgrade(p)) if p == path),
@@ -135,10 +135,10 @@ fn refused<T>(what: &str, got: anyhow::Result<T>, path: &Path) {
     assert_eq!(error.to_string(), format!("{NEEDS_UPGRADE} ({})", path.display()), "{what}");
 }
 
-type Way = (&'static str, fn(&Dir) -> anyhow::Result<()>);
+pub(super) type Way = (&'static str, fn(&Dir) -> anyhow::Result<()>);
 
 /// Every way into a data directory, in the process.
-const WAYS: &[Way] = &[
+pub(super) const WAYS: &[Way] = &[
     ("db::open", |d| db::open(&d.db()).map(drop)),
     ("db::open_existing", |d| db::open_existing(&d.db()).map(drop)),
     ("open_for_server", |d| d.serve().map(drop)),

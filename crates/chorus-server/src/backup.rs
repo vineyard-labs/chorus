@@ -1206,7 +1206,9 @@ fn may_use_staged(database: &Path, from: &Path) -> Result<(), StageFailure> {
         .map_err(anyhow::Error::from)
         .and_then(|conn| crate::held::may_use(&conn, &from.join(DATABASE_NAME)));
     asked.map_err(|error| match error.downcast_ref::<crate::held::CannotUse>() {
-        Some(crate::held::CannotUse::NeedsUpgrade(_)) => StageFailure::Infra(error),
+        Some(crate::held::CannotUse::NeedsUpgrade(_) | crate::held::CannotUse::NeverBegan { .. }) => {
+            StageFailure::Infra(error)
+        }
         Some(crate::held::CannotUse::Damaged(_)) => StageFailure::Defect(error),
         None => StageFailure::after_checksum("the snapshot's database could not be read", error),
     })
@@ -1284,6 +1286,9 @@ fn stage(
     if integrity != "ok" {
         return Err(StageFailure::Defect(anyhow::anyhow!("SQLite integrity check failed")));
     }
+    // one that held review never ran on is checked as the release that made it checks it (D-558)
+    let as_written = crate::held::as_it_was_written(&conn)
+        .map_err(|error| StageFailure::after_checksum("the snapshot's database could not be read", error))?;
     // a snapshot from an older build: bring the copy (never the snapshot) to this schema first
     db::migrate(&mut conn).map_err(|error| {
         StageFailure::after_checksum("the snapshot's database could not be migrated to this version", error)
@@ -1305,6 +1310,7 @@ fn stage(
             }
         })?;
     }
+    drop(as_written);
     let restored = (|| -> anyhow::Result<Restored> {
         // I2a2c step 9: before the fence and the new branch, which the backup's own deletions don't know
         let held = match purpose {

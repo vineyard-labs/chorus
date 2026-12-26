@@ -21,7 +21,8 @@ mod activation;
 pub mod evidence;
 pub(crate) mod publication;
 mod repair;
-pub use activation::{ACTIVATED_SEQ, CannotUse, NEEDS_UPGRADE, may_use, may_use_file};
+pub use activation::{ACTIVATED_SEQ, CannotUse, NEEDS_UPGRADE, began_at, may_use, may_use_file};
+pub(crate) use activation::{as_it_was_written, begin, must_have_begun};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use publication::{
     builds_for_test as publication_builds_for_test, row_is_current_for_test as publication_row_is_current_for_test,
@@ -44,6 +45,22 @@ thread_local! {
     #[cfg(any(test, feature = "test-hooks"))]
     static IDENT3_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static SUPPRESS_IMPORTING: Cell<bool> = const { Cell::new(false) };
+    static OFF_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Held review is off on this thread for as long as this lives: see [`as_it_was_written`], which alone makes one.
+pub(crate) struct HeldOff(bool);
+
+impl HeldOff {
+    fn new() -> HeldOff {
+        HeldOff(OFF_HERE.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for HeldOff {
+    fn drop(&mut self) {
+        OFF_HERE.with(|c| c.set(self.0));
+    }
 }
 
 /// RAII guard suppressing held-ledger reads/quarantine while `import_account` stages ops
@@ -68,6 +85,9 @@ fn is_suppressed_for_import() -> bool {
 /// Whether held-evidence processing is active (`CAP_IDENT3` in `ENABLED_CAPS_FOR_RELEASE`, or
 /// enabled via `enable_ident3_for_test` in tests while `CAP_IDENT3` remains off for deploy #1/#2).
 pub fn is_enabled() -> bool {
+    if OFF_HERE.with(Cell::get) {
+        return false;
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(v) = IDENT3_OVERRIDE.with(Cell::get) {
         return v;
@@ -1522,11 +1542,9 @@ fn is_simple_live_front_op(o: &Op) -> bool {
 
 /// Why `account`'s op `o` may not be stored yet: it means something only where held review runs.
 ///
-/// While the server has it off ([`is_enabled`]) that is a turn-on (it would be stored without its checkpoint, Opus
-/// M4) or its tombstone, a remap with a plan (D-548), a held decision and a placement (`front.review_resolve` and
-/// `front.change` v2). A `preserved` restore copy of one is refused too (D-556): no server took one while held
-/// review was off, so the data a program without it may use ([`may_use`]) has none, and the first start with
-/// it finds none.
+/// While the server has it off ([`is_enabled`]) that is each op that [`activation::only_held_review`] names. A
+/// `preserved` restore copy of one is refused too (D-556): no server took one while held review was off, so the data
+/// a program without it may use ([`may_use`]) has none, and the first start with it finds none ([`begin`]).
 ///
 /// With held review on, a remap with a plan waits for the account's turn-on ([`has_checkpoint`]), or it would be
 /// projected while nothing unpacks it, and its archives would come long after, with the turn-on. A preserved copy
@@ -1537,13 +1555,11 @@ pub fn waits_for_held_review(
     o: &Op,
     preserved: bool,
 ) -> anyhow::Result<Option<&'static str>> {
-    let plan = o.kind == "remap.create" && o.v >= 2;
     if !is_enabled() {
-        let held_only = plan
-            || (o.v == 2 && matches!(o.kind.as_str(), "front.review_resolve" | "front.change"))
-            || (o.kind == "pref.set" && pref_payload_is_holds_on_or_tombstone(o.v, &o.payload));
+        let held_only = activation::only_held_review(&o.kind, o.v, &o.payload);
         return Ok(held_only.then_some("held review is not enabled on this server yet"));
     }
+    let plan = o.kind == "remap.create" && o.v >= 2;
     let too_early = plan && !preserved && !has_checkpoint(conn, account)?;
     Ok(too_early.then_some("held review is not turned on for this account yet"))
 }

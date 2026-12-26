@@ -2365,7 +2365,7 @@ where time(x) is x's effective time (effective_at, else occurred_at) as amended 
     `front::reviews`). Holding switches needs Body on named fronts: the first `ident6` feature
     configures Body with a `front.define`, asking first, as FRONTS says the first added front does.
   - **Which program may use the data (D-556).** The first release that runs held review writes
-    `server_meta.held_activated_seq` at its first start, in one transaction with the first evidence. It is the
+    `server_meta.held_activated_seq` at its first start, before there can be any evidence (below). It is the
     server's, not an account's: neither a watermark nor a switch, and never taken away. A program with held review
     off refuses data that has it, whatever it says, before it writes, copies, checks or restores anything;
     `held::may_use` alone answers (D-443). While held review is off, a server stores nothing that only held review
@@ -2373,6 +2373,19 @@ where time(x) is x's effective time (effective_at, else occurred_at) as amended 
     It answers `upgrade_required`, to a restore copy too, and refuses an import that has one
     (`held::waits_for_held_review`). The device keeps the op and sends it again at a later Welcome. So the first
     start with held review finds none of them.
+  - **The first start with held review (D-558, `held::begin`).** Before the server serves anything, one immediate
+    transaction writes what every account needs under this release's capabilities (§11.1) and the key, whose value is
+    the log's last op number. A stop before the commit leaves neither, and the next start does it; after it no start
+    writes the key again, moves it or takes it away. It comes after the migrations and after a purge that was cut
+    short, and before the ledger is read. A rebuild that the same start swaps in, before it or after it, keeps both.
+    **Nothing is worked out for the past:** no checkpoint is seeded. If data without the key has anything that only
+    held review understands (one of the ops above, or a row of the ledger's own tables), no release made it, and it is
+    refused before any write (`CannotUse::NeverBegan`). A checkpoint that is missing once the key is there is damage,
+    as on any other day (D-544).
+  - **Only a server begins it.** A command (`rebuild`, `migrate`, `check`, `backup`, `purge`, an import) on data
+    without the key says to start the server once, and changes nothing. A backup without the key is checked as
+    the release that wrote it would check it, with held review off for that check alone, stays as it is, and the
+    restored copy gets the key at its first start.
 - Not judged: ops without a `seq` (they show provisionally on the device that wrote them and move
   to "Waiting for you" if their ack says held).
 

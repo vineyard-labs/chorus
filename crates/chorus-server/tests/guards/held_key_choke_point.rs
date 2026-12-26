@@ -113,6 +113,51 @@ fn the_key_is_read_in_one_module() {
     assert!(elsewhere.is_empty(), "the key is read outside held/activation.rs:\n{}", elsewhere.join("\n"));
 }
 
+/// Who may call what `held/activation.rs` has: the start that begins it, the commands that must not, and a backup's
+/// check, which alone looks at data with held review off (D-558).
+const BEGINNING: &[(&str, &[(&str, &str)])] = &[
+    ("held::begin(", &[("lib.rs", "open_and_migrate")]),
+    ("must_have_begun(", &[("lib.rs", "open_and_migrate"), ("lib.rs", "open_live_existing")]),
+    ("as_it_was_written(", &[("backup.rs", "stage")]),
+    ("HeldOff::new", &[]),
+];
+
+fn misplaced(files: &[(String, String)]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let functions = functions_in_the_sources(files);
+    for (what, callers) in BEGINNING {
+        for (file, name, code, _) in &functions {
+            let ours = file == "held/activation.rs" || callers.iter().any(|(f, n)| f == file && n == name);
+            if code.contains(what) && !ours {
+                wrong.push(format!("{file}: fn {name} has {what}"));
+            }
+        }
+    }
+    wrong
+}
+
+#[test]
+fn only_a_servers_start_begins_held_review() {
+    let files = production_sources(&source_root());
+    let wrong = misplaced(&files);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let functions = functions_in_the_sources(&files);
+    for (what, callers) in BEGINNING {
+        for (file, name) in *callers {
+            let has =
+                |(f, n, code, _): &(String, String, String, String)| f == file && n == name && code.contains(what);
+            assert!(functions.iter().any(has), "{file}: fn {name} must call {what}");
+        }
+    }
+    // a purge that was cut short ends first; and nothing reads the ledger before the key is there
+    let (_, _, code, _) = functions.iter().find(|(f, n, _, _)| f == "lib.rs" && n == "open_and_migrate").unwrap();
+    let at = |needle: &str| code.find(needle).unwrap_or_else(|| panic!("open_and_migrate has no {needle}"));
+    assert!(at("purge::finish_if_pending(") < at("held::begin(") && at("held::begin(") < at("held::validate_all("));
+
+    let planted = "fn migrate_now(c: &Connection) { crate::held::begin(c, p)?; let off = HeldOff::new(); }";
+    assert_eq!(misplaced(&[("cli.rs".into(), planted.into())]).len(), 2);
+}
+
 #[test]
 fn a_planted_way_round_is_caught() {
     let plant = |file: &str, body: &str| unanswered(&[(file.to_string(), body.to_string())]);
