@@ -595,10 +595,15 @@ describe('held-ui D-443 choke point', () => {
     'App.svelte',
   ]);
   const HELD_RULES = /\bheldView\(|['"`]held:|['"`]front\.review_resolve['"`]/;
-  const SECOND_RULE = /\boutcomes\[|\b\.reason\s*===\s*['"`](late|lineage|restored|unsettled|locked)['"`]|\bcanEraseHeld\(/;
+  const SECOND_RULE = /\boutcomes\s*(?:\?\.|!)?\s*\[|\bObject\s*\.\s*\w+\(\s*[\w.?!]*\boutcomes\b|\b\.reason\s*===\s*['"`](late|lineage|restored|unsettled|locked)['"`]|\bcanEraseHeld\(/;
 
   it('recognizes planted bypasses', () => {
-    expect(SECOND_RULE.test('view.outcomes[id]')).toBe(true);
+    for (const bypass of ['view.outcomes[id]', "view.outcomes?.[id]?.state === 'waiting'", 'held.view?.outcomes?.[ id ]', 'view.outcomes![id]',
+      'Object.keys(view.outcomes)', 'Object.entries(held.view?.outcomes ?? {})', 'Object.values(view!.outcomes).length']) {
+      expect(SECOND_RULE.test(bypass), bypass).toBe(true);
+    }
+    // the outcomes of a remap's plan are something else
+    expect(SECOND_RULE.test("(done.outcomes ?? []).filter((o) => o.result === 'refused')")).toBe(false);
     expect(HELD_RULES.test("kind: 'front.review_resolve'")).toBe(true);
   });
   it('keeps held outcome/reason rules exclusively in held-ui.ts and client.ts', () => {
