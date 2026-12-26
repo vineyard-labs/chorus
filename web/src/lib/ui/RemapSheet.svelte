@@ -8,7 +8,7 @@
   import { spaces, type MemberRow } from '../data';
   import { eligible } from '../member-directory';
   import {
-    changeLine, dateProblem, entryProblem, HALF_DATE, hasHeirs, MODES, names, opCount, pastDefault, problem, recordBatch, STALE, stillToName, withCounts,
+    batchTrashCount, changeLine, dateProblem, entryProblem, HALF_DATE, hasHeirs, MODES, names, opCount, pastDefault, problem, recordBatch, remapPlanMode, remapSaved, STALE, stillToName, withCounts,
     type Answers, type BatchInput, type Draft, type Entry, type Mode,
   } from '../remap';
   import { previewBase, previewInput, recordedFronts, switchesByMember, type Preview, type PreviewBase } from '../remap-input';
@@ -28,7 +28,7 @@
   import SectionLabel from './kit/SectionLabel.svelte';
   import TextField from './kit/TextField.svelte';
 
-  let { projection, dark = false, onclose, onrecorded }: { projection: Projection; dark?: boolean; onclose: () => void; onrecorded: () => void } = $props();
+  let { projection, dark = false, onclose, onrecorded }: { projection: Projection; dark?: boolean; onclose: () => void; onrecorded: (hasPlan: boolean) => void } = $props();
 
   type Step = 'what' | 'who' | 'pick' | 'mode' | 'heirs' | 'when' | 'check' | 'export' | 'confirm';
   const account = untrack(() => sync.accountId);
@@ -259,8 +259,9 @@
 
   function batch(p: Preview, switches: BatchInput['switches']) {
     const offers = groupOffers(p);
+    const plan_mode = remapPlanMode(sync.heldView()?.on ?? false, sync.mayWriteCapability('ident3'));
     const whole = $state.snapshot({
-      account_id: account, remap_id: remapId, members: people, inside: inside.map((i) => i.id), draft, handles: claimed, preview: p, switches,
+      account_id: account, remap_id: remapId, plan_mode, members: people, inside: inside.map((i) => i.id), draft, handles: claimed, preview: p, switches,
       answers: { ...answers, groups: answers.groups.filter((g) => offers.some((o) => o.group === g.group && o.member === g.member)) },
     }) as Omit<BatchInput, 'op_ids'>;
     return recordBatch({ ...whole, op_ids: Array.from({ length: opCount(whole) }, () => sync.newId()) });
@@ -268,7 +269,7 @@
   const moving = $derived.by(() => {
     if (step !== 'confirm' || !preview || !gathered || !answers.trash.length) return 0;
     const b = batch(preview, gathered.switches);
-    return 'ops' in b ? b.ops.filter((o) => o.kind === 'front.change' || o.kind === 'front.retract').length : 0;
+    return 'ops' in b ? batchTrashCount(b.ops) : 0;
   });
 
   async function record() {
@@ -277,13 +278,15 @@
     error = '';
     await breathe();
     try {
+      if (remapSaved(remapId, sync.remaps(), sync.heldView())) { onrecorded(false); return; }
       // what is written is what was shown: anything new since then is shown first
       const now = gather();
       const fresher = ask(now);
       const b = JSON.stringify(fresher) === JSON.stringify(preview) ? batch(fresher, now.switches) : { error: STALE };
       if ('ops' in b) {
         sync.createBatch(b.ops);
-        onrecorded();
+        const hasPlan = b.ops.some((o) => o.kind === 'remap.create' && o.payload.plan != null);
+        onrecorded(hasPlan);
       } else if (b.error === STALE) {
         gathered = now;
         preview = fresher;

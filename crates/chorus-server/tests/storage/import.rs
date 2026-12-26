@@ -465,6 +465,63 @@ fn an_import_admits_only_the_key_records_the_old_server_admitted() {
     }
 }
 
+/// IDENTITY §8.7: a held change its owner deleted for good arrives as any purged op. Every device would drop
+/// its own copy on the marker's word, which is the server's where it did the deleting, and no bundle's.
+#[test]
+fn a_held_changes_tombstone_arrives_as_a_plain_one() {
+    use chorus_server::oplog;
+    let a = server("import-held-erased-source");
+    let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a";
+    a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','held',0)", [account]).unwrap();
+    chorus_server::access::scope::grant(&a.conn, account, &format!("account:{account}")).unwrap();
+    let now = chorus_server::now_ms();
+    let o = ingest::server_op(
+        &a.conn,
+        account,
+        "front.change",
+        &format!("account:{account}"),
+        Some(account),
+        json!({"action": "switch", "effective_at": now, "entries": []}),
+        now,
+    )
+    .unwrap();
+    let marked = chorus_core::op::held_erased_payload();
+    a.conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", [&o.id, &marked.to_string()]).unwrap();
+    let bundle = export(&a, account, "held-erased");
+    let mut b = server("import-held-erased-target");
+    let report = import::import_account(&b.cfg, &mut b.conn, &bundle, &import::Options::default(), now).unwrap();
+    assert_eq!(report.ops, 1, "{report}");
+    assert_eq!(oplog::by_id(&b.conn, &o.id).unwrap().unwrap().payload, json!({"purged": true}));
+    release(b);
+    release(a);
+    let _ = std::fs::remove_file(bundle);
+}
+
+/// D-553: under an op no erase reaches, the marker is no server's: such a bundle is refused, as a device's
+/// push of one is (`op::validate_restored`; step 6 fixes review L1).
+#[test]
+fn a_bundle_with_the_marker_where_no_erase_reaches_is_refused() {
+    let a = server("import-marker-elsewhere-source");
+    let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a";
+    a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','held',0)", [account]).unwrap();
+    chorus_server::access::scope::grant(&a.conn, account, &format!("account:{account}")).unwrap();
+    let now = chorus_server::now_ms();
+    let scope = format!("account:{account}");
+    let o = ingest::server_op(&a.conn, account, "member.create", &scope, Some(&id(7)), json!({"name": "Wren"}), now)
+        .unwrap();
+    let marked = chorus_core::op::held_erased_payload();
+    a.conn.execute("UPDATE op SET payload = ?2 WHERE id = ?1", [&o.id, &marked.to_string()]).unwrap();
+    let bundle = export(&a, account, "marker-elsewhere");
+    let mut b = server("import-marker-elsewhere-target");
+    let refused = import::import_account(&b.cfg, &mut b.conn, &bundle, &import::Options::default(), now).unwrap_err();
+    assert!(refused.to_string().contains("can't have been deleted for good"), "{refused:#}");
+    let ops: i64 = b.conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();
+    assert_eq!(ops, 0, "nothing was imported");
+    release(b);
+    release(a);
+    let _ = std::fs::remove_file(bundle);
+}
+
 /// E2a r4 (Hydrogen 1): a purged key record is a tombstone, and travels as every purged op does: the
 /// bundle carries it and doesn't list it in `keys_admitted`, and the import stores it as a tombstone,
 /// never asked as a live record (it has no shape left) and never applied, even if a manifest names it.

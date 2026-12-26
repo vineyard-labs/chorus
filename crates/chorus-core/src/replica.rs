@@ -27,8 +27,13 @@ mod turn_on;
 pub struct Held {
     /// The op.
     pub id: String,
+    /// Message indicators use the kind independently of the retry deadline.
+    pub kind: String,
     /// What it creates or changes (a message's id), for the UI to find it.
     pub entity_id: Option<String>,
+    /// It answers a held change, or goes with an answer: a paused server puts it off again each minute, for as long
+    /// as it is paused, so a closed phone doesn't wake for it.
+    pub review: bool,
     pub until: i64,
 }
 
@@ -46,6 +51,9 @@ pub struct SyncIssue {
     pub at: i64,
     pub code: String,
     pub message: String,
+    /// The held change it answers, or goes with an answer to (its op id): the hosts show one card for each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// The id of the `message.delete` a cancel of `sent` becomes (D-482): a UUIDv7 at the cancelled
@@ -79,6 +87,10 @@ pub struct Replica {
     held_view: Option<held::View>,
     /// The held view must be recomputed: evidence was adopted, or an op it depends on changed.
     held_dirty: bool,
+    /// The last [`Replica::held_answer`], and whether the account scope was being pulled then: until the held view
+    /// is folded again. All it shows is of ops the view depends on ([`held::concerns`]), what the server made of a plan
+    /// too.
+    held_screen: Option<(bool, String)>,
 }
 
 /// What to persist after a call.
@@ -145,6 +157,7 @@ impl Replica {
             indexing: None,
             held_view: None,
             held_dirty: false,
+            held_screen: None,
         }
     }
 
@@ -213,7 +226,7 @@ impl Replica {
     /// tab shows catches up, and ops it evicted leave (SYNC §6.1). Nothing here is saved again.
     pub fn absorb<R: Into<Record>>(&mut self, ops: Vec<R>, removed: Vec<String>) {
         for o in ops {
-            let o = o.into();
+            let mut o = o.into();
             // a confirmed copy never goes back to pending here: a broadcast is older than what
             // this tab may have heard since (a takeover does not come through here: it builds the
             // replica again from what is saved, [`Replica::restore`])
@@ -221,7 +234,11 @@ impl Replica {
                 && mine.seq.is_some()
                 && o.seq.is_none()
             {
-                continue;
+                // but a change deleted for good is, whatever its seq
+                if !self.store.erased_for_good(&o) {
+                    continue;
+                }
+                o.set_local_seq(mine.seq);
             }
             self.take_copy(o);
         }
@@ -246,7 +263,7 @@ impl Replica {
     fn take_copy(&mut self, o: Record) {
         match (self.store.ops.get(&o.id), &o) {
             (Some(current), _) if current.change_to(&o) == CopyChange::Same => return,
-            (Some(Record::WithEvidence(_)), Record::Unsigned(_)) => return,
+            (Some(Record::WithEvidence(_)), Record::Unsigned(new)) if !self.store.erased_for_good(new) => return,
             _ => {}
         }
         // the clock must be above anything this tab can see, or an op it makes next can sort
@@ -284,7 +301,16 @@ impl Replica {
         let mut engine = ClientEngine::new(device_id);
         engine.held = store.held.clone();
         let held_dirty = store.held_sync.is_some();
-        Replica { engine, store, clock, projector: Projector::new(), indexing: None, held_view: None, held_dirty }
+        Replica {
+            engine,
+            store,
+            clock,
+            projector: Projector::new(),
+            indexing: None,
+            held_view: None,
+            held_dirty,
+            held_screen: None,
+        }
     }
 
     /// Persisted rows (a slice of them), each a whole record admitted against the saved metadata
@@ -359,8 +385,14 @@ impl Replica {
         self.store.outbox_len()
     }
 
-    /// Whether a background socket may close (D-467 rule 3): see [`ClientEngine::settled`]. The
-    /// host also waits for the new outbox to hold only held ops ([`Replica::pending_count`]).
+    /// How many of [`Replica::pending_count`] wait for a later time or another connection
+    /// ([`ClientEngine::deferred_count`]): a background socket need not stay open for them.
+    pub fn deferred_count(&self) -> usize {
+        self.engine.deferred_count(&self.store)
+    }
+
+    /// Whether a background socket may close (D-467 rule 3): see [`ClientEngine::settled`]. The host also
+    /// waits for the outbox to hold only what is deferred ([`Replica::deferred_count`]).
     pub fn settled(&self) -> bool {
         self.engine.settled(&self.store)
     }
@@ -690,10 +722,15 @@ impl Replica {
             .engine
             .held
             .iter()
-            .map(|(id, until)| Held {
-                id: id.clone(),
-                entity_id: self.store.readable(id, Read::Status).and_then(|o| o.entity_id.clone()),
-                until: *until,
+            .map(|(id, until)| {
+                let op = self.store.readable(id, Read::Status);
+                Held {
+                    id: id.clone(),
+                    kind: op.map(|o| o.kind.clone()).unwrap_or_default(),
+                    entity_id: op.and_then(|o| o.entity_id.clone()),
+                    review: op.is_some_and(|o| held::change_of(&self.store, o).is_some()),
+                    until: *until,
+                }
             })
             .collect();
         crate::sort::by(&mut v, |a, b| (a.until, &a.id).cmp(&(b.until, &b.id)));
@@ -714,18 +751,7 @@ impl Replica {
 
     /// [`Replica::drop_local_op`], but what names the entity it would have made still goes.
     fn withdraw_local_op(&mut self, id: &str) {
-        self.store.ops.remove(id);
-        // given up for good, in every tab (r7 O0): out of both queues, and a tombstone saved with
-        // the outbox, so a tab that missed this removal cannot send its copy after taking over
-        self.store.local_order.retain(|x| x != id);
-        self.store.restoring.remove(id);
-        // nor a sync issue for it (a companion an older server refused alone: Helium r3 #4)
-        self.store.rejected.remove(id);
-        self.store.dropped.insert(id.into());
-        self.store.dirty.remove(id);
-        self.store.touched.insert(id.into());
-        self.store.removed.insert(id.into());
-        self.store.meta_dirty = true;
+        self.store.give_up(id);
     }
 
     /// Cancel a held op before it goes out (D-076): it's dropped here and never sent. Only held
@@ -838,10 +864,11 @@ impl Replica {
                 scope: o.scope.clone(),
                 entity_id: o.entity_id.clone(),
                 member_id: o.member_id.clone(),
-                payload: o.payload.clone(),
+                payload: self.store.issue_payload(o, e),
                 at: o.device_at,
                 code: e.code.clone(),
                 message: e.message.clone(),
+                held: held::change_of(&self.store, o).map(String::from),
             })
             .collect();
         self.store.outcome_issues(&mut v);
@@ -968,6 +995,7 @@ impl Replica {
         if !std::mem::take(&mut self.held_dirty) {
             return Vec::new();
         }
+        self.held_screen = None;
         let before = self.held_view.take().map(|v| v.overlay).unwrap_or_default();
         self.held_view = held::view(&self.store, &self.engine.device_id);
         let after = self.held_view.as_ref().map(|v| v.overlay.clone()).unwrap_or_default();
@@ -978,7 +1006,8 @@ impl Replica {
             }
         }
         if let Some(account) = self.store.account.clone() {
-            let named = after.hidden.iter().any(|id| {
+            // (a purged op is no held change, so it gives the account no front system either)
+            let named = after.hidden.difference(&after.purged).any(|id| {
                 self.store.shown(id).is_some_and(|o| {
                     o.scope.strip_prefix("account:") == Some(account.as_str())
                         && crate::front_history::is_named_kind(&o.kind)
@@ -994,6 +1023,23 @@ impl Replica {
     pub fn held_view(&mut self) -> Option<&held::View> {
         self.refresh();
         self.held_view.as_ref()
+    }
+
+    /// All the held-changes screens show ([`held::answer`]), as JSON. Without held evidence nothing is folded.
+    pub(crate) fn held_answer(&mut self) -> String {
+        let pulling = self.own_scope_pulling();
+        if self.store.held_sync.is_some() {
+            self.refresh();
+            if let Some((was, text)) = &self.held_screen
+                && *was == pulling
+            {
+                return text.clone();
+            }
+        }
+        let view = self.held_view.as_ref().filter(|_| self.store.held_sync.is_some());
+        let text = held::answer(&self.store, &self.engine.device_id, view, pulling).to_string();
+        self.held_screen = Some((pulling, text.clone()));
+        text
     }
 
     /// [`Replica::held_view`] with the whole fold's erase answer in it ([`held::complete`]): what

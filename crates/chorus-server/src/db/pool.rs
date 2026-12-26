@@ -148,6 +148,8 @@ impl Db {
     /// A bulk snapshot has its own connection so even a one-reader pool remains available for
     /// REST. The catch-up work lane bounds these connections. Private memory DBs still serialize.
     pub fn snapshot(&self, class: Class) -> anyhow::Result<Snapshot<'_>> {
+        #[cfg(test)]
+        SNAPSHOTS_TAKEN.set(SNAPSHOTS_TAKEN.get() + 1);
         let Some(pool) = &self.readers else { return Ok(Snapshot::Memory(self.read(class))) };
         let asked = Instant::now();
         let conn = match self.bulk.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -160,6 +162,12 @@ impl Db {
         self.snapshot_opened();
         Ok(Snapshot::File { conn: Some(conn), db: self, class, got })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many snapshots this thread asked for.
+    pub(crate) static SNAPSHOTS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub enum Snapshot<'a> {

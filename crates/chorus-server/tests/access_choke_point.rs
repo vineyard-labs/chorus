@@ -874,6 +874,11 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-server/src/remap.rs",
+                func: "erase_create",
+                reason: "takes the rows `project` wrote, of a held remap deleted for good (IDENTITY §8.7); it reads none",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
                 func: "REMAP_ENTRIES",
                 reason: "the statement `remap::load` reads (hands rows to `from_rows`)",
             },
@@ -917,6 +922,11 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-core/src/api.rs",
                 func: "lineage_resolve_many",
                 reason: "wasm/UniFFI JSON API bridge",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/replica/held.rs",
+                func: "answer",
+                reason: "core's one answer for the held screens (S0): who a change that waits may be about now",
             },
             FnAllow {
                 file: "crates/chorus-core/src/access/reference/notify.rs",
@@ -1059,6 +1069,11 @@ const RULES: &[Rule] = &[
     Rule {
         name: "legacy fast path: only `access::identity::uses_legacy_fast_path` decides it, no ad-hoc remap or relation shortcut (R2a2, D-443)",
         fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "erase_create",
+                reason: "takes the rows of a held remap deleted for good (IDENTITY §8.7); no fast-path answer",
+            },
             FnAllow {
                 file: "crates/chorus-core/src/identity/relations.rs",
                 func: "legacy_fast_path",
@@ -2150,21 +2165,23 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         (HELD, "fold_stored"),
         (HELD, "quarantined_ledger"),
         (HELD, "after_op"),
-        (HELD, "load"),
+        (HELD, "load_state"),
         (HELD, "rebuild_all"),
         (HELD, "fold_after_import"),
         (HELD, "replay_mismatch"),
         (REPAIR, "refold"),
     ];
-    /// Who asks for the ledger with `never_applied` (I2a2c's erase admission adds itself here).
-    const WHOLE_LEDGER: &[(&str, &str)] = &[];
-    const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load")];
+    /// Who asks whether a change may be deleted for good: the admission of "Delete forever" (IDENTITY §8.7), which
+    /// keeps the answer for its push.
+    const TO_ERASE: &[(&str, &str)] = &[("crates/chorus-server/src/ingest/erase.rs", "read")];
+    /// `fold_frontier_now`: the ledger before and after a change is deleted for good.
+    const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load_state"), (HELD, "fold_frontier_now")];
     /// Who folds the ledger's ops (core's `held::fold`, `fold_with_unproven`, `restore_*`, `fold_frontier`).
     const LEDGER_FOLDS: &[(&str, &str)] = &[
         (HELD, "fold_stored"),
         (HELD, "quarantined_ledger"),
         (HELD, "after_op"),
-        (HELD, "load"),
+        (HELD, "load_state"),
         (HELD, "rebuild_all"),
         (HELD, "fold_after_import"),
         (HELD, "replay_mismatch"),
@@ -2237,10 +2254,12 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
 
         // 6. Ledger ops (I2a2a S1): only held.rs reads or folds them, and the whole log only where the
         //    frontier is not to be trusted (quarantine, rebuild, import, repair, the backup check, the
-        //    turn-on) or cannot answer (`fold_stored`), and for the erase admission (`load_whole_ledger`).
+        //    turn-on) or cannot answer (`fold_stored`), and for the erase admission (`load_ledger_to_erase`). Every op's `never_applied`
+        //    (`load_whole_ledger`) is for tests: no request may pay for it.
         for (word, allowed) in [
             ("load_whole_log", WHOLE_LOG),
-            ("load_whole_ledger", WHOLE_LEDGER),
+            ("load_whole_ledger", &[]),
+            ("load_ledger_to_erase", TO_ERASE),
             ("load_frontier", FRONTIER_LOADS),
             ("fold_with_unproven", LEDGER_FOLDS),
             ("restore_evidence", LEDGER_FOLDS),
@@ -2527,8 +2546,23 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         ),
         (
             "crates/chorus-server/src/project.rs",
-            "fn bad(c: &Connection) { let _ = held::load_whole_ledger(c, a); }",
+            "fn bad(c: &Connection) { let _ = held::load_ledger_to_erase(c, a); }",
             "planted erase-admission ledger outside its caller",
+        ),
+        (
+            "crates/chorus-server/src/ingest/erase.rs",
+            "fn admit_erase_group(c: &Connection) { let _ = crate::held::load_ledger_to_erase(c, a); }",
+            "planted erase-admission ledger read again for each change of a push",
+        ),
+        (
+            "crates/chorus-server/src/ingest/erase.rs",
+            "fn admit_erase_group(c: &Connection) { let _ = crate::held::load_whole_ledger(c, a); }",
+            "planted ledger over the whole log for every op, under the write lock",
+        ),
+        (
+            "crates/chorus-server/src/ingest/erase.rs",
+            "fn admit_erase_group() { let _ = core_held::restore_evidence(a, &ops, &ev, &u); }",
+            "planted fold in the erase admission",
         ),
         (
             "crates/chorus-server/src/a_new_module.rs",

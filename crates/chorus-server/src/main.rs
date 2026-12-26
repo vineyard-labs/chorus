@@ -56,6 +56,10 @@ enum Cmd {
         from: PathBuf,
         #[arg(long)]
         into: PathBuf,
+        /// The data directory that the restored one replaces. It is only read: its purge.log goes on in the
+        /// new directory, and what people deleted for good after the backup was taken stays deleted.
+        #[arg(long)]
+        old_data: Option<PathBuf>,
     },
     /// Export one account's op log, CSV tables or filtered SQLite copy.
     Export {
@@ -357,45 +361,43 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Cmd::Restore { from, into } => {
-            backup::restore(&from, &into)?;
+        Cmd::Restore { from, into, old_data } => {
+            let held = backup::restore_over(&from, &into, old_data.as_deref())?;
             println!("restored to {}", into.display());
+            for line in held.report() {
+                println!("{line}");
+            }
         }
         Cmd::Export { account, kind, to } => {
             let conn = chorus_server::open_live_existing(&cfg)?;
             let exists: bool =
                 conn.query_row("SELECT EXISTS(SELECT 1 FROM account WHERE id = ?1)", [&account], |r| r.get(0))?;
             anyhow::ensure!(exists, "account does not exist: {account}");
-            let out = to.unwrap_or_else(|| {
-                cfg.server.data_dir.join("exports").join(format!(
-                    "{}-{}-{:08x}",
-                    account,
-                    chorus_server::now_ms(),
-                    rand::random::<u32>()
-                ))
-            });
-            std::fs::create_dir_all(&out)?;
-            let write = |name: &str, bytes: Vec<u8>| -> anyhow::Result<()> {
-                use std::io::Write as _;
-                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(out.join(name))?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                Ok(())
-            };
-            match kind {
-                ExportKind::Full => write("ops.jsonl", exports::ops_jsonl(&conn, &account)?)?,
-                ExportKind::Csv => {
-                    for name in exports::CSV_NAMES {
-                        write(&format!("{name}.csv"), exports::csv(&conn, &account, name)?.expect("known CSV"))?;
+            let export = exports::Export::begin(&cfg, &account, to.as_deref())?;
+            if to.is_some() {
+                // (in the default place the next deletion takes it away)
+                eprintln!(
+                    "writing to {} first; if this command is stopped, delete that folder yourself",
+                    export.staging().display()
+                );
+            }
+            let out = export.write(&conn, |write| {
+                match kind {
+                    ExportKind::Full => write("ops.jsonl", exports::ops_jsonl(&conn, &account)?)?,
+                    ExportKind::Csv => {
+                        for name in exports::CSV_NAMES {
+                            write(&format!("{name}.csv"), exports::csv(&conn, &account, name)?.expect("known CSV"))?;
+                        }
+                    }
+                    ExportKind::Sqlite => {
+                        write(
+                            "account.sqlite",
+                            exports::sqlite_copy(&conn, &account, &cfg.server.data_dir.join("export-work"))?,
+                        )?;
                     }
                 }
-                ExportKind::Sqlite => {
-                    write(
-                        "account.sqlite",
-                        exports::sqlite_copy(&conn, &account, &cfg.server.data_dir.join("export-work"))?,
-                    )?;
-                }
-            }
+                Ok(())
+            })?;
             println!("{}", out.display());
         }
         Cmd::ImportAccount { from, handle, check } => {

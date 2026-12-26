@@ -108,6 +108,13 @@ pub fn enable_ident3_for_test() -> Ident3Guard {
     Ident3Guard { prev, _not_send: std::marker::PhantomData }
 }
 
+/// The other way round: as a release that does not run held review.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn disable_ident3_for_test() -> Ident3Guard {
+    let prev = IDENT3_OVERRIDE.with(|c| c.replace(Some(false)));
+    Ident3Guard { prev, _not_send: std::marker::PhantomData }
+}
+
 /// Current restore erase fence sequence (0 when unset).
 pub fn erase_fence_seq(conn: &Connection) -> anyhow::Result<i64> {
     Ok(crate::db::meta(conn, ERASE_FENCE_KEY)?.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0))
@@ -580,14 +587,40 @@ pub(crate) const FRONT_TARGET_WHERE: &str =
 const HOLDS_ON_WHERE: &str = "status = 'applied' AND kind = 'pref.set'
            AND json_valid(payload) AND json_extract(payload, '$.key') = 'identity.holds_on'";
 
+/// The purged ops among them, as the partial index `op_purged_ledger` (0051) states them.
+fn purged_where() -> String {
+    format!("status = 'applied' AND {LEDGER_KINDS} AND {}", crate::data_locations::is_purged_sql("op"))
+}
+
+/// The two questions about them: which there are up to a seq ([`evidence`]), and whether there is any that
+/// counts for the account's evidence ([`account_has_purged_held_op`]).
+fn purged_statements() -> [String; 2] {
+    let purged = purged_where();
+    [
+        format!("SELECT id, kind, payload FROM op WHERE scope = ?1 AND seq <= ?2 AND {purged}"),
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM op WHERE scope = ?1 AND {purged}
+               AND (kind GLOB 'front.*' OR kind GLOB 'remap.*' OR id = ?2))"
+        ),
+    ]
+}
+
 thread_local! {
     static WHOLE_LOADS: Cell<u64> = const { Cell::new(0) };
+    /// Those of them on a connection that may write: on a server, under the write lock.
+    static LOCKED_LOADS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How often this thread read an account's whole log for its ledger. Every whole fold starts with one.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn whole_loads_for_test() -> u64 {
     WHOLE_LOADS.with(Cell::get)
+}
+
+/// [`whole_loads_for_test`], of those that kept the writer.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn locked_loads_for_test() -> u64 {
+    LOCKED_LOADS.with(Cell::get)
 }
 
 /// One row of `LEDGER_COLUMNS` as an op, with whether its provenance is unproven; `None`: a pref that
@@ -664,6 +697,9 @@ pub(crate) fn load_whole_log(
     overrides: Option<&PurgeOverrides>,
 ) -> anyhow::Result<(Vec<Op>, BTreeSet<String>)> {
     WHOLE_LOADS.with(|c| c.set(c.get() + 1));
+    if !read_only(conn)? {
+        LOCKED_LOADS.with(|c| c.set(c.get() + 1));
+    }
     let scope = format!("account:{account}");
     let mut st = conn.prepare_cached(&format!(
         "SELECT {LEDGER_COLUMNS} FROM op WHERE scope = ?1 AND status = 'applied' AND {LEDGER_KINDS}
@@ -1208,6 +1244,83 @@ pub fn pre_purge_validate(
     Ok(out)
 }
 
+/// An account's evidence before one of its held changes is deleted for good, and the ledger under it.
+pub(crate) struct BeforeErase {
+    evidence: Box<Evidence>,
+    rules: i64,
+    stored: Box<Stored>,
+    ledger: Ledger,
+}
+
+impl BeforeErase {
+    /// Refused if the account's evidence is not to be trusted.
+    pub(crate) fn of(conn: &Connection, account: &str) -> anyhow::Result<BeforeErase> {
+        let AccountState::Valid { evidence, rules, stored } = inspect_account(conn, account, None, None, true)? else {
+            anyhow::bail!("the held changes of {account} are not to be trusted");
+        };
+        let ledger = fold_frontier_now(conn, account, &evidence)?.0;
+        Ok(BeforeErase { evidence, rules, stored, ledger })
+    }
+}
+
+/// [`pre_purge_validate`] for "Delete forever" of `change` (§8.7): of the one account, and refused if its
+/// evidence is not to be trusted, or says that the change is not held or is part of the history. Who may delete
+/// was asked before (`ingest::admit_erase_group`); this only keeps a mistake there from costing anybody history.
+pub(crate) fn before_erase(conn: &Connection, account: &str, change: &Op) -> anyhow::Result<BeforeErase> {
+    let before = BeforeErase::of(conn, account)?;
+    let held = before.ledger.items.iter().any(|i| i.op_id == change.id);
+    anyhow::ensure!(held && !before.ledger.was_applied(change), "{} is not held, or it is history", change.id);
+    Ok(before)
+}
+
+/// The account's ledger as its log is now, under `evidence`, with the frontier it was folded over.
+fn fold_frontier_now(conn: &Connection, account: &str, evidence: &Evidence) -> anyhow::Result<(Ledger, Vec<Op>)> {
+    let (frontier, unproven) = load_frontier(conn, account, evidence)?;
+    match fold_stored(conn, account, evidence, (&frontier, &unproven), None)? {
+        Ok(ledger) => Ok((ledger, frontier)),
+        Err(why) => anyhow::bail!("the held changes of {account} can't be folded: {why}"),
+    }
+}
+
+/// `erased` is a marked tombstone now: sign the account's rows without it, and bring what is folded from its
+/// log up to that. It never counted, so nothing else may count differently; if anything would, this fails and
+/// the deletion with it.
+///
+/// `decision` is the seq of the first op of the decision that deletes it. Those ops were judged when they
+/// were stored, while the change had no marker and an `erase` counts for nothing. They are judged again, or a
+/// replay of the log, which has the marker from the start, would say of them what this ledger does not.
+pub(crate) fn sign_after_erase(
+    conn: &Connection,
+    account: &str,
+    erased: &Op,
+    decision: i64,
+    mut before: BeforeErase,
+) -> anyhow::Result<()> {
+    before.evidence.through_seq = before.evidence.through_seq.map(|through| through.min(decision - 1));
+    let (ledger, frontier) = fold_frontier_now(conn, account, &before.evidence)?;
+    let (mut was, mut is) = (before.ledger.clone(), ledger.clone());
+    // what the ledger said of the change itself, by the remap it is about
+    if let Some(remap) = erased.entity().filter(|_| erased.kind.starts_with("remap.")) {
+        if erased.kind == "remap.create" {
+            was.remap_out.remove(remap);
+        } else {
+            was.reversed_overrides.remove(remap);
+            is.reversed_overrides.remove(remap);
+        }
+    }
+    anyhow::ensure!(!is.shifts(&was, erased), "without {} other changes would count differently", erased.id);
+    write_rows(conn, account, &ledger, &frontier, before.rules, &before.stored.provenance, Some(&before.stored))?;
+    // The account's switches, fronts and what is published were folded without it, so they stand: the whole
+    // history is not read again under the write lock.
+    if erased.kind.starts_with("remap.") {
+        crate::remap::recompute_reversals(conn, account, &ledger.excluded_reversals)?;
+    } else {
+        crate::fronts::after_held_erase(conn, account, erased)?;
+    }
+    publication::after_erase(conn, account, &before.ledger, &ledger)?;
+    crate::access::identity::after_held_shift(conn, account, erased)
+}
+
 fn ledger_to_rows(account: &str, ledger: &Ledger, ops: &[Op]) -> (Vec<HeldRow>, Vec<String>) {
     let hlcs: HashMap<&str, String> = ops.iter().map(|o| (o.id.as_str(), o.hlc.to_string())).collect();
     let mut held_rows = Vec::with_capacity(ledger.items.len());
@@ -1559,43 +1672,128 @@ fn delete_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
 /// Load an account's validated held ledger (or quarantined fail-closed ledger), folded over its
 /// frontier. Returns `Ok(None)` when held review is inactive or the account has no `T_held`.
 pub fn load_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
-    load(conn, account, false)
+    load(conn, account, Over::Frontier)
 }
 
-/// [`load_ledger`] folded over the whole log, so `never_applied` is filled: what D-262's erase admission
-/// asks (I2a2c). Every other reader takes [`load_ledger`], which never says an op may be erased.
+/// [`load_ledger`] folded over the whole log, so `never_applied` is filled. Every other reader takes
+/// [`load_ledger`], which never says an op may be erased.
 pub fn load_whole_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
-    load(conn, account, true)
+    load(conn, account, Over::Log)
 }
 
-fn load(conn: &Connection, account: &str, whole: bool) -> anyhow::Result<Option<Ledger>> {
+/// [`load_whole_ledger`] for D-262's erase admission, which asks it once for a push and keeps the answer
+/// (`ingest::PushErases`).
+pub(crate) fn load_ledger_to_erase(conn: &Connection, account: &str) -> anyhow::Result<Ledger> {
+    ledger_to_erase(conn, account, Over::Log)
+}
+
+/// [`load_ledger`] for the same admission. It refuses a quarantined account whatever its ops are, so that is
+/// said without reading them: a device may ask again and again, and the first of it is asked under the write lock.
+pub(crate) fn load_frontier_to_erase(conn: &Connection, account: &str) -> anyhow::Result<Ledger> {
+    ledger_to_erase(conn, account, Over::Frontier)
+}
+
+fn ledger_to_erase(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Ledger> {
+    Ok(match load_state(conn, account, over)? {
+        Loaded::Inactive => Ledger::default(),
+        Loaded::Quarantined => Ledger { quarantined: true, ..Default::default() },
+        Loaded::Folded(ledger) => *ledger,
+    })
+}
+
+/// The checkpoint's signature: it changes with everything that the account's ledger says.
+pub(crate) fn signature(conn: &Connection, account: &str) -> anyhow::Result<Option<String>> {
+    Ok(load_checkpoint(conn, account)?.map(|c| c.integrity_hash))
+}
+
+/// Whether the log of `account` has an op past `seq` that its ledger reads, other than `known`.
+pub(crate) fn ledger_moved(
+    conn: &Connection,
+    account: &str,
+    seq: i64,
+    known: &BTreeSet<String>,
+) -> anyhow::Result<bool> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT id FROM op WHERE scope = ?1 AND seq > ?2
+           AND (kind GLOB 'front.*' OR kind GLOB 'remap.*' OR ({HOLDS_ON_WHERE}))"
+    ))?;
+    let mut rows = st.query(params![format!("account:{account}"), seq])?;
+    while let Some(r) = rows.next()? {
+        if !known.contains(&r.get::<_, String>(0)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What an account's ledger is folded over.
+enum Over {
+    Frontier,
+    Log,
+}
+
+enum Loaded {
+    Inactive,
+    Quarantined,
+    Folded(Box<Ledger>),
+}
+
+fn load(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Option<Ledger>> {
+    Ok(match load_state(conn, account, over)? {
+        Loaded::Inactive => None,
+        Loaded::Quarantined => Some(quarantined_ledger(conn, account)?),
+        Loaded::Folded(ledger) => Some(*ledger),
+    })
+}
+
+fn load_state(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Loaded> {
     if !is_enabled() || is_suppressed_for_import() {
-        return Ok(None);
+        return Ok(Loaded::Inactive);
     }
     // Note: connection may be read-only on reader pool; only persist quarantine when writable.
     let readonly = read_only(conn)?;
     let state = inspect_account(conn, account, None, None, !readonly)?;
     let evidence = match state {
-        AccountState::Inactive => return Ok(None),
-        AccountState::Quarantined => return Ok(Some(quarantined_ledger(conn, account)?)),
+        AccountState::Inactive => return Ok(Loaded::Inactive),
+        AccountState::Quarantined => return Ok(Loaded::Quarantined),
         AccountState::Valid { evidence, .. } => evidence,
     };
-    let folded = if whole {
-        let (ops, unproven) = load_whole_log(conn, account, None)?;
-        core_held::restore_evidence(account, &ops, &evidence, &unproven)
-    } else {
-        let (frontier, unproven) = load_frontier(conn, account, &evidence)?;
-        fold_stored(conn, account, &evidence, (&frontier, &unproven), None)?
+    let folded = match over {
+        Over::Frontier => {
+            let (frontier, unproven) = load_frontier(conn, account, &evidence)?;
+            fold_stored(conn, account, &evidence, (&frontier, &unproven), None)?
+        }
+        Over::Log => {
+            let (ops, unproven) = load_whole_log(conn, account, None)?;
+            core_held::restore_evidence(account, &ops, &evidence, &unproven)
+        }
     };
     match folded {
-        Ok(ledger) => Ok(Some(ledger)),
+        Ok(ledger) => Ok(Loaded::Folded(Box::new(ledger))),
         Err(why) => {
             if !readonly {
                 mark_quarantined_existing(conn, account, why)?;
             }
-            Ok(Some(quarantined_ledger(conn, account)?))
+            Ok(Loaded::Quarantined)
         }
     }
+}
+
+/// Whether the person decided again about the held change `op` after any of `erases` was made
+/// ([`core_held::answers_after`]): asked of every decision in the account's log, also of one that no item counts.
+pub(crate) fn answered_after(conn: &Connection, account: &str, op: &str, erases: &[&Op]) -> anyhow::Result<bool> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {LEDGER_COLUMNS} FROM op WHERE scope = ?1 AND {HELD_FRONTIER_WHERE} AND kind = 'front.review_resolve'"
+    ))?;
+    let mut rows = st.query([format!("account:{account}")])?;
+    while let Some(r) = rows.next()? {
+        if let Some((decision, _)) = ledger_op(r, None)?
+            && erases.iter().any(|erase| core_held::answers_after(&decision, erase, op))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How the account's **own** readers fold its front history (`front_history::fold_masked`,
@@ -1606,21 +1804,8 @@ pub fn own_mask(conn: &Connection, account: &str) -> anyhow::Result<chorus_core:
 }
 
 fn account_has_purged_held_op(conn: &Connection, account: &str, t_held_op: Option<&str>) -> anyhow::Result<bool> {
-    let scope = format!("account:{account}");
-    let purged_sql = crate::data_locations::is_purged_sql("op");
-    let found: bool = conn.query_row(
-        &format!(
-            "SELECT EXISTS(
-                SELECT 1 FROM op
-                WHERE scope = ?1 AND status = 'applied'
-                  AND (kind LIKE 'front.%' OR kind LIKE 'remap.%' OR (?2 IS NOT NULL AND id = ?2))
-                  AND {purged_sql}
-             )"
-        ),
-        params![scope, t_held_op],
-        |r| r.get(0),
-    )?;
-    Ok(found)
+    let [_, any] = purged_statements();
+    Ok(conn.prepare_cached(&any)?.query_row(params![format!("account:{account}"), t_held_op], |r| r.get(0))?)
 }
 
 /// Why one unmarked account's stored ledger cannot be backed up; `None`: it can. This is the whole

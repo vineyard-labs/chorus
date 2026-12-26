@@ -173,6 +173,13 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
             crate::fronts::after_op(conn, o)?;
         }
+        // A remap deleted for good projects nothing, but it was applied here, so the account needs what it
+        // needed then: a rebuild derives the same (`backup::compare_rebuild`).
+        if op::is_held_erased(&o.payload)
+            && let Some(account) = account_of(&o.scope)
+        {
+            crate::accounts::sync_needs(conn, account, std::iter::once(o))?;
+        }
         return Ok(());
     };
     // IDENTITY §3.3 (I3a): a remap's rows are its own shape, not its payload's columns

@@ -6,6 +6,8 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
 mod pool;
+#[cfg(test)]
+pub(crate) use pool::SNAPSHOTS_TAKEN;
 pub use pool::{Db, Guard, WRITER_CACHE_KIB};
 
 /// Forward-only migrations, applied in order. Never edit one that has shipped; add a new one.
@@ -72,6 +74,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0048_identity_release", include_str!("../migrations/0048_identity_release.sql")),
     ("0049_identity_held", include_str!("../migrations/0049_identity_held.sql")),
     ("0050_space_waits", include_str!("../migrations/0050_space_waits.sql")),
+    ("0051_purged_ledger", include_str!("../migrations/0051_purged_ledger.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.

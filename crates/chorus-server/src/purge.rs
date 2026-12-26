@@ -16,6 +16,9 @@
 //! the CLI and the next start all call: a purge that dies after its commit leaves work a rerun
 //! completes, never a target whose files live on for good (D-462). Each purge is appended to
 //! `<data_dir>/purge.log` (JSON lines: when, what was asked, which op ids), once.
+//!
+//! The one purge a person can ask for in the app, of a held change that never applied, is [`held_change`]'s
+//! (D-262): it runs in the transaction of the decision and rebuilds nothing.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -26,6 +29,13 @@ use serde_json::{Value, json};
 
 use crate::data_locations::{self, TargetKind};
 use crate::{config::Config, project};
+
+mod held_change;
+mod on_record;
+pub use held_change::{HeldErase, finish as finish_held_erases, unlogged as held_erases_unlogged};
+pub(crate) use held_change::{Unlogged, erase_never_applied_held_op};
+pub use on_record::{Log as OldLog, Replayed};
+pub(crate) use on_record::{as_recorded, deleted_on_record, replay as replay_held_erases};
 
 const PURGED: &str = crate::data_locations::PURGED_PAYLOAD;
 /// What to erase.
@@ -228,6 +238,11 @@ pub fn crashes_after(n: usize) {
 /// is gone by then.
 pub const CRASH_STEPS: &[usize] = &[1, 2, 3, 4, 5];
 
+/// The same for the deletion of a held change ([`held_change`]): inside its transaction, after the op was read,
+/// its rows erased, the ledger signed and the record written; and after its commit, once the commit is on
+/// the disk, the export files gone and the line in `purge.log`.
+pub const HELD_ERASE_STEPS: [&[usize]; 2] = [&[11, 12, 13, 14], &[21, 22, 23]];
+
 fn step(n: usize) -> anyhow::Result<()> {
     let armed = CRASH_AFTER_STEP.with(std::cell::Cell::get);
     if armed == n {
@@ -330,10 +345,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
         data_locations::clear_statistics(&tx)?;
         // a nightly backup that overlapped this purge can tell its copy predates it (M1)
-        let generation = crate::backup::generation(&tx)?
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("purge generation exhausted"))?;
-        crate::db::set_meta(&tx, "purge_generation", &generation.to_string())?;
+        let generation = bump_generation(&tx)?;
         // ACCESS-0 (D-448): the rebuild below rotates it too; naming it here keeps every purge path
         // (a rebuild, an interrupted run finished later) starting a fresh identity cache generation.
         crate::db::rotate_generation(&tx)?;
@@ -341,7 +353,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         // every step after the commit, recorded here so nothing of the target can outlive a crash
         // or a failure in them (D-462). Files are `blob_cleanup`'s, as D1's sweep retries those.
         let pending = Pending {
-            run: format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()),
+            run: new_run(),
             at: crate::now_ms(),
             asked: asked.into(),
             ids: ids.clone(),
@@ -380,10 +392,45 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     Ok(ids)
 }
 
+/// Count one more purge, and say which it is.
+pub(crate) fn bump_generation(conn: &Connection) -> anyhow::Result<i64> {
+    let generation =
+        crate::backup::generation(conn)?.checked_add(1).ok_or_else(|| anyhow::anyhow!("purge generation exhausted"))?;
+    crate::db::set_meta(conn, "purge_generation", &generation.to_string())?;
+    Ok(generation)
+}
+
+fn new_run() -> String {
+    format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>())
+}
+
 /// Finish what [`PENDING`] records (D-462): an earlier run's files, blobs, audit line and scrub.
 /// Every step is idempotent, so a run that stops in the middle is finished by the next one; the
-/// key goes last. `None` when there was nothing pending.
+/// key goes last. `None` when there was nothing pending. What deleted held changes left is finished first; if
+/// it can't be, the purge is finished all the same, and then this fails.
 pub fn finish_pending(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<Pending>> {
+    let held = held_change::finish(cfg, conn);
+    let finished = finish_purge(cfg, conn)?;
+    held?;
+    Ok(finished)
+}
+
+/// [`finish_pending`] for a backup, which a deleted held change never costs: the snapshot has the tombstone and
+/// the audit record, committed together, so nothing is lost with it. The record waits on, and `/admin/health`
+/// counts it ([`state`]).
+pub fn finish_before_backup(cfg: &Config, conn: &Connection) -> anyhow::Result<()> {
+    if let Err(error) = held_change::finish(cfg, conn) {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "a deleted held change is not in purge.log yet, or its export files are still here; the backup goes on"
+        );
+    }
+    finish_purge(cfg, conn)?;
+    Ok(())
+}
+
+/// Finish the operator's purge that [`PENDING`] records.
+fn finish_purge(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<Pending>> {
     let recorded = read_pending(conn)?;
     let finished = match recorded {
         Some(pending) => {
@@ -507,21 +554,62 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     Ok(())
 }
 
-/// Append this purge's audit line unless it is already there. The line's run id is what makes the
-/// write idempotent: a crash between the append and the key's removal must not write it twice.
+/// Append this purge's audit line unless it is already there: a crash between the append and the key's
+/// removal must not write it twice.
 fn log_once(cfg: &Config, pending: &Pending) -> anyhow::Result<()> {
-    let path = cfg.server.data_dir.join("purge.log");
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && text.lines().any(|l| l.contains(&format!("\"run\":\"{}\"", pending.run)))
-    {
-        return Ok(());
-    }
     let line = json!({
         "run": pending.run, "at": pending.at, "asked": pending.asked, "ops": pending.ids,
         "blobs_deleted": pending.deleted,
     });
+    append_once(cfg, &[line.to_string()])
+}
+
+fn log_path(cfg: &Config) -> std::path::PathBuf {
+    cfg.server.data_dir.join("purge.log")
+}
+
+/// Bring the `purge.log` of one data directory into another, byte for byte, and return what it says.
+/// `None`: there is none.
+fn copy_log(from: &Config, into: &Config) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
+    let path = log_path(from);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut file = crate::private_fs::create_private_file(&log_path(into))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Append the lines `purge.log` does not have, and wait for the disk: what is recorded in the database for
+/// them is dropped next. Only the whole line counts as there. One that a crash cut short is closed, one that
+/// was damaged stays as it is, and the whole one follows it.
+fn append_once(cfg: &Config, lines: &[String]) -> anyhow::Result<()> {
+    let path = log_path(cfg);
+    let known = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let have = String::from_utf8_lossy(known.as_deref().unwrap_or_default());
+    let there: BTreeSet<&str> = have.lines().collect();
+    let mut text = String::new();
+    for line in lines.iter().filter(|line| !there.contains(line.as_str())) {
+        text.push_str(line);
+        text.push('\n');
+    }
+    if !text.is_empty() && !have.is_empty() && !have.ends_with('\n') {
+        text.insert(0, '\n');
+    }
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-    writeln!(log, "{line}")?;
+    log.write_all(text.as_bytes())?;
+    log.sync_all()?;
+    if known.is_none() {
+        crate::private_fs::sync_dir(&cfg.server.data_dir)?;
+    }
     Ok(())
 }
 
@@ -604,20 +692,32 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
     scrub_database(cfg, conn, marker.as_deref())
 }
 
+/// [`scrub`] if a committed purge or a deleted held change still waits for one, and nothing is left to do
+/// before it. A backup asks this first: the deletions of a day are scrubbed once.
+pub fn scrub_if_owed(cfg: &Config, conn: &Connection) -> anyhow::Result<()> {
+    if let Some(marker) = ready_scrub_marker(conn)?
+        && !scrub_database(cfg, conn, Some(&marker))?
+    {
+        tracing::warn!("the database file is not scrubbed yet: a reader kept old pages in use");
+    }
+    Ok(())
+}
+
 fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyhow::Result<bool> {
     // The VACUUM builds the new file in a temporary database: on disk, never in RAM (D-462), and
     // it needs about the database's own size free. Both were the OOM kill that left a purge
     // half-done and then stopped the server from starting (round 2 H3).
     check_scrub_space(cfg)?;
     let previous = conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0);
+    // SQLite's temp directory is one global: two scrubs in one process (tests run in parallel)
+    // must not point each other at a directory that is about to go.
+    let _one_at_a_time = SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // (read under the lock: before it, this is the directory of a scrub under way)
     let previous_dir: String = conn
         .query_row("PRAGMA temp_store_directory", [], |r| r.get::<_, Option<String>>(0))
         .optional()?
         .flatten()
         .unwrap_or_default();
-    // SQLite's temp directory is one global: two scrubs in one process (tests run in parallel)
-    // must not point each other at a directory that is about to go.
-    let _one_at_a_time = SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> anyhow::Result<bool> {
         conn.execute_batch("PRAGMA temp_store = FILE;")?;
         // the directory is deprecated and process-global: refusing to set it (a path SQLite will
@@ -677,12 +777,13 @@ fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyh
 /// here is logged and left for the next attempt: it must never keep the server from starting
 /// (round 2 H3 - a systemd restart loop over a nearly full disk is not an answer).
 pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
-    let outcome = (|| -> anyhow::Result<()> {
+    let held = held_change::finish(cfg, conn);
+    let purge = (|| -> anyhow::Result<()> {
         if pending(conn)? {
             tracing::warn!(
                 "finishing a purge that a stop, a crash or a failure cut short after its commit (this may rewrite the whole database)"
             );
-            finish_pending(cfg, conn)?;
+            finish_purge(cfg, conn)?;
             return Ok(());
         }
         if let Some(marker) = ready_scrub_marker(conn)? {
@@ -693,17 +794,19 @@ pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
         }
         Ok(())
     })();
-    match outcome {
-        Ok(()) => {
+    // neither keeps the other from being done
+    let failed: Vec<String> = [held, purge].into_iter().filter_map(|r| r.err()).map(|e| e.to_string()).collect();
+    match failed.join("; ") {
+        none if none.is_empty() => {
             let _ = crate::db::set_meta(conn, "purge_last_error", "");
         }
-        Err(error) => {
+        error => {
             tracing::error!(
                 error = %error,
                 "a purge's remaining work could not finish; the server serves anyway, /admin/health shows it, \
                  and the next purge or start tries again"
             );
-            let _ = crate::db::set_meta(conn, "purge_last_error", &error.to_string());
+            let _ = crate::db::set_meta(conn, "purge_last_error", &error);
         }
     }
 }
@@ -712,6 +815,7 @@ pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
 pub fn state(conn: &Connection) -> anyhow::Result<Value> {
     Ok(json!({
         "scrub_pending": crate::db::meta(conn, SCRUB)?.is_some(),
+        "held_erases_unlogged": held_change::unlogged(conn)?.len(),
         "pending": read_pending(conn)?.map(|p| json!({
             "asked": p.asked, "at": p.at, "ops": p.ids.len(),
             "files": p.blobs.len(), "uploads": p.uploads.len(),
@@ -805,6 +909,31 @@ mod tests {
             .expect("a finisher with no file work must not wait for an upload's lock")
             .unwrap();
         assert!(!pending(&conn).unwrap(), "the record is finished");
+    }
+
+    /// SQLite's temp directory belongs to the process. A scrub that waits for another one must not take that
+    /// one's directory for what was set before, and leave it set when both are done: it may be gone by then.
+    #[test]
+    fn a_waiting_scrub_does_not_leave_the_first_ones_temp_directory_set() {
+        let ((_one, first), (_two, second)) = (data_dir("purge-scrub-one"), data_dir("purge-scrub-two"));
+        let conn = crate::db::open(&first.db_path()).unwrap();
+        let (done, waiting) = std::sync::mpsc::channel();
+        AFTER_VACUUM.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    let conn = crate::db::open(&second.db_path()).unwrap();
+                    done.send(scrub(&second, &conn).unwrap()).unwrap();
+                });
+                // time to come as far as the lock
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            })));
+        });
+        assert!(scrub(&first, &conn).unwrap());
+        assert!(waiting.recv_timeout(std::time::Duration::from_secs(60)).unwrap());
+        let _one_at_a_time = SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let left: Option<String> =
+            conn.query_row("PRAGMA temp_store_directory", [], |r| r.get(0)).optional().unwrap().flatten();
+        assert_ne!(left, Some(first.server.data_dir.display().to_string()));
     }
 
     #[test]

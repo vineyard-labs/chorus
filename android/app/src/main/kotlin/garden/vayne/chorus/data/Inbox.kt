@@ -211,9 +211,34 @@ object Inbox {
     val state: StateFlow<Pair<String, List<InboxItem>>?> = latest
 
     /** Forget what was read (D-152's erase). */
-    fun forget() { latest.value = null }
+    fun forget() { waiting = null; heard = null; latest.value = null }
 
     fun of(accountId: String?): List<InboxItem>? = latest.value?.takeIf { it.first == accountId }?.second
+
+    /** The one row for all the changes that wait (IDENTITY §8.5): [line] is `HeldUi.notification`'s, [at] the newest one's time. */
+    fun heldRow(line: String?, at: Long): InboxItem? =
+        line?.let { InboxItem("held", "held", "system", null, at, null, it, needsYou = true, untimed = true) }
+
+    @Volatile private var waiting: Pair<String, InboxItem>? = null
+
+    /** What waits is known here, not read from the server: it stays through every read, and shows without one. */
+    fun held(accountId: String, row: InboxItem?) {
+        waiting = row?.let { accountId to it }
+        val now = latest.value?.takeIf { it.first == accountId }
+        if (now != null || row != null) latest.value = accountId to listOfNotNull(row) + now?.second.orEmpty().filter { it.kind != "held" }
+    }
+
+    @Volatile private var heard: Pair<String, List<InboxItem>>? = null
+
+    /** Only what the server told, null before it was first read: the unread widget counts this. What waits is no message, and
+     * only an open app knows of it. */
+    fun messages(accountId: String?): List<InboxItem>? = heard?.takeIf { it.first == accountId }?.second
+
+    /** What was just read, in place of all that was read before. */
+    fun read(accountId: String, items: List<InboxItem>) {
+        heard = accountId to items
+        latest.value = accountId to listOfNotNull(waiting?.takeIf { it.first == accountId }?.second) + items
+    }
 
     /** Read every source again. One failing source leaves the others standing. Always a full read
      * that replaces the list, never newer items added to kept ones: a notification the server stops
@@ -230,7 +255,7 @@ object Inbox {
                 System.currentTimeMillis()) { FrontReviews.summary(model, it, dev.deviceId) }
         // with nothing read at all (offline), keep what was there
         if (notes == null && activity == null && follows == null) return of(dev.accountId).orEmpty()
-        latest.value = dev.accountId to items
-        return items
+        read(dev.accountId, items)
+        return of(dev.accountId).orEmpty()
     }
 }

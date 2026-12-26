@@ -232,13 +232,14 @@ channel of another space is refused "in another space", as the reference's
 | `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
 | `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
 | `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
-| `ServerOnlyMarker` | standing G1 | a `remap.unpacked` from a device (D-548; a preserved restore copy of the server's own passes) | `g1_write_standing` `server_only_marker` |
+| `ServerOnlyMarker` | standing G1 | a `remap.unpacked` from a device (D-548; a preserved restore copy of the server's own passes); a held change's marked tombstone from anyone (IDENTITY §8.7) | `g1_write_standing` `server_only_marker` |
 | `SealGate` | standing G1 | `accounts::gate_of` (`Gate::Seal`) in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
 | `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
 | `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
 | `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
 | `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
 | `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
+| `HeldErase` | standing G5 | `ingest::erase`: "Delete forever" of what is not the account's, and a restore copy of one where it was not deleted; live, what `admit_erase_group` refuses (IDENTITY §8.7) | `g5_replay_checks` `delete_forever`, the part that needs no ledger |
 | `LevelGate` | live | `accounts::gate_of` (`Gate::Level`) and `accounts::below_level_may_push` in `ingest::accept_op`, beside `SealGate` (IDENTITY §11.2, D-185, D-528) | `below_level`, `below_level_may_write`, top of `eval_write` |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
@@ -252,6 +253,7 @@ channel of another space is refused "in another space", as the reference's
 | `PollVote` | live | `polls::vote_denied`/`close_denied` | `g8_right_write` |
 | `PollNudge` | live | `polls::nudge_denied` | `g8_right_write` |
 | `EmojiName` | live | the emoji name pre-check | `g8_right_write` (emoji name); a replayed collision is stored and renamed to the first free `name_2` (D-485) |
+| `ReplacesErased` | live | `ingest::erase::replaces_erased`: a placement for a change deleted for good (IDENTITY §8.7) | `g5_ownership` `replaces_erased` |
 
 Not refusals, and outside the registry: the holds (`WriteDenial::hold`, `blob_pending`, `slow_mode`,
 all live-only), the D-167 suspension hold (a device push of a suspended account waits, in both
@@ -260,8 +262,10 @@ modes), and `ingest::unprocessable` (the projection could not apply an op the ga
 Every site after the two version gates is asked by one function, `ingest::refusal_of` (D-548, 2026-12-24):
 `judge` calls it before it stamps and stores, and the server's unpack of a remap's plan will ask
 each entry through it. A new check goes there, in its place in the order; the table test
-`refusal_of_answers_as_judge_did` pins each row's answer and the order of six pairs of sites. With
-`ServerOnlyMarker` there are 32 sites, 19 standing.
+`refusal_of_answers_as_judge_did` pins each row's answer and the order of six pairs of sites. One
+answer is `judge`'s own, right after it: whether a "Delete forever" may be taken
+(`ingest::admit_erase_group`), which needs the op's whole unit. With `HeldErase` and `ReplacesErased`
+there are 34 sites, 20 standing.
 
 ### 2.3 The hold rule: one answer for hidden and unknown
 

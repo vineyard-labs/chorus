@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -23,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.ChatOrganize
 import garden.vayne.chorus.data.Chorus
+import garden.vayne.chorus.data.HeldUi
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.Trash
 import garden.vayne.chorus.data.TrashItem
@@ -52,11 +54,18 @@ internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
     val shown = remember(model, chatRefresh) { ChatOrganize.shown(model) }
     val all = remember(model, chatRefresh) { model.trash.filter { it.channelId == null || shown(it.channelId) } }
     val needle = query.trim().lowercase()
+    val list = rememberLazyListState()
+    val aside = rememberHeld(chorus, model, trash = true, list, needle = needle)
+    val held = aside.screen.section?.cards.orEmpty()
+    val heldRows = if (tab == 0) held.filter { it.matches(needle) } else emptyList()
+    val heldShown = tab == 0 && (heldRows.isNotEmpty() || aside.screen.acted)
     val rows = all.filter { (tab == 0 || Trash.tab(it.kind) == tab) && (needle.isEmpty() || needle in it.title.lowercase() ||
         it.deletedBy?.lowercase()?.contains(needle) == true) }
     val now = remember(model) { System.currentTimeMillis() }
-    Column(Modifier.fillMaxSize().background(p.bg)) {
-        SubpageBar("Trash", if (all.isEmpty()) null else "${all.size} item${if (all.size == 1) "" else "s"}", onBack) {
+    val count = all.size + held.size
+    Box(Modifier.fillMaxSize().background(p.bg)) {
+    Column(Modifier.fillMaxSize()) {
+        SubpageBar("Trash", if (count == 0) null else "$count item${if (count == 1) "" else "s"}", onBack) {
             BarIcon(if (searching) R.drawable.ic_close else R.drawable.ic_search, if (searching) "Close search" else "Search", p.ink) {
                 searching = !searching; if (!searching) query = ""
             }
@@ -66,11 +75,12 @@ internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
             ChorusField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Search Trash") })
         }
         error?.let { Text(it, color = p.danger, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
-        if (rows.isEmpty()) {
-            EmptyState(R.drawable.ic_delete, if (all.isEmpty()) "Trash is empty" else "Nothing here", Modifier.padding(top = 48.dp))
+        if (rows.isEmpty() && !heldShown) {
+            HeldUi.trashEmpty(LocalHeldView.current, aside.screen.section, held.isNotEmpty() || all.isNotEmpty())?.let { EmptyState(R.drawable.ic_delete, it, Modifier.padding(top = 48.dp)) }
         } else {
         val (week, earlier) = rows.partition { Trash.thisWeek(it, now) }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 24.dp)) {
+            if (heldShown) setAside(aside, heldRows)
             for ((label, part) in listOf("This week" to week, "Earlier" to earlier)) {
                 if (part.isEmpty()) continue
                 item(key = "label:$label") { SectionLabel(label, Modifier.padding(horizontal = 12.dp)) }
@@ -85,7 +95,7 @@ internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
                     }
                 }
             }
-            item(key = "note") {
+            if (rows.isNotEmpty()) item(key = "note") {
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp))
                     .background(p.surface2).padding(horizontal = 12.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Glyph(R.drawable.ic_restore, p.ink3, 16.dp, modifier = Modifier.padding(top = 1.dp))
@@ -94,6 +104,8 @@ internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
             }
         }
         }
+    }
+    HeldSaid(aside, heldShown, Modifier.align(Alignment.BottomCenter).padding(16.dp))
     }
 }
 

@@ -51,6 +51,8 @@ pub(crate) mod test_hooks {
     pub(crate) static REGISTER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// A push batch held immediately before it can acquire the database writer.
     pub(crate) static HOLD_PUSH: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
+    /// A push batch held immediately before what it deletes for good is read ahead.
+    pub(crate) static HOLD_AHEAD: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
     /// Typing work that actually reached the database (tests only: a frame for a socket that has
     /// gone must be dropped, never run).
     pub(crate) static TYPING_RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -365,6 +367,8 @@ struct SocketSession {
     /// A server-wide spool permit acquired while waiting (`SocketStep::WaitSpool`), handed to the
     /// catch-up on its next `advance` (paged.rs).
     spool: Option<super::paged::SpoolPermit>,
+    /// What the push that comes next deletes for good asks the whole log, read before its turn to write.
+    ahead: Option<ingest::PushErases>,
     /// Metrics for one hello across all its segments.
     hello_started: Option<std::time::Instant>,
     sent_before: u64,
@@ -382,6 +386,7 @@ impl SocketSession {
             gone,
             catchup: None,
             spool: None,
+            ahead: None,
             hello_started: None,
             sent_before: 0,
         }
@@ -473,7 +478,8 @@ impl SocketSession {
                 Ok(SocketStep::Close)
             }
             (Some(sess), Frame::Push { batch, ops, restore }) => {
-                push(s, queue, sess, batch, ops, restore, self.tab.said)
+                let ahead = self.ahead.take().unwrap_or_default();
+                push(s, queue, sess, batch, ops, restore, self.tab.said, ahead)
             }
             (Some(sess), Frame::Pull { scope, after }) => {
                 // A device still cooling down after a slow-consumer close is refused before the
@@ -947,7 +953,6 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             Some(Frame::Push { .. }) => (Class::Ingest, WorkLane::Write),
             Some(_) => (Class::Other, WorkLane::Read),
         };
-        let sender = queue.clone();
         // Cloned before the session moves into the work task below: the pending loop watches it.
         let close = session.close.clone();
         // The device's id, cloned before the session moves: an overflow while the work waits must
@@ -958,25 +963,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         // a close (or a dead connection) cancels it, and the task itself checks that it is still
         // wanted once it holds its lane, before any database work.
         let dispatched = {
-            let state = s.clone();
-            let live = gone.clone();
-            let is_closed = queue.clone();
-            let mut task = tokio::spawn(async move {
-                state
-                    .db_task_while(
-                        class,
-                        lane,
-                        move || !live.load(Relaxed) && !is_closed.closed(),
-                        move |s| {
-                            let result = match frame {
-                                Some(frame) => session.dispatch(&s, &sender, frame),
-                                None => session.advance(&s, &sender),
-                            };
-                            (session, result)
-                        },
-                    )
-                    .await
-            });
+            let mut task = tokio::spawn(work_on(s.clone(), class, lane, queue.clone(), session, frame));
             let mut done = None;
             // The socket stays readable while the work waits for a lane, and it must also notice the
             // things that make the work pointless: a clean close frame (A2 — it used to match
@@ -1557,6 +1544,49 @@ fn pull_start(
     catchup.caps = sess.caps.clone();
     Ok(Some(catchup))
 }
+/// One turn of a socket, in its lane: `frame`, or the next part of its catch-up. `None`: nobody waits for it any
+/// more, and nothing was done.
+async fn work_on(
+    state: AppState,
+    class: Class,
+    lane: WorkLane,
+    queue: queue::Queue,
+    mut session: SocketSession,
+    frame: Option<Frame>,
+) -> anyhow::Result<Option<(SocketSession, anyhow::Result<SocketStep>)>> {
+    let (gone, closed) = (session.gone.clone(), queue.clone());
+    let wanted = move || !gone.load(Relaxed) && !closed.closed();
+    // What a push that deletes for good asks the whole log is read before it has its turn to write, so nobody
+    // waits for that: in the lane of the other long readings, on a snapshot. Whether this device and tab may still
+    // write is asked in its turn; what is read here only says that much, and nothing is answered by it alone.
+    let mut frame = frame;
+    if let (Some(sess), Some(Frame::Push { ops, restore, .. })) = (&session.me, &frame)
+        && asks_the_log(&state, sess, ops, *restore)
+    {
+        let read = move |s: AppState| {
+            if let (Some(sess), Some(Frame::Push { ops, batch, .. })) = (&session.me, &frame) {
+                session.ahead = Some(read_erases_ahead(&s, sess, batch, ops));
+            }
+            (session, frame)
+        };
+        let Some(back) = state.db_task_while(class, WorkLane::Catchup, wanted.clone(), read).await? else {
+            return Ok(None);
+        };
+        (session, frame) = back;
+    }
+    let work = move |s: AppState| {
+        let result = match frame {
+            Some(frame) => session.dispatch(&s, &queue, frame),
+            None => session.advance(&s, &queue),
+        };
+        (session, result)
+    };
+    state.db_task_while(class, lane, wanted, work).await
+}
+
+/// Take a push: judge its ops, store what is taken, answer and send it on. `erases`: what [`read_erases_ahead`]
+/// read for it; without that it reads the same under the write lock.
+#[allow(clippy::too_many_arguments)]
 fn push(
     s: &AppState,
     queue: &queue::Queue,
@@ -1565,6 +1595,7 @@ fn push(
     ops: Vec<Op>,
     restore: bool,
     fence: Option<u64>,
+    erases: ingest::PushErases,
 ) -> anyhow::Result<SocketStep> {
     #[cfg(test)]
     if let Some(gate) = test_hooks::held(&test_hooks::HOLD_PUSH, &batch) {
@@ -1596,11 +1627,6 @@ fn push(
         send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
         return Ok(SocketStep::Continue);
     }
-    // A batch larger than an honest client sends is refused before any work: the client's own
-    // limit is `BATCH_OPS` (500), so `MAX_PUSH_OPS` (four times it) only catches abuse. An 8 MiB
-    // frame of tiny ops would otherwise be unbounded work under the writer and, in fan-out, one
-    // huge frame per empty device queue (A4).
-    const MAX_PUSH_OPS: usize = 4 * chorus_core::sync::BATCH_OPS;
     if ops.len() > MAX_PUSH_OPS {
         let message = format!("at most {MAX_PUSH_OPS} ops per batch; send them in smaller batches");
         let results = ops
@@ -1625,7 +1651,8 @@ fn push(
     let mut ops = ops.into_iter().peekable();
     while let Some(o) = ops.next() {
         if restore || o.unit.is_empty() {
-            let (r, new) = accept_held(&t, sess, o, now, restore, &mut held, true)?;
+            let (r, new) =
+                accept_held(&t, sess, o, now, restore, &mut held, ingest::InPush { erases: &erases, unit: None })?;
             results.push(r);
             fresh.extend(new);
             continue;
@@ -1635,13 +1662,25 @@ fn push(
         while let Some(next) = ops.next_if(|n| n.unit == run[0].unit) {
             run.push(next);
         }
-        let (rs, new, outcomes) = accept_unit(&t, sess, run, now, &mut held)?;
+        let (rs, new, outcomes) = accept_unit(&t, sess, run, now, &mut held, &erases)?;
         // counted once, by the unit's final answers (Astra d547 r2)
         for o in &outcomes {
             o.count();
         }
         results.extend(rs);
         fresh.extend(new);
+    }
+    // a change that was deleted for good in the batch it came with: nobody is sent what it said
+    let deleted: BTreeSet<String> = fresh
+        .iter()
+        .filter(|a| chorus_core::identity::held::is_erase(&a.op))
+        .filter_map(|a| chorus_core::identity::held::parse_item(a.op.payload["review_id"].as_str()?))
+        .map(|item| item.op_id.to_string())
+        .collect();
+    for a in fresh.iter_mut().filter(|a| deleted.contains(&a.op.id)) {
+        if let Some(stored) = crate::oplog::by_id(&t, &a.op.id)? {
+            a.op.payload = stored.payload;
+        }
     }
     t.commit()?;
     crate::metrics::get().ingest_batch_seconds.since(batch_started);
@@ -1654,14 +1693,67 @@ fn push(
     for account in sealed {
         close_below_gate(s, account, &crate::accounts::needs(&conn, account)?);
     }
+    drop(conn);
+    if !deleted.is_empty() {
+        finish_held_erases(s);
+    }
     fanned?;
     Ok(SocketStep::Continue)
+}
+
+/// A batch larger than an honest client sends is refused before any work: the client's own
+/// limit is `BATCH_OPS` (500), so this (four times it) only catches abuse. An 8 MiB
+/// frame of tiny ops would otherwise be unbounded work under the writer and, in fan-out, one
+/// huge frame per empty device queue (A4).
+const MAX_PUSH_OPS: usize = 4 * chorus_core::sync::BATCH_OPS;
+
+/// Whether a push may ask the account's whole log what it deletes for good (IDENTITY §8.7): it deletes something,
+/// and is not refused or held as a whole anyhow. Nothing is read to say so.
+fn asks_the_log(s: &AppState, sess: &ingest::Session, ops: &[Op], restore: bool) -> bool {
+    // (the server's switch, as its lanes have it)
+    let on = crate::held::is_enabled() || s.lanes_have_ident3();
+    on && !restore
+        && ops.len() <= MAX_PUSH_OPS
+        && ops.iter().any(chorus_core::identity::held::is_erase)
+        && cooldown_left(s, &sess.device_id).is_none()
+}
+
+/// What such a push asks, read while others can write. If it can't be read here, the push reads it under the
+/// write lock.
+fn read_erases_ahead(s: &AppState, sess: &ingest::Session, _batch: &str, ops: &[Op]) -> ingest::PushErases {
+    #[cfg(test)]
+    if let Some(gate) = test_hooks::held(&test_hooks::HOLD_AHEAD, _batch) {
+        gate.wait();
+    }
+    let read =
+        s.db.snapshot(Class::Ingest).and_then(|conn| ingest::PushErases::read_ahead(&conn, &sess.account_id, ops));
+    read.unwrap_or_else(|error| {
+        tracing::warn!(error = %format!("{error:#}"), "the held changes could not be read before the push");
+        ingest::PushErases::default()
+    })
+}
+
+/// What "Delete forever" leaves to do once it is committed and the devices are told (IDENTITY §8.7): export
+/// files, `purge.log`. The writer is free while files are written. Nothing is lost if it fails or if another
+/// finisher is at work: the record stays in the database for the next deletion, purge, backup or start.
+fn finish_held_erases(s: &AppState) {
+    let finished = (|| -> anyhow::Result<()> {
+        let Some(work) = crate::purge::Unlogged::take(&s.cfg, &s.db.write(Class::Ingest), false)? else {
+            return Ok(());
+        };
+        work.write(&s.cfg, &s.db.read(Class::Ingest))?;
+        work.clear(&s.db.write(Class::Ingest))
+    })();
+    if let Err(error) = finished {
+        tracing::error!(error = %format!("{error:#}"), "a deleted held change is not in purge.log yet; it is tried again");
+    }
 }
 
 /// Creating ops a batch has answered `later` (not stored): `(table, entity id, code, retry ms)`.
 type Held = Vec<(&'static str, String, String, i64)>;
 
 /// One op of a push, held when it names what an earlier op of the batch was held on (SYNC §6.5).
+/// `push`: what the push deletes for good. An op of a unit (D-547) is not counted yet.
 fn accept_held(
     t: &Connection,
     sess: &ingest::Session,
@@ -1669,7 +1761,7 @@ fn accept_held(
     now: i64,
     restore: bool,
     held: &mut Held,
-    count: bool,
+    push: ingest::InPush<'_>,
 ) -> anyhow::Result<(chorus_core::sync::AckResult, Option<ingest::Accepted>)> {
     // a unit (D-547) is how a device sent it: never stored or sent on, a restore re-push included
     // (Helium r2 H2)
@@ -1696,11 +1788,10 @@ fn accept_held(
         }
     }
     let held_info = held_entity(&o);
-    let (r, new) = if count {
-        ingest::accept(t, sess, o, now, restore)?
-    } else {
-        ingest::accept_uncounted(t, sess, o, now, restore)?
-    };
+    let (r, new) = ingest::accept_uncounted(t, sess, o, now, restore, push)?;
+    if push.unit.is_none() {
+        ingest::Outcome::of(&r, new.is_some()).count();
+    }
     if let Some(error) = &r.error
         && error.retry
         && let Some((table, entity)) = held_info
@@ -1736,6 +1827,7 @@ fn accept_unit(
     run: Vec<Op>,
     now: i64,
     held: &mut Held,
+    erases: &ingest::PushErases,
 ) -> anyhow::Result<(Vec<chorus_core::sync::AckResult>, Vec<ingest::Accepted>, Vec<ingest::Outcome>)> {
     use ingest::Outcome;
     // the shape, then whether it arrived whole: the one check, the reference server's too (D-443);
@@ -1752,6 +1844,8 @@ fn accept_unit(
         return Ok((refused, Vec::new(), outcomes));
     }
     let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
+    let group = ingest::EraseGroup::of(&run);
+    let push = ingest::InPush { erases, unit: Some(&group) };
     let held_before = held.len();
     // one savepoint for the whole unit, through the one place a write transaction begins (D-519):
     // a refused unit leaves as an error, so `db::savepoint` rolls all of it back
@@ -1763,7 +1857,7 @@ fn accept_unit(
         let mut before = BTreeSet::new();
         for o in run {
             // counted once, by the final answer, below
-            let (r, new) = accept_held(t, sess, o, now, false, held, false)?;
+            let (r, new) = accept_held(t, sess, o, now, false, held, push)?;
             if r.error.is_none() && new.is_none() {
                 before.insert(r.id.clone());
             }

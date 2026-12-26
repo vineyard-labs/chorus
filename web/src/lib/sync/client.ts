@@ -29,6 +29,8 @@ export type { Status } from './lifecycle';
 export const WINDOW_DAYS = 90;
 
 export interface SyncIssue {
+  /** Core groups the refused answers and replacements, including Body, by change. */
+  held?: string;
   id: string;
   kind: string;
   scope: string;
@@ -37,6 +39,59 @@ export interface SyncIssue {
   at: number;
   code: string;
   message: string;
+}
+
+/** A switch as it counts (after its corrections), as core gives it: the fields of `front.change`. */
+export type HeldChange = Record<string, unknown> & { action: 'switch' | 'add' | 'remove' | 'update' };
+
+/** One reason an op is held (IDENTITY §8.1). On an open `lineage` one, what placing it needs. */
+export interface HeldItem {
+  item_id: string;
+  op_id: string;
+  kind: string;
+  front_id: string | null;
+  reason: 'late' | 'locked' | 'unsettled' | 'lineage' | 'restored';
+  detail: string[];
+  decided_by: string;
+  at_ingest: boolean;
+  resolution: 'apply' | 'discard' | 'hold' | 'replaced' | 'erase' | null;
+  resolution_op: string | null;
+  by: string[];
+  at?: number;
+  change?: HeldChange;
+  heirs?: Record<string, { ids: string[]; ended: boolean }>;
+  /** On a `late` one, by the remap or switch it clashed with: whom the two clash over now (nobody: that is over). */
+  over?: Record<string, string[]>;
+}
+
+/** An op that waits or is in Trash, or one it clashed with. */
+export interface HeldOp {
+  id: string;
+  kind: string;
+  entity_id: string | null;
+  device_id: string | null;
+  at: number;
+  payload: Record<string, unknown>;
+  change?: HeldChange;
+  retracted?: boolean;
+  unpacked?: { part: string; outcomes: Record<string, unknown>[] }[];
+  /** "Delete forever" was asked for: `refused` is null until the server has answered. */
+  erase?: { refused: { code: string; message: string } | null };
+}
+
+/** Core's `heldView`: all the held-changes screens show. `checking`: some may not be listed yet, so only without it
+ * does an empty list mean that nothing waits. `settling` is for `SyncClient.heldView`; screens don't read it. */
+export interface HeldView {
+  on: boolean;
+  checking: boolean;
+  settling: boolean;
+  quarantined: boolean;
+  paused: boolean;
+  waiting_remaps: number;
+  items: HeldItem[];
+  /** Only of ops with an item: one a held change clashed with has none. */
+  outcomes: Record<string, { state: 'waiting' | 'trash' | 'applied' | 'replaced' | 'erased'; by?: string[] } | undefined>;
+  ops: Record<string, HeldOp>;
 }
 
 /** One version of a message's or post's text (SPEC §5.3 edit history). */
@@ -1287,6 +1342,37 @@ export class SyncClient {
     this.changed(out.frames);
   }
 
+  /** Whether this tab does the syncing: only it can be told that a held change may be deleted for good. */
+  get isLeader(): boolean {
+    return this.leader;
+  }
+
+  /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null while opening. The core of a tab
+   * that doesn't sync has no connection and always says it is checking: there the syncing tab's connection counts.
+   * The same object as long as it says the same: it can be long, and is read for each message. */
+  heldView(): HeldView | null {
+    if (!this.replica || this.opening) return null;
+    const text = this.replica.heldView();
+    const other = !this.leader && this.status === 'live';
+    if (this.heldRead?.text !== text || this.heldRead.other !== other) {
+      const view = JSON.parse(text) as HeldView;
+      if (other) view.checking = view.settling;
+      this.heldRead = { text, other, view };
+    }
+    return this.heldRead.view;
+  }
+  private heldRead?: { text: string; other: boolean; view: HeldView };
+
+  /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
+  canEraseHeld(itemId: string): boolean {
+    return !!this.replica && !this.opening && this.leader && this.replica.canEraseHeld(itemId);
+  }
+
+  /** How many unsent ops wait for a later time or another connection. */
+  get deferredCount(): number {
+    return this.replica?.deferredCount() ?? 0;
+  }
+
   /** Our remaps in order, each with its companion ops (IDENTITY §4.7); [] while opening. */
   remaps(): RecordedRemap[] {
     if (!this.replica || this.opening) return [];
@@ -1485,7 +1571,7 @@ export class SyncClient {
   /** Keep `heldUntil` current and wake at the soonest one to send it (D-076). */
   private watchHeld(): void {
     if (!this.replica) return;
-    const held = JSON.parse(this.replica.held()) as { id: string; entity_id: string | null; until: number }[];
+    const held = JSON.parse(this.replica.held()) as { id: string; kind: string; entity_id: string | null; until: number }[];
     const next: typeof this.heldUntil = {};
     for (const h of held) if (h.entity_id) next[h.entity_id] = { op: h.id, until: h.until };
     this.heldUntil = next;

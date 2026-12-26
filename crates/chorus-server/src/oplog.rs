@@ -104,6 +104,12 @@ pub fn insert_with_unproven(
     restored: bool,
     unproven: bool,
 ) -> anyhow::Result<i64> {
+    // A held change's tombstone replaces the row it was (IDENTITY §8.7): nobody brings one, but for a change that
+    // the server's own record names, and of that nothing else is stored (`purge::on_record`).
+    let tombstone = chorus_core::op::is_held_erased(&o.payload);
+    let deleted = crate::purge::deleted_on_record(conn, &o.scope, &o.id)?;
+    anyhow::ensure!(!tombstone || deleted, "op {} is a held change's tombstone", o.id);
+    anyhow::ensure!(tombstone || !deleted, "op {} was deleted for good", o.id);
     let payload = serde_json::to_string(&o.payload)?;
     let hlc = o.hlc.to_string();
     let ts = if o.time_source == TimeSource::User { "user" } else { "auto" };

@@ -208,7 +208,7 @@ fn read_bundle(zip: &mut ZipReader<fs::File>, problems: &mut Vec<String>) -> any
             problems.push(format!("op {} is in another account's scope ({})", o.id, o.scope));
         } else if o.device_id.is_none() || o.occurred_at.is_none() || o.received_at.is_none() {
             problems.push(format!("op {} lacks its server stamps (device, times)", o.id));
-        } else if let Err(e) = op::validate(o) {
+        } else if let Err(e) = op::validate_restored(o) {
             problems.push(format!("op {} ({}) isn't valid: {e}", o.id, o.kind));
         }
     }
@@ -446,6 +446,11 @@ pub fn import_account(
             }
             // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`),
             // and carries `unproven = 1` (I2a2a, D-544).
+            // A change its owner deleted for good arrives as any purged op: that it was deleted is this
+            // server's word only where this server did it (IDENTITY §8.7), and then only its tombstone does.
+            if !crate::purge::as_recorded(&tx, &b.account, &mut o)? && op::is_held_erased(&o.payload) {
+                o.payload = serde_json::json!({"purged": true});
+            }
             let seq = oplog::insert(&tx, &o, false, true)?;
             o.seq = Some(seq);
             project::after_insert(&tx, &o).with_context(|| format!("projecting op {} ({})", o.id, o.kind))?;

@@ -1247,3 +1247,111 @@ fn quarantine_keeps_own_front_history_hides_publication_and_rejects_repeated_act
         "uncertain reversal before repeated activation must stay masked"
     );
 }
+
+/// I2a2c E1: `op::is_held_erased` is the one marker predicate (`{"purged": true, "held_erase": true}`),
+/// and the held fold counts an `erase` register ONLY when the target op carries that marker.
+/// On an unmarked op (waiting, applied, discarded, CLI-purged, or unproven), an `erase` resolution
+/// has no effect at all — neither on the register, nor on outcomes, nor on `ever_won`, nor on
+/// `pub_with_unproven`.
+#[test]
+fn unmarked_erase_register_has_no_effect() {
+    // 1. Marker predicate truth table.
+    assert!(op::is_held_erased(&op::held_erased_payload()));
+    assert!(op::is_purged(&op::held_erased_payload()));
+    for not_marked in [
+        json!({"purged": true}),
+        json!({"purged": true, "held_erase": false}),
+        json!({"purged": true, "held_erase": "true"}),
+        json!({"held_erase": true}),
+        json!({"purged": true, "held_erase": true, "extra": 1}),
+        json!({"purged": true, "key": held::HOLDS_ON}),
+        json!(null),
+        json!([]),
+    ] {
+        assert!(!op::is_held_erased(&not_marked), "must not be held-erased: {not_marked}");
+    }
+
+    // 2. Waiting unmarked held remap + erase resolution: stays Waiting, resolution stays None, not in ever_won.
+    let on = holds(1, 1);
+    let sw = switch_to(2, 2, "pc", &["kit"], 2000);
+    let late = split_kit(3, 3, "phone", 0);
+    let item = held::item_id(&late.id, &held::Part::Whole);
+    let erase_waiting = review(4, 4, &item, "erase");
+    let ops = vec![on.clone(), sw.clone(), late.clone(), erase_waiting.clone()];
+    let ledger = held::fold(ACCT, &ops, &Default::default());
+    assert_eq!(ledger.outcomes.get(&late.id), Some(&held::Outcome::Waiting));
+    assert_eq!(ledger.items[0].resolution, None);
+    assert!(!ledger.evidence.ever_won.contains(&erase_waiting.id));
+
+    // 3. Applied unmarked held remap + higher-HLC erase resolution: stays Applied, NOT masked out.
+    let apply = review(4, 4, &item, "apply");
+    let erase_after_apply = review(5, 5, &item, "erase");
+    let ops_applied = vec![on.clone(), sw.clone(), late.clone(), apply.clone(), erase_after_apply.clone()];
+    let ledger_applied = held::fold(ACCT, &ops_applied, &Default::default());
+    assert_eq!(ledger_applied.outcomes.get(&late.id), Some(&held::Outcome::Applied));
+    assert!(!ledger_applied.mask.out.contains(&late.id));
+    // (applied, the split holds the switch it splits: that is the ledger's other item)
+    let applied_item = ledger_applied.items.iter().find(|i| i.item_id == item).expect("the applied item");
+    assert_eq!(applied_item.resolution, Some(held::Resolution::Apply));
+    assert!(!ledger_applied.evidence.ever_won.contains(&erase_after_apply.id));
+
+    // 4. Discarded unmarked held remap + higher-HLC erase: stays Trash (Discard).
+    let discard = review(4, 4, &item, "discard");
+    let erase_after_discard = review(5, 5, &item, "erase");
+    let ops_discard = vec![on.clone(), sw.clone(), late.clone(), discard.clone(), erase_after_discard.clone()];
+    let ledger_discard = held::fold(ACCT, &ops_discard, &Default::default());
+    assert_eq!(ledger_discard.outcomes.get(&late.id), Some(&held::Outcome::Trash));
+    assert_eq!(ledger_discard.items[0].resolution, Some(held::Resolution::Discard));
+    assert!(!ledger_discard.evidence.ever_won.contains(&erase_after_discard.id));
+
+    // 5. Unproven erase on an unmarked applied switch: has no effect on own view OR publication fold.
+    let live_split = split_kit(2, 2, "pc", 1);
+    let sw_ambig = switch_to(3, 3, "phone", &["kit"], 3000);
+    let lin_item = held::item_id(&sw_ambig.id, &held::Part::Lineage);
+    let rep = acked(
+        4,
+        4,
+        "pc",
+        "front.change",
+        2,
+        Some(ACCT),
+        json!({
+            "action": "switch",
+            "history_only": true,
+            "effective_at": 3000,
+            "entries": [{"subject_type": "member", "subject_id": "kb", "layer_id": "front"}],
+            "replaces": [lin_item],
+        }),
+    );
+    let place = acked(
+        5,
+        5,
+        "pc",
+        "front.review_resolve",
+        2,
+        None,
+        json!({"review_id": lin_item, "resolution": "replaced", "by": [rep.id]}),
+    );
+    let unproven_erase = review(6, 6, &lin_item, "erase");
+    let ops_unp = vec![on.clone(), live_split, sw_ambig.clone(), rep, place, unproven_erase.clone()];
+    let ledger_unp =
+        held::restore_evidence(ACCT, &ops_unp, &Default::default(), &unproven_set([unproven_erase.id.as_str()]))
+            .unwrap();
+    assert_eq!(own_members(ACCT, &ops_unp, &ledger_unp), vec!["kb"]);
+    assert_eq!(pub_members(ACCT, &ops_unp, &ledger_unp), vec!["kb"], "unproven erase on unmarked op must not withhold");
+
+    // 6. CLI-purged (unmarked) O + erase: erase is NOT counted in ever_won.
+    let mut cli_purged = late.clone();
+    cli_purged.payload = json!({"purged": true});
+    let ops_cli = vec![on.clone(), sw.clone(), cli_purged, erase_waiting.clone()];
+    let ledger_cli = held::fold(ACCT, &ops_cli, &Default::default());
+    assert!(!ledger_cli.evidence.ever_won.contains(&erase_waiting.id));
+
+    // 7. Marked held-erased O + erase: erase IS counted in ever_won.
+    let mut marked = late.clone();
+    marked.payload = op::held_erased_payload();
+    let ops_marked = vec![on, sw, marked, erase_waiting.clone()];
+    let ledger_marked = held::fold(ACCT, &ops_marked, &Default::default());
+    assert!(ledger_marked.evidence.ever_won.contains(&erase_waiting.id));
+    assert!(ledger_marked.items.is_empty());
+}

@@ -184,6 +184,9 @@ private fun ConditionBuilder(model: Model, account: String, nodes: List<JSONObje
             Choice("Is in", front, fronts) { update(at = it) }
             ToggleRow("Any layer", selected.isEmpty()) { update(ids = emptyList()) }
             for ((key, name) in layers) ToggleRow(name, key in selected) { update(ids = if (it) selected + key else selected - key) }
+            for (key in selected.filterNot(layers::containsKey)) {
+                ToggleRow(garden.vayne.chorus.data.FrontScene.REMOVED_LAYER, true) { update(ids = selected - key) }
+            }
         } else {
             val time = node.getJSONObject("time")
             val from = time.optString("from")

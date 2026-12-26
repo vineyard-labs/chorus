@@ -248,6 +248,14 @@ pub fn clear(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Forget what was folded of one scope. For a write that changes a stored op of it but not which ops anybody
+/// may read there, so a catch-up under way goes on and other scopes keep their rows.
+pub(crate) fn drop_scope(conn: &Connection, scope: &str) -> anyhow::Result<()> {
+    let n = conn.execute("DELETE FROM scope_digest WHERE scope = ?1", [scope])?;
+    metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    Ok(())
+}
+
 /// A transactionally updated witness for snapshot catch-up. Ordinary appends do not move it.
 /// Missing on older databases means zero; includes [`RULE_VERSION`] so upgrades invalidate
 /// in-flight snapshot bases as well as persisted rows.

@@ -8,7 +8,7 @@
 //!
 //! Reading it folds nothing: the evidence is what [`super::inspect_account`] validates, the same the
 //! server's own readers fold with, and a device runs that fold itself (`held::restore_evidence`).
-//! No whole log is read.
+//! No whole log is read, not for the account's purged ops either ([`purged_ops`]).
 
 use super::*;
 use chorus_core::identity::held_wire;
@@ -24,7 +24,8 @@ pub fn wanted(caps: &[String]) -> bool {
 
 /// The account's held evidence as its devices fold it, with the account scope's highest seq now
 /// (`covered`). An account without held review sends no turn-on; a quarantined one sends the fence
-/// and its provenance, which is what the server's fail-closed fold reads.
+/// and its provenance, which is what the server's fail-closed fold reads. Every one names the
+/// account's purged ops ([`purged_ops`]).
 pub fn snapshot(conn: &Connection, account: &str, epoch: &str) -> anyhow::Result<Snapshot> {
     let scope = format!("account:{account}");
     let covered = crate::oplog::max_seq(conn, &scope)?;
@@ -41,7 +42,35 @@ pub fn snapshot(conn: &Connection, account: &str, epoch: &str) -> anyhow::Result
         },
         AccountState::Valid { evidence, .. } => *evidence,
     };
-    Ok(Snapshot { account_id: account.into(), epoch: epoch.into(), covered, evidence })
+    let (erased, purged) = purged_ops(conn, account, covered)?;
+    Ok(Snapshot { account_id: account.into(), epoch: epoch.into(), covered, evidence, erased, purged })
+}
+
+/// Every purged op up to `to` that the held ledger reads (the turn-on's tombstone too), as the two lists of
+/// a [`Snapshot`]: deleted for good ([`chorus_core::op::is_held_erased`]), and any other. Read through an
+/// index of their own (0051), so a purge has nobody's log read again.
+pub(super) fn purged_ops(
+    conn: &Connection,
+    account: &str,
+    to: i64,
+) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let [listed, _] = purged_statements();
+    let (mut erased, mut purged) = (BTreeSet::new(), BTreeSet::new());
+    let mut st = conn.prepare_cached(&listed)?;
+    let mut rows = st.query(params![format!("account:{account}"), to])?;
+    while let Some(r) = rows.next()? {
+        let (id, kind) = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+        let payload = crate::oplog::parse_payload(&r.get::<_, String>(2)?);
+        if kind == "pref.set" && payload[chorus_core::op::PREF_TOMBSTONE_KEY] != core_held::HOLDS_ON {
+            continue;
+        }
+        if chorus_core::op::is_held_erased(&payload) {
+            erased.insert(id);
+        } else if chorus_core::op::is_purged(&payload) {
+            purged.insert(id);
+        }
+    }
+    Ok((erased, purged))
 }
 
 /// The chunks of `account`'s evidence, each at most `budget` bytes, for a device of that account.
@@ -68,7 +97,8 @@ pub fn frames(
 /// that socket last wrote a snapshot with the same lists (step 4 review M4: an ordinary switch moves
 /// only the head, and the lists grow with the account's held history).
 pub fn package(s: &Snapshot, budget: usize) -> (String, Vec<Frame>, Frame) {
-    (held_wire::lists_id(s), held_wire::to_frames(s, budget), held_wire::advance_frame(s))
+    let lists = format!("{}{}", held_wire::lists_id(s), held_wire::purges_id(s).unwrap_or_default());
+    (lists, held_wire::to_frames(s, budget), held_wire::advance_frame(s))
 }
 
 /// [`package`] of the account's evidence now, for a device that stated `caps` right after its

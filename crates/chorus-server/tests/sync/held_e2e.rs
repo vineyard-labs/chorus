@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-const Q: Duration = Duration::from_millis(300);
+pub(crate) const Q: Duration = Duration::from_millis(300);
 
 // ─── the server ──────────────────────────────────────────────────────────────
 
@@ -219,7 +219,7 @@ impl Dev {
     }
 
     /// One frame from the server, handled; `None` once the socket is quiet for `quiet` or closed.
-    async fn step(&mut self, quiet: Duration) -> Option<Frame> {
+    pub(crate) async fn step(&mut self, quiet: Duration) -> Option<Frame> {
         let ws = self.ws.as_mut()?;
         let msg = match tokio::time::timeout(quiet, ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => t,
@@ -302,6 +302,21 @@ impl Dev {
         self.send(out).await;
         self.wrote.push(op.id.clone());
         op.id
+    }
+
+    /// Write `ops` (as the apps' `RemapOp`s: with ids of their own) as one unit, through the hosts' own call.
+    pub(crate) async fn write_unit(&mut self, ops: &Value) {
+        let mut host = chorus_core::api::JsonReplica::new(&self.device_id, 0);
+        std::mem::swap(&mut host.0, &mut self.replica);
+        let now = json!({"now": chorus_server::now_ms(), "tz_offset_min": 0}).to_string();
+        let out = host.create_unit(&ops.to_string(), &now);
+        std::mem::swap(&mut host.0, &mut self.replica);
+        let out: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        self.save();
+        let frames = out["frames"].as_array().unwrap().iter();
+        let frames = frames.map(|f| serde_json::from_str(f.as_str().unwrap()).unwrap()).collect();
+        self.send(frames).await;
+        self.wrote.extend(ops.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()));
     }
 }
 
@@ -410,7 +425,7 @@ fn never_erases_more(s: &Srv, d: &mut Dev, tag: &str) {
 /// At any step, catching up or not: the device shows as applied nothing the server holds out now (a
 /// replacement it did not select included), apart from its own writes not yet acked, and offers no
 /// erase the server would refuse (step 4 fixes: rule 1 and `canEraseHeld`, frame by frame).
-fn own_view_holds(s: &Srv, d: &mut Dev, tag: &str) {
+pub(crate) fn own_view_holds(s: &Srv, d: &mut Dev, tag: &str) {
     let acct = d.account();
     let scope = d.own_scope();
     {
@@ -586,7 +601,7 @@ pub(crate) async fn caught_up(s: &Srv, d: &mut Dev, ids: &[String]) {
     }
 }
 
-fn held_items(s: &Srv, account: &str) -> Vec<chorus_core::identity::held::HeldItem> {
+pub(crate) fn held_items(s: &Srv, account: &str) -> Vec<chorus_core::identity::held::HeldItem> {
     let _g = s.ident3().then(held::enable_ident3_for_test);
     held::load_whole_ledger(&s.conn(), account).unwrap().map(|l| l.items).unwrap_or_default()
 }
@@ -685,6 +700,11 @@ async fn e2e_crash_after_commit_and_stale_device_purge() {
     phone.drain().await;
     laptop.drain().await;
     follower_never_sees(&s, &watch, &held, None, "both back");
+    // an operator's purge leaves the devices their copy (D-463), and they show what the server shows
+    for d in [&mut laptop, &mut phone] {
+        agree(&s, d, "back after the purge");
+        assert!(!chorus_core::op::is_purged(&d.rows[&held_switch].payload), "{} lost its copy", d.name);
+    }
     // the next live switch is what the follower sees again
     let kit = set.id("Kit").to_string();
     switch(&mut phone, &kit).await;
@@ -703,6 +723,109 @@ async fn e2e_crash_after_commit_and_stale_device_purge() {
     drop(s);
 }
 
+/// I2a2c E2: a held change deleted for good on one device while another is offline. No op says so to the
+/// other (a purge has no op of its own, and no digest changes with it): the evidence it is sent when it
+/// comes back does, and it drops the content, also from what it saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_erase_reaches_offline_device_through_evidence() {
+    let dir = common::TestDir::new("held-e2e-erase");
+    let cfg = config(dir.join("data"), &dir.join("backups"));
+    let s = serve(cfg, true).await;
+    let sys = enrol(&s, auth::InviteKind::System, 61, "stars").await;
+    let lap = link(&s, &sys, 62).await;
+    let mut phone = Dev::new("phone", &sys, 1);
+    let mut laptop = Dev::new("laptop", &lap, 2);
+    phone.connect(&s).await;
+    phone.drain().await;
+    let set = held_account(&mut phone, ["Zed", "Zia", "Zoe", "Kit"]).await;
+    let zed = set.id("Zed").to_string();
+    let held_switch = switch(&mut phone, &zed).await;
+    phone.drain().await;
+    laptop.connect(&s).await;
+    caught_up(&s, &mut laptop, std::slice::from_ref(&held_switch)).await;
+    assert_eq!(held_items(&s, &phone.account()).len(), 1);
+    laptop.drop_socket();
+    assert!(laptop.rows[&held_switch].payload.to_string().contains(&zed), "the laptop has it, offline");
+
+    // the person deletes it for good on the phone
+    let item = held_items(&s, &phone.account())[0].item_id.clone();
+    let scope = phone.own_scope();
+    let erase =
+        phone.write("front.review_resolve", &scope, None, json!({"review_id": item, "resolution": "erase"})).await;
+    // (the evidence follows the ack: until it is here the phone still has the change)
+    phone.drain().await;
+    own_view_holds(&s, &mut phone, "after the erase");
+    assert!(!phone.replica.refusals().contains_key(&erase));
+    assert!(held_items(&s, &phone.account()).is_empty());
+    let log = std::fs::read_to_string(s.cfg.server.data_dir.join("purge.log")).unwrap();
+    assert!(log.lines().count() == 1 && log.contains(&held_switch) && !log.contains(&zed), "{log}");
+
+    laptop.connect(&s).await;
+    while laptop.step(Q).await.is_some() {
+        own_view_holds(&s, &mut laptop, "back after the erase");
+    }
+    for d in [&mut laptop, &mut phone] {
+        agree(&s, d, "after the erase");
+        assert_eq!(d.rows[&held_switch].payload, chorus_core::op::held_erased_payload(), "{} saved it", d.name);
+        d.reload();
+        assert!(chorus_core::op::is_held_erased(&d.replica.store.ops[&held_switch].payload));
+        d.connect(&s).await;
+        d.drain().await;
+        agree(&s, d, "opened again");
+    }
+    drop((phone, laptop));
+    drop(s);
+}
+
+/// The person clears a long list of waiting changes, offline. One push deletes no more than so many of them, and
+/// says "later" for the rest; the device brings all of them there by itself, without a refusal, an error shown or
+/// a word from the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_hundred_held_erases_get_through_by_themselves() {
+    let dir = common::TestDir::new("held-e2e-many");
+    let s = serve(config(dir.join("data"), &dir.join("backups")), true).await;
+    let sys = enrol(&s, auth::InviteKind::System, 63, "stars").await;
+    let mut phone = Dev::new("phone", &sys, 1);
+    phone.connect(&s).await;
+    phone.drain().await;
+    let set = held_account(&mut phone, ["Zed", "Zia", "Zoe", "Kit"]).await;
+    let zed = set.id("Zed").to_string();
+    for _ in 0..200 {
+        switch(&mut phone, &zed).await;
+    }
+    phone.drain().await;
+    let items = held_items(&s, &phone.account());
+    assert_eq!(items.len(), 200);
+
+    phone.drop_socket();
+    let scope = phone.own_scope();
+    for item in &items {
+        let payload = json!({"review_id": item.item_id, "resolution": "erase"});
+        phone.write("front.review_resolve", &scope, None, payload).await;
+    }
+    phone.connect(&s).await;
+    let (mut answered, started) = (Vec::new(), std::time::Instant::now());
+    while !held_items(&s, &phone.account()).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(60), "{} are left", held_items(&s, &phone.account()).len());
+        // the host's timer
+        let out = phone.replica.tick(chorus_server::now_ms());
+        phone.send(out).await;
+        for f in phone.frames().await {
+            if let Frame::Ack { results, .. } = f {
+                answered.extend(results.into_iter().filter_map(|r| r.error));
+            }
+        }
+    }
+    phone.drain().await;
+    assert!(answered.len() >= 150 && answered.iter().all(|e| e.retry && e.code == "rate_limited"), "{answered:?}");
+    assert!(phone.replica.refusals().is_empty(), "{:?}", phone.replica.refusals());
+    agree(&s, &mut phone, "after them all");
+    let log = std::fs::read_to_string(s.cfg.server.data_dir.join("purge.log")).unwrap();
+    assert_eq!(log.lines().count(), 200, "each once");
+    drop(phone);
+    drop(s);
+}
+
 // ─── shared helpers of the restore tests ─────────────────────────────────────
 
 /// Restore `snap` into a new data directory under `root` and serve it.
@@ -716,13 +839,13 @@ async fn restored(snap: &std::path::Path, root: &common::TestDir, name: &str, id
 }
 
 /// A backup of the running server, as `chorus-server backup` makes one (the release gate as the server's).
-fn backup_now(s: &Srv) -> std::path::PathBuf {
+pub(crate) fn backup_now(s: &Srv) -> std::path::PathBuf {
     let _g = s.ident3().then(held::enable_ident3_for_test);
     backup::create(&s.cfg, None).unwrap()
 }
 
 /// `chorus-server check-backup`: the backup restores and verifies in a scratch directory.
-fn check(s: &Srv, snap: &std::path::Path, root: &common::TestDir) {
+pub(crate) fn check(s: &Srv, snap: &std::path::Path, root: &common::TestDir) {
     let _g = s.ident3().then(held::enable_ident3_for_test);
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();

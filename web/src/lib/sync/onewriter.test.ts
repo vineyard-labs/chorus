@@ -41,6 +41,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
     begin: () => {
       const n = ++replicas;
       let removed: string[] = [];
+      let refused = true;
       return {
         addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, setCaps() {}, disconnect() {}, free() {},
         connect: () => '{"t":"hello"}',
@@ -50,7 +51,8 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
         projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
         absorb() {},
         adoptLocalRecords: () => '[]',
-        dismissIssue: (id: string) => { log.push(`dismiss#${n}:${id}`); removed = [id]; return true; },
+        heldView: () => JSON.stringify({ on: true, waiting_remaps: Number(refused) }),
+        dismissIssue: (id: string) => { refused = false; log.push(`dismiss#${n}:${id}`); removed = [id]; return true; },
         cancelHeld: (id: string) => { log.push(`cancel#${n}:${id}`); held = []; removed = [id]; return true; },
       };
     },
@@ -149,7 +151,10 @@ async function twoTabs() {
 
 describe('the syncing tab is the one writer of the shared metadata (r9 B)', () => {
   it("a follower's dismissal is made and saved by the syncing tab (Astra r7 #8)", async () => {
-    const { follower } = await twoTabs();
+    const { leader, follower } = await twoTabs();
+    const { heldWatch } = await import('../held-watch');
+    const counts: number[] = [];
+    const stop = heldWatch(leader, (view) => counts.push(view.waiting_remaps));
     log.length = 0;
     const done = follower.dismissIssue('x');
     await vi.advanceTimersByTimeAsync(100); // over the channel, the leader's save, and back
@@ -157,6 +162,8 @@ describe('the syncing tab is the one writer of the shared metadata (r9 B)', () =
     expect(log).toContain('dismiss#1:x');
     expect(log).not.toContain('dismiss#2:x');
     expect(log).toContain('save-meta:-x');
+    stop();
+    expect(counts).toEqual([1, 0]);
   });
 
   it('with no syncing tab to reach, a follower refuses with the one-tab text and changes nothing', async () => {

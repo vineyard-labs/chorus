@@ -11,6 +11,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::space_fronts::Cause;
 use crate::{db, oplog, project};
 
+mod erase;
+#[cfg(test)]
+pub(crate) use erase::tests::admitted as admitted_for_test;
+pub(crate) use erase::{Admitted, Erase, admit_erase_group, admit_on_record};
+pub use erase::{EraseGroup, InPush, MAX_ERASES, PushErases};
+
 /// Stored v1 target for sparse writes.
 pub(crate) fn stored_target(
     conn: &Connection,
@@ -100,21 +106,24 @@ pub fn accept(
     now: i64,
     restore: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    let (result, new) = accept_uncounted(conn, s, o, now, restore)?;
+    let (result, new) =
+        accept_uncounted(conn, s, o, now, restore, InPush { erases: &PushErases::default(), unit: None })?;
     Outcome::of(&result, new.is_some()).count();
     Ok((result, new))
 }
 
-/// [`accept`] without counting it: for an op whose answer is not final yet (an op of a unit, D-547,
-/// counted once by its final answer after the unit is decided; Astra d547 r2).
+/// [`accept`] for an op of a push, without counting it: the answer of an op of a unit (D-547) is not final
+/// yet, and is counted once after the unit is decided (Astra d547 r2). `push`: what the push and the whole unit
+/// delete for good ([`admit_erase_group`]). The caller stores all of the unit or none of it.
 pub fn accept_uncounted(
     conn: &Connection,
     s: &Session,
     o: Op,
     now: i64,
     restore: bool,
+    push: InPush<'_>,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    accept_op(conn, s, o, now, restore)
+    accept_op(conn, s, o, now, restore, push)
 }
 
 /// How an op's final answer counts in the metrics (`chorus_ops_total`): each op once.
@@ -202,6 +211,7 @@ fn accept_op(
     o: Op,
     now: i64,
     restore: bool,
+    push: InPush<'_>,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     use crate::accounts::Gate;
     // A duplicate is answered with its stored stamp only to its own account (a server-made op to
@@ -247,6 +257,17 @@ fn accept_op(
             None,
         ));
     }
+    // A change that was deleted for good after the backup this server was restored from (I2a2c step 9, IDENTITY
+    // §8.7): whatever copy of it a device sends, and whenever, its tombstone is stored. That is judged as a restore
+    // copy is, with the device's own stamp where it carries none.
+    let mut o = o;
+    let mut mode = Replay::of(conn, &o, now, restore)?;
+    if !id_taken && crate::purge::as_recorded(conn, &s.account_id, &mut o)? {
+        if !mode.preserved {
+            stamp(&mut o, s, now);
+        }
+        mode = Replay { restoring: true, preserved: true, flagged: true, on_record: true };
+    }
     // ENCRYPTION §9.1 (D-487, D-503): a device below its sealed account's version gate writes
     // nothing. Every push is refused `upgrade_required` (never retried), plain spaces included, in a
     // restore replay too: after the duplicate check and a suspension's hold, before any other rule
@@ -258,7 +279,6 @@ fn accept_op(
     //
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
     // The wire flag alone must not let a fresh write bypass today's value rules.
-    let mode = Replay::of(conn, &o, now, restore)?;
     let preserved = mode.preserved;
     let gate = if by_server { Gate::Met } else { crate::accounts::gate_of(conn, &s.account_id, &s.caps)? };
     let text = gate.upgrade_text();
@@ -272,7 +292,7 @@ fn accept_op(
         // in Sync issues for good, where this one is sent again after the update, behind the message.
         Gate::Level if !preserved => {
             if crate::accounts::below_level_may_push(&o, &s.device_id) {
-                let answer = judge(conn, s, o.clone(), now, mode, id_taken)?;
+                let answer = judge(conn, s, o.clone(), now, mode, id_taken, push)?;
                 if answer.0.error.as_ref().is_none_or(|e| e.retry) {
                     return Ok(answer);
                 }
@@ -289,7 +309,7 @@ fn accept_op(
                 let site = crate::perms::LiveSite::LevelGate;
                 return Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)));
             }
-            judge(conn, s, o, now, mode, id_taken)
+            judge(conn, s, o, now, mode, id_taken, push)
         }
     }
 }
@@ -303,6 +323,9 @@ pub struct Replay {
     preserved: bool,
     /// Marked at all, also after the window closed: stored as `op.unproven` (D-544).
     flagged: bool,
+    /// The op is the tombstone of a change that the server's own record says was deleted for good
+    /// (`purge::on_record`), whatever was pushed.
+    on_record: bool,
 }
 
 impl Replay {
@@ -310,12 +333,25 @@ impl Replay {
     pub fn of(conn: &Connection, o: &Op, now: i64, restore: bool) -> anyhow::Result<Replay> {
         let restoring = restore && restore_open(conn, now)?;
         let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
-        Ok(Replay { restoring, preserved, flagged: restore })
+        Ok(Replay { restoring, preserved, flagged: restore, on_record: false })
     }
 }
 
+/// Stamp `o` as this device's, received now; whether its time is suspect.
+fn stamp(o: &mut Op, s: &Session, now: i64) -> bool {
+    let t =
+        time::OpTime { device_at: o.device_at, mono: o.mono, boot_id: o.boot_id.clone(), time_source: o.time_source };
+    let c = time::correct(&t, &s.sample, now);
+    o.occurred_at = Some(c.occurred_at);
+    o.account_id = Some(s.account_id.clone());
+    o.device_id = Some(s.device_id.clone());
+    o.received_at = Some(now);
+    c.suspect
+}
+
 /// Everything [`accept_op`] asks once the device itself may push: [`refusal_of`] (the op's shape
-/// and its gates), then storing it.
+/// and its gates), whether a "Delete forever" may be taken ([`admit_erase_group`]; `push`: what the
+/// op's push and unit delete), then storing it.
 fn judge(
     conn: &Connection,
     s: &Session,
@@ -323,25 +359,19 @@ fn judge(
     now: i64,
     mode: Replay,
     id_taken: bool,
+    push: InPush<'_>,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     if let Some(ack) = refusal_of(conn, s, &o, now, mode)? {
         return Ok((ack, None));
     }
+    let erase = match admit_erase_group(conn, &o, push, mode.flagged)? {
+        Ok(erase) => erase,
+        Err(denial) => return Ok(refused(&o, denial)),
+    };
     let Replay { preserved, flagged, .. } = mode;
     let mut suspect = false;
     if !preserved {
-        let t = time::OpTime {
-            device_at: o.device_at,
-            mono: o.mono,
-            boot_id: o.boot_id.clone(),
-            time_source: o.time_source,
-        };
-        let c = time::correct(&t, &s.sample, now);
-        suspect = c.suspect;
-        o.occurred_at = Some(c.occurred_at);
-        o.account_id = Some(s.account_id.clone());
-        o.device_id = Some(s.device_id.clone());
-        o.received_at = Some(now);
+        suspect = stamp(&mut o, s, now);
     } else {
         if o.device_id.is_none() {
             o.device_id = Some(s.device_id.clone());
@@ -358,7 +388,14 @@ fn judge(
     // shape `op::validate` let through) is refused on its own. Failing here would roll back the
     // whole pushed batch, and the device would resend it forever, its outbox stuck behind one op.
     let unproven = preserved || flagged;
-    match db::savepoint(conn, "accept_op", || store_and_project(conn, &mut o, suspect, preserved, unproven, now)) {
+    let stored = db::savepoint(conn, "accept_op", || {
+        let derived = store_and_project(conn, &mut o, suspect, preserved, unproven, now)?;
+        if let Erase::Admitted(change) = &erase {
+            crate::purge::erase_never_applied_held_op(conn, change)?;
+        }
+        Ok(derived)
+    });
+    match stored {
         Ok(derived) => Ok((AckResult::ok(&o), Some(Accepted { op: o, derived }))),
         Err(e) if !is_transient(&e) => {
             tracing::warn!(op = %o.id, kind = %o.kind, error = %format!("{e:#}"), "ingest: op refused, the projection can't apply it");
@@ -375,8 +412,11 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
     let Replay { restoring, preserved, .. } = mode;
     // a refusal here is only its ack: nothing was stored
     let refused = |o: &Op, denial: crate::perms::WriteDenial| Some(denial_ack(o, denial));
-    let checked =
-        if restoring && (preserved || o.kind != "reltype.delete") { op::validate(o) } else { op::validate_new(o) };
+    let checked = if restoring && (preserved || o.kind != "reltype.delete") {
+        op::validate_restored(o)
+    } else {
+        op::validate_new(o)
+    };
     if let Err(e) = checked {
         return Ok(refused(
             o,
@@ -471,6 +511,18 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
             ),
         ));
     }
+    // IDENTITY §8.7: every device drops its copy of a change on this marker's word, so only an admitted
+    // erase writes it, and the server's own record of one: any other restore copy is refused, and another
+    // device's full copy gets in
+    if op::is_held_erased(&o.payload) && !mode.on_record {
+        return Ok(refused(
+            o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::StandingSite::ServerOnlyMarker,
+                chorus_core::identity::held::MARKER_IS_THE_SERVERS,
+            ),
+        ));
+    }
     // Follow requests and a follower's prefs are written by the server on the follower's behalf
     // (follows.rs); a client forging one could make someone else receive its switches. Refused
     // before any target check so a device can never probe another account's follow ids.
@@ -512,6 +564,16 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
     }
     if let Some(why) = foreign_reference(conn, &author, o, preserved)? {
         return Ok(refused(o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignReference, why)));
+    }
+    // "Delete forever" of what the account doesn't have, and a restore copy of one; the rest of what it asks
+    // is `judge`'s ([`admit_erase_group`]), which knows the unit
+    if let Some(denial) = erase::standing_refusal(conn, o, mode.flagged)? {
+        return Ok(refused(o, denial));
+    }
+    if !preserved && erase::replaces_erased(conn, o)? {
+        let (site, held) = (crate::perms::LiveSite::ReplacesErased, chorus_core::identity::held::REPLACES_ERASED);
+        let code = chorus_core::identity::held::ALREADY_ERASED;
+        return Ok(refused(o, crate::perms::WriteDenial::live(site, code, held)));
     }
     // A key record against what the server applied and registered (§4.8: references, `stale_key`,
     // `conflict`; G5, both modes). Plain fields only.

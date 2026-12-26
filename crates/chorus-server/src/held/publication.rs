@@ -103,6 +103,21 @@ pub(super) fn after_op(conn: &Connection, account: &str, o: &Op, ledger: &Ledger
     again()
 }
 
+/// A held change is a tombstone now (§8.7), and nothing else is judged otherwise (`super::sign_after_erase` asked).
+/// Both sides were folded without it: the row is for the masks of `after` from now on. A row that was not for
+/// those of `before` is made again.
+pub(super) fn after_erase(conn: &Connection, account: &str, before: &Ledger, after: &Ledger) -> anyhow::Result<()> {
+    let split = |l: &Ledger| l.pub_without_unproven != l.pub_with_unproven;
+    let stands = row(conn, account)?.is_some_and(|r| r.version == VERSION && r.masks == masks(before))
+        && split(before) == split(after);
+    if !stands {
+        return rebuild(conn, account);
+    }
+    conn.prepare_cached("UPDATE front_publication_cache SET masks = ?2 WHERE account_id = ?1")?
+        .execute([account, &masks(after)])?;
+    Ok(())
+}
+
 /// Make the account's row again from its log, or delete it: quarantined or held review off.
 pub(crate) fn rebuild(conn: &Connection, account: &str) -> anyhow::Result<()> {
     rebuild_of(conn, account, &crate::fronts::account_ops(conn, account)?)

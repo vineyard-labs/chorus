@@ -321,3 +321,66 @@ fn a_record_aware_host_waits_too() {
     let text: Vec<String> = out.iter().map(|o| o.to_wire()).collect();
     assert!(text.iter().all(|t| !t.contains("front.change") && !t.contains("remap.create")), "{text:?}");
 }
+
+/// What a background socket need not wait for: an op with a time to go at (slow mode, a paused review), and one
+/// the server will only take on another connection. Not one that has left the outbox since.
+#[test]
+fn deferred_count_tracks_parked_and_held() {
+    let mut r = device(false);
+    r.on_frame(welcome("E", false, false), 0);
+    let mut sent = Vec::new();
+    for (n, at) in [(1, 1000), (2, 1001), (3, 1002)] {
+        let (op, out) = write(&mut r, "member.create", Some(&id(n)), json!({"name": "Kb"}), at);
+        sent.extend(pushes(out).into_iter().map(|p| (p.0, op.clone())));
+    }
+    let counts = |r: &Replica| (r.pending_count(), r.deferred_count());
+    assert_eq!(counts(&r), (3, 0), "on their way");
+    let wait = |code: &str, ms| AckError { code: code.into(), message: String::new(), retry: true, retry_after_ms: ms };
+    let answer = |r: &mut Replica, i: usize, error: AckError| {
+        let (batch, op): &(String, Op) = &sent[i];
+        let result = AckResult { error: Some(error), ..AckResult::err(op.id.clone(), "", String::new(), true) };
+        r.on_frame(Frame::Ack { batch: batch.clone(), results: vec![result] }, 10_000);
+    };
+    answer(&mut r, 0, wait("held_paused", Some(60_000)));
+    assert_eq!(counts(&r), (3, 1), "one waits a minute");
+    answer(&mut r, 1, wait(UPGRADE_REQUIRED, None));
+    assert_eq!(counts(&r), (3, 2), "one waits for another connection");
+    let (batch, op) = sent[2].clone();
+    take(&mut r, &batch, &[op], 1);
+    assert_eq!(counts(&r), (2, 2), "nothing else is left to wait for");
+    // the parked one turns out to be there: it waits no longer
+    let there = Op {
+        seq: Some(2),
+        account_id: Some(account()),
+        device_id: Some("tab".into()),
+        occurred_at: Some(1001),
+        received_at: Some(1001),
+        ..sent[1].1.clone()
+    };
+    r.on_frame(ops_frame(&[there]), 10_000);
+    assert_eq!(counts(&r), (1, 1));
+    assert!(r.cancel_held(&sent[0].1.id));
+    assert_eq!(counts(&r), (0, 0));
+}
+
+/// What waits for one that can't go can't go either, so the lease has nothing left to wait for (a reaction to one's
+/// own message in slow mode); it goes with it once that one can.
+#[test]
+fn deferred_count_tracks_what_waits_for_a_held_op() {
+    let mut r = device(false);
+    r.on_frame(welcome("E", false, false), 0);
+    let (kb, out) = write(&mut r, "member.create", Some(&id(1)), json!({"name": "Kb"}), 1000);
+    let [(batch, _)] = &pushes(out)[..] else { panic!("it goes out") };
+    let (_, out) = write(&mut r, "member.set", Some(&id(1)), json!({"name": "Kbb"}), 1001);
+    assert!(pushes(out).is_empty(), "precondition: it waits for its member");
+    assert_eq!((r.pending_count(), r.deferred_count()), (2, 0), "the member is on its way, so all of it may still go");
+    let error =
+        AckError { code: "slow_mode".into(), message: String::new(), retry: true, retry_after_ms: Some(60_000) };
+    let held = AckResult { error: Some(error), ..AckResult::err(kb.id.clone(), "", String::new(), true) };
+    r.on_frame(Frame::Ack { batch: batch.clone(), results: vec![held] }, 10_000);
+    assert_eq!((r.pending_count(), r.deferred_count()), (2, 2), "neither can go for a minute");
+    // its minute is over: it goes, and what waits for it may go next
+    let out = r.tick(80_000);
+    assert_eq!(pushes(out).len(), 1);
+    assert_eq!((r.pending_count(), r.deferred_count()), (2, 0));
+}

@@ -11,6 +11,8 @@ mod db_pool;
 mod early_answer;
 mod handover;
 mod held_e2e;
+mod held_placement_e2e;
+mod held_restore_e2e;
 mod home_setup;
 mod home_tls;
 mod load;

@@ -417,6 +417,8 @@ struct Seen {
     unproven: u64,
     purged: u64,
     early: u64,
+    /// Asked of one op whether it may be erased: it may, it may not.
+    asked: [u64; 2],
 }
 
 /// Whether a write of `o` may need the whole log: a remap, or a decision that can let a held remap
@@ -537,6 +539,20 @@ fn history(seed: u64, without: Without, verbose: bool, seen: &mut Seen) -> Resul
             (Err(a), Err(b)) if a == b => return Ok(()),
             (Ok(w), Ok(Ok(f))) => {
                 same(&f, &w).map_err(|e| tag(&format!("read: {e}")))?;
+                // what may be erased is a held op that nothing applied and no other op names
+                for asked in w.items.iter().map(|i| &i.op_id).collect::<Set<_>>() {
+                    let may = w.never_applied.contains(asked);
+                    let named = g.log.iter().any(|p| {
+                        p.id != *asked && p.kind != "front.review_resolve" && p.payload.to_string().contains(&**asked)
+                    });
+                    if may && (named || now.applied.contains(asked) || g.unproven.contains(asked)) {
+                        return Err(tag(&format!("{asked} may be erased")));
+                    }
+                    seen.asked[usize::from(!may)] += 1;
+                }
+                if let Some(id) = w.never_applied.iter().find(|id| w.items.iter().all(|i| i.op_id != **id)) {
+                    return Err(tag(&format!("{id} may be erased and is not held")));
+                }
                 seen.items += w.items.len() as u64;
             }
             (w, f) => {
@@ -568,6 +584,7 @@ fn the_frontier_fold_is_the_whole_fold_or_says_so() {
     assert!(failed.is_empty(), "{} histories failed:\n{}", failed.len(), failed.join("\n"));
     // the histories reach what they are for
     assert!(seen.reads > cases() * 10 && seen.items > cases(), "{seen:?}");
+    assert!(seen.asked.iter().all(|n| *n > cases()), "{seen:?}");
     assert!(seen.unproven > cases() && seen.purged > cases() / 4 && seen.early > cases() / 4, "{seen:?}");
     assert!(seen.needs_whole.get("remap.create").is_some_and(|&n| n > cases() / 10), "{seen:?}");
 }

@@ -4386,6 +4386,23 @@ fn home_table_matches_entity_table_across_entire_catalogue() {
     }
 }
 
+/// What an account needs never shrinks in the app: a remap that its owner deleted for good (I2a2c) still counts,
+/// by the kind and version its tombstone keeps. One the operator purged does not.
+#[test]
+fn a_held_change_deleted_for_good_still_counts_for_what_an_account_needs() {
+    let scope = format!("account:{}", crate::id::new_id(900, [1; 10]));
+    for v in [1, 2] {
+        let mut o = local_op(1000, "remap.create", &scope, Some("r"), serde_json::json!({"scope": "partial"}));
+        o.v = v;
+        let before = needs_for([&o], ALL_CAPS);
+        assert!(!before.is_empty(), "precondition: v{v} needs something");
+        o.payload = op::held_erased_payload();
+        assert_eq!(needs_for([&o], ALL_CAPS), before, "v{v}");
+        o.payload = serde_json::json!({"purged": true});
+        assert_eq!(needs_for([&o], ALL_CAPS), Vec::<String>::new(), "v{v}");
+    }
+}
+
 #[test]
 fn needs_for_out_of_order_patches_with_prefix() {
     let acct = crate::id::new_id(900, [1; 10]);

@@ -8,7 +8,7 @@
   // the one test of whether this device may write what needs ident4 (D-536)
   import { canWriteExclusions as mayWrite } from '../chat-exclusions';
   import { buckets, groups, relationshipTypes, spaces, storedRelationship, type MemberRow } from '../data';
-  import { bodyAuthors, frontLayers, frontList } from '../front-view';
+  import { bodyAuthors, frontLayers, frontList, REMOVED_LAYER } from '../front-view';
   import { previewRelation } from '../identity-device';
   import { PRIVATE, type Audience } from '../profile-audience';
   import {
@@ -176,7 +176,7 @@
             <div class="chips" role="group" aria-label="Layers">
               <Chip label="Any layer" on={!c.layers.length} disabled={!canWrite} onclick={() => change(i, { layers: [] })} />
               {#each layers as l (l.id)}<Chip label={l.name} on={c.layers.includes(l.id)} disabled={!canWrite} onclick={() => change(i, { layers: toggled(c.layers, l.id) })} />{/each}
-              {#each c.layers.filter((x) => !layers.some((l) => l.id === x)) as gone (gone)}<Chip label="Removed layer" on disabled={!canWrite} onclick={() => change(i, { layers: toggled(c.layers, gone) })} />{/each}
+              {#each c.layers.filter((x) => !layers.some((l) => l.id === x)) as gone (gone)}<Chip label={REMOVED_LAYER} on disabled={!canWrite} onclick={() => change(i, { layers: toggled(c.layers, gone) })} />{/each}
             </div>
           {:else}
             <div class="times">

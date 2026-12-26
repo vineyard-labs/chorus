@@ -340,6 +340,12 @@ impl Projector {
         false
     }
 
+    /// Whether nobody has read all of it since it was opened from a snapshot.
+    #[cfg(test)]
+    pub(crate) fn is_partial(&self) -> bool {
+        self.partial
+    }
+
     /// Make a partial projection whole (only needed if someone reads all of it).
     pub fn materialize(&mut self) {
         if self.partial {

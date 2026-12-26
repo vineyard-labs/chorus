@@ -929,11 +929,23 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   goes through `notifier::on_undone`, which reads each follower's chain of reveals once and undoes the
   last one told first. `unpack_op_by_op_for_test` stores op by op instead, for
   `unpack_one_pass_equals_n_passes`; a new hook in `store` must be answered in `close_unpacked` too.
-- **A handle can end on nobody** (D-548, accepted). A held remap's handle move is stamped at the header's
-  time, or just after the last handle edit the server knows, not when it is made. A tablet that set the
-  heir's handles offline while the remap waited, and syncs after it was applied, wins on the heir's
-  whole list: the handle has left `from` and is not on the heir. The same edit on `from` is refused
-  `conflict`. Whole-list last-writer-wins always had this; the wait makes the window longer.
+- **A handle can end on nobody** (D-548, D-552, accepted). A held remap's handle move stamps each
+  member's op strictly above that member's fresh `handles` clock and never below the header's server
+  stamp `at`, not at wall-clock apply time. A tablet that set the heir's handles offline while the remap
+  waited, and syncs after it was applied, wins on the heir's whole list: the handle has left `from` and
+  is not on the heir. The same edit on `from` is refused `conflict`. Whole-list last-writer-wins always
+  had this; the wait makes the window longer. A restore that cuts the log between a plan's removals and its
+  additions can do the same to all its moves, when the heir is full or deleted by the time the part is made
+  again: the record then says only `unprocessable` or `gone`.
+- **Dependent handle moves unpack removals before additions** (D-552, S-pre). In `remap/plan.rs`,
+  `handle.move` entries in `EDITS` are judged alone first (`id_taken`, `superseded`, `gone`, `taken`),
+  trimmed to the 5-handle limit by dropping the last entry adding to any over-limit member, and written
+  in one savepoint with all removals before all additions so swaps and cycles at the 5-handle cap never
+  trip `MAX_CLAIMS` mid-way. Each written op stamps strictly above its own member's fresh `handles`
+  clock (and `>= at`) so rebuild and devices fold the same list; a half lost in a restore rebases on its
+  member's current list and stamps above that member's clock rather than copying the other half's stamp.
+  A non-transient write failure rolls back the savepoint, records that entry's code and restarts without
+  it, so one bad entry never refuses an unrelated one.
 - **A transient failure in a savepoint can be tested** with a second attached database: a TEMP trigger
   on the row writes to it while another connection holds its write lock, and the test opens a plain
   `BEGIN` first, since `BEGIN IMMEDIATE` locks every attached database at once
@@ -1071,8 +1083,42 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   so resolved items and selected replacements can drop out of its own front until it has caught up. It
   hides too much, never too little, and always ends.
 - **An operator purge changes no scope digest** (digests are over op ids; D-463 lets devices keep their
-  copy). So a device can fold a copy the server folds as purged, for good, not just until the next
-  repair. Own devices only. I2a2c closes it: the evidence names the account's purged ledger ops.
+  copy). So a device would fold a copy the server folds as purged, for good, not just until the next
+  repair. The evidence therefore names the account's purged ledger ops (I2a2c E2, `Snapshot::purged`
+  and `erased`), and the device folds tombstones for them. It must also **hide** them: a held change
+  that was purged has no item any more, so nothing else would hold its full copy out, and it would
+  show as applied. Hidden for this reason they are no held change, so they give an account no empty
+  front system (`Overlay::purged`; replay seed 269 found it). A Welcome of a new epoch forgets the
+  evidence, not this: until there is evidence of that epoch the last one's word stands.
+- **The marker is final only where an erase reaches** (D-553): ask `MemStore::erased_for_good` about a
+  row, never `op::is_held_erased` alone. A restore push may carry another author's op, so a marked
+  tombstone can stand under a message somebody else wrote, and a rule without the scope would keep it there.
+- **The purge lists have a name of their own** (`held_wire::purges_id`, in the head), beside `lists_id`:
+  in it, a core from before them would refuse every advance. The queue's slot compares both.
+- **Purged ops are found by an index of their own** (`op_purged_ledger`, migration 0051), and evidence goes
+  out with every switch: `held/evidence.rs` (`purged_ops`) reads it each time and keeps nothing, so no
+  code that writes a tombstone has to tell it. The query must repeat the index's `WHERE` word for word
+  (`held::purged_where`), or SQLite reads the scope's whole log; a test looks at the plan.
+- **An erase must not shrink what an account needs** (`sync::needs_for`): the live column only grows, and a
+  rebuild derives it from the log, so if the only `remap.create` of an account is deleted for good and a
+  tombstone needs nothing, the two differ and **no backup of the whole server verifies**
+  (`backup::compare_rebuild`). A marked tombstone therefore counts by its kind and version, live and in
+  `project::rebuild`. `ident4m` (I3m) is to be derived from a payload field, which a tombstone doesn't have:
+  settle that there. (An operator's purge rebuilds and recomputes, so it has no such trap.)
+- **An erase is judged twice.** When its ops are stored O has no marker yet, so they count for nothing; a replay
+  of the log sees the marker from the start and counts them (`ever_won`). `held::sign_after_erase` therefore
+  puts `through_seq` back to before the group and lets the fold judge them again (replay seed 7 found it).
+- **What a push read stands for the seqs it read, not for those it may take back** (`ingest::PushErases`). A
+  refused unit is rolled back and the next op gets its seq: an answer read while the unit's ops were stored
+  must stop before them, or an op that names the change goes unseen.
+- **A line in `purge.log` must not outlive its commit.** The server runs WAL with `synchronous=NORMAL`: a power
+  cut can take back a commit that was already acted on, and the seqs in the line would then belong to
+  other ops, which a restore would refuse to bring back. So the record is confirmed by a commit with
+  `synchronous=FULL` first (`purge::Unlogged::take`). A torn last line is closed and written again.
+- **SQLite's `temp_store_directory` belongs to the process.** A scrub sets it and puts back what it read; read
+  before the scrub's lock is taken, that is another scrub's directory, which stays set after it is gone,
+  and the next temp table on a connection without `temp_store = MEMORY` fails with "unable to open database file"
+  (about one replay run in five, before `purge::scrub_database` read it under the lock).
 - **An unbindable log stays fail-closed** (review L3): a device missing an op the evidence names
   (a seal-gated device whose `receives()` drops it) folds quarantined for as long as it lacks it,
   over-hiding next to the server.
@@ -1142,3 +1188,20 @@ SPEC §9's budget for 5,000 queued ops and a remap that undoes thousands need me
 brings nobody in, so the history must say whether somebody is there by a switch or by a correction of one; and a held switch
 placed anew is still the same switch. Run both side by side under the random test before the switch-over, and let every
 difference be explained.
+
+**A third known fault, late instead of early (Astra's review, 2026-12-26, Low).** With `collapse`: Rin is removed with an extra
+delay, a mistaken switch shows her again, she is then hidden from the friend, the mistake is moved to before the removal, and
+an older silent add arrives. `waits_on` gives the removal's delay back though it holds nobody any more, so the add comes at
+that later time, and may ping though it was silent. Left for the simpler model.
+
+## A restore and the held ledger (I2a2c step 9, 2026-12-26, Claude Opus)
+
+- `purge::on_record::replay` runs before the restore moves the erase fence and gives the database its new branch.
+  After the fence nothing in the backup may be deleted for good, and a line's `branch_id` is compared with the backup's own.
+- A held change that came back from a device is held with `at_ingest = false`, as one that was applied and held later.
+  `Ledger::was_applied` tells them apart by `decided_by`: its own op decided it, so it was never let in.
+- A backup taken while `ident3` was on doesn't restore in a build that has it off: the check that rebuilds and compares says
+  `projection mismatch after rebuild: named_front_presence`. It publishes nothing. So after the cap is on, going back
+  to a release without it needs a backup from before.
+- `purge_stores` and `identity_held` leave their databases in `<target>/tmp` (1 to 2 MB each, some thousands after a
+  few whole runs). They can be deleted when F: is short.

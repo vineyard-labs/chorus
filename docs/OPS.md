@@ -124,12 +124,23 @@ chorus-server account quota <account> <MiB>|none           # stored-file quota; 
                                                            # 0 = no limit for this account
 chorus-server account show <account>                       # suspension, quota, bytes and files used, the log
 chorus-server backup [--to path]        # online backup (VACUUM INTO: no free pages, D-457) + blob manifest
-chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
+chorus-server restore --from <snapshot> --into <new dir> [--old-data <old data dir>]
+                                        # verifies, bumps epoch (SYNC.md §7.3). --old-data: the data
+                                        # directory it replaces, server stopped; it is only read. Give it
+                                        # whenever that directory still exists: see "Restores and
+                                        # history branches"
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a
                                         # fresh file (no journal), checked, swapped in (R19); --in-place: the old way
                                         # Both keep legacy post history the log can't rebuild, and refuse (changing
                                         # nothing) if a post with such history has no post.create left in the log (D-107)
 chorus-server export --account <id> --kind full|csv|sqlite
+                                        # may run beside the server; if something is deleted for good
+                                        # meanwhile it keeps no files and says so: run it again.
+                                        # It writes into .unfinished-export-<hex> beside where the export
+                                        # goes and renames that when it is whole. A run that was stopped
+                                        # leaves it: in data/exports the next deletion takes it away; with
+                                        # --to <dir> it lies beside <dir>, the command prints its name
+                                        # first, and you delete it
 chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # one account from another
                                         # server's export bundle, server stopped (R27): ids, authors,
                                         # times and files kept; any clash or damage refuses it all;
@@ -147,6 +158,13 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # that dies there is finished by the next purge or start
                                         # (D-462). Drops the authors' export bundles (D-458). Logs to
                                         # data/purge.log.
+                                        # (A held change that a person deletes for good in the app is
+                                        # erased by the running server, without this command; its line
+                                        # in purge.log has "held_change". Its export files go at once,
+                                        # the scrub waits for the next backup, which does it first: see
+                                        # "Nightly backups" in this file for how long that stops writes.
+                                        # If its line can't be written, /admin/health counts it under
+                                        # held_erases_unlogged; backups go on, and each tries it again.)
                                         # Refuses while the server is running unless --online: writes
                                         # stop for the whole purge, about a minute per GB of database
                                         # (device pushes retry, web actions fail), so prefer a quiet
@@ -251,11 +269,15 @@ Three rules govern local backups (D-443, D-466, D-515):
   away; the old backup folder stays on disk until you remove it. Copying or moving `<backup_dir>` to a
   new disk or machine (`rsync -aH`, `cp -a`) or remounting works with no manual SQL or rebinding.
 - **Nightly backups and manual `chorus-server backup` (D-484).** Both always take a new copy (rotation
-  bounds an idle server, not a skip). Before capturing, `backup::create` runs `purge::finish_pending`
+  bounds an idle server, not a skip). Before capturing, `backup::create` runs `purge::finish_before_backup`
   so a backup never captures a post-purge generation while live purged files still exist. Every
   database copy uses `VACUUM INTO` (zero free pages, zero WAL, D-457). If a purge commits while a
-  snapshot is being built, the `.staging-*` directory is discarded immediately and the backup retries
-  once. A manual `backup` refuses an unmigrated database ("start the server once, then back up").
+  snapshot is being built, the `.staging-*` directory is discarded immediately and the backup is taken
+  again, up to five times in all. After a person deleted a held change for good (§4, `purge`), the next
+  backup, nightly or by hand, **first rewrites the live database, and the server's writes stop for that
+  long: about a minute per GB**, once per backup, whatever the number of tries (device pushes retry by
+  themselves, web actions fail). With a large database, back up by hand at a quiet time. A manual
+  `backup` refuses an unmigrated database ("start the server once, then back up").
 - **Purges and old snapshots (OPS §4, D-515).** Pre-purge snapshots keep their own `chorus.db` and
   hard-linked `blobs/` until rotation removes them (the purge CLI lists how many predate the purge).
   When rotation removes the last snapshot hard-linking a purged attachment, the OS frees the blocks
@@ -287,6 +309,23 @@ Three rules govern local backups (D-443, D-466, D-515):
   writable, and atomically publishes `--into` (never overwriting an existing destination). Copies from
   before a restore stay on disk until you delete them; `/admin/health` reports how many in
   `backups_before_restore`.
+- **Restores and what people deleted for good.** A backup is older than some deletions. With `--old-data
+  <old data dir>` the restore copies that directory's `purge.log` into the new one and deletes again the held
+  changes that people deleted for good in the app after the backup (IDENTITY §8.7, D-555). It prints what it did, by
+  op id, and a `warning:` line for all it could not. The same lines are in `restore-report.txt` in the new directory.
+  No `warning:` means that the old log and the old database agree, and that the new one has all they say:
+  - no `--old-data`, or no `purge.log` there: nothing is known, and such a change may be back;
+  - damaged lines (a crash can cut the last one short; a line that was changed by hand counts as damaged): passed
+    over, the others count;
+  - deleted in the old database, but not named by its `purge.log`: the ids, and nothing is deleted for them;
+  - an old database that is missing, can't be read or is another server's: nobody can tell whether the log is whole;
+  - `purge.log` older than the old database: the lines it lacks are read from the database, and written;
+  - `purge.log` newer than the old database (which somebody put back by other means), a line of another server or
+    of the history after another restore, or one that does not fit the backup: the content is kept.
+  Nothing is lost by restoring again with other arguments into another directory. An operator's own purges
+  (`chorus-server purge`) are **not** done again: those that the backup doesn't have are named by their `run`. Look
+  them up in the copied `purge.log` and run them again. What a restore deleted is still in the new database's
+  free pages until its first start, which rewrites the file.
 - **Pre-migration copies.** Before every schema migration or automatic projection rebuild
   (`project::PROJECTION_VERSION`), Chorus takes a `VACUUM INTO` copy into
   `.staging-pre-migrate-<ms>.db` and renames it to `pre-migrate-<ms>.db` (recording the live
@@ -756,7 +795,12 @@ updates). What differs from the PC:
   stops, it prints the journal and how to go back. No binary watcher (`CHORUS_RESTART_ON_CHANGE` is a
   Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
-  (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer.
+  (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer. With
+  `--replace-data` the data that was there is its `--old-data`: it stays in place, with the server stopped, until the
+  copy is whole. Then two moves follow: `data` to `data.before-import-<time>`, the copy to `data`. While they run,
+  `/opt/chorus/import-swap` names the first folder. If the script is stopped between them there is no `data`; the
+  next `install.sh`, whatever its options, sees that file, prints the two commands to choose from (finish, or go
+  back) and does nothing else.
   Keep the same domain and move its DNS record; devices remember the address.
   `pack-linux.ps1 -WithData` leaves three plaintext copies of the database: the staging directory
   beside the bundle (removed by the script once the bundle exists), the tar.gz itself, and

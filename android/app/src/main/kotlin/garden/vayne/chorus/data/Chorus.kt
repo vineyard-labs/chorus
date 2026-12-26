@@ -52,7 +52,7 @@ data class RecheckProgress(val checked: Int, val total: Int)
 /** A permanently refused local op; core keeps the payload until the owner dismisses it. */
 data class SyncIssue(val id: String, val kind: String, val at: Long, val code: String,
     val message: String, val text: String, val scope: String = "", val entityId: String? = null,
-    val memberId: String? = null, val payload: JSONObject = JSONObject())
+    val memberId: String? = null, val payload: JSONObject = JSONObject(), val held: String? = null)
 
 data class MessageRevision(val rev: Int, val at: Long, val original: Boolean, val text: String,
     val contentWarning: String?)
@@ -145,7 +145,7 @@ class Chorus private constructor(private val ctx: Context) {
     private val rebuildPending = AtomicBoolean(false)
     /** Core is settled and only held messages are left (D-467): what a background lease waits for. */
     private val syncReady = MutableStateFlow(false)
-    private var foreground = false // main thread only
+    @Volatile private var foreground = false // written on the main thread only
     private var workLeases = 0 // main thread only
 
     val accountScope: String get() = "account:${device?.accountId.orEmpty()}"
@@ -395,6 +395,10 @@ class Chorus private constructor(private val ctx: Context) {
     internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
         saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan = plan)
 
+    /** An answer to a held change, checked as a remap is. [unit]: the server takes all of it or none (D-547). */
+    internal suspend fun saveHeld(owner: String, snapshot: Model, unit: Boolean, plan: (nextId: () -> String) -> List<RemapOp>) =
+        saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, unit, plan)
+
     /** Plan Save and Apply in the same store turn as the batch, including a queued rebuild. */
     internal suspend fun saveRelationshipType(owner: String, draft: TypeDraft, delete: Boolean,
         reviewed: TypeImpact?, advanced: Boolean): TypePlan = withContext(dispatcher) {
@@ -417,19 +421,34 @@ class Chorus private constructor(private val ctx: Context) {
         plan
     }
 
-    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String,
+    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String, unit: Boolean = false,
         plan: (nextId: () -> String) -> List<RemapOp>) =
         withContext(dispatcher) {
             check(!signedOut && owner == editorOwner && _status.value != Status.StorageError) { changed }
             check(!rebuildPending.get() && snapshot === _model.value) { changed }
-            commitEditorBatch(plan(::newId))
+            commitEditorBatch(plan(::newId), unit)
         }
 
-    private fun commitEditorBatch(ops: List<RemapOp>) {
+    /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null before the replica is open. */
+    suspend fun heldView(): JSONObject? = withContext(dispatcher) { replica?.let { JSONObject(it.heldView()) } }
+
+    /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
+    suspend fun canEraseHeld(itemId: String): Boolean = withContext(dispatcher) { replica?.canEraseHeld(itemId) == true }
+
+    /** How many unsent ops wait for a later time or another connection. */
+    suspend fun deferredCount(): Long = withContext(dispatcher) { replica?.deferredCount()?.toLong() ?: 0L }
+
+    /** Ops that must also arrive together (SYNC §6.5, D-547): the server takes all of them or none. */
+    internal suspend fun createUnit(ops: List<RemapOp>) = withContext(dispatcher) {
+        check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
+        commitEditorBatch(ops, unit = true)
+    }
+
+    private fun commitEditorBatch(ops: List<RemapOp>, unit: Boolean = false) {
         val account = checkNotNull(device).accountId
         val live = checkNotNull(replica)
-        val json = JSONArray(ops.map { it.json(account) })
-        val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
+        val json = JSONArray(ops.map { it.json(account) }).toString()
+        val out = JSONObject(if (unit) live.createUnit(json, deviceNow()) else live.createBatch(json, deviceNow()))
         try {
             store.save(live.takeRecordChanges())
         } catch (e: Exception) {
@@ -537,27 +556,29 @@ class Chorus private constructor(private val ctx: Context) {
             fun opt(key: String) = row.optString(key).takeIf { !row.isNull(key) && it.isNotEmpty() }
             SyncIssue(row.getString("id"), row.getString("kind"), row.getLong("at"),
                 row.getString("code"), row.getString("message"), payload.optString("text"),
-                row.optString("scope"), opt("entity_id"), opt("member_id"), payload)
+                row.optString("scope"), opt("entity_id"), opt("member_id"), payload, opt("held"))
         }
     }
 
     private fun refreshHeld(r: CoreReplica) {
-        val held = HeldMessages.parse(r.held())
-        _heldMessages.value = held.associateBy { it.messageId }
+        val held = r.held()
+        _heldMessages.value = HeldMessages.parse(held).associateBy { it.messageId }
         heldTimer?.cancel()
         heldTimer = null
-        val next = held.firstOrNull() ?: return
+        val next = HeldMessages.nextWakeAt(held, foreground) ?: return
         heldTimer = scope.launch {
-            delay((next.until - System.currentTimeMillis()).coerceAtLeast(0L) + 50L)
+            delay((next - System.currentTimeMillis()).coerceAtLeast(0L) + 50L)
             heldTimer = null
             if (_status.value == Status.Live) {
                 val frames = JSONArray(r.tickRecords(System.currentTimeMillis()))
                 changed(r) // keep the new queue state on disk before sending
                 if (_status.value != Status.StorageError) sendAll(frames)
                 syncReady.value = false
-            } else {
+            } else if (HeldMessages.nextWakeAt(held, foreground) == next) {
                 // A background socket lease may have ended; WorkManager reconnects when due.
                 SyncWork.enqueue(ctx)
+            } else {
+                refreshHeld(r) // the app was closed meanwhile (or opened): what is worth a wake is another now
             }
         }
     }
@@ -642,7 +663,7 @@ class Chorus private constructor(private val ctx: Context) {
         val frames = JSONArray(r.tickRecords(System.currentTimeMillis()))
         changed(r)
         if (_status.value != Status.StorageError) sendAll(frames)
-        setSyncReady(null, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
+        setSyncReady(null, HeldMessages.caughtUp(r.settled(), r.pendingCount(), r.deferredCount()))
         true
     }
 
@@ -652,6 +673,7 @@ class Chorus private constructor(private val ctx: Context) {
         if (!r.dismissIssue(id)) return@withContext
         try { store.save(r.takeRecordChanges()) } catch (e: Exception) { storageFailed(e); throw e }
         refreshIssues(r)
+        rebuild() // the held card may have lost its deletion refusal
         // a retry refused again and then discarded was never fixed
         if (_fixedIssues.value.any { it.opId == id }) {
             _fixedIssues.value = _fixedIssues.value.filter { it.opId != id }
@@ -1033,6 +1055,7 @@ class Chorus private constructor(private val ctx: Context) {
             foreground = active
             if (active) DeviceChatRefresh.resume()
             if (active) scope.launch { maintainSchedule() }
+            if (active) scope.launch { replica?.let(::refreshHeld) } // open, any held op is worth a wake
             if (active && until(_model.value) <= System.currentTimeMillis()) rebuild()
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }
@@ -1224,7 +1247,7 @@ class Chorus private constructor(private val ctx: Context) {
                     if (kind == "caught") recheckWatch?.invoke(frame?.optString("scope").orEmpty())
                     // core counts what it still waits for (catch-up, checks, repairs, restore copies):
                     // a check the last restore ack asks for keeps the lease until its answer (D-467)
-                    setSyncReady(n, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
+                    setSyncReady(n, HeldMessages.caughtUp(r.settled(), r.pendingCount(), r.deferredCount()))
                 }
             }
 

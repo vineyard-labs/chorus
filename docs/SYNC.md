@@ -610,8 +610,11 @@ the saved rows, a reload, another tab's handoff (`adopt_local`).
 **Held ops (D-076).** An ack error with `retry: true` and `retry_after_ms` holds that op: `pump`
 skips it until then, `tick(now)` sends it once the time has come, `held()` lists them for the UI
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
-retryable errors stay pending and go again with the next pump, as before. The deadline is saved with
-the outbox (`MemStore::held`, D-468): a tab taking over and a restart send nothing before the time
+retryable errors stay pending and go again with the next pump, as before. A closed Android app wakes at the
+deadline for every deferred op except answers to held changes and the ops in their units (`review` in
+`held()`, read by `HeldMessages.nextWakeAt`). A paused server puts those off for another minute each time,
+so they go with the periodic sync or when the app is opened.
+The deadline is saved with the outbox (`MemStore::held`, D-468): a tab taking over and a restart send nothing before the time
 the server gave (`a_retry_deadline_survives_a_takeover_and_a_restart`). Cancelling a held op pumps at
 once on both hosts (the web's `cancelHeld`, Android's `cancelHeld` call `tick`), so a dependent that
 waited on it goes without another event.
@@ -1118,6 +1121,9 @@ user action
    Until its last restore copy is answered it compares, repairs and sweeps nothing (§6.5,
    D-467); then each scope gets one check from its cursor. A web tab that takes over meanwhile
    carries the restore on from what was saved (§6.5, D-469).
+   A held change deleted for good (IDENTITY §8.7 "After a restore", D-555) follows the server's own record: the
+   copies that only say it was deleted (its tombstone, the decision) are let go if they are refused for good,
+   and the server's content replaces a tombstone that its new epoch does not confirm.
 5. Files: the restored server's blobs are as old as its backup, so a file uploaded since (for an
    op the device restores, or one still in its outbox) is gone. After a `welcome` with
    `reconcile: true` the device asks core which blobs those ops name (`restoring_blobs()`:

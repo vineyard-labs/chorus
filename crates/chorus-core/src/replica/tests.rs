@@ -1681,6 +1681,8 @@ fn a_retry_deadline_survives_a_takeover_and_a_restart() {
     let (m, frames) = leader.create(r9_send(&space, 91), &now(1000), [1; 10]).unwrap();
     r9_hold(&mut leader, frames, &m.id, "slow_mode", 1000);
     assert_eq!(leader.held().first().map(|h| h.until), Some(31_000));
+    assert_eq!(leader.held()[0].kind, "message.send");
+    assert!(!leader.held()[0].review);
     let saved = leader.take_changes();
     let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
     for takeover in [true, false] {
@@ -1808,7 +1810,7 @@ fn a_refused_restore_copy_of_another_account_is_not_in_sync_issues() {
     assert!(!r9_readable(&mut tab, &u), "nor readable anywhere else");
     assert_eq!(tab.op_status(&u.id), "unknown", "nor named in the Fixed list");
     assert!(tab.op_lines(&[u.id.clone(), o.id.clone()]).is_empty(), "nor is either something a remap did");
-    assert!(tab.held().iter().all(|h| h.id != u.id || h.entity_id.is_none()));
+    assert!(tab.held().iter().all(|h| h.id != u.id || h.entity_id.is_none() && h.kind.is_empty() && !h.review));
     assert!(tab.store.ops.contains_key(&u.id), "U stays on the device");
     assert!(!tab.take_changes().removed.contains(&u.id), "U is not deleted from the disk");
 }

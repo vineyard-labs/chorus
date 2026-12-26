@@ -44,7 +44,8 @@ Moving from the PC (keeps everything; devices stay signed in)
        written there after the snapshot.
     2. pwsh scripts/pack-linux.ps1 -WithData -NoBuild   (reuse the rehearsal's build)
     3. On the server: sudo bash install.sh --import --replace-data
-       (the rehearsal's data is kept aside as /opt/chorus/data.before-import-<time>)
+       (the rehearsal's data is kept aside as /opt/chorus/data.before-import-<time>, once the
+       new data is ready; if the script is stopped just then, run it again: it says what to do)
     4. Point the DNS A record for chorus.vayne.garden at the server's public IP (DNS only).
        Caddy gets a certificate within a minute of the record resolving.
     5. Phones and browsers reconnect by themselves. The import bumps the server's epoch, so

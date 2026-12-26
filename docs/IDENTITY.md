@@ -771,16 +771,26 @@ discarded, reversed), not by every switch.
   counter with the server's node. That is after the header and before the device's next write, also when
   the device's clock is ahead and it only counts up, so anything the person changed after confirming
   wins and is recorded `superseded`. Entries need no order among themselves: no two write one field.
-- `handle.move` reads both members' lists as they are now, takes the handle off one and puts it on the
-  other, both or neither. If a handle edit of either is at or above the stamp (another move of the plan
-  is), both ops are stamped just after it. It is superseded only when `from` no longer has the handle.
-- An entry stands alone: judged as a pushed op (`ingest::refusal_of`) and stored in a savepoint of its
-  own before the next is judged. What can't be made is recorded by code: `gone` (no such member or group
-  in this account, or a deleted group), `deleted` (a deleted member archived or added to a group),
-  `taken`, `id_taken` (another op has the derived id), else `unprocessable`. Only a lock or a full disk
-  fails the push, which is sent again.
+  Handle moves are the exception to both, below.
+- `handle.move` entries of `edits` are judged together on their end state (D-552) so handle swaps and
+  cycles at the 5-handle limit succeed whole: (1) each entry is judged alone first (`id_taken`,
+  `superseded` when `from` no longer holds the handle, `gone`, and `taken` by `handles::taken_unless`, not
+  counting a holder giving the handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
+  member exceeds 5 the last entry in plan order adding to an over-limit member is dropped
+  (`unprocessable`) and the counts are made again; (3) in one savepoint all removals are
+  written and then all additions, in plan order, each op judged by `ingest::refusal_of` and stamped
+  strictly above its own member's fresh `handles` clock and never below `at`; (4) a non-transient write
+  refusal or failure rolls back the savepoint, records that entry's code and restarts without it (a
+  transient error still fails the push); (5) a half lost in a restore rebases on its member's current
+  list and stamps strictly above that member's clock, never taking the other half's stamp.
+- Every other entry (`member.archive`, `group.add_member`, Trash) stands alone: judged as a pushed op
+  (`ingest::refusal_of`) and stored in a savepoint of its own before the next is judged. What can't be
+  made is recorded by code: `gone` (no such member or group in this account, or a deleted group),
+  `deleted` (a deleted member archived or added to a group), `taken`, `id_taken` (another op has the
+  derived id), else `unprocessable`. Only a lock or a full disk fails the push, which is sent again.
 - After a restore, the server's own ops that a device pushed back are passed over, and only what is
-  missing is made, with the ids and stamps it had.
+  missing is made, with the ids it had (handle-move halves rebased and stamped strictly above their
+  member's fresh `handles` clock, D-552).
 - The Trash part is made on a fold only, never by a release, after the edits. Each switch is moved as by
   hand: `gone` when the account has no such switch, `superseded` when the person moved it to Trash, took
   it out or amended it later (the amendment by the orchestrator's default of 2026-12-24, which the owner
@@ -2390,10 +2400,29 @@ compares every surface of two other accounts before, while a remap with a plan w
 - **Where**: "Waiting for you" on Fronting › History, with a badge on Fronting and one own-account
   notification ("2 switches from Phone are waiting for you"), which replaces the review-card row of
   NOTIFICATIONS §7 for accounts past T. Items are grouped by device and time.
+- **One answer for every screen** (I2b/I2c S0): the badge, the cards, Trash and the remap list read core's `heldView`
+  (`{on, checking, settling, quarantined, paused, waiting_remaps, items, outcomes, ops}`, `replica/held.rs`
+  `answer`) and nothing else: held ops are out of the projection and of `remaps()`. It has the switch as it counts
+  (after its corrections) with its time, so no app reads a held op's own payload to place it. Whom to ask about is in
+  `heirs`: whoever the change as corrected names and has no single heir then, and those it was held for (`detail`, fixed
+  when it was held) that it still names. The sheet and the card go by `heirs`, never by `detail`; with nobody in it the
+  change is placed as corrected.
+  Two more answers no app works out for itself. `over` on a `late` item: for each remap and switch it clashed with, whom
+  the two clash over, by the rules that held it (§4.3, §4.10) as things are now; nobody when that is over since, and then
+  the card names nobody. `erase` on an op: "Delete forever" was asked for, by the answers this device has, so also after a
+  restart; `refused` is null until the server has answered, then its code and message. It ends when the evidence no
+  longer lists the change, when another deletion is asked for, or when the refusal is let go of in Sync issues.
+  `checking` says that some may not be listed yet: it is true whenever the device cannot know, so also offline and while
+  it catches up, and only an empty list without it means that nothing waits. (`settling` is the part of it that what
+  is saved says by itself, for a browser tab that another tab syncs; no screen reads it.) Whether a change may be
+  deleted for good is asked at the press (`canEraseHeld`). `outcomes` has only ops with an item: a remap or switch that a
+  held remap clashed with has none, and one that was purged on the server since is not in `ops` either. `at` is the time a change counts at, the same on its item and in `ops`.
+  What both apps say and write for it is `fixtures/identity/held/{ui_cards,place_trash,sync_issues}.json`, whose views
+  are core's own answers to the logs beside them (`replica/held/tests/fixtures.rs`).
 - **Actions** (owner): **Apply all**, **Apply <device>'s** (one per device), **Discard all** ("Keep
   the last online switch and set these aside?", confirmed), and per item; on a card whose op was
   never applied, also **Delete forever** (§8.7).
-- **Record**: `front.review_resolve` v2 `{review_id: "held:<item>", resolution}`, one per item, in
+- **Record**: `front.review_resolve` v2 `{review_id: "held:<item>", resolution}` with no `entity_id`, one per item, in
   one batch; LWW per item like v1. One op's items show as one card with every reason ("arrived
   late, and Kit is now Kb and Kc"); "Place this change" on it writes `replaced` with the same `by`
   for each of that op's waiting whole-op items, since the user has seen them together.
@@ -2449,8 +2478,9 @@ compares every surface of two other accounts before, while a remap with a plan w
 - **Resolution validation** is itself prefix-based: an unsettled `apply` has no effect if its
   prefix recheck fails and leaves the item waiting, with the trace. `by` ids must be same-account
   valid replacement ops, not other held/discarded items; resolution may arrive first in replica
-  delivery, so defer until its complete prefix is available. The user writes replacements before
-  their resolution in one batch. Replacements do not rewrite the original or change its ingest
+  delivery, so defer until its complete prefix is available. The apps write replacements before
+  their resolution, and whatever else the placement needs (`front.define` for Body, `apply` on a `#restored`
+  item), as **one unit** (D-547): refused in part it is refused whole, and the change goes on waiting. Replacements do not rewrite the original or change its ingest
   verdict. `hold` restores waiting, then a new apply/edit may resolve it after other config changes.
 
 ### 8.6 Trash
@@ -2488,29 +2518,165 @@ never erased by this: Trash only. Ops without a `seq` are an unsent outbox, not 
 
 **Record and effect.** "Delete forever" (in "Waiting for you" or Trash, confirmed: "This can't be
 undone") writes `front.review_resolve` v2 `{review_id, resolution: erase}` for each of O's whole-op
-items as one **indivisible erase group** (never split across the 500-op sync push chunk limit;
-admitted or refused atomically by `ingest::admit_erase_group`). Ingest preflights the entire erase
-group inside one `BEGIN IMMEDIATE` SQLite transaction: it rechecks 1–3 over the complete account
-prefix (as §8.5's validation), verifies every `by`/`replaces` binding matches the same account,
-item and placement, and verifies that the batch erases **every** whole-op item O has (`held:<O>`
-and each of its `#lineage`, `#unsettled` items); if O is not eligible, or an item is missing, the
-whole batch is refused `forbidden` ("already part of history", or "erase every part of this
-change"), and nothing changes. If eligible, the server runs a **scoped never-applied erase rule**
-(`purge::erase_never_applied_held_op` / `data_locations::PurgeTarget::NeverAppliedHeldOp`) in the
-same transaction that accepts the resolutions: it rewrites **only** O's payload to `{"purged":true}`
-(keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
-`identity_ledger_checkpoint`, so `T_held` and unrelated pins stay intact and the checkpoint digest
-advances cleanly), clears `scope_digest`, and advances the tombstone watermark (D-463) so
-replicas already holding O and restores invalidate O together; it **never touches** follower
-history, space views, notifications, or any applied state. Audit logging (`data/purge.log` with
-account, op id and "held erase"), derived export artifact deletion, and free-page scrubbing
-(`VACUUM`) run in resumable D-462 after-commit work. A purged op is opaque everywhere
-(`op::is_purged`): it leaves `front_held` on the next fold, and its item and card are gone. The
-resolutions stay in the log as ordinary applied ops naming an op that is no longer there. `erase`
-takes precedence over every other resolution of O's items (§8.1's combination never sees O again).
-Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It amends D-053 only
-for proven never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in
-a follower surface.
+items as one **indivisible erase group**: the ops of one unit (D-547, never split across the 500-op push), and
+nothing else in it; an op sent alone is a group of one. `ingest::admit_erase_group` judges it, inside
+the unit's savepoint, at the op that finds all the others stored, over the account's whole ledger and the
+erase fence (`Ledger::never_applied`, 1–3 above): the group must name **exactly** the items O is held by
+(`held:<O>`, its `#lineage`, its `#unsettled`). A push is judged under the write lock, so the frontier's ledger
+is asked first, which holds nearly every refusal, and the whole log is asked only about an O that nothing else
+refuses.
+
+**One push, one reading of the whole log** (`ingest::PushErases`). The answer is for every held op at once,
+and is kept for the push, never longer. A socket's push reads it before it has its turn to write (the Write lane,
+and the write lock in it): others' pushes go on meanwhile, however long the log is. It is read on a snapshot, in the
+lane of catch-ups, and not at all for a push that is refused or held as a whole anyhow. Under the
+lock it is used only while the log is still what was read: same
+`purge_generation` and erase fence, same signature of the ledger, and no `front.*`, `remap.*` or
+`identity.holds_on` op of the account past the seq read to, the push's own and the server's included. The
+push's own erases are the exception: each names its own O alone, and that O names nothing any more, so the
+answer can only be too strict for the others. If it doesn't stand, it is read again under the lock, once for a
+push. A push may ask for 8 groups (`MAX_ERASES`): each is folded and signed under the lock, about 50 ms, and nobody else can write
+meanwhile. What is over that, or would need a second reading under
+the lock, is **held, not refused**: `rate_limited` with a wait of a second, the whole unit
+(`unit_waiting`), nothing of it stored, and the device sends it again by itself.
+
+Refused, nothing of the unit is stored:
+
+| Refused | Code |
+| --- | --- |
+| O was applied, or something in its place | `already_applied` |
+| O is not the account's (one text for another account's and for none); the operator purged it; a part is missing or too much; O has companions, is named by another op, or came back from a backup; its edits were made without it (`companion_action: "release"`, D-548), or are still to be, also when the operator purged the record of it since; the ledger is quarantined | `forbidden` |
+| the person decided about O again after the erase was made (below) | `forbidden` |
+| a restore copy of an erase whose O is not marked here, in the window or after it (a copy is no decision, D-544), nor on the server's record as deleted ("After a restore" below) | `forbidden`; the device lets the copy go |
+| held review is off on the server | `upgrade_required`: the device keeps it for a later welcome |
+| a `front.change` v2 whose `replaces` names a marked op (live only; the `replaced` that came with it is `unit_refused`) | `already_erased` |
+
+**A later decision stands** (D-553 (e)). An erase can wait on its device for long: offline, or kept back as
+`upgrade_required`. If the person decided about O again meanwhile, on any device, that is their last word and
+the erase is refused; they can make a new one. Later is by the canonical (HLC, id) order that decisions of an
+item have (§8.1), not by arrival, and against each op of the group. Any decision about any of O's items
+counts (`hold`, `discard`, …), whether or not it moves the item. Where it can't be told, the erase is
+refused too: a decision from after the erase that the operator purged says no longer what it was about, and
+an unproven one about O refuses the erase whenever it was made (D-544). A decision that reaches the server
+only after O was deleted finds nothing to decide about: the erase was the last word the server had.
+
+An erase of an O that is marked already is stored as an ordinary op with no effect, whoever sends it and
+however: a second device's decision, or the first's after a lost ack.
+
+**The purge** (`purge::erase_never_applied_held_op`, `data_locations::TargetKind::NeverAppliedHeldOp`) runs in the
+transaction that accepts the group, and is all or nothing with it. It takes an `Admitted`, and asks again
+what it relies on: O is the account's own ledger op, no tombstone, names no file, and the account's evidence
+is valid. It
+
+1. rewrites O's payload, and no other op's, to the marked tombstone `{"purged":true,"held_erase":true}` (its id
+   stays, with the rest of its row);
+2. erases what the data-location registry names for this kind: O's rows in `front_held` and `identity_ledger_win`,
+   and the account's finished exports. A store that can hold nothing of O says why (`unreached`): what
+   followers and spaces were shown, notifications. If O is a remap, its `remap`, `remap_entry` and
+   `remap_member` rows go too;
+3. folds the ledger again, with the group's own ops judged anew now that O is marked (before, an `erase`
+   counts for nothing), and **compares**: if anything else would count differently without O, the whole
+   decision is refused. Then the account's rows are signed again; `T_held`, the fence and every other pin
+   stay. What is folded from the account's fronts was folded without O and **stands**: the front history is not
+   read again under the write lock (`fronts::after_held_erase`, `publication::after_erase`, which makes the row
+   again if it was not for the ledger from before). The account's `scope_digest` rows are dropped;
+4. counts `server_meta.purge_generation` up, so that a backup under way is taken again, and marks a scrub as
+   owed (`purge_scrub`). `server_meta.generation` stays: nothing any other account has cached changes,
+   and nobody's log is read again;
+5. adds an **audit record** to `server_meta.held_erase_audit`: account, O, O's seq, the seqs of the group's ops,
+   `instance_id`, `branch_id`. Ids and seqs, never content.
+
+If any of it fails, nothing is stored and the group is refused (`unprocessable`; a busy database: the push is
+tried again). **After the commit** (`purge::finish_held_erases`; the push does it at once, or else the next
+erase, purge, backup or start) the account's export files are removed, the record is written to
+`data/purge.log`, once, and then taken out of the database. However late it is done, a CLI export that began
+after the erase stays: `chorus-server export` writes into a folder named as unfinished
+(`exports/.unfinished-export-<hex>`), and only when that is whole, and no purge was committed since it began, does it
+get its name, with the time, under the write lock (`exports::Export`). Every unfinished folder goes, whoever made it
+and whenever; an export that loses its folder so fails and says to run it again. With `--to` the folder lies beside
+the target, where no purge looks: the command names it before it writes. If exports can't be listed, this isn't
+done. If it can't be done, the record waits and `/admin/health` counts it; a
+backup is taken all the same, for the snapshot has the tombstone and the record, and an operator's purge is
+finished all the same. The commit is on the disk before the line is
+written, so the log never names an op that a power cut gave back. Any number of records may wait: one erase
+never keeps another from being admitted, and `purge::pending` doesn't count them. The database file is
+rewritten (`VACUUM`, so that free pages and the WAL keep nothing) by the next backup, before it takes its copy,
+once for all erases since the last.
+
+Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It amends D-053 only for proven
+never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in a follower
+surface. A purged op is opaque everywhere (`op::is_purged`), with one exception: what an account needs of its
+devices (`sync::needs_for`) never shrinks in the app, so the kind and version of a marked op still count. The
+resolutions stay in the log as ordinary applied ops naming an op that is no longer there. `erase` takes
+precedence over every other resolution of O's items (§8.1's combination never sees O again).
+
+**The marker (D-553, I2a2c E1, E2).** `op::is_held_erased` alone answers whether a tombstone is this one: the
+exact payload above. An operator's purge writes `{"purged":true}` with what structure it keeps, and is
+never taken for it. **Only an admitted erase writes it**: `purge::erase_never_applied_held_op` takes an
+`Admitted`, which only `admit_erase_group` makes, and for a restore `admit_on_record`. A pushed marker is
+refused whatever the kind and whoever wrote the op (`ServerOnlyMarker`; a restore copy too, so another device's
+full copy can still come in), the log takes no new row with one (`oplog::insert_with_unproven`), and an import
+stores it as a plain `{"purged":true}`. The one exception is an op that the server's own record names (below). The held fold counts an `erase` register only on a marked O; on any other op, a
+decision from an old client included, it has no effect. **The person's devices** learn of it from the
+held evidence (§8.3; no digest changes with a purge), whose snapshot lists the account's own purged
+ledger-moving ops:
+
+- `erased`, the marked ones: once a device adopts that evidence it replaces its copy with the marked
+  tombstone, in what it saved too. This is the only word on which it drops content, and it is final:
+  no copy from anywhere (the disk, another tab, the server in the same epoch) puts the content back. Only
+  a restored server that does not have the erase does (below).
+- `purged`, the others: the device folds them as purged and leaves them out of its view, as the server
+  does, and **keeps its copy** (D-463). That holds for a switch that had come into effect too (Q75).
+  It needs held review: a device folds no evidence while the account has it off, so such a switch
+  stays visible there until the turn-on, and leaves the view then.
+
+The marker is final only on the ops an erase can reach, the account's own ledger ops
+(`held::erase_reaches`). On any other op it is a tombstone like an operator's: a device takes the
+server's content over it, and a server refuses one that a device sends back in a restore window.
+
+Older evidence without the lists parses as none, and an older client reads past them.
+
+**After a restore (D-555, I2a2c E5).** A backup from before the erase has O's content, or never saw O, and a
+device that was offline has it still. O must not come back by itself, and one device's word that it was
+deleted must not take content away from anybody. So the server's own **durable record** decides: O's line in
+`purge.log`, or the audit record that still waits in the old database for that line. It names ids and seqs only,
+and a checksum (`sum`) over all of them: a line that is not exactly as it was written counts for nothing
+(`HeldErase::of_line`), and what is no held line and not clearly an operator's is damaged too.
+
+`chorus-server restore --old-data <dir>` reads it once, before the restored database is served
+(`purge::on_record::replay`), and brings the log over whole. A line counts if it is of the backup's own
+`instance_id` and `branch_id`, its group's seqs are above the backup's top seq, and the old database, if it can
+be read, does not have O's content. Then
+- **the backup has O**: it is judged again on the backup's own whole log (`ingest::admit_on_record`: held, never
+  applied, nothing built on it, the account's own, the same seq) and deleted by the same purge. This comes
+  before the restore moves the erase fence;
+- **the backup never saw O**: O's id goes on the deny-list (`server_meta`, a key for each op).
+
+Whatever doesn't fit keeps its content, and the command says so, op by op, with the reason. It also says when
+there was no `--old-data`, no `purge.log`, or a damaged line: then a deletion made since the backup may be undone.
+The log can't say that it is whole, so the old database is asked: every marked op there, and every id on its
+deny-list, that no line names and the restored database doesn't have as deleted is named in a warning. Nothing is
+deleted by that. An old database that is missing, unreadable or another server's is a warning itself. So a restore
+that warns of nothing means that the log and the old database agree. An operator's own purges that the backup
+doesn't have are named by run, and not done again. All of it is also in `restore-report.txt` in the new directory,
+written before that has its name.
+
+From then on `purge::on_record::deleted_on_record` is the one answer to "was this deleted here, though the log
+doesn't have it" (D-443). A copy of such an O, whoever sends it, with content or without, in the window or
+after it, is stored as the marked tombstone (`as_recorded`) and acknowledged; the log refuses anything else under
+that id. Whoever sends it from the account itself: another account is answered as for any id it doesn't own, and
+learns nothing about the record. An erase of it is acknowledged like a second device's; a placement for it is `already_erased`.
+
+**A device** that has the marker sends it back like any copy. If the restored server's record names O, nothing
+changes. If not, the marker does not outlive its erase:
+- the server has O's content: its delivery in the new epoch replaces the marker (`MemStore::put_remote_record`;
+  evidence of this epoch that lists O still wins), and O waits for the person again;
+- the server doesn't have O: it refuses the marker, and the decision, for good. There is nothing in either for
+  the person to read or do, so the device lets both go and shows no sync issue (`MemStore::reject_sent`); a decision
+  whose payload is not a sound one (`held::resolution_problem`) is shown as any refused op. Another
+  device's full copy still comes in.
+
+An O that came back this way can't be deleted for good again ("came back from a backup"), only set aside.
 
 ---
 

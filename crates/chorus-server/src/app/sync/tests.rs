@@ -4,6 +4,9 @@ use chorus_core::id::new_id;
 use chorus_core::time::TimeSource;
 
 mod held;
+mod held_erase;
+mod held_purge;
+mod held_restore;
 
 fn id(n: u8) -> String {
     new_id(1, [n; 10])
@@ -32,10 +35,14 @@ impl Fixture {
     fn new(accounts: &[u8], devices: &[(u8, u8)]) -> Self {
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
+        Fixture::on(conn, Config::default(), accounts, devices)
+    }
+
+    fn on(conn: rusqlite::Connection, cfg: Config, accounts: &[u8], devices: &[(u8, u8)]) -> Self {
         for a in accounts {
             conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(*a)]).unwrap();
         }
-        let s = Shared::new(conn, Config::default()).unwrap();
+        let s = Shared::new(conn, cfg).unwrap();
         let mut fixture = Fixture { s, devices: Vec::new() };
         {
             let conn = fixture.s.db.write(Class::Ingest);
@@ -249,7 +256,7 @@ fn a_push_batch_over_the_op_cap_is_refused_before_any_work() {
         })
         .collect();
     let count = ops.len();
-    push(s, &queue, &session, "b".into(), ops, false, None).unwrap();
+    push(s, &queue, &session, "b".into(), ops, false, None, Default::default()).unwrap();
     let counters = queue.counters();
     let (item, written) = rx.try_recv().expect("one ack").take(&counters);
     written();
@@ -308,7 +315,7 @@ fn a_unit_is_taken_whole_or_not_at_all() {
     };
     let send_as = |ops: Vec<Op>, restore: bool| {
         let (queue, mut rx) = queue::Queue::new(0, 0);
-        push(s, &queue, &session, "b".into(), ops, restore, None).unwrap();
+        push(s, &queue, &session, "b".into(), ops, restore, None, Default::default()).unwrap();
         let counters = queue.counters();
         let (item, written) = rx.try_recv().expect("one ack").take(&counters);
         written();
@@ -447,7 +454,7 @@ fn a_unit_meets_foreign_ids_stored_ops_repeats_and_holds() {
     };
     let send = |who: (u8, u8), ops: Vec<Op>| {
         let (queue, mut rx) = queue::Queue::new(0, 0);
-        push(s, &queue, &session(who.0, who.1), "b".into(), ops, false, None).unwrap();
+        push(s, &queue, &session(who.0, who.1), "b".into(), ops, false, None, Default::default()).unwrap();
         let counters = queue.counters();
         let (item, written) = rx.try_recv().expect("one ack").take(&counters);
         written();
@@ -604,7 +611,7 @@ fn a_unit_counts_each_op_once_by_its_final_answer() {
     let text = |n: u64| make(n, sx.clone(), "message.send", json!({"channel_id": ch, "text": "hi", "authors": []}));
     assert_eq!(ingest::accept(&conn, &sess, text(50), now, false).unwrap().0.error, None);
     let mut held = Vec::new();
-    let mut decide = |run: Vec<Op>| accept_unit(&conn, &sess, run, now, &mut held).unwrap().2;
+    let mut decide = |run: Vec<Op>| accept_unit(&conn, &sess, run, now, &mut held, &Default::default()).unwrap().2;
     // [fresh, slow]: two held
     let outcomes = decide(unit(vec![member(51), text(52)]));
     assert_eq!(outcomes, vec![Outcome::Held("unit_waiting".into()), Outcome::Held("slow_mode".into())]);
@@ -671,7 +678,7 @@ fn a_restore_push_never_gets_the_stamp_of_an_op_it_cannot_receive() {
     };
     let send = |who: (u8, u8), op: Op, restore: bool| {
         let (queue, mut rx) = queue::Queue::new(0, 0);
-        push(s, &queue, &session(who.0, who.1), "b".into(), vec![op], restore, None).unwrap();
+        push(s, &queue, &session(who.0, who.1), "b".into(), vec![op], restore, None, Default::default()).unwrap();
         let counters = queue.counters();
         let (item, written) = rx.try_recv().expect("one ack").take(&counters);
         written();
@@ -1098,6 +1105,7 @@ fn a_device_signed_out_during_its_pages_receives_no_later_ops() {
             gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catchup: None,
             spool: None,
+            ahead: None,
             hello_started: None,
             sent_before: 0,
         };
@@ -2213,6 +2221,7 @@ fn spool_session(s: &AppState, device: u8) -> SocketSession {
         gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         catchup: Some(super::paged::Catchup::new(&id(1), None, None, BTreeMap::new(), scopes, &epoch)),
         spool: None,
+        ahead: None,
         hello_started: None,
         sent_before: 0,
     }
@@ -2538,7 +2547,7 @@ fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
     let mut foreign = make(22, "member.create", 1, Some(m(9)), json!({"name": "x"}));
     foreign.scope = format!("account:{}", id(9));
     let run = unit(vec![rep.clone(), placing(21, &[&rep]), foreign]);
-    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 100_000, &mut held).unwrap();
+    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 100_000, &mut held, &Default::default()).unwrap();
     assert!(answers.iter().all(|r| r.error.is_some()) && fresh.is_empty(), "{answers:?}");
     assert_eq!(state(), before, "a refused unit must leave the ledger and everything read from it alone");
     assert!(current().is_empty());
@@ -2547,7 +2556,7 @@ fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
     // the resolution first: it waits for its replacement inside the unit
     let rep = replacement(30, 2);
     let run = unit(vec![placing(29, &[&rep]), rep]);
-    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 200_000, &mut held).unwrap();
+    let (answers, fresh, _) = accept_unit(&conn, &sess, run, base + 200_000, &mut held, &Default::default()).unwrap();
     assert!(answers.iter().all(|r| r.error.is_none()), "{answers:?}");
     assert_eq!(fresh.len(), 2);
     assert_eq!(current(), vec![m(2)], "the placement is published once the unit is in");

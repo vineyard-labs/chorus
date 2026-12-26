@@ -9,7 +9,7 @@ use rusqlite::{
     types::{Value, ValueRef},
 };
 
-use crate::{db, oplog, project};
+use crate::{db, oplog, private_fs, project};
 
 /// A WAL reader for HTTP exports. The read transaction keeps account, device and op rows from
 /// one snapshot while ingest continues on the server's primary connection.
@@ -48,6 +48,129 @@ pub fn write_ops_jsonl(
         }
     }
     Ok(n)
+}
+
+/// How the name of a folder begins that an export is written into. Whatever has it is no export yet, and any
+/// deletion takes it away from the default place (`data_locations::erase_exports`).
+pub(crate) const UNFINISHED: &str = ".unfinished-export-";
+
+const RUN_AGAIN: &str = "something was deleted for good while the export was made: run it again";
+
+/// `chorus-server export`, which runs beside the server: something can be deleted for good while it reads, and it
+/// must not keep that.
+///
+/// It writes into a folder of its own, private and named as unfinished, beside where the export goes. When that is
+/// whole and on the disk, it asks under the write lock whether anything was deleted since it began, and only
+/// then, still under the lock, does the folder get its name. So:
+/// - a deletion that was committed before that is seen here, and nothing is published;
+/// - one that is committed after it finds the export whole, under a time that is not later than its own;
+/// - what a stop leaves behind has the unfinished name, and no time is asked of it.
+pub struct Export {
+    account: String,
+    /// The default place; `None`: the operator named another.
+    root: PathBuf,
+    to: Option<PathBuf>,
+    staging: PathBuf,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once when an export's files are on the disk; true: the export stops there, as a crash would stop it.
+    pub(crate) static AFTER_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl Export {
+    /// Make the folder to write into. `to`: where the export goes, instead of the default place.
+    pub fn begin(cfg: &crate::config::Config, account: &str, to: Option<&Path>) -> anyhow::Result<Export> {
+        let root = crate::export_job::dir(cfg);
+        let beside = match to {
+            Some(to) => parent_of(to),
+            None => &root,
+        };
+        fs::create_dir_all(beside).with_context(|| format!("creating {}", beside.display()))?;
+        let staging = beside.join(format!("{UNFINISHED}{:016x}", rand::random::<u64>()));
+        private_fs::create_private_dir(&staging).with_context(|| format!("creating {}", staging.display()))?;
+        Ok(Export { account: account.into(), to: to.map(Path::to_path_buf), staging, root })
+    }
+
+    /// The folder that is written into. A stop leaves it.
+    pub fn staging(&self) -> &Path {
+        &self.staging
+    }
+
+    /// Write the export and return where it is: `files` is given what writes one file, and reads everything it
+    /// writes after this has begun. If it fails, nothing is left.
+    pub fn write(
+        self,
+        conn: &Connection,
+        files: impl FnOnce(&mut dyn FnMut(&str, Vec<u8>) -> anyhow::Result<()>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<PathBuf> {
+        let mut names = Vec::new();
+        let written = (|| {
+            let before = crate::backup::generation(conn)?;
+            files(&mut |name, bytes| {
+                use std::io::Write as _;
+                let mut file = private_fs::create_private_file(&self.staging.join(name))?;
+                names.push(name.to_string());
+                file.write_all(&bytes)?;
+                Ok(file.sync_all()?)
+            })?;
+            private_fs::sync_dir(&self.staging)?;
+            Ok(before)
+        })();
+        #[cfg(test)]
+        if written.is_ok() && AFTER_SYNC.take().is_some_and(|f| f()) {
+            anyhow::bail!("stopped");
+        }
+        let done = written.and_then(|before| self.give_name(conn, before, &names));
+        match fs::remove_dir_all(&self.staging) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // published; or a deletion took it, and whatever failed did for that
+                if done.is_err() { done.context(RUN_AGAIN) } else { done }
+            }
+            Err(e) => Err(e).with_context(|| format!("remove the unfinished export {}", self.staging.display())),
+            Ok(()) => done,
+        }
+    }
+
+    /// Give the export its name, if nothing was deleted since the purge generation `before`.
+    fn give_name(&self, conn: &Connection, before: i64, names: &[String]) -> anyhow::Result<PathBuf> {
+        // a push or a purge under way may hold the lock for long
+        conn.busy_timeout(std::time::Duration::from_secs(60))?;
+        let lock = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .context("the server is busy: whether something was deleted meanwhile can't be asked")?;
+        anyhow::ensure!(crate::backup::generation(&lock)? == before, RUN_AGAIN);
+        let out = self.to.clone().unwrap_or_else(|| {
+            self.root.join(format!("{}-{}-{:08x}", self.account, crate::now_ms(), rand::random::<u32>()))
+        });
+        if out.symlink_metadata().is_err() {
+            fs::rename(&self.staging, &out).with_context(|| format!("writing {}", out.display()))?;
+        } else {
+            // the operator's own folder: beside what is in it, and over nothing
+            for name in names {
+                let there = out.join(name);
+                anyhow::ensure!(there.symlink_metadata().is_err(), "{} is there already", there.display());
+            }
+            for (n, name) in names.iter().enumerate() {
+                if let Err(e) = fs::rename(self.staging.join(name), out.join(name)) {
+                    for name in &names[..n] {
+                        let _ = fs::remove_file(out.join(name));
+                    }
+                    return Err(e).with_context(|| format!("writing {}", out.join(name).display()));
+                }
+            }
+            let _ = private_fs::sync_dir(&out);
+        }
+        // it is there now: nothing from here on may say that it isn't
+        let _ = private_fs::sync_dir(parent_of(&out));
+        drop(lock);
+        Ok(out)
+    }
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
 struct CsvSpec {
