@@ -90,6 +90,8 @@ export const CHANGED = 'Something changed while you were looking. Nothing was ch
 /** Core's: more ops than this can't stand or fall together. */
 export const MAX_UNIT = 64;
 export const TOO_LARGE = 'This change is too large to place in one go.';
+const ASIDE_NOW = 'Set aside in Trash.';
+const WAITS_NOW = 'Back in Waiting for you.';
 const NOTHING_HERE = 'Nothing here';
 const ASIDE_EMPTY = 'Nothing set aside.';
 const EMPTY = 'Nothing waiting for you.';
@@ -414,8 +416,8 @@ export const said = (live: boolean, paused: boolean): string => (!live ? SAVED :
 /** Once the server has the answer: what became of the `changes` it was about, since another device's answer can have come
  *  first or later. Null: something else became of them, which the lists show. */
 export function became(press: string, view: HeldView, changes: string[]): string | null {
-  const [fits, words] = press === SET_ASIDE || press === DISCARD_ALL ? ['trash', 'Set aside in Trash.']
-    : press === RESTORE ? ['waiting', 'Back in Waiting for you.'] : press === PLACE ? ['replaced', 'Applied.'] : ['applied', 'Applied.'];
+  const [fits, words] = press === SET_ASIDE || press === DISCARD_ALL ? ['trash', ASIDE_NOW]
+    : press === RESTORE ? ['waiting', WAITS_NOW] : press === PLACE ? ['replaced', 'Applied.'] : ['applied', 'Applied.'];
   const states = changes.map((id) => stateOf(view, id));
   if (states.every((s) => s === fits)) return words;
   return whole(view) && states.every((s) => !s || s === 'erased') ? ERASED_ELSEWHERE : null;
@@ -427,6 +429,16 @@ export function goneSince(view: HeldView, id: string): 'deleted' | 'counts' | un
   if (!whole(view)) return undefined;
   const s = stateOf(view, id);
   return !s || s === 'erased' ? 'deleted' : s === 'applied' || s === 'replaced' ? 'counts' : undefined;
+}
+
+/** What became of one that left the list while its "More" was open: answered on another device, or in another tab. */
+export function elsewhere(view: HeldView, id: string): string {
+  switch (stateOf(view, id)) {
+    case 'applied': case 'replaced': return NOT_ERASED;
+    case 'trash': return ASIDE_NOW;
+    case 'waiting': return WAITS_NOW;
+    default: return whole(view) ? ERASED_ELSEWHERE : CHANGED;
+  }
 }
 
 /** What the card says when the server refused to delete it. */

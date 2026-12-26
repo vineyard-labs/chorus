@@ -97,6 +97,12 @@ export class HeldDesk {
     const holder = before.find((id) => this.holds(id)); // asked while the page still shows them
     this.set({ section });
     this.tell(view, codes);
+    const { ask } = this.screen;
+    const looked = ask?.kind === 'more' && !cards.some((c) => c.id === ask.card.id) ? ask.card.id : null;
+    if (looked) {
+      this.going.delete(looked); // one sentence for it
+      this.set({ ask: null, error: ui.elsewhere(view, looked) });
+    }
     for (const id of [...this.going]) {
       const end = ui.goneSince(view, id);
       if (!end) continue;
@@ -110,7 +116,8 @@ export class HeldDesk {
     if (this.left && !this.left.about.some((id) => now.includes(id))) {
       this.onward(this.left.before, this.left.about, now);
       this.left = null;
-    } else if (holder && !now.includes(holder)) this.onward(before, [holder], now); // deleted, or answered elsewhere
+    } else if (looked) this.onward(before, [looked], now);
+    else if (holder && !now.includes(holder)) this.onward(before, [holder], now); // deleted, or answered elsewhere
     this.arrive();
   }
 
@@ -196,7 +203,11 @@ export class HeldDesk {
   press(label: string, card: HeldCard | null, cards: HeldCard[] = card ? [card] : []): void {
     // a second click on a card that just went is no question
     const here = (c: HeldCard) => ui.cardsOf(this.screen.section).some((x) => x.id === c.id && !(label === ui.MORE ? x.deleting : off(x)));
-    if (card && !here(card)) return;
+    if (card && !here(card)) {
+      // but a sheet open over it is not left without an answer: it is being deleted elsewhere, or needs a repair
+      if (this.screen.ask) this.set({ focus: this.back(this.screen.ask), ask: null, error: ui.CHANGED, acted: true });
+      return;
+    }
     const open = cards.filter(here);
     const ask = (a: HeldAsk) => this.set({ ask: a, error: null });
     const { account } = this.app;

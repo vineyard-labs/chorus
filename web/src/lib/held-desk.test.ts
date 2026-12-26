@@ -261,6 +261,50 @@ it('a card that goes by itself gives the focus on, if it has it: deleted here, o
   }
 });
 
+it('answered elsewhere while "More" is open: the sheet goes, and what became of it is said once', () => {
+  for (const [state, says, flags] of [
+    ['applied', 'It became part of your history on another device.', {}], ['replaced', 'It became part of your history on another device.', {}],
+    ['trash', 'Set aside in Trash.', {}], ['erased', ui.ERASED_ELSEWHERE, {}], [undefined, ui.ERASED_ELSEWHERE, {}],
+    [undefined, ui.CHANGED, { checking: true }], // it isn't known what became of it
+  ] as const) {
+    for (const ids of [['a', 'b'], ['a']]) {
+      const { app, desk, again, tap } = open(...ids);
+      tap(ui.MORE, 'a');
+      app.states.a = state; app.flags = flags;
+      again();
+      expect([state, desk.screen.ask, desk.screen.error, desk.screen.said]).toEqual([state, null, says, null]);
+      expect([desk.screen.focus, desk.screen.acted]).toEqual([ids.length > 1 ? { card: 'b', top: false } : { card: null, top: true }, true]);
+      desk.focused();
+      const said = desk.screen;
+      again();
+      expect([desk.screen.error, desk.screen.focus, desk.screen.ask]).toEqual([said.error, null, null]);
+    }
+  }
+  // being deleted on another device first: one sentence, not two
+  const { app, desk, again, tap } = open('a', 'b');
+  tap(ui.MORE, 'a');
+  app.flags = { ops: { ...app.view().ops, a: { ...app.view().ops.a!, erase: { refused: null } } } } as never;
+  again();
+  tap(ui.ERASE, 'a');
+  expect([desk.screen.ask, desk.screen.error, desk.screen.focus, app.units.length]).toEqual([null, ui.CHANGED, { card: 'a', top: false }, 0]); // no dead button
+  const b = open('a', 'b');
+  b.tap(ui.MORE, 'a');
+  b.app.flags = app.flags; b.again();
+  b.app.flags = {}; b.app.states.a = undefined; b.again();
+  expect([b.desk.screen.error, b.desk.screen.said]).toEqual([ui.ERASED_ELSEWHERE, null]);
+});
+
+it('in Trash too: restored elsewhere while "More" is open', () => {
+  const app = new App('a');
+  app.states.a = 'trash'; app.more.a = [{ item_id: 'held:a', reason: 'unsettled', resolution: 'discard' }];
+  const desk = new HeldDesk(app, true);
+  desk.show(app.view());
+  desk.press(ui.MORE, ui.cardsOf(desk.screen.section)[0]);
+  app.states.a = 'waiting';
+  desk.show(app.view());
+  expect([desk.screen.ask, desk.screen.error]).toEqual([null, 'Back in Waiting for you.']);
+});
+
 it('applied or placed elsewhere while it was being deleted', () => {
   for (const state of ['applied', 'replaced'] as const) {
     const { app, desk, again, tap } = open('a', 'b');
