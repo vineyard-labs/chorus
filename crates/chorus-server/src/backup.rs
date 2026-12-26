@@ -522,9 +522,13 @@ pub fn generation(conn: &Connection) -> anyhow::Result<i64> {
     Ok(db::meta(conn, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+/// How often [`create`] takes a snapshot anew because a purge overlapped it.
+const TRIES: usize = 5;
+
 /// Create one self-contained snapshot in `to` (or the configured `backup.dir`) and return its path.
 /// A committed purge finishes its file work first; a snapshot a purge overlapped is discarded and
-/// taken once more (M1). Only a snapshot the restore's own check accepts is ever published.
+/// taken again (M1), up to [`TRIES`] times: people delete held changes while it runs, and each is a small
+/// purge. Only a snapshot the restore's own check accepts is ever published.
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "the server database does not exist: {}", cfg.db_path().display());
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
@@ -534,20 +538,23 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
         "the database needs migrating first: start the server once, then back up"
     );
     let dir = BackupDir::open(&root)?;
-    for attempt in 0..2 {
+    for attempt in 1..=TRIES {
         // Neon H1: a backup never captures a purge's generation while its live files still exist.
         crate::purge::finish_before_backup(cfg, &live)?;
         // What held changes deleted in the app left in free pages goes now, once for all of them (IDENTITY
         // §8.7). The snapshot is a VACUUM of its own and copies no free page, so a scrub that can't
-        // run (no space, a long reader) does not cost the backup.
-        if let Err(error) = crate::purge::scrub_if_owed(cfg, &live) {
+        // run (no space, a long reader) does not cost the backup. It stops the server's writes, so it is done
+        // once: what is deleted while the snapshot is taken waits for the next backup.
+        if attempt == 1
+            && let Err(error) = crate::purge::scrub_if_owed(cfg, &live)
+        {
             tracing::error!(error = %format!("{error:#}"), "the database file could not be scrubbed before the backup");
         }
         if let Some(snapshot) = take(cfg, &dir, &live)? {
             return Ok(snapshot);
         }
-        if attempt == 0 {
-            tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
+        if attempt < TRIES {
+            tracing::warn!(attempt, "a purge committed while the backup was taken; taking the snapshot again");
         }
     }
     bail!("a purge kept committing while the backup was taken; no snapshot was kept")

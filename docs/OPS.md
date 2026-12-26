@@ -152,7 +152,10 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # (A held change that a person deletes for good in the app is
                                         # erased by the running server, without this command; its line
                                         # in purge.log has "held_change". Its export files go at once,
-                                        # the scrub waits for the next backup, which does it first.)
+                                        # the scrub waits for the next backup, which does it first: see
+                                        # "Nightly backups" in this file for how long that stops writes.
+                                        # If its line can't be written, /admin/health counts it under
+                                        # held_erases_unlogged; backups go on, and each tries it again.)
                                         # Refuses while the server is running unless --online: writes
                                         # stop for the whole purge, about a minute per GB of database
                                         # (device pushes retry, web actions fail), so prefer a quiet
@@ -257,11 +260,15 @@ Three rules govern local backups (D-443, D-466, D-515):
   away; the old backup folder stays on disk until you remove it. Copying or moving `<backup_dir>` to a
   new disk or machine (`rsync -aH`, `cp -a`) or remounting works with no manual SQL or rebinding.
 - **Nightly backups and manual `chorus-server backup` (D-484).** Both always take a new copy (rotation
-  bounds an idle server, not a skip). Before capturing, `backup::create` runs `purge::finish_pending`
+  bounds an idle server, not a skip). Before capturing, `backup::create` runs `purge::finish_before_backup`
   so a backup never captures a post-purge generation while live purged files still exist. Every
   database copy uses `VACUUM INTO` (zero free pages, zero WAL, D-457). If a purge commits while a
-  snapshot is being built, the `.staging-*` directory is discarded immediately and the backup retries
-  once. A manual `backup` refuses an unmigrated database ("start the server once, then back up").
+  snapshot is being built, the `.staging-*` directory is discarded immediately and the backup is taken
+  again, up to five times in all. After a person deleted a held change for good (§4, `purge`), the next
+  backup, nightly or by hand, **first rewrites the live database, and the server's writes stop for that
+  long: about a minute per GB**, once per backup, whatever the number of tries (device pushes retry by
+  themselves, web actions fail). With a large database, back up by hand at a quiet time. A manual
+  `backup` refuses an unmigrated database ("start the server once, then back up").
 - **Purges and old snapshots (OPS §4, D-515).** Pre-purge snapshots keep their own `chorus.db` and
   hard-linked `blobs/` until rotation removes them (the purge CLI lists how many predate the purge).
   When rotation removes the last snapshot hard-linking a purged attachment, the OS frees the blocks

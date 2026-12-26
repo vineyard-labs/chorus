@@ -586,6 +586,46 @@ fn an_export_that_something_was_deleted_under_is_not_kept() {
     assert_eq!(files_with(&out, &other.id).len(), 1);
 }
 
+/// Deletions go on while a backup is taken. A copy that one of them overlapped is not kept, for it may hold what
+/// was deleted, and is taken again; four of them don't cost the backup, and the database is rewritten once.
+#[test]
+fn held_erases_during_a_backup_do_not_cost_it() {
+    for erases in [1, 4, 5] {
+        let a = std::rc::Rc::new(on_disk());
+        let changes: Vec<Op> = (0..=erases).map(|_| noted(&a)).collect();
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&changes[0]))]), ["ok"]);
+        let waiting = std::rc::Rc::new(std::cell::RefCell::new(changes[1..].to_vec()));
+        let hook = || {
+            let (a, waiting) = (a.clone(), waiting.clone());
+            Box::new(move |_: &Path| {
+                if let Some(held) = waiting.borrow_mut().pop() {
+                    assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+                }
+            })
+        };
+        // while the attachments are copied: after the database was, and before it is checked for the last time
+        crate::backup::after_blob_copy(Some(hook()));
+        let backups = a.dir.0.join("backups");
+        let taken = crate::backup::create(&a.f.s.cfg, Some(&backups));
+        crate::backup::after_blob_copy(None);
+        assert!(waiting.borrow().is_empty(), "{erases}");
+        assert!(changes.iter().all(|c| a.erased(&c.id)));
+        assert_eq!(files_with(&backups, SAID), Vec::<PathBuf>::new(), "{erases}: no copy keeps what was deleted");
+        if erases == 5 {
+            let error = taken.unwrap_err().to_string();
+            assert!(error.contains("no snapshot was kept"), "{error}");
+            assert!(!files_with(&backups, "").iter().any(|p| p.ends_with("chorus.db")), "nothing half-made stays");
+        } else {
+            let copy = Connection::open(taken.unwrap().join("chorus.db")).unwrap();
+            assert!(changes.iter().all(|c| is_deleted(&copy, &c.id)), "{erases}");
+        }
+        assert!(meta(&a, "purge_scrub").is_some(), "{erases}: only the first try scrubs; the rest waits");
+        crate::backup::create(&a.f.s.cfg, Some(&backups)).unwrap();
+        assert_eq!(meta(&a, "purge_scrub"), None);
+        assert_eq!(files_with(&a.f.s.cfg.server.data_dir, SAID), Vec::<PathBuf>::new());
+    }
+}
+
 /// While one finisher writes, an erase neither waits for it nor loses its own record; and the finisher takes
 /// away only the records it wrote.
 #[test]
