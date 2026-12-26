@@ -31,6 +31,8 @@ const FULL: i64 = i64::MIN;
 ///   ancestor visibility/history/perms with no 32-hop cap (Group B).
 /// - v3: unified bounded `ancestry.rs` walk enforcing D-442's 32-level nesting cap (depth > 32
 ///   and NULL `space_id` fail closed).
+/// - v4: the rule is v3's, but rows of before may be wrong: an override that took `view` or `history` back
+///   left them ([`permission_moves_visibility`]).
 ///
 /// Rollback note (D3 r7 Opus 8): because the rule stamp lives once in `server_meta` rather than
 /// per row, downgrading to an older binary that still leaves `digest_rule_version` untouched and
@@ -38,12 +40,12 @@ const FULL: i64 = i64::MIN;
 /// by the older binary; operators rolling back across visibility-rule versions should run a
 /// `scope_digest` clear (or `project::rebuild`) before serving traffic.
 ///
-/// E2a's version gate (ENCRYPTION §9.1) changes no cached row's meaning, so the version stays "3"
+/// E2a's version gate (ENCRYPTION §9.1) changes no cached row's meaning, so it moved no version
 /// (option B of E2a's plan): a reader below its account's gate (`crate::access::read::Reader::gated`) never
 /// reads, stores, touches or extends a `scope_digest` row — its digest is always folded from the log
 /// with the gate's filter — and every row stays a capable reader's. Measured against SPEC §9 in
 /// docs/NOTES.md ("A gated device's hello").
-pub const RULE_VERSION: &str = "3";
+pub const RULE_VERSION: &str = "4";
 const RULE_VERSION_KEY: &str = "digest_rule_version";
 
 /// How many D-075 cutoffs one pair keeps beside its full row (the full row does not count).
@@ -299,7 +301,7 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
         // channel, `history` on a space. `send`, `react`, `pin`, `invite` and `manage` are not
         // visibility inputs, so such an op neither moves the witness nor drops a row (D8 audit: the
         // load traffic's "deny pin to everyone" was refolding every member's digest every 5 s).
-        "space.set_permission" | "channel.set_permission" => Ok(permission_moves_visibility(o)),
+        "space.set_permission" | "channel.set_permission" => permission_moves_visibility(conn, o),
         // The full space fold: names/settings, but also `roles` (NOTES, projectors).
         "space.set" => Ok(true),
         // Proven unable to move a predicate input, even through its own projector or the fold.
@@ -344,31 +346,44 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
 /// on a channel (`can_sql`), `history` on a space (the history rule). Every other permission -
 /// `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside`, `invite` - is not read by
 /// `visibility.rs` or `perms.rs`'s predicates, so an override naming only those moves nothing.
-pub(crate) fn permission_moves_visibility(o: &Op) -> bool {
-    let names = |perm: &str| {
-        ["allow", "deny"].iter().any(|key| {
-            o.payload
-                .get(*key)
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(perm)))
-        })
+///
+/// An override replaces the whole rule of its target. One that takes `view` back names it no more (a channel's
+/// `view` set to "—" again), so what any op of the same rule in the log names counts as well. That answer is the
+/// same before and after the op is projected, and in whatever order the ops of the rule arrive.
+pub(crate) fn permission_moves_visibility(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
+    let perm = match o.kind.as_str() {
+        "channel.set_permission" => "view",
+        "space.set_permission" => "history",
+        _ => return Ok(true),
     };
-    match o.kind.as_str() {
-        "channel.set_permission" => names("view"),
-        "space.set_permission" => names("history"),
-        _ => true,
+    let names = |key: &str| {
+        let list = o.payload.get(key).and_then(serde_json::Value::as_array);
+        list.is_some_and(|list| list.iter().any(|v| v.as_str() == Some(perm)))
+    };
+    if names("allow") || names("deny") {
+        return Ok(true);
     }
+    let text = |key: &str| o.payload.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+    conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM op
+              WHERE entity_id = ?1 AND kind = ?2
+                AND json_extract(payload, '$.target_type') = ?3 AND json_extract(payload, '$.target_id') = ?4
+                AND (EXISTS(SELECT 1 FROM json_each(op.payload, '$.allow') WHERE value = ?5)
+                  OR EXISTS(SELECT 1 FROM json_each(op.payload, '$.deny') WHERE value = ?5)))",
+    )?
+    .query_row(params![o.entity().unwrap_or(""), o.kind, text("target_type"), text("target_id"), perm], |r| r.get(0))
 }
 
 /// Whether an op of a batch means the devices holding its scope must check their digest again:
-/// membership, a role definition or assignment, or a permission override that names `view` or
-/// `history`. The fan-out sends those devices a `caught`; the others need nothing.
-pub(crate) fn rechecking(o: &Op) -> bool {
-    match o.kind.as_str() {
+/// membership, a role definition or assignment, or a permission override whose rule names `view` or
+/// `history`, or did. The fan-out sends those devices a `caught`; the others need nothing.
+pub(crate) fn rechecking(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
+    Ok(match o.kind.as_str() {
         "space.join" | "space.leave" | "space.set_role" | "space.set_roles" => true,
-        "channel.set_permission" | "space.set_permission" => permission_moves_visibility(o),
+        "channel.set_permission" | "space.set_permission" => return permission_moves_visibility(conn, o),
         _ => false,
-    }
+    })
 }
 
 /// Whether `o` may change which scopes an account holds, so the fan-out index must recompute it.
@@ -453,7 +468,7 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             // Only `history` is read here, for the named account or for the members a role-level
             // override applies to (a guest has no role, so `one_sql` never reaches a role rule).
             "space.set_permission" => {
-                if !permission_moves_visibility(o) {
+                if !permission_moves_visibility(conn, o)? {
                     0
                 } else {
                     match (target, target_id) {
@@ -486,7 +501,7 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             // A channel override moves a predicate only when it names `view`; the other channel
             // permissions are not read by `can_sql`.
             "channel.set_permission" => {
-                if !permission_moves_visibility(o) {
+                if !permission_moves_visibility(conn, o)? {
                     0
                 } else {
                     match (target, target_id) {

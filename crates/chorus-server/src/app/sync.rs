@@ -1983,9 +1983,13 @@ pub(crate) fn fan_out(
         .collect();
     // ops that change who may view which channel (perms.rs): connected devices get the scope's
     // digest again, and one that gained or lost a channel repairs by re-pulling (SYNC.md §4.2).
-    // Only a permission that names `view`/`history` can have moved a predicate (D8's audit).
-    let rechecked: BTreeSet<&str> =
-        fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
+    // Only a rule that names `view`/`history`, or did, can have moved a predicate (D8's audit).
+    let mut rechecked: BTreeSet<&str> = BTreeSet::new();
+    for o in fresh {
+        if crate::digests::rechecking(conn, o)? {
+            rechecked.insert(o.scope.as_str());
+        }
+    }
     let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     // The caller holds the db lock, so scopes cannot change during this fan-out.
@@ -2237,8 +2241,12 @@ fn fan_out_reference(
         .iter()
         .map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| 2 * text.len() + 256)))
         .collect();
-    let rechecked: BTreeSet<&str> =
-        fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
+    let mut rechecked: BTreeSet<&str> = BTreeSet::new();
+    for o in fresh {
+        if crate::digests::rechecking(conn, o)? {
+            rechecked.insert(o.scope.as_str());
+        }
+    }
     let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     let mut scopes_by_account: HashMap<&str, BTreeSet<String>> = HashMap::new();
