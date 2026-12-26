@@ -284,7 +284,7 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
     /** Those that were being deleted here and are here no more: deleted, or something else came first. While core can't
      * tell, neither can this. */
     private fun gone(view: JSONObject) {
-        if (!view.optBoolean("on") || view.optBoolean("checking") || view.optBoolean("quarantined") || state.value.busy) return
+        if (!HeldUi.canConfirmAbsence(view) || state.value.busy) return
         for (id in going.filter { !view.isHere(it) }) if (going.remove(id)) when (view.optJSONObject("outcomes")?.optJSONObject(id)?.optString("state")) {
             null, "erased" -> state.update { it.copy(said = HeldUi.DELETED, error = null, acted = true) }
             "applied", "replaced" -> state.update { it.copy(said = null, error = HeldUi.NOT_ERASED, acted = true) }

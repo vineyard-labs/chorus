@@ -420,10 +420,12 @@ internal object HeldUi {
         }
         return when {
             states.all { it == fits } -> words
-            !view.says("checking") && states.all { it == null || it == "erased" } -> ERASED_ELSEWHERE
+            canConfirmAbsence(view) && states.all { it == null || it == "erased" } -> ERASED_ELSEWHERE
             else -> null
         }
     }
+
+    fun canConfirmAbsence(view: JSONObject) = view.says("on") && !view.says("checking") && !view.says("quarantined")
 
     /** What the card says when the server refused to delete it. */
     private fun eraseRefused(why: JSONObject): String = if (why.optString("code") == SyncIssues.APPLIED) NOT_ERASED

@@ -13,6 +13,14 @@ import uniffi.chorus_ffi.CoreReplica
 
 /** "Waiting for you": what core's heldView becomes on the tab, over the front, in Notifications and on the cards (IDENTITY §8.5). */
 class HeldUiTest {
+    @Test fun onlyCompleteEvidenceCanSayDeleted() {
+        fun result(flags: String) = HeldUi.became(HeldUi.APPLY, JSONObject(flags), setOf("a"))
+        assertNull(result("""{"on":false,"checking":false,"outcomes":{}}"""))
+        assertNull(result("""{"on":true,"quarantined":true}"""))
+        assertNull(result("""{"on":true,"checking":true}"""))
+        assertEquals(HeldUi.ERASED_ELSEWHERE, result("""{"on":true}"""))
+    }
+
     private fun JSONObject.optional(key: String) = if (isNull(key)) null else getString(key)
     private fun JSONObject.strings() = keys().asSequence().associateWith { getString(it) }
 
