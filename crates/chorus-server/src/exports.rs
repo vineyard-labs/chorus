@@ -50,6 +50,52 @@ pub fn write_ops_jsonl(
     Ok(n)
 }
 
+/// Write the files of `chorus-server export` into the folder `out`: `files` is given what writes one, and reads
+/// everything it writes after this has begun.
+///
+/// It runs beside the server, so something can be deleted for good meanwhile, and the deletion may have looked
+/// for exports before this one was there. Then the files are removed again and this fails. That is asked under
+/// the write lock, which no deletion is on its way to its commit under: any later one finds this export
+/// complete, and its folder's time before its own (`data_locations::erase_exports`).
+pub fn write_files(
+    conn: &Connection,
+    out: &Path,
+    files: impl FnOnce(&mut dyn FnMut(&str, Vec<u8>) -> anyhow::Result<()>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let before = crate::backup::generation(conn)?;
+    let new = !out.exists();
+    fs::create_dir_all(out)?;
+    let mut written: Vec<PathBuf> = Vec::new();
+    let done = files(&mut |name, bytes| {
+        use std::io::Write as _;
+        let path = out.join(name);
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        written.push(path);
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    });
+    let kept = done.and_then(|()| {
+        // a push or a purge under way may hold the lock for long
+        conn.busy_timeout(std::time::Duration::from_secs(60))?;
+        let lock = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .context("the server is busy: whether something was deleted meanwhile can't be asked")?;
+        let after = crate::backup::generation(&lock)?;
+        lock.rollback()?;
+        anyhow::ensure!(after == before, "something was deleted for good while the export was made: run it again");
+        Ok(())
+    });
+    if kept.is_err() {
+        for path in &written {
+            fs::remove_file(path).with_context(|| format!("remove the unfinished export {}", path.display()))?;
+        }
+        if new {
+            let _ = fs::remove_dir(out);
+        }
+    }
+    kept
+}
+
 struct CsvSpec {
     name: &'static str,
     columns: &'static [&'static str],

@@ -390,7 +390,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
 }
 
 /// Count one more purge, and say which it is.
-fn bump_generation(conn: &Connection) -> anyhow::Result<i64> {
+pub(crate) fn bump_generation(conn: &Connection) -> anyhow::Result<i64> {
     let generation =
         crate::backup::generation(conn)?.checked_add(1).ok_or_else(|| anyhow::anyhow!("purge generation exhausted"))?;
     crate::db::set_meta(conn, "purge_generation", &generation.to_string())?;

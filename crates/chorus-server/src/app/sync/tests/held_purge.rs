@@ -59,7 +59,9 @@ fn files_with(dir: &Path, marker: &str) -> Vec<PathBuf> {
         let p = e.path();
         if p.is_dir() {
             out.extend(files_with(&p, marker));
-        } else if std::fs::read(&p).is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker.as_bytes())) {
+        } else if marker.is_empty()
+            || std::fs::read(&p).is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker.as_bytes()))
+        {
             out.push(p);
         }
     }
@@ -536,6 +538,52 @@ fn a_held_erase_finished_later_leaves_the_exports_made_since() {
         assert_eq!((a.log().len(), unlogged(&a)), (1, 0), "{step}");
         assert_eq!(made.map(|p| p.exists()), [true, false, false, true], "{step}");
     }
+}
+
+/// `chorus-server export` runs beside the server. One that something was deleted under may have read it before,
+/// and the deletion may have looked for exports before there was one: it is not kept. That is asked once no
+/// deletion is on its way to its commit, so one that is asked later finds the finished export, and its time.
+#[test]
+fn an_export_that_something_was_deleted_under_is_not_kept() {
+    let a = on_disk();
+    let held = noted(&a);
+    let out = a.dir.0.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("mine.txt"), "not the export's").unwrap();
+    let conn = crate::open_live_existing(&a.f.s.cfg).unwrap();
+    let export = |meanwhile: &mut dyn FnMut()| {
+        crate::exports::write_files(&conn, &out, |write| {
+            write("ops.jsonl", crate::exports::ops_jsonl(&conn, &id(1))?)?;
+            meanwhile();
+            Ok(())
+        })
+    };
+    let left = || files_with(&out, "").len();
+
+    let error = export(&mut || assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"])).unwrap_err();
+    assert!(error.to_string().contains("deleted for good"), "{error:#}");
+    assert_eq!(left(), 1, "what was in the folder stays");
+
+    // a deletion that is not committed yet when the files are written
+    let other = noted(&a);
+    let mut committed = None;
+    let error = export(&mut || {
+        let writer = crate::open_live_existing(&a.f.s.cfg).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        crate::purge::bump_generation(&writer).unwrap();
+        committed = Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            writer.execute_batch("COMMIT").unwrap();
+        }));
+    })
+    .unwrap_err();
+    committed.unwrap().join().unwrap();
+    assert!(error.to_string().contains("deleted for good"), "{error:#}");
+    assert_eq!(left(), 1);
+
+    export(&mut || ()).unwrap();
+    assert_eq!(left(), 2);
+    assert_eq!(files_with(&out, &other.id).len(), 1);
 }
 
 /// While one finisher writes, an erase neither waits for it nor loses its own record; and the finisher takes

@@ -130,6 +130,8 @@ chorus-server rebuild [--in-place]      # rebuild all projections from the op lo
                                         # Both keep legacy post history the log can't rebuild, and refuse (changing
                                         # nothing) if a post with such history has no post.create left in the log (D-107)
 chorus-server export --account <id> --kind full|csv|sqlite
+                                        # may run beside the server; if something is deleted for good
+                                        # meanwhile it keeps no files and says so: run it again
 chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # one account from another
                                         # server's export bundle, server stopped (R27): ids, authors,
                                         # times and files kept; any clash or damage refuses it all;

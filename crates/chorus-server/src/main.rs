@@ -374,28 +374,23 @@ fn main() -> anyhow::Result<()> {
                     rand::random::<u32>()
                 ))
             });
-            std::fs::create_dir_all(&out)?;
-            let write = |name: &str, bytes: Vec<u8>| -> anyhow::Result<()> {
-                use std::io::Write as _;
-                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(out.join(name))?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                Ok(())
-            };
-            match kind {
-                ExportKind::Full => write("ops.jsonl", exports::ops_jsonl(&conn, &account)?)?,
-                ExportKind::Csv => {
-                    for name in exports::CSV_NAMES {
-                        write(&format!("{name}.csv"), exports::csv(&conn, &account, name)?.expect("known CSV"))?;
+            exports::write_files(&conn, &out, |write| {
+                match kind {
+                    ExportKind::Full => write("ops.jsonl", exports::ops_jsonl(&conn, &account)?)?,
+                    ExportKind::Csv => {
+                        for name in exports::CSV_NAMES {
+                            write(&format!("{name}.csv"), exports::csv(&conn, &account, name)?.expect("known CSV"))?;
+                        }
+                    }
+                    ExportKind::Sqlite => {
+                        write(
+                            "account.sqlite",
+                            exports::sqlite_copy(&conn, &account, &cfg.server.data_dir.join("export-work"))?,
+                        )?;
                     }
                 }
-                ExportKind::Sqlite => {
-                    write(
-                        "account.sqlite",
-                        exports::sqlite_copy(&conn, &account, &cfg.server.data_dir.join("export-work"))?,
-                    )?;
-                }
-            }
+                Ok(())
+            })?;
             println!("{}", out.display());
         }
         Cmd::ImportAccount { from, handle, check } => {
