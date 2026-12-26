@@ -20,7 +20,7 @@ import { apiFetch } from '../http';
 import type { CurrentFrontSystem } from '../core/fronts';
 import type { RecordedRemap } from '../remap-input';
 import { heartbeat, MOVES, signedOutBy, WELCOME_WITHIN_MS, wipeIn, type Status } from './lifecycle';
-import { capabilitySnapshot, sameCapabilityGrant, STATED_CAPS, welcomeGrant, type CapabilityGrant, type CapabilitySnapshot } from './caps';
+import { capabilitySnapshot, sameCapabilityGrant, STATED_BEFORE_IT_WAS_SAID, STATED_CAPS, welcomeGrant, type CapabilityGrant, type CapabilitySnapshot } from './caps';
 
 export type { Status } from './lifecycle';
 
@@ -142,7 +142,7 @@ type BusMessage =
   | { t: 'changed'; commit: number }
   | { t: 'ask'; req: string; act: 'dismiss' | 'cancel-held'; id: string }
   | { t: 'answer'; req: string; ok: boolean; refused?: boolean }
-  | { t: 'caps'; gen: number; server: string; account: string; caps: string[]; readOnly: string | null }
+  | { t: 'caps'; gen: number; server: string; account: string; caps: string[]; readOnly: string | null; stated?: string[] }
   | { t: 'erased' }
   | { t: 'relinked' };
 
@@ -1829,6 +1829,7 @@ export class SyncClient {
       account: grant?.account ?? '',
       caps: [...(grant?.caps ?? [])],
       readOnly: grant?.readOnly ?? null,
+      stated: [...STATED_CAPS],
     } satisfies BusMessage);
   }
 
@@ -1837,7 +1838,8 @@ export class SyncClient {
     if (typeof m.server !== 'string' || !m.server || typeof m.account !== 'string' || !m.account) return null;
     const caps = Array.isArray(m.caps) && m.caps.every((c: unknown) => typeof c === 'string') ? (m.caps as string[]) : [];
     const readOnly = m.readOnly === null || typeof m.readOnly === 'string' ? m.readOnly : 'invalid';
-    return { server: m.server, account: m.account, caps, readOnly };
+    const stated = Array.isArray(m.stated) ? m.stated : STATED_BEFORE_IT_WAS_SAID;
+    return { server: m.server, account: m.account, caps, readOnly, stated };
   }
 
   /** Broadcast every accepted welcome, including empty grants and read-only changes. */

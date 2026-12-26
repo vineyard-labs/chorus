@@ -295,6 +295,33 @@ describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
     expect(b.enabledCaps).toEqual([]);
   });
 
+  // D-556 (f): the server names ident3 to every connection, but takes a plan only after the turn-on, which the tab
+  // that syncs writes, and only if it stated ident3 itself.
+  it('makes no plan while an older version syncs for this tab', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    FakeChannel.all = [];
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(false) });
+    const b = new SyncClient();
+    await b.start();
+    await tick(0);
+    let changes = 0;
+    b.subscribe(() => changes++);
+    const older = { t: 'caps', gen: 1, server: 'http://chorus.test/api/v1', account: 'a1', caps: ['ident2', 'ident3', 'ident4'], readOnly: null };
+    busOf(b).receive(older);
+    expect(b.acknowledges('ident3')).toBe(true);
+    expect(['ident2', 'ident3', 'ident4'].map((c) => b.mayWriteCapability(c))).toEqual([true, false, true]);
+    // this version takes over the syncing, in another tab
+    generation = 1;
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(true) });
+    FakeSocket.all = [];
+    const c = await live(0, { ...modern, enabled_caps: older.caps });
+    expect(c.mayWriteCapability('ident3')).toBe(true);
+    changes = 0;
+    busOf(b).receive(busOf(c).sent.filter((m) => m.t === 'caps').at(-1));
+    expect(b.mayWriteCapability('ident3')).toBe(true);
+    expect(changes, 'the screens hear of it').toBe(1);
+  });
+
   it('ignores a delayed old-leader grant after a newer empty generation', async () => {
     vi.stubGlobal('BroadcastChannel', FakeChannel);
     FakeChannel.all = [];

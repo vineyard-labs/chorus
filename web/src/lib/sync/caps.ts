@@ -8,6 +8,9 @@
 /** Exact capability names this build implements and states in `hello.caps` (D-536). */
 export const STATED_CAPS: readonly string[] = ['ident2', 'ident3', 'ident4'];
 
+/** What a tab stated whose bus message doesn't say: every version before the message said it (D-556 (f)). */
+export const STATED_BEFORE_IT_WAS_SAID: readonly string[] = ['ident2', 'ident4'];
+
 /** A welcome's acknowledgement and writable state, bound to the server/account it came from. */
 export interface CapabilityGrant {
   server: string;
@@ -16,7 +19,14 @@ export interface CapabilityGrant {
   caps: readonly string[];
   /** The latest welcome's `read_only` value: null when writable; any string (known or not) is read-only. */
   readOnly: string | null;
+  /** What the tab that syncs stated, if that is another one: an older version may sync for this one, and what it
+   * never stated the server doesn't do on its connection. Absent: this tab syncs. */
+  stated?: readonly string[];
 }
+
+/** What this build states and the tab that syncs stated too. */
+const statedByBoth = (grant: CapabilityGrant | null | undefined, statedCaps: readonly string[]): string[] =>
+  statedCaps.filter((c) => !grant?.stated || grant.stated.includes(c));
 
 /** What a component copies from `sync.capabilityState` on `sync.subscribe` (D-536). */
 export interface CapabilitySnapshot {
@@ -29,7 +39,7 @@ export interface CapabilitySnapshot {
   readOnly: string | null;
   /** The latest active welcome was writable and the account is not signed out. */
   writable: boolean;
-  /** Names this build states in `hello.caps`. */
+  /** Names this build states in `hello.caps`, but for those that the tab that syncs didn't. */
   statedCaps: readonly string[];
   /** Exact server support acknowledgement (for `needsForOps`); independent of read_only/signed-out. */
   acknowledges(cap: string): boolean;
@@ -112,13 +122,14 @@ export function grantMayWrite(
   cap: string,
   statedCaps: readonly string[] = STATED_CAPS,
 ): boolean {
-  return grantIsWritable(grant, server, deviceAccount, signedOut) && grantAcknowledges(grant, server, deviceAccount, cap) && statedCaps.includes(cap);
+  return grantIsWritable(grant, server, deviceAccount, signedOut) && grantAcknowledges(grant, server, deviceAccount, cap) && statedByBoth(grant, statedCaps).includes(cap);
 }
 
 /** Compare two grants including the writable (`read_only`) state, not just the cap names. */
 export function sameCapabilityGrant(a: CapabilityGrant | null, b: CapabilityGrant | null): boolean {
   if (a === null || b === null) return a === b;
-  return a.server === b.server && a.account === b.account && a.readOnly === b.readOnly && a.caps.length === b.caps.length && a.caps.every((c, i) => c === b.caps[i]);
+  const same = (x: readonly string[] = STATED_CAPS, y: readonly string[] = STATED_CAPS) => x.length === y.length && x.every((c, i) => c === y[i]);
+  return a.server === b.server && a.account === b.account && a.readOnly === b.readOnly && same(a.caps, b.caps) && same(a.stated, b.stated);
 }
 
 /** Snapshot for reactive UI consumption (web copies it into component state on `sync.subscribe`). */
@@ -133,7 +144,7 @@ export function capabilitySnapshot(
   const caps = matched ? [...matched.caps] : [];
   const readOnly = matched ? matched.readOnly : null;
   const writable = matched !== null && !signedOut && readOnly === null;
-  const stated = [...statedCaps];
+  const stated = statedByBoth(matched, statedCaps);
   return {
     server,
     account: deviceAccount ?? '',
