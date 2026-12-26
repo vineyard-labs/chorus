@@ -2521,13 +2521,16 @@ is asked first, which holds nearly every refusal, and the whole log is asked onl
 refuses.
 
 **One push, one reading of the whole log** (`ingest::PushErases`). The answer is for every held op at once,
-and is kept for the push, never longer. The push reads it before it takes the write lock, so other
-writers don't wait for a long log. Under the lock it is used only while the log is still what was read: same
+and is kept for the push, never longer. A socket's push reads it before it has its turn to write (the Write lane,
+and the write lock in it): others' pushes go on meanwhile, however long the log is. It is read on a snapshot, in the
+lane of catch-ups, and not at all for a push that is refused or held as a whole anyhow. Under the
+lock it is used only while the log is still what was read: same
 `purge_generation` and erase fence, same signature of the ledger, and no `front.*`, `remap.*` or
 `identity.holds_on` op of the account past the seq read to, the push's own and the server's included. The
 push's own erases are the exception: each names its own O alone, and that O names nothing any more, so the
 answer can only be too strict for the others. If it doesn't stand, it is read again under the lock, once for a
-push. A push may ask for 50 groups (`MAX_ERASES`). What is over that, or would need a second reading under
+push. A push may ask for 8 groups (`MAX_ERASES`): each is folded and signed under the lock, about 50 ms, and nobody else can write
+meanwhile. What is over that, or would need a second reading under
 the lock, is **held, not refused**: `rate_limited` with a wait of a second, the whole unit
 (`unit_waiting`), nothing of it stored, and the device sends it again by itself.
 
@@ -2581,8 +2584,12 @@ If any of it fails, nothing is stored and the group is refused (`unprocessable`;
 tried again). **After the commit** (`purge::finish_held_erases`; the push does it at once, or else the next
 erase, purge, backup or start) the account's export files are removed, the record is written to
 `data/purge.log`, once, and then taken out of the database. However late it is done, a CLI export that began
-after the erase stays: its folder's name has its time, and `chorus-server export` keeps nothing that a purge
-overlapped (`exports::write_files`). If it can't be done, the record waits and `/admin/health` counts it; a
+after the erase stays: `chorus-server export` writes into a folder named as unfinished
+(`exports/.unfinished-export-<hex>`), and only when that is whole, and no purge was committed since it began, does it
+get its name, with the time, under the write lock (`exports::Export`). Every unfinished folder goes, whoever made it
+and whenever; an export that loses its folder so fails and says to run it again. With `--to` the folder lies beside
+the target, where no purge looks: the command names it before it writes. If exports can't be listed, this isn't
+done. If it can't be done, the record waits and `/admin/health` counts it; a
 backup is taken all the same, for the snapshot has the tombstone and the record, and an operator's purge is
 finished all the same. The commit is on the disk before the line is
 written, so the log never names an op that a power cut gave back. Any number of records may wait: one erase

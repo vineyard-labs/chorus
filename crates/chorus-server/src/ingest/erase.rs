@@ -42,9 +42,10 @@ impl EraseGroup {
     }
 }
 
-/// How many changes one push may ask to delete for good. Each is folded and signed under the write lock, so the
-/// rest is answered `later` and comes in the pushes after it.
-pub const MAX_ERASES: usize = 50;
+/// How many changes one push may ask to delete for good. Each is folded and signed under the write lock, about
+/// 50 ms, and nobody else can write meanwhile: together they stay well under a second. The rest is answered
+/// `later` and comes in the pushes after it, with others' writes in between.
+pub const MAX_ERASES: usize = 8;
 
 /// How long a device keeps what one push had too much of: time for other writers, and the person waits for none.
 const NEXT_PUSH_MS: i64 = 1_000;
@@ -98,7 +99,7 @@ impl Answer {
                 taken_back = true;
             }
         }
-        let ledger = crate::held::load_ledger_to_erase(conn, account)?.unwrap_or_default();
+        let ledger = crate::held::load_ledger_to_erase(conn, account)?;
         Ok(Answer {
             account: account.into(),
             never_applied: if ledger.quarantined { BTreeSet::new() } else { ledger.never_applied },
@@ -139,7 +140,7 @@ impl PushErases {
                 break;
             }
             if ledger.is_none() {
-                ledger = Some(crate::held::load_ledger(conn, account)?.unwrap_or_default());
+                ledger = Some(crate::held::load_frontier_to_erase(conn, account)?);
             }
             let Some(ledger) = &ledger else { break };
             let erases: Vec<&Op> = unit.iter().collect();
@@ -357,7 +358,7 @@ pub(crate) fn admit_erase_group(
     // First what the account's frontier says, which costs what a switch costs: nearly every refusal is in it.
     // It never says that a change may be deleted. That is asked of the whole log, only for a change that nothing
     // else refuses.
-    let ledger = crate::held::load_ledger(conn, account)?.unwrap_or_default();
+    let ledger = crate::held::load_frontier_to_erase(conn, account)?;
     let erases: Vec<&Op> = erases.iter().collect();
     if let Some(denial) = refused_by_frontier(conn, account, &ledger, &change, &items, &erases)? {
         return Ok(Err(denial));

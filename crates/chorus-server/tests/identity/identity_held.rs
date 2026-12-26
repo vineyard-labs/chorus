@@ -2949,15 +2949,18 @@ fn held_erase_long_history_budget() {
         };
         let (before, _) = evidence();
         let lineage = core_held::Part::Lineage;
+        // what one push may ask for
+        let most = ingest::MAX_ERASES;
         let one = batch(vec![erase(&waiting[0], &lineage)], None, true);
         let (after, erased) = evidence();
         assert_eq!(erased, 1);
-        let fifty = batch(waiting[1..51].iter().map(|op| erase(op, &lineage)).collect(), None, true);
-        let moved = batch(waiting[51..101].iter().map(|op| erase(op, &lineage)).collect(), None, false);
+        let full = batch(waiting[1..=most].iter().map(|op| erase(op, &lineage)).collect(), None, true);
+        let moved = batch(waiting[51..51 + most].iter().map(|op| erase(op, &lineage)).collect(), None, false);
         let named_one = batch(vec![erase(&named[0], &lineage)], Some("forbidden"), true);
-        let named_fifty = batch(named.iter().map(|op| erase(op, &lineage)).collect(), Some("forbidden"), true);
+        let named_full =
+            batch(named.iter().take(most).map(|op| erase(op, &lineage)).collect(), Some("forbidden"), true);
         let refused = batch(
-            plain.iter().take(50).map(|op| erase(op, &core_held::Part::Whole)).collect(),
+            plain.iter().take(most).map(|op| erase(op, &core_held::Part::Whole)).collect(),
             Some(core_held::ALREADY_APPLIED),
             true,
         );
@@ -2968,20 +2971,21 @@ fn held_erase_long_history_budget() {
         chorus_server::purge::finish_held_erases(&env.cfg, &conn).unwrap();
         println!(
             "{history} switches, 200 waiting: evidence {:.1} ms, after an erase {:.1}; a switch after {:.1}; log and \
-             files of 101 {:.1}\n  before the lock + under it: one erase {}; 50 in a push {}; the same if the log moved \
-             meanwhile {}; one refused by the whole log {}; 50 of them {}; 50 refused before that {}",
+             files of them all {:.1}\n  before the lock + under it: one erase {}; {most} in a push {}; the same if the \
+             log moved meanwhile {}; one refused by the whole log {}; {most} of them {}; {most} refused before that {}",
             ms(before),
             ms(after),
             ms(switch),
             ms(started.elapsed()),
             both(one),
-            both(fifty),
+            both(full),
             both(moved),
             both(named_one),
-            both(named_fifty),
+            both(named_full),
             both(refused),
         );
-        flat.push([ms(after), ms(refused[1]) / 50.0, ms(fifty[1]) / 50.0, ms(named_fifty[1]) / 50.0]);
+        let each = |push: [std::time::Duration; 2]| ms(push[1]) / most as f64;
+        flat.push([ms(after), each(refused), each(full), each(named_full)]);
     }
     let [small, .., long] = &flat[..] else { return };
     let names = ["evidence", "a refused erase", "an erase under the lock", "one refused by the whole log"];

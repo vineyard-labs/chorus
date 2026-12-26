@@ -69,7 +69,7 @@ impl Shared {
     ) -> anyhow::Result<T> {
         let permit = self.work_slots[lane as usize].clone().acquire_owned().await?;
         let state = self.clone();
-        let ident3 = self.ident3();
+        let ident3 = self.lanes_have_ident3();
         Ok(tokio::task::spawn_blocking(move || run_in_lane(class, lane, permit, ident3, || work(state))).await?)
     }
 
@@ -90,7 +90,7 @@ impl Shared {
     {
         let permit = self.work_slots[lane as usize].clone().acquire_owned().await?;
         let state = self.clone();
-        let ident3 = self.ident3();
+        let ident3 = self.lanes_have_ident3();
         Ok(tokio::task::spawn_blocking(move || {
             if !wanted() {
                 // the permit is dropped with this closure, and no database work has happened
@@ -102,7 +102,7 @@ impl Shared {
     }
 
     /// Whether this server's lane tasks run with `ident3` on (tests only; always false otherwise).
-    fn ident3(&self) -> bool {
+    pub(super) fn lanes_have_ident3(&self) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         return self.ident3_for_test.load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(any(test, feature = "test-hooks")))]

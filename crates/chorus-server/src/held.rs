@@ -1656,9 +1656,23 @@ pub fn load_whole_ledger(conn: &Connection, account: &str) -> anyhow::Result<Opt
 }
 
 /// [`load_whole_ledger`] for D-262's erase admission, which asks it once for a push and keeps the answer
-/// (`ingest::PushErases`). `None` also while it can't be folded: nothing may be erased then.
-pub(crate) fn load_ledger_to_erase(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
-    load(conn, account, Over::Log)
+/// (`ingest::PushErases`).
+pub(crate) fn load_ledger_to_erase(conn: &Connection, account: &str) -> anyhow::Result<Ledger> {
+    ledger_to_erase(conn, account, Over::Log)
+}
+
+/// [`load_ledger`] for the same admission. It refuses a quarantined account whatever its ops are, so that is
+/// said without reading them: a device may ask again and again, and the first of it is asked under the write lock.
+pub(crate) fn load_frontier_to_erase(conn: &Connection, account: &str) -> anyhow::Result<Ledger> {
+    ledger_to_erase(conn, account, Over::Frontier)
+}
+
+fn ledger_to_erase(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Ledger> {
+    Ok(match load_state(conn, account, over)? {
+        Loaded::Inactive => Ledger::default(),
+        Loaded::Quarantined => Ledger { quarantined: true, ..Default::default() },
+        Loaded::Folded(ledger) => *ledger,
+    })
 }
 
 /// The checkpoint's signature: it changes with everything that the account's ledger says.
@@ -1692,16 +1706,30 @@ enum Over {
     Log,
 }
 
+enum Loaded {
+    Inactive,
+    Quarantined,
+    Folded(Box<Ledger>),
+}
+
 fn load(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Option<Ledger>> {
+    Ok(match load_state(conn, account, over)? {
+        Loaded::Inactive => None,
+        Loaded::Quarantined => Some(quarantined_ledger(conn, account)?),
+        Loaded::Folded(ledger) => Some(*ledger),
+    })
+}
+
+fn load_state(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Loaded> {
     if !is_enabled() || is_suppressed_for_import() {
-        return Ok(None);
+        return Ok(Loaded::Inactive);
     }
     // Note: connection may be read-only on reader pool; only persist quarantine when writable.
     let readonly = read_only(conn)?;
     let state = inspect_account(conn, account, None, None, !readonly)?;
     let evidence = match state {
-        AccountState::Inactive => return Ok(None),
-        AccountState::Quarantined => return Ok(Some(quarantined_ledger(conn, account)?)),
+        AccountState::Inactive => return Ok(Loaded::Inactive),
+        AccountState::Quarantined => return Ok(Loaded::Quarantined),
         AccountState::Valid { evidence, .. } => evidence,
     };
     let folded = match over {
@@ -1715,12 +1743,12 @@ fn load(conn: &Connection, account: &str, over: Over) -> anyhow::Result<Option<L
         }
     };
     match folded {
-        Ok(ledger) => Ok(Some(ledger)),
+        Ok(ledger) => Ok(Loaded::Folded(Box::new(ledger))),
         Err(why) => {
             if !readonly {
                 mark_quarantined_existing(conn, account, why)?;
             }
-            Ok(Some(quarantined_ledger(conn, account)?))
+            Ok(Loaded::Quarantined)
         }
     }
 }

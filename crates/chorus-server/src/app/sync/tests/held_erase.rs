@@ -161,13 +161,12 @@ impl Account {
             sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
         };
         let (queue, mut rx) = queue::Queue::new(0, 0);
-        push(&self.f.s, &queue, &sess, "b".into(), ops, restore, None).unwrap();
-        let counters = queue.counters();
-        let (item, written) = rx.try_recv().expect("one ack").take(&counters);
-        written();
-        let Outgoing::Sync(frame) = item else { panic!("an ack frame") };
-        let Frame::Ack { results, .. } = *frame else { panic!("an ack frame") };
-        results
+        let ahead = match asks_the_log(&self.f.s, &sess, &ops, restore) {
+            true => read_erases_ahead(&self.f.s, &sess, "b", &ops),
+            false => Default::default(),
+        };
+        push(&self.f.s, &queue, &sess, "b".into(), ops, restore, None, ahead).unwrap();
+        ack_in(&queue, &mut rx)
     }
 
     pub(super) fn push(&self, device: u8, ops: Vec<Op>) -> Vec<AckResult> {
@@ -538,6 +537,116 @@ fn a_quarantined_ledger_admits_no_erase() {
     assert_eq!((answer.code.as_str(), answer.message.contains("being checked")), ("forbidden", true), "{answer:?}");
     assert!(a.ledger().quarantined && a.stored(&erase.id).is_none() && !a.erased(&held.id));
     assert_eq!(a.admitted(), Vec::<String>::new());
+    // it stays so until it is repaired, and a device can ask as often as it likes: no answer reads the whole log
+    let loads = || (crate::held::whole_loads_for_test(), crate::held::locked_loads_for_test());
+    let before = loads();
+    for _ in 0..3 {
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held)), a.erase(&whole(&held))]), ["forbidden"; 2]);
+    }
+    assert_eq!(loads(), before);
+}
+
+/// What is refused without the log doesn't open a copy of the database to read it: a server on which held review is
+/// off, and a push that is too big for any device to have sent it.
+#[test]
+fn a_push_that_is_refused_anyhow_reads_nothing_ahead() {
+    let taken = || crate::db::SNAPSHOTS_TAKEN.get();
+    let mut a = Account::new();
+    let held = a.held_switch();
+    let before = taken();
+    let many = (0..=4 * chorus_core::sync::BATCH_OPS).map(|_| a.erase(&lineage(&held))).collect();
+    assert!(a.codes(2, many).iter().all(|c| c == "rate_limited"));
+    assert_eq!(taken(), before, "too big");
+    let erase = a.erase(&lineage(&held));
+    a._ident3 = None;
+    assert_eq!(a.codes(2, vec![erase.clone()]), ["upgrade_required"]);
+    assert_eq!(taken(), before, "off");
+    a._ident3 = Some(crate::held::enable_ident3_for_test());
+    assert_eq!(a.codes(2, vec![erase]), ["ok"]);
+    assert_eq!(taken(), before + 1, "precondition: it is counted");
+}
+
+/// The one frame in the queue: the ack of a push.
+fn ack_in(queue: &queue::Queue, rx: &mut mpsc::UnboundedReceiver<queue::Queued>) -> Vec<AckResult> {
+    let counters = queue.counters();
+    let (item, written) = rx.try_recv().expect("one ack").take(&counters);
+    written();
+    let Outgoing::Sync(frame) = item else { panic!("an ack frame") };
+    let Frame::Ack { results, .. } = *frame else { panic!("an ack frame") };
+    results
+}
+
+/// One turn of a socket of `device`, as the socket loop runs it, and the ack it got.
+async fn turn(a: &Account, account: u8, device: u8, batch: &str, ops: Vec<Op>) -> Vec<AckResult> {
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut session = SocketSession::new(Unsigned::take(&a.f.s, format!("{batch}-{device}")).unwrap(), gone);
+    session.me = Some(ingest::Session {
+        caps: [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4].map(String::from).to_vec(),
+        account_id: id(account),
+        device_id: id(device),
+        sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+    });
+    let (queue, mut rx) = queue::Queue::new(0, 0);
+    let frame = Frame::Push { batch: batch.into(), ops, restore: false };
+    let done = work_on(a.f.s.clone(), Class::Ingest, WorkLane::Write, queue.clone(), session, Some(frame)).await;
+    done.unwrap().expect("it was wanted").1.unwrap();
+    ack_in(&queue, &mut rx)
+}
+
+/// Deleting for good must not keep other people waiting: the long part, reading the whole log, is done before the
+/// push has its turn to write, and a push takes so few changes that others get in between it and the next one.
+#[tokio::test(flavor = "current_thread")]
+async fn others_write_while_and_between_pushes_that_delete_for_good() {
+    let a = Account::bare(true);
+    a.take(2, a.remap(70, 1, &[2, 3], json!({})));
+    a.f.s.ident3_for_test.store(true, Relaxed);
+    let held: Vec<Op> = (0..12).map(|_| a.held_switch()).collect();
+    let theirs = || {
+        let at = BASE + a.next.get() as i64;
+        let mut o =
+            a.op("front.change", 1, Some(id(9)), json!({"action": "switch", "effective_at": at, "entries": []}));
+        o.scope = format!("account:{}", id(9));
+        o
+    };
+    let wait = std::time::Duration::from_secs(20);
+
+    // while it reads
+    let gate = test_hooks::Gate::new();
+    const AHEAD: &str = "a push that reads the whole log";
+    *test_hooks::HOLD_AHEAD.lock().unwrap() = Some((AHEAD.into(), gate.clone()));
+    let first = turn(&a, 1, 2, AHEAD, held.iter().map(|o| a.erase(&lineage(o))).collect());
+    let other = async {
+        gate.entered.notified().await;
+        let got = tokio::time::timeout(wait, turn(&a, 9, 4, "theirs", vec![theirs()])).await;
+        gate.release();
+        got
+    };
+    let (first, other) = tokio::join!(first, other);
+    *test_hooks::HOLD_AHEAD.lock().unwrap() = None;
+    assert_eq!(codes(&other.expect("another account's switch waited for the log to be read")), ["ok"]);
+    let first = codes(&first);
+    assert_eq!(first, [vec!["ok"; 8], vec!["rate_limited"; 4]].concat(), "so many, and the rest later");
+
+    // between this push and the next: theirs came while the first had its turn, and the device doesn't wait at all
+    const BATCH: &str = "a push that deletes for good";
+    let gate = test_hooks::Gate::new();
+    *test_hooks::HOLD_PUSH.lock().unwrap() = Some((BATCH.into(), gate.clone()));
+    let (switch, last) = (theirs(), a.erase(&lineage(&held[10])));
+    let first = turn(&a, 1, 2, BATCH, vec![a.erase(&lineage(&held[8])), a.erase(&lineage(&held[9]))]);
+    let others = async {
+        gate.entered.notified().await;
+        let next = async {
+            tokio::task::yield_now().await;
+            gate.release();
+            turn(&a, 1, 3, "the next push", vec![last.clone()]).await
+        };
+        tokio::join!(turn(&a, 9, 4, "theirs again", vec![switch.clone()]), next)
+    };
+    let (_, (other, next)) = tokio::time::timeout(wait, async { tokio::join!(first, others) }).await.unwrap();
+    *test_hooks::HOLD_PUSH.lock().unwrap() = None;
+    assert_eq!((codes(&other), codes(&next)), (vec!["ok".to_string()], vec!["ok".to_string()]));
+    let stored = |o: &Op| a.stored(&o.id).unwrap().seq.unwrap();
+    assert!(stored(&switch) < stored(&last), "theirs came first");
 }
 
 /// The new members of a remap are ordinary ops that name it: it can be set aside, not deleted.
@@ -829,15 +938,15 @@ fn only_an_erase_that_nothing_refuses_reads_the_whole_log() {
         (answers, crate::held::whole_loads_for_test() - before)
     };
     for _ in 0..4 {
-        let many: Vec<Op> = (0..50).map(|_| a.erase(&whole(&applied))).collect();
-        assert_eq!(cost(many), (vec![ALREADY_APPLIED.to_string(); 50], 0));
+        let many: Vec<Op> = (0..8).map(|_| a.erase(&whole(&applied))).collect();
+        assert_eq!(cost(many), (vec![ALREADY_APPLIED.to_string(); 8], 0));
     }
     assert_eq!(cost(vec![a.erase(&whole(&one))]), (vec!["forbidden".into()], 0), "not the reason it waits");
     assert_eq!(cost(vec![a.erase(&whole(&remap))]), (vec!["forbidden".into()], 0), "its edits are made");
     // whether another op names it is asked of every op
     assert_eq!(cost(vec![a.erase(&lineage(&set_aside))]), (vec!["forbidden".into()], 1));
-    let named: Vec<Op> = (0..50).map(|_| a.erase(&lineage(&set_aside))).collect();
-    assert_eq!(cost(named), (vec!["forbidden".into(); 50], 1), "nor many of them more than one");
+    let named: Vec<Op> = (0..8).map(|_| a.erase(&lineage(&set_aside))).collect();
+    assert_eq!(cost(named), (vec!["forbidden".into(); 8], 1), "nor many of them more than one");
     assert_eq!(cost(vec![a.erase(&lineage(&one)), a.erase(&lineage(&two))]), (vec!["ok".into(); 2], 1));
 }
 
@@ -979,20 +1088,24 @@ fn a_push_deletes_so_many_and_holds_the_rest_whole() {
 
     let answers = a.push(2, push.clone());
     let got = codes(&answers);
-    assert_eq!(got[..50], vec!["ok"; 50]);
-    assert_eq!(got[50..59], vec!["rate_limited"; 9]);
+    assert_eq!(got[..8], vec!["ok"; 8]);
+    assert_eq!(got[8..59], vec!["rate_limited"; 51]);
     assert_eq!(got[59..61], ["unit_waiting", "rate_limited"]);
     assert_eq!(got[61], "ok", "what deletes nothing goes on");
-    for held in &answers[50..61] {
+    for held in &answers[8..61] {
         let error = held.error.as_ref().unwrap();
         assert!(error.retry && error.retry_after_ms.is_some_and(|ms| ms > 0), "{error:?}");
         assert!(a.stored(&held.id).is_none());
     }
-    assert!(held[..50].iter().all(|o| a.erased(&o.id)) && !held[50..].iter().any(|o| a.erased(&o.id)));
+    assert!(held[..8].iter().all(|o| a.erased(&o.id)) && !held[8..].iter().any(|o| a.erased(&o.id)));
 
-    let rest = a.codes(2, push[50..].to_vec());
-    assert_eq!(rest[..9], vec!["ok"; 9]);
-    assert_eq!(rest[9..], ["unit_refused", "forbidden", "ok"], "judged now, and it was not what waits");
+    // the last push has room for the unit
+    for from in (8..56).step_by(8) {
+        assert_eq!(a.codes(2, push[from..from + 8].to_vec()), ["ok"; 8]);
+    }
+    let rest = a.codes(2, push[56..].to_vec());
+    assert_eq!(rest[..3], ["ok"; 3]);
+    assert_eq!(rest[3..], ["unit_refused", "forbidden", "ok"], "judged now, and it was not what waits");
     assert_eq!(a.admitted().len(), 59);
 }
 

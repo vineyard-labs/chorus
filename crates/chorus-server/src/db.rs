@@ -6,6 +6,8 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
 mod pool;
+#[cfg(test)]
+pub(crate) use pool::SNAPSHOTS_TAKEN;
 pub use pool::{Db, Guard, WRITER_CACHE_KIB};
 
 /// Forward-only migrations, applied in order. Never edit one that has shipped; add a new one.

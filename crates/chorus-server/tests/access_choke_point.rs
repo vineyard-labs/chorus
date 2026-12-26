@@ -2165,7 +2165,7 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         (HELD, "fold_stored"),
         (HELD, "quarantined_ledger"),
         (HELD, "after_op"),
-        (HELD, "load"),
+        (HELD, "load_state"),
         (HELD, "rebuild_all"),
         (HELD, "fold_after_import"),
         (HELD, "replay_mismatch"),
@@ -2175,13 +2175,13 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
     /// keeps the answer for its push.
     const TO_ERASE: &[(&str, &str)] = &[("crates/chorus-server/src/ingest/erase.rs", "read")];
     /// `fold_frontier_now`: the ledger before and after a change is deleted for good.
-    const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load"), (HELD, "fold_frontier_now")];
+    const FRONTIER_LOADS: &[(&str, &str)] = &[(HELD, "after_op"), (HELD, "load_state"), (HELD, "fold_frontier_now")];
     /// Who folds the ledger's ops (core's `held::fold`, `fold_with_unproven`, `restore_*`, `fold_frontier`).
     const LEDGER_FOLDS: &[(&str, &str)] = &[
         (HELD, "fold_stored"),
         (HELD, "quarantined_ledger"),
         (HELD, "after_op"),
-        (HELD, "load"),
+        (HELD, "load_state"),
         (HELD, "rebuild_all"),
         (HELD, "fold_after_import"),
         (HELD, "replay_mismatch"),

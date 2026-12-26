@@ -51,6 +51,11 @@ const RULES: &[Rule] = &[
     ),
     // the answer over the whole log, read once for a push
     ("load_ledger_to_erase", &[(SERVER_HELD, "load_ledger_to_erase"), (ERASE, "read")]),
+    // and over the frontier, which says a quarantine without reading the log
+    (
+        "load_frontier_to_erase",
+        &[(SERVER_HELD, "load_frontier_to_erase"), (ERASE, "read_ahead"), (ERASE, "admit_erase_group")],
+    ),
     ("admit_erase_group", &[(ERASE, "admit_erase_group"), (INGEST, ""), (INGEST, "judge")]),
     (
         "erase_never_applied_held_op",
