@@ -194,7 +194,12 @@ fn held_screen_fixtures_are_what_core_gives_and_takes() {
     for case in read("sync_issues.json") {
         for i in case["input"]["issues"].as_array().unwrap() {
             let want = ["at", "code", "entity_id", "id", "kind", "member_id", "message", "payload", "scope"];
-            assert_eq!(keys(i), want, "{}", case["name"]);
+            // of a held change, or of what went with an answer to one: which (absent on every other)
+            let mut plain = i.clone();
+            let held = plain.as_object_mut().unwrap().remove("held");
+            let front = i["kind"].as_str().unwrap().starts_with("front.");
+            assert_eq!(held.is_some(), front, "{}", case["name"]);
+            assert_eq!(keys(&plain), want, "{}", case["name"]);
         }
     }
 }
