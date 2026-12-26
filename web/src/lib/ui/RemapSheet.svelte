@@ -8,7 +8,7 @@
   import { spaces, type MemberRow } from '../data';
   import { eligible } from '../member-directory';
   import {
-    batchTrashCount, changeLine, dateProblem, entryProblem, HALF_DATE, hasHeirs, MODES, names, opCount, pastDefault, problem, recordBatch, remapPlanMode, STALE, stillToName, withCounts,
+    batchTrashCount, changeLine, dateProblem, entryProblem, HALF_DATE, hasHeirs, MODES, names, opCount, pastDefault, problem, recordBatch, remapPlanMode, remapSaved, STALE, stillToName, withCounts,
     type Answers, type BatchInput, type Draft, type Entry, type Mode,
   } from '../remap';
   import { previewBase, previewInput, recordedFronts, switchesByMember, type Preview, type PreviewBase } from '../remap-input';
@@ -259,7 +259,7 @@
 
   function batch(p: Preview, switches: BatchInput['switches']) {
     const offers = groupOffers(p);
-    const plan_mode = remapPlanMode(sync.heldView?.()?.on ?? false, sync.mayWriteCapability?.('ident3') ?? false);
+    const plan_mode = remapPlanMode(sync.heldView()?.on ?? false, sync.mayWriteCapability('ident3'));
     const whole = $state.snapshot({
       account_id: account, remap_id: remapId, plan_mode, members: people, inside: inside.map((i) => i.id), draft, handles: claimed, preview: p, switches,
       answers: { ...answers, groups: answers.groups.filter((g) => offers.some((o) => o.group === g.group && o.member === g.member)) },
@@ -278,6 +278,7 @@
     error = '';
     await breathe();
     try {
+      if (remapSaved(remapId, sync.remaps(), sync.heldView())) { onrecorded(false); return; }
       // what is written is what was shown: anything new since then is shown first
       const now = gather();
       const fresher = ask(now);

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   batchTrashCount, opCount, recordBatch, remapAppliedArchives, remapAppliedMoves, remapPlanMode,
-  remapRecordedToast, remapWaitingEdits, STALE, waitingRemapsLine,
+  remapRecordedToast, remapSaved, remapWaitingEdits, STALE, waitingRemapsLine, CHECKING_HELD, emptyRemaps,
   type BatchInput, type SwitchRef,
 } from './remap';
 import type { RecordedRemap } from './remap-input';
@@ -165,12 +165,42 @@ describe('web_remap_list_reverse_and_waiting_v2', () => {
     expect(remapAppliedMoves(v1)).toBe(true);
   });
 
+  it('reads every part of the edits that were made, and keeps a remap\'s own companions beside them', () => {
+    const edits = ['wren', 'kai', 'moss'].map((entity_id) => ({ kind: 'member.archive' as const, entity_id, payload: {} }));
+    const r = baseRemap({
+      companions: [{ id: 'c1', kind: 'member.archive', entity_id: 'fern' }],
+      plan: { edits, trash: [] },
+      unpacked: [
+        { part: 'edits', outcomes: [{ result: 'refused', why: 'gone', indexes: [0] }] },
+        { part: 'edits', outcomes: [{ result: 'superseded', indexes: [2] }] },
+      ],
+    });
+    expect(remapAppliedArchives(r)).toEqual(['fern', 'kai']);
+  });
+
+  it('never says there are no remaps while one waits or core is checking', () => {
+    const view = { on: true, waiting_remaps: 0, checking: false };
+    expect(emptyRemaps(null)).toBe('No remaps yet');
+    expect(emptyRemaps(view)).toBe('No remaps yet');
+    expect(emptyRemaps({ ...view, checking: true })).toBe(CHECKING_HELD);
+    expect(emptyRemaps({ ...view, waiting_remaps: 1, checking: true })).toBeNull();
+    // held review off: as before, however little core knows
+    expect(emptyRemaps({ on: false, waiting_remaps: 0, checking: true })).toBe('No remaps yet');
+  });
+
+  it('counts a remap that waits as recorded already', () => {
+    const ops = { a: { entity_id: 'r2' }, b: { entity_id: null } } as never;
+    expect(remapSaved('r1', [{ id: 'r1' }], null)).toBe(true);
+    expect(remapSaved('r2', [{ id: 'r1' }], { ops })).toBe(true);
+    expect(remapSaved('r3', [{ id: 'r1' }], { ops })).toBe(false);
+  });
+
   it('formats waiting remaps banner only when held review is on and waiting_remaps > 0', () => {
     expect(waitingRemapsLine(null)).toBeNull();
     expect(waitingRemapsLine({ on: false, waiting_remaps: 2 })).toBeNull();
     expect(waitingRemapsLine({ on: true, waiting_remaps: 0 })).toBeNull();
-    expect(waitingRemapsLine({ on: true, waiting_remaps: 1 })).toBe('1 remap is waiting for you · Review');
-    expect(waitingRemapsLine({ on: true, waiting_remaps: 3 })).toBe('3 remaps are waiting for you · Review');
+    expect(waitingRemapsLine({ on: true, waiting_remaps: 1 })).toBe('1 remap is waiting for you');
+    expect(waitingRemapsLine({ on: true, waiting_remaps: 3 })).toBe('3 remaps are waiting for you');
   });
 
   it('chooses the exact recorded toast for online, offline plain, and offline with a plan', () => {

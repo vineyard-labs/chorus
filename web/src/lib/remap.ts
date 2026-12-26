@@ -336,36 +336,43 @@ export const remapRecordedToast = (online: boolean, hasPlan: boolean): string =>
 export const remapWaitingEdits = (r: Pick<RecordedRemap, 'plan' | 'unpacked' | 'reversed'>): boolean =>
   !!r.plan && r.plan.edits.length + r.plan.trash.length > 0 && (r.unpacked?.length ?? 0) === 0 && !r.reversed;
 
-/** Applied plan edits of a remap (only when `unpacked` includes `"edits"`, excluding refused/superseded). */
-function unpackedAppliedEdits(r: Pick<RecordedRemap, 'plan' | 'unpacked'>): RemapPlanEdit[] | null {
-  if (!r.plan) return null;
-  const editsPart = r.unpacked?.find((u) => u.part === 'edits');
-  if (!editsPart) return [];
-  const skipped = new Set<number>();
-  for (const o of editsPart.outcomes) for (const idx of o.indexes) skipped.add(idx);
-  return r.plan.edits.filter((_, idx) => !skipped.has(idx));
+/** What a remap did beside its changes: its companions, and the edits of its plan the server made. Not those it refused or
+ *  left as they were changed since, and none before it got to them. */
+function besides(r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): { kind: string; entity_id?: string | null }[] {
+  const done = (r.unpacked ?? []).filter((u) => u.part === 'edits');
+  const not = new Set(done.flatMap((u) => u.outcomes.flatMap((o) => o.indexes)));
+  return [...r.companions, ...(done.length ? (r.plan?.edits ?? []).filter((_, i) => !not.has(i)) : [])];
 }
 
-/** Member ids archived by this remap (v1 companions or v2 applied plan edits, M8). */
-export function remapAppliedArchives(r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): string[] {
-  const applied = unpackedAppliedEdits(r);
-  if (applied !== null) return applied.filter((e): e is Extract<RemapPlanEdit, { kind: 'member.archive' }> => e.kind === 'member.archive').map((e) => e.entity_id);
-  return r.companions.filter((c) => c.kind === 'member.archive' && c.entity_id).map((c) => c.entity_id!);
+/** The members this remap archived. */
+export const remapAppliedArchives = (r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): string[] =>
+  [...new Set(besides(r).filter((e) => e.kind === 'member.archive' && e.entity_id).map((e) => e.entity_id!))];
+
+/** Whether it passed handles on or added members to groups. */
+export const remapAppliedMoves = (r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): boolean =>
+  besides(r).some((e) => ['member.set', 'handle.move', 'group.add_member'].includes(e.kind));
+
+/** The one line for "the list may be short" (IDENTITY §8.5), wherever held changes are listed. */
+export const CHECKING_HELD = 'Checking held changes. Some may not be listed yet.';
+
+/** What stands where the remaps would be when there are none; null when the row over them says it. A device that can't
+ *  know what waits never says that there is nothing. */
+export function emptyRemaps(view: { on: boolean; waiting_remaps: number; checking: boolean } | null): string | null {
+  if (view?.on && view.waiting_remaps > 0) return null;
+  return view?.on && view.checking ? CHECKING_HELD : 'No remaps yet';
 }
 
-/** Whether this remap moved handles or added members to groups (v1 companions or v2 applied plan edits, M8). */
-export function remapAppliedMoves(r: Pick<RecordedRemap, 'companions' | 'plan' | 'unpacked'>): boolean {
-  const applied = unpackedAppliedEdits(r);
-  if (applied !== null) return applied.some((e) => e.kind === 'handle.move' || e.kind === 'group.add_member');
-  return r.companions.some((c) => c.kind === 'member.set' || c.kind === 'group.add_member');
-}
+/** Whether a remap was recorded already: it is in the list, or it waits. Asked again before one is written, so that it
+ *  isn't written twice. */
+export const remapSaved = (id: string, remaps: { id: string }[], held: { ops: Record<string, { entity_id: string | null }> } | null): boolean =>
+  remaps.some((r) => r.id === id) || Object.values(held?.ops ?? {}).some((op) => op.entity_id === id);
 
-/** Top banner on RemapList when held remaps are waiting (M8). */
+/** The row over the remap list, followed by "· Review"; null when none waits. */
 export function waitingRemapsLine(view: { on: boolean; waiting_remaps: number } | null): string | null {
   if (!view?.on || view.waiting_remaps <= 0) return null;
   return view.waiting_remaps === 1
-    ? '1 remap is waiting for you · Review'
-    : `${view.waiting_remaps} remaps are waiting for you · Review`;
+    ? '1 remap is waiting for you'
+    : `${view.waiting_remaps} remaps are waiting for you`;
 }
 
 /** Reverse (§4.7): the reversal, then the members to bring back, as ordinary ops. Apply again is the

@@ -2,8 +2,9 @@
   // Members › Advanced › Remap (IDENTITY §4.7, §4.11; slice I3b): every remap in the order they
   // apply, Reverse and Apply again, and the way into a new one.
   import {
-    changeLine, names, remapAppliedArchives, remapAppliedMoves, remapRecordedToast, remapWaitingEdits, reverseBatch, STALE, waitingRemapsLine,
+    changeLine, emptyRemaps, names, remapAppliedArchives, remapAppliedMoves, remapRecordedToast, remapWaitingEdits, reverseBatch, STALE, waitingRemapsLine,
   } from '../remap';
+  import { held } from '../held-state.svelte';
   import { ownMembers, type RecordedRemap } from '../remap-input';
   import { dateText, memberNames, spanText } from '../remap-words';
   import { sync, type Projection } from '../sync/client';
@@ -29,8 +30,8 @@
     return { update };
   }
   const remaps = $derived.by(() => { void projection; return sync.remaps(); });
-  const heldView = $derived.by(() => { void projection; return sync.heldView?.() ?? null; });
-  const waitingBanner = $derived(waitingRemapsLine(heldView));
+  const waiting = $derived(waitingRemapsLine(held.view));
+  const empty = $derived(remaps.length ? null : emptyRemaps(held.view));
   const known = $derived(memberNames(projection, sync.accountId));
   const name = (id: string) => known.get(id) ?? 'Someone';
   const rows = $derived(new Map(ownMembers(projection, sync.accountId).map((m) => [m.id, m])));
@@ -86,12 +87,12 @@
   <header>
     <a class="back" href="#/members" aria-label="Back to members">‹</a>
     <h1>Remap</h1>
-    {#if remaps.length}<Button variant="primary" size="sm" onclick={start}>New remap</Button>{/if}
+    {#if empty === null}<Button variant="primary" size="sm" onclick={start}>New remap</Button>{/if}
   </header>
   <p class="quiet">Record when members change: who went dormant, who was created again, who took over. Nothing already written is changed.</p>
-  {#if waitingBanner}<a class="waiting" href="#/history?waiting=1">{waitingBanner}</a>{/if}
+  {#if waiting}<a class="waiting" href="#/history?waiting=1">{waiting} · Review</a>{/if}
   {#if said}<p class="said" role="status">{said}</p>{/if}
-  {#if !remaps.length}<EmptyState icon="swap" label="No remaps yet" action="New remap" onaction={start} />{/if}
+  {#if empty}<EmptyState icon="swap" label={empty} action="New remap" onaction={start} />{/if}
   {#each remaps as r (r.id)}
     {@const shown = all.has(r.id) || r.entries.length <= 5 ? r.entries : r.entries.slice(0, 4)}
     <article aria-label="Remap, {dateText(r.effective_at)}" class:at={r.id === at} tabindex="-1" use:pointed={r.id === at}>
