@@ -218,18 +218,20 @@ internal fun rememberHeld(chorus: Chorus, model: Model, trash: Boolean, list: La
         // not in this effect, which starts again once the desk forgets it
         scope.launch {
             if (to.top) list.scrollToItem(0)
-            else if (to.card != null) {
-                // Lazy rows beyond the viewport have no focus target until scrolled into view.
-                val key = if (trash) "aside:${to.card}" else "held:${to.card}"
-                if (list.layoutInfo.visibleItemsInfo.none { it.key == key }) {
+            returnFocus({ to.card?.let(::handle) ?: heading }, focus, root, lifecycle, context,
+                keyboard = input.inputMode == InputMode.Keyboard,
+                prepareTarget = {
+                    val id = to.card ?: return@returnFocus false
+                    val key = if (trash) "aside:$id" else "held:$id"
+                    if (list.layoutInfo.visibleItemsInfo.any { it.key == key }) return@returnFocus false
                     val items = screen.section?.groups.orEmpty().flatMap { group ->
                         (if (trash) emptyList() else listOf(null)) + group.cards.filter(desk.visibleCard).map { it.opId }
                     }
-                    val at = items.indexOf(to.card)
-                    if (at >= 0) list.scrollToItem(1 + at)
-                }
-            }
-            returnFocus({ to.card?.let(::handle) ?: heading }, focus, root, lifecycle, context, input.inputMode == InputMode.Keyboard)
+                    val at = items.indexOf(id)
+                    if (at < 0) return@returnFocus false
+                    list.scrollToItem(1 + at)
+                    true
+                })
         }
         desk.focused()
     }

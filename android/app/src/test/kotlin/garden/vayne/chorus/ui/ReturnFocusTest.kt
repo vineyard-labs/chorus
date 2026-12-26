@@ -50,6 +50,7 @@ class ReturnFocusTest {
             keyboard: Boolean = false,
             alwaysFirst: Boolean = false,
             onWait: suspend (CompletableDeferred<Unit>) -> Unit = {},
+            prepare: suspend (Int) -> Boolean = { false },
             onBetweenFrames: () -> Unit = {},
         ) {
             var frames = 0
@@ -88,8 +89,23 @@ class ReturnFocusTest {
                 keyboard = keyboard,
                 alwaysFirst = alwaysFirst,
                 delayMs = 600L,
+                prepareTarget = { prepare(frames) },
                 onFirst = { firstCallbacks++ },
             )
+        }
+    }
+
+    @Test fun lazyCardScrollOnlyForFocusAfterTheNewLayout() = runBlocking {
+        for (reader in listOf(false, true)) for (keyboard in listOf(false, true)) {
+            val frames = mutableListOf<Int>()
+            val h = Harness(target = null)
+            h.run(reader, keyboard, prepare = { frame ->
+                frames.add(frame)
+                h.target = Any()
+                true
+            })
+            assertEquals(if (reader || keyboard) listOf(1) else emptyList(), frames)
+            assertEquals(if (reader) 2 else if (keyboard) 1 else 0, h.requests)
         }
     }
 
