@@ -185,7 +185,7 @@ fn restore_reapplies_held_erase_same_branch_only() {
     let after = noted(&b);
     delete(&b, &after);
     let (c, replayed) = restore_over(&b, &snapshot);
-    assert_eq!(replayed.deleted, [held.id.clone()], "the old line still counts");
+    assert_eq!(replayed.deleted, std::slice::from_ref(&held.id), "the old line still counts");
     assert_eq!(replayed.kept.keys().collect::<Vec<_>>(), [&after.id]);
     assert!(replayed.kept[&after.id].contains("another history"), "{replayed:?}");
     assert!(replayed.report().iter().any(|l| l.contains(&after.id) && l.starts_with("warning")));
@@ -306,7 +306,7 @@ fn restore_replay_rejudges_and_refuses_applied() {
         let (b, replayed) = restore(&a, &snapshot, Some(&old));
         match refused {
             None => {
-                assert_eq!(replayed.deleted, [o.id.clone()], "{how}: {replayed:?}");
+                assert_eq!(replayed.deleted, std::slice::from_ref(&o.id), "{how}: {replayed:?}");
                 assert!(b.erased(&o.id), "{how}");
                 sound(&b, how);
             }
