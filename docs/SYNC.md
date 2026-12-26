@@ -351,8 +351,9 @@ by `needs_for_ops`), whether the latest active welcome is writable (`read_only` 
 (`mayWriteCapability(cap)`) requires the acknowledged exact name, a writable current welcome, the
 client build stating that capability, and the active server/account: never infer support from
 `read_only` being absent, and never fall back to the release's enabled set. The R2c wire field and
-client plumbing record the acknowledgement; until the writer-complete R2d1/R2e1 integration, web
-and Android `hello.caps` state only `ident2` (no `ident4` enablement in this patch). A grant is
+client plumbing record the acknowledgement. Web and Android state `ident2`, `ident3` and `ident4`
+(`STATED_CAPS`); `ident3` before any server release enables it (D-556 (f)), which changes nothing until
+one does: core's `replica::held::wanted` and the writer gate each ask for both sides. A grant is
 bound to the server and account whose welcome gave it: an account or server change, sign-out or
 erase clears it, and a later welcome replaces it (an absent acknowledgement is the empty set and
 the new `read_only` state). A welcome on the current socket invalidates the previous grant before
@@ -944,7 +945,8 @@ dependency of the send order: `Creators` treats it as the op that creates what e
 and `front.review_resolve` of the account names, and it goes in a push of its own. While the device does
 not know yet whether the account has one (`TurnOn::Asking`: from the `welcome` to the evidence, at most to
 the scope's `caught`), those ops wait as well; after a refusal for now they do not. Without `ident3` on
-both sides nothing is written and nothing waits (`cap_off_outbox_unchanged`).
+both sides nothing is written and nothing waits (`cap_off_outbox_unchanged`, in core and, with what the
+apps really state, in web's `held-release.test.ts` and Android's `HeldReleaseTest`).
 A remap with a plan that the person undid before it was sent leaves the outbox without a trace, and its
 `remap.reverse` goes like any op. It is not one of the `cancelled` above: the reversal answers for a copy
 that an earlier connection brought, or still brings (D-551 (d)).

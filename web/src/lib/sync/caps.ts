@@ -6,7 +6,7 @@
 // writable state, the client's own `hello.caps` statement, and the active server/account.
 
 /** Exact capability names this build implements and states in `hello.caps` (D-536). */
-export const STATED_CAPS: readonly string[] = ['ident2', 'ident4'];
+export const STATED_CAPS: readonly string[] = ['ident2', 'ident3', 'ident4'];
 
 /** A welcome's acknowledgement and writable state, bound to the server/account it came from. */
 export interface CapabilityGrant {

@@ -146,7 +146,7 @@ class CapabilityAck {
 
     companion object {
         /** Exact names in hello.caps (D-536). Writing still requires the matching writable welcome. */
-        val STATED_CAPS: List<String> = listOf("ident2", "ident4")
+        val STATED_CAPS: List<String> = listOf("ident2", "ident3", "ident4")
 
         /** Parse `enabled_caps`: absent, not an array, or any non-string entry -> empty (fail closed). */
         fun parseEnabledCaps(welcome: JSONObject): List<String> {
