@@ -181,7 +181,7 @@ export class HeldDesk {
     if (!s || s.taken || !(await this.app.taken(s.ops).catch(() => false)) || this.sent !== s || s.taken) return;
     s.taken = true;
     this.newest = this.app.view() ?? this.newest;
-    if (this.newest) this.tell(this.newest, this.app.refused(s.ops));
+    this.render(); // the stored answer can put cards back before the next projection
   }
 
   /** A banner or a row in Notifications led here, the `at`th time (0: nothing did). Once for each. */

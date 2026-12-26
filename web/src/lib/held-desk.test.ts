@@ -76,6 +76,17 @@ function open(...ids: string[]) {
 }
 const answers = (ops: HeldWrite[]) => ops.map((o) => [o.payload.review_id, o.payload.resolution]);
 
+it('a later answer refreshes the cards together with the announcement', async () => {
+  const { app, tap, desk, ids } = open('a', 'b');
+  tap(ui.APPLY, 'a');
+  expect(ids()).toEqual(['b']);
+  app.states.a = 'waiting';
+  app.has.add('op-1');
+  await desk.follow();
+  expect(ids()).toEqual(['a', 'b']);
+  expect(desk.screen.said).toBeNull();
+});
+
 it('a link leads to the heading once, also when core answers late', () => {
   const { desk, again, app } = open('a');
   expect(desk.screen.focus).toBeNull();
