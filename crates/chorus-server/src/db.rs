@@ -191,6 +191,16 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).context("the database's directory could not be created")?;
     }
+    open_in_its_folder(path)
+}
+
+/// Make a new database in a folder that is there. If the folder is gone that is an error: it is not made again.
+pub(crate) fn open_new(path: &Path) -> anyhow::Result<Connection> {
+    drop(crate::private_fs::create_private_file(path)?);
+    open_in_its_folder(path)
+}
+
+fn open_in_its_folder(path: &Path) -> anyhow::Result<Connection> {
     // A fixed category, with SQLite's own text dropped: it can name the configured pathname, which
     // is not for stderr or a log (Astra R6-16).
     let mut conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;

@@ -643,6 +643,52 @@ fn what_a_stopped_export_leaves_goes_with_the_deletion() {
     }
 }
 
+/// A SQLite export builds a database of its own first. It is part of the unfinished export: a stop leaves nothing
+/// anywhere else, and a deletion takes it. None is in what is published.
+#[test]
+fn the_working_database_of_a_stopped_export_goes_with_the_deletion() {
+    for how in ["stopped", "taken away", "it goes on"] {
+        let a = std::rc::Rc::new(on_disk());
+        let held = noted(&a);
+        let data = a.f.s.cfg.server.data_dir.clone();
+        let live = a.f.s.cfg.db_path();
+        // (the live database keeps track itself of what it still has to scrub)
+        let said = || {
+            let mut found = files_with(&data, SAID);
+            found.retain(|p| !p.to_string_lossy().starts_with(&*live.to_string_lossy()));
+            found
+        };
+        assert_eq!(said(), Vec::<PathBuf>::new(), "{how}");
+        let conn = crate::open_live_existing(&a.f.s.cfg).unwrap();
+        let export = crate::exports::Export::begin(&a.f.s.cfg, &id(1), None).unwrap();
+        let (staging, sqlite) = (export.staging().to_path_buf(), export.sqlite());
+        crate::exports::AFTER_ROWS.replace(Some(Box::new(move || how == "stopped")));
+        if how == "taken away" {
+            std::fs::remove_dir_all(&staging).unwrap();
+        }
+        let done = export.write(&conn, |write| write("account.sqlite", sqlite(&conn)?));
+        crate::exports::AFTER_ROWS.take();
+        match how {
+            "stopped" => {
+                assert_eq!(done.unwrap_err().to_string(), "stopped");
+                assert!(!said().is_empty(), "precondition: the stop left it");
+            }
+            "taken away" => {
+                assert!(done.unwrap_err().to_string().contains("run it again"));
+                assert!(!staging.exists(), "it was made again");
+            }
+            _ => {
+                let out = done.unwrap();
+                let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+                assert_eq!(names, ["account.sqlite"]);
+            }
+        }
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&held))]), ["ok"]);
+        assert_eq!((a.log().len(), unlogged(&a)), (1, 0), "{how}");
+        assert_eq!(said(), Vec::<PathBuf>::new(), "{how}");
+    }
+}
+
 /// A deletion that is finished late takes an export that is being written then, though that has nothing of it: which
 /// one it is from, nothing says. It fails, whole, and says to run it again.
 #[test]

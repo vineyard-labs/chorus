@@ -13,7 +13,8 @@ enum Answer {
 use Answer::{Asks, Before};
 
 /// How a file is opened: rusqlite's two ways and this server's names for the second.
-const OPENS: &[&str] = &["Connection::open(", "Connection::open_with", "open_immutable_readonly(", "look_at("];
+const OPENS: &[&str] =
+    &["open_in_its_folder(", "Connection::open(", "Connection::open_with", "open_immutable_readonly(", "look_at("];
 
 const SERVER: &str = "the running server's own database: the server opened it through db::open";
 const STAGED: &str = "the staged copy: `stage` asked right after it was copied";
@@ -22,6 +23,8 @@ const ROTATION: &str = "a published snapshot's marks, to keep or delete it: cert
 const OPENERS: &[(&str, &str, Answer)] = &[
     ("db.rs", "open", Asks),
     ("db.rs", "open_existing", Asks),
+    ("db.rs", "open_new", Before("a file that it has just made")),
+    ("db.rs", "open_in_its_folder", Before("for `open` and `open_new`, which are in this list")),
     ("held/activation.rs", "may_use_file", Asks),
     ("lib.rs", "may_use_data", Asks),
     ("backup.rs", "may_use_staged", Asks),
@@ -63,7 +66,10 @@ fn unanswered(files: &[(String, String)]) -> Vec<String> {
             // (before the first open, except where it asks of what `look_at` or the read-only open gave it)
             Some((_, _, Asks)) => {
                 let asks = code.find("may_use");
-                let writes = ["Connection::open(", "Connection::open_with"].iter().filter_map(|o| code.find(o)).min();
+                let writes = ["open_in_its_folder(", "Connection::open(", "Connection::open_with"]
+                    .iter()
+                    .filter_map(|o| code.find(o))
+                    .min();
                 if asks.is_none() || writes.is_some_and(|w| Some(w) < asks) {
                     wrong.push(format!("{file}: fn {name} opens a database before it asks held::may_use"));
                 }

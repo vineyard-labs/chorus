@@ -722,7 +722,7 @@ const MIGRATE_ALLOWED: &[(&str, &str)] = &[
     ("project.rs", "rebuild_swap_timed"),
     ("seed.rs", "run"),
     ("seed_demo.rs", "run"),
-    ("exports.rs", "sqlite_copy"),
+    ("exports.rs", "sqlite_copy_in"),
 ];
 
 /// The (file, function) pairs that may run SQLite's integrity check: the snapshot's staged copy, and

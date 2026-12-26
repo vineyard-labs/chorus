@@ -396,6 +396,7 @@ fn main() -> anyhow::Result<()> {
                     export.staging().display()
                 );
             }
+            let sqlite = export.sqlite();
             let out = export.write(&conn, |write| {
                 match kind {
                     ExportKind::Full => write("ops.jsonl", exports::ops_jsonl(&conn, &account)?)?,
@@ -405,10 +406,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     ExportKind::Sqlite => {
-                        write(
-                            "account.sqlite",
-                            exports::sqlite_copy(&conn, &account, &cfg.server.data_dir.join("export-work"))?,
-                        )?;
+                        write("account.sqlite", sqlite(&conn)?)?;
                     }
                 }
                 Ok(())

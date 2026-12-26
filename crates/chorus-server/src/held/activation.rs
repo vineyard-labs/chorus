@@ -4,7 +4,7 @@
 //! the first evidence, and nothing ever takes it away. A program without held review would show what waits, and
 //! would write on over what it doesn't know. So it must not use such data at all, not even to copy, check or
 //! back it up. [`may_use`] is the one answer, and it is asked before anything is written:
-//! - `db::open` and `db::open_existing`, the only ways to open a database for writing, ask it of the file;
+//! - `db::open` and `db::open_existing`, the only ways to open for writing a database that was there, ask it of the file;
 //! - `project::rebuild_swap` and the recovery of an interrupted one ask it of every file they would move;
 //! - a backup's check and a restore ask it of the staged copy, and of the data that is replaced;
 //! - `chorus-server may-use` answers it for the operator and for `install.sh`.

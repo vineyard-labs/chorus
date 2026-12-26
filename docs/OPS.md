@@ -137,7 +137,8 @@ chorus-server export --account <id> --kind full|csv|sqlite
                                         # may run beside the server; if something is deleted for good
                                         # meanwhile it keeps no files and says so: run it again.
                                         # It writes into .unfinished-export-<hex> beside where the export
-                                        # goes and renames that when it is whole. A run that was stopped
+                                        # goes, the working copy of a sqlite export too, and renames
+                                        # that when it is whole. A run that was stopped
                                         # leaves it: in data/exports the next deletion takes it away; with
                                         # --to <dir> it lies beside <dir>, the command prints its name
                                         # first, and you delete it

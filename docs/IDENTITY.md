@@ -2602,7 +2602,8 @@ erase, purge, backup or start) the account's export files are removed, the recor
 `data/purge.log`, once, and then taken out of the database. However late it is done, a CLI export that began
 after the erase stays: `chorus-server export` writes into a folder named as unfinished
 (`exports/.unfinished-export-<hex>`), and only when that is whole, and no purge was committed since it began, does it
-get its name, with the time, under the write lock (`exports::Export`). Every unfinished folder goes, whoever made it
+get its name, with the time, under the write lock (`exports::Export`). The database a SQLite export works in is in
+that folder too, and removed before the export gets its name (`Export::sqlite`). Every unfinished folder goes, whoever made it
 and whenever; an export that loses its folder so fails and says to run it again. With `--to` the folder lies beside
 the target, where no purge looks: the command names it before it writes. If exports can't be listed, this isn't
 done. If it can't be done, the record waits and `/admin/health` counts it; a
