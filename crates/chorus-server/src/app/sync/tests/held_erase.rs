@@ -275,14 +275,7 @@ impl Account {
     pub(super) fn held_twice(&self) -> Op {
         let o = self.held_switch();
         let conn = self.f.s.db.write(Class::Other);
-        conn.execute(
-            "INSERT INTO front_held(account_id, item_id, op_id, kind, front_id, reason, detail, decided_by, at_ingest)
-             SELECT account_id, ?2, op_id, kind, front_id, 'late', '[]', op_id, 1 FROM front_held WHERE item_id = ?1",
-            [lineage(&o), whole(&o)],
-        )
-        .unwrap();
-        let hash = crate::held::compute_integrity_hash_for_test(&conn, &id(1)).unwrap();
-        conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = ?1", [hash]).unwrap();
+        hold_twice(&conn, &o);
         drop(conn);
         let ledger = self.ledger();
         assert!(!ledger.quarantined && ledger.never_applied.contains(&o.id), "precondition: it may be erased");
@@ -300,6 +293,18 @@ impl Account {
         assert!(self.ledger().items.iter().any(|i| i.item_id == whole(&o)), "precondition: it is held");
         o
     }
+}
+
+/// [`Account::held_twice`]: a second item for `o`, in evidence that is signed.
+fn hold_twice(conn: &Connection, o: &Op) {
+    conn.execute(
+        "INSERT INTO front_held(account_id, item_id, op_id, kind, front_id, reason, detail, decided_by, at_ingest)
+         SELECT account_id, ?2, op_id, kind, front_id, 'late', '[]', op_id, 1 FROM front_held WHERE item_id = ?1",
+        [lineage(o), whole(o)],
+    )
+    .unwrap();
+    let hash = crate::held::compute_integrity_hash_for_test(conn, &id(1)).unwrap();
+    conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = ?1", [hash]).unwrap();
 }
 
 pub(super) fn entries(m: u8) -> serde_json::Value {
@@ -841,7 +846,7 @@ fn only_an_erase_that_nothing_refuses_reads_the_whole_log() {
 #[test]
 fn an_answer_from_the_whole_log_is_not_used_once_the_log_moved() {
     let ident = [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4];
-    for what in ["nothing", "named", "a purge", "the fence", "another account"] {
+    for what in ["nothing", "named", "a purge", "the fence", "the evidence", "another account"] {
         let a = Account::new();
         let (one, two) = (a.held_switch(), a.held_switch());
         let erases = [a.erase(&lineage(&one)), a.erase(&lineage(&two))];
@@ -853,6 +858,8 @@ fn an_answer_from_the_whole_log_is_not_used_once_the_log_moved() {
                 let conn = a.f.s.db.write(Class::Other);
                 crate::held::advance_erase_fence(&conn, two.seq.unwrap()).unwrap();
             }
+            // no op says so (a repair): the second change waits for one more reason, which its erase doesn't name
+            "the evidence" => hold_twice(&a.f.s.db.write(Class::Other), &two),
             "another account" => {
                 let mut theirs = a.op("front.change", 1, Some(id(9)), a.switch(1).payload);
                 (theirs.scope, theirs.payload["entries"]) = (format!("account:{}", id(9)), json!([]));
@@ -874,7 +881,7 @@ fn an_answer_from_the_whole_log_is_not_used_once_the_log_moved() {
             codes(&[ack]).remove(0)
         });
         let want = match what {
-            "named" => ["ok", "forbidden"],
+            "named" | "the evidence" => ["ok", "forbidden"],
             // (the fence: from a restored copy, up to the second change)
             "the fence" => ["forbidden", "forbidden"],
             _ => ["ok", "ok"],
@@ -907,44 +914,53 @@ fn an_op_between_two_erases_of_a_push_is_not_missed() {
 }
 
 /// A refused decision is taken back, and the next op gets its seq. What was read while it was stored must not
-/// take that op for it.
+/// take that op for it: not if the whole log refused the decision, nor if something else did after it was admitted.
 #[test]
 fn an_answer_read_inside_a_refused_unit_does_not_hide_the_next_op() {
-    let a = Account::new();
-    let other = a.held_switch();
-    let held = a.held_twice();
-    // (`held_twice` lasts until an op is stored, so the log moves by one that no fold follows)
-    let conn = a.f.s.db.write(Class::Other);
-    let mut names = a.placement(2, &whole(&held));
-    names.payload["note"] = json!("names it");
-    let push = ingest::PushErases::default();
-    let sess = ingest::Session {
-        caps: [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4].map(String::from).to_vec(),
-        account_id: id(1),
-        device_id: id(2),
-        sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
-    };
-    let both = unit(vec![a.erase(&whole(&held)), a.erase(&lineage(&held))]);
-    let seq = crate::oplog::max_seq(&conn, &other.scope).unwrap();
-    let undone = crate::db::savepoint(&conn, "refused", || -> anyhow::Result<()> {
-        let group = ingest::EraseGroup::of(&both);
-        for o in &both {
-            let push = ingest::InPush { erases: &push, unit: Some(&group) };
-            let ack = ingest::accept_uncounted(&conn, &sess, o.clone(), BASE + 90_000, false, push)?.0;
-            assert_eq!(ack.error, None);
+    for by_the_log in [true, false] {
+        let a = Account::new();
+        let other = a.held_switch();
+        let held = a.held_twice();
+        let conn = a.f.s.db.write(Class::Other);
+        if by_the_log {
+            // (stored without a fold, which would end `held_twice`)
+            let mut names = a.placement(2, &whole(&held));
+            (names.account_id, names.device_id) = (Some(id(1)), Some(id(3)));
+            (names.occurred_at, names.received_at) = (Some(BASE), Some(BASE));
+            crate::oplog::insert(&conn, &names, false, false).unwrap();
         }
-        anyhow::bail!("refused after all")
-    });
-    assert_eq!(undone.unwrap_err().to_string(), "refused after all");
-    assert_eq!(crate::oplog::max_seq(&conn, &other.scope).unwrap(), seq);
-    let one = |o: Op| {
-        let push = ingest::InPush { erases: &push, unit: None };
-        codes(&[ingest::accept_uncounted(&conn, &sess, o, BASE + 91_000, false, push).unwrap().0]).remove(0)
-    };
-    assert_eq!(one(a.placement(2, &lineage(&other))), "ok");
-    assert_ne!(one(a.erase(&lineage(&other))), "ok", "it is named now");
-    drop(conn);
-    assert_eq!(a.codes(2, vec![a.erase(&lineage(&other))]), ["forbidden"]);
+        let push = ingest::PushErases::default();
+        let sess = ingest::Session {
+            caps: [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4].map(String::from).to_vec(),
+            account_id: id(1),
+            device_id: id(2),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let both = unit(vec![a.erase(&whole(&held)), a.erase(&lineage(&held))]);
+        let seq = crate::oplog::max_seq(&conn, &other.scope).unwrap();
+        let locked = crate::held::locked_loads_for_test();
+        let undone = crate::db::savepoint(&conn, "refused", || -> anyhow::Result<()> {
+            let group = ingest::EraseGroup::of(&both);
+            let mut answers = Vec::new();
+            for o in &both {
+                let push = ingest::InPush { erases: &push, unit: Some(&group) };
+                answers.push(ingest::accept_uncounted(&conn, &sess, o.clone(), BASE + 90_000, false, push)?.0);
+            }
+            assert_eq!(codes(&answers), if by_the_log { ["ok", "forbidden"] } else { ["ok", "ok"] });
+            anyhow::bail!("refused after all")
+        });
+        assert_eq!(undone.unwrap_err().to_string(), "refused after all");
+        assert_eq!(crate::held::locked_loads_for_test() - locked, 1, "precondition: the whole log was asked");
+        assert_eq!(crate::oplog::max_seq(&conn, &other.scope).unwrap(), seq);
+        let one = |o: Op| {
+            let push = ingest::InPush { erases: &push, unit: None };
+            codes(&[ingest::accept_uncounted(&conn, &sess, o, BASE + 91_000, false, push).unwrap().0]).remove(0)
+        };
+        assert_eq!(one(a.placement(2, &lineage(&other))), "ok");
+        assert_ne!(one(a.erase(&lineage(&other))), "ok", "it is named now (by the log: {by_the_log})");
+        drop(conn);
+        assert_eq!(a.codes(2, vec![a.erase(&lineage(&other))]), ["forbidden"]);
+    }
 }
 
 /// One push deletes so many changes and no more: each is folded and signed while nobody else can write. The rest

@@ -80,10 +80,12 @@ fn one_pass_finds_what_every_look_at_the_log_finds() {
         let (unproven, won) = (&some[0], &some[1]);
         let of = |set: &[usize], id: &str| set.iter().any(|n| op_id(*n) == id);
         let ids: Vec<String> = (0..10).map(op_id).collect();
-        let candidates: BTreeMap<&str, Option<&str>> = ids
-            .iter()
-            .filter_map(|id| (below(3) > 0).then(|| (id.as_str(), ["r1", "r2"].get(below(4)).copied())))
-            .collect();
+        let mut candidates: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        for id in &ids {
+            if below(3) > 0 {
+                candidates.insert(id, ["r1", "r2"].get(below(4)).copied());
+            }
+        }
         let want: BTreeSet<String> = candidates
             .iter()
             .filter(|(id, entity)| !named(&refs, id, **entity, unproven, won))
