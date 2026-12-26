@@ -377,6 +377,60 @@ class HeldDeskTest {
         assertTrue(desk.now.acted)
     }
 
+    @Test fun moreCannotActOnACardNowBeingDeleted() = desk("a") { desk, app ->
+        val original = desk.card("a")
+        desk.tap(HeldUi.MORE, "a")
+        app.unit(HeldUi.erase(original, app::newId))
+        desk.again(app)
+        assertTrue(desk.card("a").deleting)
+        desk.press(HeldUi.ERASE, original, emptyList())
+        assertNull(desk.now.ask)
+        assertEquals(HeldUi.CHANGED, desk.now.error)
+        assertEquals(HeldFocus("a"), desk.now.focus)
+        assertEquals(1, app.units.size)
+    }
+
+    @Test fun moreSkipsFilteredRowsWhenReturningFocus() = desk("a", "b", "c") { desk, app ->
+        desk.visibleCard = { it.opId != "b" }
+        desk.tap(HeldUi.MORE, "a")
+        app.states.remove("a")
+        desk.again(app)
+        assertEquals(HeldFocus("c"), desk.now.focus)
+    }
+
+    @Test fun moreClosesOnceWhenTheCardLeaves() {
+        for ((outcome, words) in listOf("applied" to HeldUi.NOT_ERASED, "replaced" to HeldUi.NOT_ERASED,
+            "trash" to "Set aside in Trash.", "erased" to HeldUi.ERASED_ELSEWHERE, "gone" to HeldUi.ERASED_ELSEWHERE,
+            "off" to HeldUi.CHANGED, "checking" to HeldUi.CHANGED, "quarantined" to HeldUi.CHANGED)) {
+            desk("a", "b") { desk, app ->
+                desk.tap(HeldUi.MORE, "a")
+                if (outcome in listOf("applied", "replaced", "trash", "erased")) app.states["a"] = outcome
+                else app.states.remove("a")
+                if (outcome == "off") app.flags.put("on", false)
+                if (outcome in listOf("checking", "quarantined")) app.flags.put(outcome, true)
+                desk.again(app)
+                assertNull(outcome, desk.now.ask)
+                assertEquals(outcome, words, desk.now.error)
+                assertEquals(if (outcome == "off") HeldFocus(top = true) else HeldFocus("b"), desk.now.focus)
+                desk.focused()
+                desk.again(app)
+                assertNull(desk.now.focus)
+                assertTrue(app.written.isEmpty())
+            }
+        }
+        runBlocking {
+            val app = Fake().apply { states["a"] = "trash" }
+            val trash = HeldDesk(app, trash = true)
+            trash.again(app)
+            trash.tap(HeldUi.MORE, "a")
+            app.states["a"] = "waiting"
+            trash.again(app)
+            assertNull(trash.now.ask)
+            assertEquals("Back in Waiting for you.", trash.now.error)
+            assertEquals(HeldFocus(top = true), trash.now.focus)
+        }
+    }
+
     @Test fun aQuestionStaysAndTheFocusGoesBack() = desk("a", "b") { desk, app ->
         desk.press(HeldUi.MORE, desk.card("a"), emptyList())
         desk.again(app)

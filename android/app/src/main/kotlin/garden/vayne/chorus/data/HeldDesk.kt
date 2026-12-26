@@ -103,10 +103,12 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         val section = read(view, model)
         val tell = sent?.let { said(it, view) }
         if (mine != turn) return
-        val now = section.cards.map { it.opId }
+        val now = section.cards.mapTo(HashSet()) { it.opId }
         val previous = state.value
         val before = previous.section?.cards.orEmpty().map { it.opId }
         val holder = if (previous.ask == null && before.any { it !in now }) focusedCard()?.takeIf { it in before && it !in now } else null
+        val looked = (previous.ask as? HeldAsk.More)?.card?.opId?.takeIf { it !in now }
+        if (looked != null) going.remove(looked)
         gone(view)
         val refused = section.cards.firstOrNull { it.problem != null && going.remove(it.opId) }
         section.cards.filter { it.deleting }.forEach { going += it.opId }
@@ -114,7 +116,10 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         tell?.invoke()
         if (refused != null) state.update { it.copy(said = null, error = refused.problem) }
         val departed = left?.takeIf { (_, about) -> now.none { it in about } }
-        if (departed != null) {
+        if (looked != null) {
+            state.update { it.copy(ask = null, error = HeldUi.became(HeldUi.MORE, view, setOf(looked)), said = null) }
+            onward(before, setOf(looked), section)
+        } else if (departed != null) {
             left = null
             onward(departed.first, departed.second, section)
         } else if (holder != null) {
@@ -155,10 +160,17 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
 
     suspend fun press(label: String, card: HeldCard?, cards: List<HeldCard>) {
         val now = state.value
-        // a second tap on a card that just went is no question
-        fun here(c: HeldCard) = now.section?.cards?.any { it.opId == c.opId } == true
-        val open = cards.filter { !now.off(it) && here(it) }
-        if (now.busy || card != null && (!here(card) || if (label == HeldUi.MORE) now.shut(card) else now.off(card))) return
+        if (now.busy) return
+        // More keeps the card as it was when opened. Check the current row before acting on it.
+        val listed = now.section?.cards.orEmpty().associateBy { it.opId }
+        val current = card?.let { listed[it.opId] }
+        if (card != null && (current == null || if (label == HeldUi.MORE) now.shut(current) else now.off(current))) {
+            if ((now.ask as? HeldAsk.More)?.card?.opId == card.opId) {
+                state.update { it.copy(ask = null, focus = back(now.ask), error = HeldUi.CHANGED, acted = true) }
+            }
+            return
+        }
+        val open = cards.filter { !now.off(it) && listed[it.opId]?.let(now::off) == false }
         fun ask(a: HeldAsk) = state.update { it.copy(ask = a, error = null) }
         when (label) {
             HeldUi.PLACE -> card?.placing?.let { ask(HeldAsk.Place(card, HeldPlace.start(it))) }
@@ -298,11 +310,11 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
      * tell, neither can this. */
     private fun gone(view: JSONObject) {
         if (!HeldUi.canConfirmAbsence(view) || state.value.busy) return
-        for (id in going.filter { !view.isHere(it) }) if (going.remove(id)) when (view.optJSONObject("outcomes")?.optJSONObject(id)?.optString("state")) {
-            null, "erased" -> state.update { it.copy(said = HeldUi.DELETED, error = null, acted = true) }
-            "applied", "replaced" -> state.update { it.copy(said = null, error = HeldUi.NOT_ERASED, acted = true) }
+        for (id in going.toList()) {
+            val words = HeldUi.became(HeldUi.ERASE, view, setOf(id)) ?: continue
+            going.remove(id)
+            state.update { if (words == HeldUi.DELETED) it.copy(said = words, error = null, acted = true)
+                else it.copy(said = null, error = words, acted = true) }
         }
     }
-
-    private fun JSONObject.isHere(op: String) = optJSONObject("outcomes")?.optJSONObject(op)?.optString("state") in setOf("waiting", "trash")
 }
