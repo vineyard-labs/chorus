@@ -579,6 +579,7 @@ describe('two_devices_answering_differently_converge', () => {
 describe('held-ui D-443 choke point', () => {
   const ALLOWED = new Set([
     'held-ui.ts',
+    'held-badge.ts',
     'held-watch.ts',
     'held-place.ts',
     'held-app.ts',
@@ -625,7 +626,7 @@ describe('held-ui D-443 choke point', () => {
       const rel = f.slice(root.length).replaceAll('\\', '/').replace(/^lib\//, '');
       const text = readFileSync(f, 'utf8');
       if (SECOND_RULE.test(text)) {
-        expect(['held-ui.ts', 'sync/client.ts', 'held-app.ts'].includes(rel), `unexpected held rule in ${rel}`).toBe(true);
+        expect(['held-ui.ts', 'held-badge.ts', 'sync/client.ts', 'held-app.ts'].includes(rel), `unexpected held rule in ${rel}`).toBe(true);
       }
       if (HELD_RULES.test(text) && rel !== 'ui/FrontReview.svelte') {
         expect(ALLOWED.has(rel), `unexpected heldView/review_resolve caller in ${rel}`).toBe(true);

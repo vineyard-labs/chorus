@@ -281,6 +281,11 @@
   tag `$initial`): 299.2 → 279.3 KB gz opening, 401 → 375 KB in all. The one stylesheet then has its
   rules in import order, as `vite dev` always had; a screen-by-screen pixel comparison of both builds
   showed no change. Measure with `npm run build` and verify.py's `bundle_budgets` arithmetic.
+  A module is in one file, so one small function the opening needs brings its whole module and that one's imports:
+  the badge's count brought all of `held-ui.ts`, `remap.ts` and `sync-issues.ts` (about 17 KB, 2026-12-27). It is
+  in `held-badge.ts` now; `App`, `Fronting`, `Notifications` and `inbox-state` import that, never `held-ui`.
+  A late screen given `atOnce` (`Lazy.svelte`) shows in the same turn once it was fetched. A part of a page that is
+  loaded late is asked for only when it has something to say, or a failed fetch would show an error on a page that works.
 - Several worktrees sharing `F:\DunBuild\chorus-target` can see each other's artifacts as fresh
   (clippy: `no profiles in the root` with the module present; CLI tests running another tree's
   `debug/chorus-server.exe`; `os error 32` on a test exe). `touch` the crate's `lib.rs`, serialize

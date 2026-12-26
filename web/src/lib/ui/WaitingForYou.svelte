@@ -13,8 +13,10 @@
   import Button from './kit/Button.svelte';
   import { showAll } from './show-all';
 
-  let { projection, deepLinked = false, onback, aside, onscreen }: {
+  let { projection, deepLinked = false, busy = () => false, onback, aside, onscreen }: {
     projection: Projection; deepLinked?: boolean; onback?: () => void;
+    /** the person went on to something else while this was fetched: the link that led here doesn't take the focus from it */
+    busy?: () => boolean;
     /** in Trash: what of it the page shows (`asideList`), from what `onscreen` told it */
     aside?: ReturnType<typeof ui.asideList>; onscreen?: (screen: HeldScreen) => void;
   } = $props();
@@ -41,7 +43,7 @@
   });
   $effect(() => { void reach; desk.show(held.view); });
   let visits = 0;
-  $effect(() => desk.linked(deepLinked ? ++visits : 0));
+  $effect(() => desk.linked(deepLinked && !busy() ? ++visits : 0));
   onDestroy(() => desk.leave());
 
   // not under an open sheet: it keeps the focus, and gives it back when it goes

@@ -35,7 +35,7 @@
   import { readMarks, showsPref, unread as unreadCount, withHeldWaiting } from './lib/inbox';
   import { held } from './lib/held-state.svelte';
   import { heldWatch } from './lib/held-watch';
-  import { heldBadge, heldNotification } from './lib/held-ui';
+  import { heldBadge, heldNotification } from './lib/held-badge';
   import { bodyAuthors } from './lib/front-view';
   import Switcher from './lib/ui/Switcher.svelte';
   import Fronts from './lib/ui/Fronts.svelte';
