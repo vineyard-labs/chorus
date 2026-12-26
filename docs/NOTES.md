@@ -1010,7 +1010,7 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 ### Held review end to end (I2a2a step 5, 2026-12-24, Claude Opus)
 
 - **A device folds held evidence only under a Welcome that names `ident3`.** The Welcome's caps come
-  from `held::welcome_caps`, which adds `ident3` wherever `held::is_enabled` is true. A test server
+  from `held::welcome_caps`, which has `ident3` exactly where `held::is_enabled` is true. A test server
   with the per-server switch on otherwise sent evidence that real devices dropped (step 5's first
   find). In a release build it is exactly `release_enabled_caps`.
 - **Held evidence waits in one slot per socket, outside the byte bound** (`Queue::held`; step 4
@@ -1028,9 +1028,12 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   (`HeldOwed::new`). It still runs under the writer, so nothing commits in between, and frames are
   queued under the lock in the same order. A device of an account that connected in between is read
   for under the lock.
-- **Tests that back up or restore with held review on hold `held::enable_ident3_for_test`** around
+- **Held review is on by default since release B.** A test of "the release before" says so with
+  `held::disable_ident3_for_test` (one thread) and `ident3_for_test = false` (one server's lanes); in between,
+  `held::set_ident3_for_test(on)`. A command (`check`, `backup`, `purge`, …) needs data a server has started on (D-558).
+- **Tests that back up or restore keep the thread's switch as the server's** around
   `backup::create`, `check_restorable` and `restore`: they rebuild and verify on the calling thread,
-  and with the switch off there the rebuilt front projections differ from the live ones
+  and with another switch there the rebuilt front projections differ from the live ones
   ("projection mismatch after rebuild: named_front_presence").
 - **A purged front op takes its author's follower rows** (D-461): a follower sees nothing of the
   account until its next live switch. Expected, not a held-review effect.

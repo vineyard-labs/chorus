@@ -352,8 +352,8 @@ by `needs_for_ops`), whether the latest active welcome is writable (`read_only` 
 client build stating that capability, and the active server/account: never infer support from
 `read_only` being absent, and never fall back to the release's enabled set. The R2c wire field and
 client plumbing record the acknowledgement. Web and Android state `ident2`, `ident3` and `ident4`
-(`STATED_CAPS`); `ident3` before any server release enables it (D-556 (f)), which changes nothing until
-one does: core's `replica::held::wanted` and the writer gate each ask for both sides. A grant is
+(`STATED_CAPS`); they stated `ident3` one release before the server enabled it (D-556 (f)), which changed
+nothing until it did: core's `replica::held::wanted` and the writer gate each ask for both sides. A grant is
 bound to the server and account whose welcome gave it: an account or server change, sign-out or
 erase clears it, and a later welcome replaces it (an absent acknowledgement is the empty set and
 the new `read_only` state). A welcome on the current socket invalidates the previous grant before

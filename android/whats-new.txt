@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-A switch you undo or correct keeps the extra delay you gave it
-Changing who can see a channel now always reaches everyone's devices
-Please keep this update: the next one lets changes wait for your OK
+An offline switch to someone who has split since now waits for you
+Find it in Front history, under Waiting for you, on all your devices
+There you can say who it was, set it aside or delete it forever
