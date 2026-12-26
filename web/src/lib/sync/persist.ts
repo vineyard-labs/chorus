@@ -317,8 +317,7 @@ export async function loadOps(after: string | undefined, n: number): Promise<Sto
 
 // Only read the new answers, never the account log. A local row has no server sequence yet.
 export async function answersTaken(ids: string[]): Promise<boolean> {
-  const tx = (await db()).transaction('ops');
-  const rows = await Promise.all(ids.map(id => tx.store.get(id)));
+  const rows = await read(['ops'], (tx) => Promise.all(ids.map((id) => tx.objectStore('ops').get(id))));
   return rows.every(row => {
     const op = isSavedRow(row) ? JSON.parse(row.json) : row;
     return typeof op?.seq === 'number' && op.seq > 0;
