@@ -1346,13 +1346,20 @@ export class SyncClient {
   }
 
   /** All the held-changes screens show, from core (IDENTITY §8; slice I2b); null while opening. The core of a tab
-   * that doesn't sync has no connection and always says it is checking: there the syncing tab's connection counts. */
+   * that doesn't sync has no connection and always says it is checking: there the syncing tab's connection counts.
+   * The same object as long as it says the same: it can be long, and is read for each message. */
   heldView(): HeldView | null {
     if (!this.replica || this.opening) return null;
-    const view = JSON.parse(this.replica.heldView()) as HeldView;
-    if (!this.leader && this.status === 'live') view.checking = view.settling;
-    return view;
+    const text = this.replica.heldView();
+    const other = !this.leader && this.status === 'live';
+    if (this.heldRead?.text !== text || this.heldRead.other !== other) {
+      const view = JSON.parse(text) as HeldView;
+      if (other) view.checking = view.settling;
+      this.heldRead = { text, other, view };
+    }
+    return this.heldRead.view;
   }
+  private heldRead?: { text: string; other: boolean; view: HeldView };
 
   /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
   canEraseHeld(itemId: string): boolean {

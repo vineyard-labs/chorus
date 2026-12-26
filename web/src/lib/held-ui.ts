@@ -107,7 +107,7 @@ const ASIDE_TITLE = 'Set this remap aside?';
 export const DISCARD_ASK: HeldQuestion = { title: 'Discard all waiting changes?', lines: ['Keep the last online state and set these aside in Trash?'], choices: [] };
 export const ERASE_ASK: HeldQuestion = { title: 'Delete this unsaved change forever?', lines: ["This can't be undone. It was never part of your history."], choices: [] };
 
-const NONE: HeldSection = { banners: [], empty: null, bulk: null, groups: [], quarantined: false };
+export const NONE: HeldSection = { banners: [], empty: null, bulk: null, groups: [], quarantined: false };
 
 // ── how many, on the tab, over the front, in Notifications ──
 

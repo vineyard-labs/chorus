@@ -10,9 +10,15 @@ function tab() {
   const listeners = new Set<() => void>();
   const shown: (HeldView | null)[] = [];
   const t = {
-    reads: 0, answer: view() as HeldView | null, shape: {} as object | null, status: 'live', isLeader: true,
+    reads: 0, text: '', kept: null as HeldView | null, answer: view() as HeldView | null, shape: {} as object | null, status: 'live', isLeader: true,
     projection() { return this.shape as never; },
-    heldView() { this.reads++; return this.answer && structuredClone(this.answer); },
+    // as `SyncClient.heldView`: the same object while it says the same
+    heldView() {
+      this.reads++;
+      const text = JSON.stringify(this.answer);
+      if (this.answer && text !== this.text) { this.text = text; this.kept = structuredClone(this.answer); }
+      return this.answer && this.kept;
+    },
     subscribe(fn: () => void) { listeners.add(fn); return () => listeners.delete(fn); },
     emit() { for (const l of listeners) l(); },
   };

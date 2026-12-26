@@ -114,6 +114,7 @@ export class HeldDesk {
 
   /** The cards, or the rows of Trash. `compare`: only to see whether they are still what they were. */
   private list(view: HeldView, compare = false): HeldSection {
+    if (!view.on) return ui.NONE; // not even the names are made
     const reach = this.app.reach();
     // each is a question to core about the whole log: only of what is listed, only for a new answer or another
     // connection, and not to compare cards

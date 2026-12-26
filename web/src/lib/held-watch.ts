@@ -8,16 +8,15 @@ type Source = Pick<SyncClient, 'heldView' | 'projection' | 'status' | 'isLeader'
  *  While the store opens the last answer stands. */
 export function heldWatch(source: Source, publish: (view: HeldView) => void): () => void {
   let seen: unknown[] = [];
-  let last = '';
+  let last: HeldView | null = null;
   const look = () => {
     const now = [source.projection(), source.status, source.isLeader];
     if (seen.length && now.every((v, i) => v === seen[i])) return;
     const view = source.heldView();
     if (!view) return;
     seen = now;
-    const text = JSON.stringify(view);
-    if (text === last) return;
-    last = text;
+    if (view === last) return; // the same object while core says the same
+    last = view;
     publish(view);
   };
   look();
