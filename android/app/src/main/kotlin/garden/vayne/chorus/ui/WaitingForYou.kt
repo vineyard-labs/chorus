@@ -79,7 +79,8 @@ internal fun heldWords(model: Model, me: String?, gone: Map<String, String> = em
     val fronts = model.namedFronts?.fronts.orEmpty().filterValues { !it.deleted }
     fun name(id: String) = model.member(id)?.shownName ?: gone[id] ?: "Someone"
     return HeldWords(::name, { type, id -> if (type == "member") name(id) else model.subject(type, id)?.name ?: if (type == "group") "a group" else "Someone" },
-        { id -> layers.firstOrNull { it.id == id }?.name ?: id }, { id -> fronts[id]?.takeIf { fronts.size > 1 }?.let(::frontName) },
+        { id -> layers.firstOrNull { it.id == id }?.name ?: FrontScene.REMOVED_LAYER },
+        { id -> fronts[id]?.takeIf { fronts.size > 1 }?.let(::frontName) },
         model.deviceNames, me, { remapDate(it) }, { remapDate(it, true) })
 }
 
