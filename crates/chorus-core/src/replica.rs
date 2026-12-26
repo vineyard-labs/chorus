@@ -27,6 +27,8 @@ mod turn_on;
 pub struct Held {
     /// The op.
     pub id: String,
+    /// Message indicators use the kind independently of the retry deadline.
+    pub kind: String,
     /// What it creates or changes (a message's id), for the UI to find it.
     pub entity_id: Option<String>,
     /// It answers a held change, or goes with an answer: a paused server puts it off again each minute, for as long
@@ -724,6 +726,7 @@ impl Replica {
                 let op = self.store.readable(id, Read::Status);
                 Held {
                     id: id.clone(),
+                    kind: op.map(|o| o.kind.clone()).unwrap_or_default(),
                     entity_id: op.and_then(|o| o.entity_id.clone()),
                     review: op.is_some_and(|o| held::change_of(&self.store, o).is_some()),
                     until: *until,

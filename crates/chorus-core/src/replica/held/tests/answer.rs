@@ -514,10 +514,8 @@ fn held_view_says_where_a_deletion_stands() {
     assert_eq!(stands(&mut j), None);
     let sent = out["frames"].as_array().unwrap().iter().map(|f| serde_json::from_str(f.as_str().unwrap()).unwrap());
     let batch = sent.filter_map(|f| if let Frame::Push { batch, .. } = f { Some(batch) } else { None }).next();
-    if let Some(batch) = batch {
-        answer(&mut j, batch, &[(31, Err("forbidden"))]);
-        assert_eq!(j.op_status(&id(31)), "refused");
-    }
+    answer(&mut j, batch.expect("the later answer was sent"), &[(31, Err("forbidden"))]);
+    assert_eq!(j.op_status(&id(31)), "refused");
     assert_eq!(stands(&mut j), None);
     // let go of in Sync issues
     for n in (20..24).chain([31]) {
@@ -583,10 +581,9 @@ fn what_goes_with_an_answer_to_a_held_change_says_so() {
     for later in [false, true] {
         let mut j = connected(true);
         arrives(&mut j, &log, 0);
-        let mut out = vec![j.create_unit(&placing.to_string(), now).unwrap()];
-        for o in &rest {
-            out.push(j.create_batch(&json!([o]).to_string(), now).unwrap());
-        }
+        // Keep within the in-flight window so every op is in these initial pushes.
+        let out =
+            [j.create_unit(&placing.to_string(), now).unwrap(), j.create_batch(&json!(rest).to_string(), now).unwrap()];
         for o in out {
             let o: Value = serde_json::from_str(&o).unwrap();
             for f in o["frames"].as_array().unwrap() {
