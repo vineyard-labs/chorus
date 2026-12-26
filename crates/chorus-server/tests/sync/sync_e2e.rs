@@ -2234,6 +2234,56 @@ async fn a_device_can_send_itself_a_test_notification() {
     assert!(rx.try_recv().is_err(), "one push, to the caller only");
 }
 
+/// A rule is replaced whole: with `view` set back to "—" it names nothing, and still shows the channel again. A
+/// device that is connected then gets what was written meanwhile, without connecting anew.
+#[tokio::test]
+async fn taking_a_view_denial_back_shows_a_connected_device_what_it_missed() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 91, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 92, "alex").await;
+    let mut phone = Device::new(&sys, 91);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let mut laptop = Device::new(&friend, 92);
+    laptop.connect(&s).await;
+    laptop.drain(Q).await;
+    let kai = new_id(1, [93; 10]);
+    let acct = phone.scope("account:");
+    phone.create("member.create", &acct, &kai, json!({"name": "Kai"})).await;
+    let http = reqwest::Client::new();
+    let post = async |path: &str, who: &Value, body: Value| -> String {
+        let url = format!("http://{}/api/v1{path}", s.base);
+        let r = http.post(url).bearer_auth(who["session"].as_str().unwrap()).json(&body).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let follow = post("/follows", &friend, json!({"target": "stars"})).await;
+    phone.drain(Q).await;
+    phone.create("follow.accept", &acct, &follow, json!({})).await;
+    phone.drain(Q).await;
+    let shared = json!({"kind": "shared", "name": "Club", "accounts": [friend["account_id"]]});
+    let club = post("/spaces", &sys, shared).await;
+    let scope = format!("space:{club}");
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    let mods = new_id(3, [1; 10]);
+    phone.create("channel.create", &scope, &mods, json!({"space_id": club, "kind": "text", "name": "mods"})).await;
+    let rule = |deny: Value| json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": deny});
+    phone.create("channel.set_permission", &scope, &mods, rule(json!(["view"]))).await;
+    let message = new_id(3, [2; 10]);
+    let said = json!({"channel_id": mods, "authors": [kai], "text": "mods only", "entities": []});
+    phone.create("message.send", &scope, &message, said).await;
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    let has = |d: &Device| {
+        model::project(d.store.confirmed()).rows.get("message").is_some_and(|rows| rows.contains_key(&message))
+    };
+    assert!(!has(&laptop), "hidden while the rule denies it");
+    phone.create("channel.set_permission", &scope, &mods, rule(json!([]))).await;
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    assert!(has(&laptop), "shown once the rule is taken back");
+}
+
 /// Channel permissions (M5.10, perms.rs) end to end: a private channel in a shared space stays
 /// out of a member's sync, REST and search; a member without `manage` can't make channels; and
 /// one channel of the owner's internal space is shared with an outside account, which then gets

@@ -1278,6 +1278,42 @@ fn a_permission_change_that_names_no_view_or_history_keeps_every_warm_row() {
     after_change(&conn, None, 32);
 }
 
+/// A rule is replaced whole, so an override that takes the last `view` or `history` away names neither: the rule
+/// before it does. The rows of whom it reaches must go, and their devices must be asked to check again.
+#[test]
+fn a_permission_change_that_takes_view_or_history_back_drops_the_rows_too() {
+    for (kind, entity, target, perm, left) in [
+        ("channel.set_permission", id(20), json!({"target_type":"role","target_id":"everyone"}), "view", json!([])),
+        (
+            "channel.set_permission",
+            id(20),
+            json!({"target_type":"account","target_id":id(GUEST)}),
+            "view",
+            json!(["pin"]),
+        ),
+        ("space.set_permission", id(10), json!({"target_type":"role","target_id":"everyone"}), "history", json!([])),
+    ] {
+        for (allow, deny) in [(json!([perm]), json!([])), (json!([]), json!([perm]))] {
+            let mut conn = db::open_memory().unwrap();
+            db::migrate(&mut conn).unwrap();
+            setup(&conn);
+            let rule = |allow: &Value, deny: &Value| {
+                let mut p = target.clone();
+                p["allow"] = allow.clone();
+                p["deny"] = deny.clone();
+                p
+            };
+            apply(&conn, 1, 10, kind, &entity, rule(&allow, &deny), 30);
+            assert!(warm(&conn, &[None]) > 0);
+            check(&conn, &[None]);
+            let rows = digests::verify(&conn).unwrap();
+            apply(&conn, 1, 10, kind, &entity, rule(&json!([]), &left), 31);
+            assert!(digests::verify(&conn).unwrap() < rows, "{kind} {target}: {allow} {deny} taken back drops rows");
+            after_change(&conn, None, 32);
+        }
+    }
+}
+
 /// Astra's sequence (HIGH): a role definition arriving *after* a newer one must not win. The role
 /// projector used to overwrite `space.roles` on arrival, so an offline older definition hid what
 /// the newer one had revealed; a later `space.set` then refolded the space by the core's HLC rule
@@ -1366,7 +1402,7 @@ fn an_older_role_assignment_arriving_last_cannot_undo_a_newer_one() {
 /// interleaved with appends of plain ops and of ops holding an envelope. After every step the
 /// capable reader's cached digest is a full refold, the gated reader's digest is its own filtered
 /// view (no envelope), and asking for the gated one never reads, stores or touches a row (option B:
-/// `digests::RULE_VERSION` stays "3").
+/// `digests::RULE_VERSION` did not move for it).
 #[test]
 fn gated_and_capable_devices_of_one_account_interleave_with_appends() {
     use chorus_server::access::read::Reader;
