@@ -133,7 +133,7 @@ class RemapV2Test {
         val sheet = src.resolve("ui/RemapSheet.kt").readText()
         assertTrue("the sheet asks core and the grant, by the one rule", sheet.contains("remapPlanMode(") && sheet.contains("chorus.heldView()"))
         val asking = src.walkTopDown().filter { it.extension == "kt" && it.readText().contains("\"ident3\"") }.map { it.name }.toList()
-        assertEquals(listOf("RemapSheet.kt"), asking)
+        assertEquals("stated in one place, asked in the other", listOf("CapabilityAck.kt", "RemapSheet.kt"), asking.sorted())
     }
 
     @Test fun android_remap_list_reverse_and_waiting_v2() {

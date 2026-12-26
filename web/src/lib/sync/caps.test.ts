@@ -40,9 +40,9 @@ const fixture = JSON.parse(
 ) as Fixture;
 
 describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.json)', () => {
-  it('has the shared cases and states ident2 and ident4 in this client patch', () => {
+  it('has the shared cases and states every capability this build has the screens for', () => {
     expect(fixture.cases.length).toBeGreaterThanOrEqual(5);
-    expect(STATED_CAPS).toEqual(['ident2', 'ident4']);
+    expect(STATED_CAPS).toEqual(['ident2', 'ident3', 'ident4']);
   });
 
   for (const c of fixture.cases) {
@@ -152,7 +152,7 @@ describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.
     expect(snap.acknowledges('ident4')).toBe(true);
     expect(snap.mayWrite('ident4')).toBe(true);
     expect(snap.mayWrite('ident2')).toBe(true);
-    expect(snap.statedCaps).toEqual(['ident2', 'ident4']);
+    expect(snap.statedCaps).toEqual(['ident2', 'ident3', 'ident4']);
     const future = capabilitySnapshot(grant, fixture.server, fixture.device_account, false, ['ident2', 'ident4']);
     expect(future.mayWrite('ident4')).toBe(true);
     const signedOut = capabilitySnapshot(grant, fixture.server, fixture.device_account, true, ['ident2', 'ident4']);

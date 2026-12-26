@@ -158,7 +158,7 @@ class ChatExclusionsTest {
         assertEquals(dmShared, ChatExclusions.exclusionCopy("shared"))
         assertEquals(dmShared, ChatExclusions.exclusionCopy("other"))
         assertEquals(dmShared, ChatExclusions.exclusionCopy(null))
-        assertEquals(listOf("ident2", "ident4"), CapabilityAck.STATED_CAPS)
+        assertEquals(listOf("ident2", "ident3", "ident4"), CapabilityAck.STATED_CAPS)
     }
 
     @Test fun prefParserMatchesWebPendingPrecedenceAndMalformedValues() {
