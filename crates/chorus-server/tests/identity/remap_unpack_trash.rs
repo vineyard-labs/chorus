@@ -1172,6 +1172,7 @@ fn a_release_is_told_once_by_rows_of_either_shape() {
             resolution_op_id: resolution.into(),
             target_op_id: switch.clone(),
             folds: vec![switch.clone()],
+            instead: Vec::new(),
             front_id: w.acct.clone(),
             occurred_at: T + 1,
             tz_offset_min: 0,

@@ -135,9 +135,10 @@ asked for (they left again, or came back), the newer switch has its own delay. A
 everything that waits, after the settle time. Where the friend's ceiling doesn't allow `now`, it still ends the
 extra delay, and the usual one is left. Undoing the switch that ended it, by `now` or by taking somebody back,
 brings the extra delay back for whoever is news again, also when more was switched since or the mistake was told by
-then, and however many of those later switches are undone too. Not if a `now` that stands ended it. If the mistake's
-time or list is corrected instead, or a held switch is placed as somebody else, a friend has the usual delay. (After a
-correction a space keeps the extra one, unless the mistake was sent with `now`.) Redoing the switch it was asked for
+then, and however many of those later switches are undone too. Not if a `now` that stands ended it. The same if the
+mistake's time or list is corrected instead, or a held switch is placed as somebody else (D-554), for friends and
+spaces: a correction brings nobody in, but the next switch that tells of them does so no sooner than the extra delay.
+(A mistake sent with `now` stands when it is corrected, so it has ended the extra delay.) Redoing the switch it was asked for
 asks for it again, if the friend was not told of it yet.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
@@ -269,7 +270,8 @@ Rules:
    (muted, silent switch, prefs-filtered, digest). Silent switches still reveal on the default
    schedule; `silent` means "don't ping", not "rewrite history". A late, older change never brings a
    waiting reveal forward (D-549), nor somebody the follower was not told of yet who was there before it synced
-   (D-531): they have the usual delay from then. And only `now` ends an extra delay early (D-550).
+   (D-531): they have the usual delay from then. And only `now` ends an extra delay early, whether a
+   mistake that took its place is undone or corrected (D-550, D-554).
    *Exception:* `switch_notifications: false` + `share_current_front: false` → never revealed.
 2. `displayed_since` in the view is fuzzed with the same `time` rule.
 3. View-sync frames for F are emitted at reveal time only. No version bumps, counters or `ETag`s

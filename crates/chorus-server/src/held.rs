@@ -169,6 +169,8 @@ pub struct ReleasedCause {
     /// The ops that fold for it: the target itself, or those it was placed as. Undoing the release
     /// undoes one of these.
     pub folds: Vec<String>,
+    /// The ops that folded for it until now, if it was let in before in another form.
+    pub instead: Vec<String>,
     pub front_id: String,
     pub occurred_at: i64,
     pub tz_offset_min: i32,
@@ -210,9 +212,11 @@ pub fn released_causes(
     for (op_id, outcome) in &after.outcomes {
         let Some(now) = folds_as(after, op_id) else { continue };
         // placed again by other replacements is a release too: followers have the old placement
-        if before.is_some_and(|prev| folds_as(prev, op_id) == Some(now)) {
+        let was = before.and_then(|prev| folds_as(prev, op_id));
+        if was == Some(now) {
             continue;
         }
+        let forms = |by: &[String]| if by.is_empty() { vec![op_id.clone()] } else { by.to_vec() };
         let Some(target_op) = crate::oplog::by_id(conn, op_id)? else { continue };
         if !target_op.kind.starts_with("front.") || target_op.kind == "front.review_resolve" {
             continue;
@@ -247,7 +251,8 @@ pub fn released_causes(
             item_id,
             resolution_op_id,
             target_op_id: op_id.clone(),
-            folds: if now.is_empty() { vec![op_id.clone()] } else { now.to_vec() },
+            folds: forms(now),
+            instead: was.map(forms).unwrap_or_default(),
             front_id: ev.front_id,
             occurred_at: ev.occurred_at,
             tz_offset_min: ev.tz_offset_min,

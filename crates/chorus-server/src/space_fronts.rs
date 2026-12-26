@@ -143,7 +143,9 @@ impl Cause {
     pub fn released(causes: &[crate::held::ReleasedCause]) -> Cause {
         let first = causes.iter().max_by_key(|c| (c.notify == Notify::ExtraDelay, c.occurred_at));
         let name = |c: &crate::held::ReleasedCause| c.folds.first().unwrap_or(&c.target_op_id).clone();
-        Cause { switch: first.map(|c| (name(c), c.notify, c.occurred_at)), ..Cause::default() }
+        // (what one was placed as before counts no more, D-554)
+        let undone = causes.iter().flat_map(|c| c.instead.clone()).collect();
+        Cause { switch: first.map(|c| (name(c), c.notify, c.occurred_at)), undone, ..Cause::default() }
     }
 
     pub fn undone(ops: Vec<String>) -> Cause {
