@@ -114,14 +114,15 @@
 {/if}
 
 <style>
-  .page { display: grid; gap: var(--s-3); max-width: 720px; align-content: start; }
+  .page { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-3); max-width: 720px; align-content: start; }
   .card { display: grid; gap: var(--s-3); padding: 14px; border-radius: var(--r-md); background: var(--surface-2); }
-  .head { display: flex; align-items: center; gap: var(--s-3); }
+  /* the words go under the icon where there is no room beside it: a phone with large text */
+  .head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); }
   .tile { display: grid; place-items: center; width: 40px; height: 40px; border-radius: var(--r-row); flex: none; color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
-  .titles { display: grid; gap: 2px; min-width: 0; }
-  .titles span { color: var(--danger); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .titles { flex: 1 1 100px; display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+  .titles span { color: var(--danger); font-size: var(--fs-sm); }
   .more { justify-self: start; border: 0; background: none; padding: 4px 0; color: var(--accent); font: inherit; font-size: var(--fs-sm); font-weight: 500; cursor: pointer; }
   blockquote { margin: 0; padding: 10px var(--s-3); border-radius: var(--r-sm); border-left: 3px solid var(--accent); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: hidden; }
-  .actions { display: flex; gap: var(--s-2); }
+  .actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
   .grow { flex: 1; }
 </style>

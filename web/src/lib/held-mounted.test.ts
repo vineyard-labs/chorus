@@ -53,20 +53,38 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(() => browser?.close(), 30_000);
 
-/** 320 px wide with text twice as large, as somebody has it who can't read the small one. */
+const css = (file: string) => readFileSync(new URL(`./design/${file}`, import.meta.url), 'utf8');
+/** The app's own stylesheet; the page has no server to fetch the font from. */
+const style = css('base.css').replace("@import './tokens.css';", () => css('tokens.css'))
+  .replace('/fonts/hanken-grotesk.ttf', () => `data:font/ttf;base64,${readFileSync(`${root}/public/fonts/hanken-grotesk.ttf`, 'base64')}`);
+const WIDTH = 160;
+
+/** Nothing is cut off at the side, in the page or in an open sheet: neither scrolls sideways, and no words stand outside. */
+async function fits(page: Page) {
+  expect(await page.evaluate(() => [document.documentElement, ...document.querySelectorAll('[role=dialog]')].map((e) => e.scrollWidth - e.clientWidth))).toEqual(
+    await page.evaluate(() => [document.documentElement, ...document.querySelectorAll('[role=dialog]')].map(() => 0)));
+  expect(await page.evaluate(() => [...document.querySelectorAll('main *, [role=dialog] *')].filter((e) => {
+    if (e.closest('[role=tablist]')) return false; // the tabs scroll by themselves
+    const r = e.getBoundingClientRect();
+    return [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent!.trim()) && r.width > 0 && (r.left < 0 || r.right > innerWidth + 0.5 || (e as HTMLElement).scrollWidth > (e as HTMLElement).clientWidth + 1 && getComputedStyle(e).display !== 'inline');
+  }).map((e) => `${e.tagName}.${e.className}: ${e.textContent!.trim().slice(0, 40)}`))).toEqual([]);
+}
+
+/** A phone 320 px wide at a zoom of 200 %: the app's sizes are in px, so that is how a browser makes its text larger. */
 async function open(of: Input, linked: boolean, test: (page: Page) => Promise<void>, trash = false, issues?: unknown[], clock = false) {
-  const page = await browser.newPage({ viewport: { width: 320, height: 600 } });
+  const page = await browser.newPage({ viewport: { width: WIDTH, height: 300 }, deviceScaleFactor: 2 });
   page.setDefaultTimeout(5000);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   try {
     if (clock) await page.clock.install();
-    await page.setContent('<!doctype html><style>html{font-size:200%}body{height:4000px;margin:8px}</style><main></main>');
+    await page.setContent(`<!doctype html><style>${style}\nbody{height:4000px} main{padding:var(--s-4)}</style><main></main>`);
     await page.evaluate(([input, linked, trash, issues]) => { Object.assign(window, { input, linked, trash, issues }); scrollTo(0, linked ? 2200 : 0); }, [of, linked, trash, issues] as const);
     await page.addScriptTag({ content: script });
     await page.waitForSelector(issues ? '.card' : '#held-heading');
     await test(page);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    expect(await page.evaluate(() => getComputedStyle(document.body).fontFamily)).toContain('Hanken Grotesk');
+    await fits(page);
     expect(errors).toEqual([]);
   } finally { await page.close(); }
 }
@@ -95,7 +113,9 @@ it('a press is read out, and the last card gives the focus to the heading, which
 
 it('a question is closed with Escape, and the focus is back on its card', () => open(input('ui_cards', 'a remap beside another remap'), false, async (page) => {
   await page.getByRole('button', { name: /^More,/ }).click();
+  await fits(page);
   await page.getByRole('dialog').getByRole('button', { name: 'Delete forever' }).click();
+  await fits(page);
   await page.getByText("This can't be undone. It was never part of your history.").waitFor();
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => document.activeElement?.tagName === 'ARTICLE');
@@ -162,7 +182,7 @@ it('a second answer with the same words is read out too, and stands its own ten 
   await page.clock.runFor(2000);
   expect(await box.textContent()).toBe(says);
   await page.clock.runFor(9000);
-  expect([await box.textContent(), (await box.boundingBox())?.height ?? 0]).toEqual(['', 0]);
+  await expect.poll(async () => [await box.textContent(), (await box.boundingBox())?.height ?? 0], { timeout: 4000 }).toEqual(['', 0]);
 }, false, undefined, true));
 
 const units = (page: Page) => page.evaluate(() => (window as never as { units: { kind: string; payload: { entry?: unknown; entries?: { subject_id: string; layer_id: string }[] } }[][] }).units);
@@ -186,7 +206,7 @@ it('placing a change with the keyboard: rows, a layer, someone else, and the rea
   await page.waitForFunction(() => !!document.activeElement?.closest('[aria-label="Place this change"]'));
   expect([await boxes.count(), await boxes.nth(2).isChecked(), await sheet.getByRole('status').textContent()]).toEqual([3, true, '']);
   await sheet.getByRole('combobox', { name: /^Layer of / }).selectOption('cocon');
-  expect(await page.evaluate(() => { const d = document.querySelector('[role=dialog]')!; return d.scrollWidth <= d.clientWidth; })).toBe(true);
+  await fits(page);
   await go.click();
   const [ops] = await units(page);
   expect(ops.map((o) => o.kind)).toEqual(['front.change', 'front.review_resolve']);
