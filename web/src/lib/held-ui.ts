@@ -1,584 +1,435 @@
-// Held-changes UI model and op builders (IDENTITY §8.5; slice S2W; D-443 choke point).
-// Core's `heldView` is the single source of truth about what waits; this pure module owns card
-// assembly, badge/banner/notification copy, non-erasable explanations, and resolution batches/units.
-// Matches `fixtures/identity/held/ui_cards.json` and Android's `HeldUi.kt` word for word.
-import { deviceName } from './front-reviews';
-import { changeLine, names, type Entry } from './remap';
-import type { RemapPlan, RemapPlanEdit } from './remap-input';
+// "Waiting for you" (IDENTITY §8.5): the one place that turns core's `heldView` into what the badge, the rows and the cards
+// say, and a press into its ops (D-443). Which change waits, and why, core says; nothing here decides it again.
+// `held-desk.ts` does the pressing. Android's `HeldUi` agrees (`fixtures/identity/held/ui_cards.json`, `place_trash.json`).
+import { deviceName, OTHER_DEVICE, THIS_DEVICE } from './front-reviews';
+import { asked, named, type HeldAsked, type HeldPlacing, type HeldWrite } from './held-place';
+import { CHECKING_HELD, changeLine, names, type Entry } from './remap';
+import { ERASED_ELSEWHERE, HELD_REFUSED, NOT_ERASED } from './sync-issues';
 import type { HeldChange, HeldItem, HeldOp, HeldView } from './sync/client';
 
-export interface HeldUiInput {
-  accountId: string;
-  view: HeldView | null;
-  status: string;
-  isLeader?: boolean;
-  names: Record<string, string>;
-  devices: Record<string, string>;
-  myDeviceId?: string;
-  formatDate: (ms: number) => string;
-  canErase: (itemId: string) => boolean;
+export { ERASED_ELSEWHERE, HELD_REFUSED, NOT_ERASED };
+
+/** What the cards take from the app beside core's answer: names, the device this is, and how it writes a date. */
+export interface HeldWords {
+  name: (id: string) => string;
+  /** Whoever a front entry names, by type: a member, a subsystem or a state. */
+  subject: (type: string, id: string) => string;
+  layer: (id: string) => string;
+  /** The front a switch is on, where there is more than one. */
+  front: (id: string) => string | null;
+  devices: ReadonlyMap<string, string>;
+  me: string | undefined;
+  date: (ms: number) => string;
+  time: (ms: number) => string;
 }
 
-export interface HeldDiscardSheet {
-  title: string;
-  choices: string[];
-  lines: string[];
-}
+/** What a press asks first: a title, and either `choices` (each with its line) or `lines` alone. */
+export interface HeldQuestion { title: string; lines: string[]; choices: string[] }
 
-export interface HeldCardModel {
-  op_id: string;
-  op: HeldOp;
-  items: HeldItem[];
-  reasons: string[];
-  actions: ('Apply' | 'Place this change' | 'Set aside')[];
-  more: ('Apply up to this remap' | 'Delete forever')[];
-  disabled: boolean;
-  hasLineage: boolean;
-  hasRestored: boolean;
-  clashingSwitches: HeldOp[];
-  discardSheet: HeldDiscardSheet | null;
-  applyUpToConfirm: [string, string] | null;
-  eraseItemIds: string[];
-}
-
-export interface HeldGroupModel {
-  device: string;
-  apply: string | null;
-  cards: HeldCardModel[];
-}
-
-export interface HeldBulkModel {
-  apply_all: boolean;
-  note: string | null;
-  discard_all: boolean;
-}
-
-export interface HeldUiModel {
-  on: boolean;
-  badge: string | null;
-  badge_label: string | null;
-  front_banner: string | null;
-  notification: string | null;
-  remap_banner: string | null;
-  empty: string | null;
-  banners: string[];
-  bulk: HeldBulkModel | null;
-  groups: HeldGroupModel[];
-  discardAllConfirm: [string, string];
-}
-
-export interface HeldWriteOp {
+/** One change that waits, or that was set aside. */
+export interface HeldCard {
   id: string;
-  kind: string;
-  scope: string;
-  entity_id: string | null;
-  payload: Record<string, unknown>;
+  device: string | null;
+  at: number;
+  /** What it is ("Switch to Kit (Fronting)", "Remap from 3 Nov 2026, 10:48"), a remap's changes under it, and what else it would do. */
+  title: string;
+  changes: string[];
+  plan: string | null;
+  planAll: string[];
+  /** The device, the front and the time. */
+  meta: string;
+  reasons: string[];
+  /** Its review items, which a press answers together. */
+  items: string[];
+  /** It can't just be applied: someone has to say who this was. */
+  placing: HeldPlacing | null;
+  /** The switches "Apply up to this remap" moves to Trash, with the front of each (null: an old switch, without one). */
+  upTo: { id: string; front: string | null }[];
+  /** Every item of it, when core lets it be deleted for good; else empty. */
+  erase: string[];
+  aside: HeldQuestion | null;
+  /** Its buttons are there and can't be pressed. */
+  disabled: boolean;
+  eraseOff: boolean;
+  /** "Delete forever" was pressed and it is still here: the server says when it is gone. */
+  deleting: boolean;
+  /** Why it couldn't be deleted. */
+  problem: string | null;
+  /** It was set aside: a row in Trash. */
+  trash: boolean;
+  /** In Trash: what "More" says where it can't be deleted for good. */
+  whyNot: string | null;
 }
 
-export const OFFLINE_SAVED_TOAST = "Saved on this device. Your server checks it when you're online.";
-export const CHECKING_BANNER = 'Checking held changes. Some may not be listed yet.';
-export const QUARANTINED_BANNER = 'Held changes need a repair on your server. Ask whoever runs it. Your own front history still works here.';
-export const PAUSED_BANNER = 'Held changes are paused on your server. What you chose here is saved and sent when it goes on.';
-export const DISCARD_ALL_CONFIRM: [string, string] = [
-  'Discard all waiting changes?',
-  'Keep the last online state and set these aside in Trash?',
-];
-export const DELETE_FOREVER_CONFIRM: [string, string] = [
-  'Delete this unsaved change forever?',
-  "This can't be undone. It was never part of your history.",
-];
+export interface HeldGroup { device: string; apply: string | null; cards: HeldCard[] }
+export interface HeldSection {
+  banners: string[];
+  empty: string | null;
+  bulk: { applyAll: boolean; note: string | null } | null;
+  groups: HeldGroup[];
+  quarantined: boolean;
+}
 
-const isOpenItem = (item: HeldItem): boolean => item.resolution === null || item.resolution === 'hold';
-const isWholeOpItem = (item: HeldItem): boolean => item.reason !== 'locked';
+export const APPLY = 'Apply';
+export const PLACE = 'Place this change';
+export const SET_ASIDE = 'Set aside';
+export const UP_TO = 'Apply up to this remap';
+export const ERASE = 'Delete forever';
+export const APPLY_ALL = 'Apply all';
+export const DISCARD_ALL = 'Discard all';
+export const MORE = 'More';
+export const RESTORE = 'Restore';
+export const TITLE = 'Waiting for you';
+export const ASIDE = 'Set-aside changes';
+export const STILL_ASIDE = "Not saved. It's still in Trash.";
+export const DELETING = 'Deleting…';
+export const DELETED = 'Deleted forever.';
+export const SAVING = 'Saving…';
+/** The remap sheet's words, for one change among several. */
+export const CHANGED = 'Something changed while you were looking. Nothing was changed; check it over again.';
+const ASIDE_EMPTY = 'Nothing set aside.';
+const EMPTY = 'Nothing waiting for you.';
+const RETURNS = 'Returns to Waiting for you in Front history.';
+const QUARANTINED = 'Held changes need a repair on your server. Ask whoever runs it. Your own front history still works here.';
+const PAUSED = 'Held changes are paused on your server. What you chose here is saved and sent when it goes on.';
+const SAVED = "Saved on this device. Your server checks it when you're online.";
+/** Web's own: a tab that doesn't sync isn't told what may be deleted. */
+const ONE_TAB = 'Open Chorus in one tab to delete forever.';
+const CONNECT = 'Connect to your server to delete forever.';
+const CHECKING = 'Checking with your server.';
+const GENERAL = 'Waiting for your review before applying.';
+const RESTORED = 'Recovered after a restore. Waiting for you to check.';
+const ASIDE_TITLE = 'Set this remap aside?';
+export const DISCARD_ASK: HeldQuestion = { title: 'Discard all waiting changes?', lines: ['Keep the last online state and set these aside in Trash?'], choices: [] };
+export const ERASE_ASK: HeldQuestion = { title: 'Delete this unsaved change forever?', lines: ["This can't be undone. It was never part of your history."], choices: [] };
 
-function waitingOpsOf(view: HeldView | null): HeldOp[] {
-  if (!view?.on) return [];
-  const out: HeldOp[] = [];
-  for (const [opId, outcome] of Object.entries(view.outcomes)) {
-    if (outcome?.state === 'waiting' && view.ops[opId]) out.push(view.ops[opId]);
-  }
+const NONE: HeldSection = { banners: [], empty: null, bulk: null, groups: [], quarantined: false };
+
+// ── how many, on the tab, over the front, in Notifications ──
+
+export const stateOf = (view: HeldView | null, id: string): string | undefined => view?.outcomes?.[id]?.state;
+const within = (view: HeldView | null, state: string): string[] =>
+  (view?.on ? Object.keys(view.outcomes ?? {}).filter((id) => stateOf(view, id) === state).sort() : []);
+
+/** The changes that wait, as core says; none without held review. */
+export const waiting = (view: HeldView | null): string[] => within(view, 'waiting');
+/** Those that were set aside. */
+export const trashed = (view: HeldView | null): string[] => within(view, 'trash');
+/** Core's list is whole, so what isn't in it is gone. */
+const whole = (view: HeldView): boolean => view.on && !view.checking && !view.quarantined;
+
+const count = (n: number): string => `${n} ${n === 1 ? 'change' : 'changes'}`;
+export const badge = (n: number): string | null => (n <= 0 ? null : n > 99 ? '99+' : String(n));
+export const badgeLabel = (n: number): string | null => (n <= 0 ? null : `Fronting, ${n} waiting for you`);
+export const frontBanner = (n: number): string | null => (n <= 0 ? null : `${count(n)} waiting for you`);
+
+/** A name of ours in the middle of a sentence. */
+const quiet = (device: string): string => (device === THIS_DEVICE || device === OTHER_DEVICE ? device.toLowerCase() : device);
+const applyLabel = (device: string): string =>
+  (device === THIS_DEVICE ? "Apply this device's" : device === OTHER_DEVICE ? "Apply the other device's" : `Apply ${device}'s`);
+
+/** The one row in Notifications: how many, and from which device when it is one. No names of members. */
+export function notification(view: HeldView | null, words: Pick<HeldWords, 'devices' | 'me'>): string | null {
+  const ids = waiting(view);
+  if (!ids.length) return null;
+  const devices = new Set(ids.map((id) => view?.ops?.[id]?.device_id ?? null));
+  const from = devices.size === 1 ? ` from ${quiet(deviceName(words.devices, [...devices][0], words.me))}` : '';
+  return `${count(ids.length)}${from} ${ids.length === 1 ? 'is' : 'are'} waiting for you`;
+}
+
+/** When the newest of them counts, to order the row by. */
+export const newest = (view: HeldView | null): number => Math.max(0, ...waiting(view).map((id) => view?.ops?.[id]?.at ?? 0));
+
+// ── the two lists ──
+
+const byOp = (view: HeldView): Map<string, HeldItem[]> => {
+  const out = new Map<string, HeldItem[]>();
+  for (const i of view.items ?? []) out.set(i.op_id, [...(out.get(i.op_id) ?? []), i]);
   return out;
-}
+};
+/** With a repair needed nothing can be chosen, so nothing is promised about it. */
+const state = (view: HeldView): string[] => (view.quarantined ? [QUARANTINED] : view.paused ? [PAUSED] : []);
+const order = (a: { at: number; id: string }, b: { at: number; id: string }): number => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+export const cardsOf = (s: HeldSection | null): HeldCard[] => s?.groups.flatMap((g) => g.cards) ?? [];
 
-function deviceLabelOf(
-  devices: Record<string, string> | ReadonlyMap<string, string>,
-  id: string | null | undefined,
-  myDeviceId?: string,
-): string {
-  const map = devices instanceof Map ? devices : new Map(Object.entries(devices));
-  return deviceName(map, id, myDeviceId);
-}
+type Remaps = { id: string; effective_at: number }[];
 
-/** Fronting tab badge count and accessible label; null when held review is off or 0 wait. */
-export function heldBadge(view: HeldView | null): { count: number; badge: string; label: string } | null {
-  const count = waitingOpsOf(view).length;
-  if (!count) return null;
+/** `erasable`: the items core's `canEraseHeld` says yes to. `remaps`: the recorded ones, to date a reversal. */
+export function section(view: HeldView | null, words: HeldWords, erasable: ReadonlySet<string> = new Set(), remaps: Remaps = []): HeldSection {
+  if (!view?.on) return NONE;
+  const items = byOp(view);
+  const cards = waiting(view).map((id) => card(view, id, items.get(id) ?? [], words, erasable, remaps, false));
+  const open = cards.filter((c) => !c.deleting);
+  const toPlace = open.filter((c) => c.placing).length;
+  const devices = new Map<string | null, HeldCard[]>();
+  for (const c of cards.sort(order)) devices.set(c.device, [...(devices.get(c.device) ?? []), c]);
+  const last = (g: HeldCard[]) => g[g.length - 1];
+  const groups = [...devices.values()].sort((a, b) => last(b).at - last(a).at || (last(a).id < last(b).id ? -1 : 1));
+  const titles = groups.map((g) => deviceName(words.devices, g[0].device, words.me));
   return {
-    count,
-    badge: count > 99 ? '99+' : String(count),
-    label: `Fronting, ${count} waiting for you`,
+    banners: [...state(view), ...(view.checking ? [CHECKING_HELD] : [])],
+    empty: cards.length || view.quarantined || view.checking ? null : EMPTY,
+    bulk: open.length < 2 || view.quarantined ? null
+      : { applyAll: toPlace < open.length, note: toPlace === 0 ? null : toPlace === 1 ? '1 needs placing first.' : `${toPlace} need placing first.` },
+    groups: groups.map((g, i) => ({
+      // two devices of one name, or without any: told apart by when each last changed something
+      device: titles.filter((t) => t === titles[i]).length > 1 ? `${titles[i]} · ${words.time(last(g).at)}` : titles[i],
+      apply: groups.length > 1 && !view.quarantined && g.some((c) => !c.placing && !c.deleting) ? applyLabel(titles[i]) : null,
+      cards: g,
+    })),
+    quarantined: view.quarantined,
   };
 }
 
-/** Compact Fronting screen banner text (followed by `Review ›`); null when off or 0 wait. */
-export function heldFrontBanner(view: HeldView | null): string | null {
-  const count = waitingOpsOf(view).length;
-  if (!count) return null;
-  return count === 1 ? '1 change waiting for you' : `${count} changes waiting for you`;
-}
+/** Not for "checking" alone: it would come and go at every start. `linked`: a link leads here. */
+export const appears = (s: HeldSection | null, linked: boolean): boolean =>
+  !!s && (cardsOf(s).length > 0 || s.quarantined || (linked && (s.banners.length > 0 || s.empty !== null)));
 
-/** Notifications › Needs you combined row (no private text or member names); null when off or 0 wait. */
-export function heldNotification(
-  view: HeldView | null,
-  devices: Record<string, string> | ReadonlyMap<string, string>,
-  myDeviceId?: string,
-): { title: string; at: number } | null {
-  const waiting = waitingOpsOf(view);
-  if (!waiting.length) return null;
-  const labels = new Set(waiting.map((op) => deviceLabelOf(devices, op.device_id, myDeviceId)));
-  const count = waiting.length;
-  const at = Math.max(...waiting.map((op) => op.at));
-  if (labels.size === 1) {
-    const [dev] = labels;
-    const title = count === 1
-      ? `1 change from ${dev} is waiting for you`
-      : `${count} changes from ${dev} are waiting for you`;
-    return { title, at };
-  }
-  return { title: `${count} changes are waiting for you`, at };
-}
+/** This tab's place in the world: connected to the server, and the one of the browser's tabs that syncs. */
+export interface HeldReach { live: boolean; leader: boolean }
 
-/** Whether History shows the Waiting for you section (S0 amendment: not for `checking` alone). */
-export function shouldShowWaitingSection(view: HeldView | null, deepLinked: boolean): boolean {
-  if (!view?.on) return false;
-  if (deepLinked || view.quarantined || view.paused) return true;
-  return waitingOpsOf(view).length > 0;
-}
-
-function unique<T>(list: T[]): T[] {
-  return [...new Set(list)];
-}
-
-function changeMemberIds(change: HeldChange | undefined): string[] {
-  if (!change) return [];
-  const ids: string[] = [];
-  if (Array.isArray(change.entries)) {
-    for (const raw of change.entries) {
-      const e = raw as { subject_type?: string; subject_id?: string };
-      if (e.subject_type === 'member' && typeof e.subject_id === 'string') ids.push(e.subject_id);
-    }
-  }
-  const single = change.entry as { subject_type?: string; subject_id?: string } | undefined;
-  if (single?.subject_type === 'member' && typeof single.subject_id === 'string') ids.push(single.subject_id);
-  if (change.subject_type === 'member' && typeof change.subject_id === 'string') ids.push(change.subject_id);
-  return unique(ids);
-}
-
-function remapEntryIds(op: HeldOp): { from: string[]; all: string[] } {
-  const entries = Array.isArray(op.payload.entries) ? (op.payload.entries as Entry[]) : [];
-  const from: string[] = [];
-  const all: string[] = [];
-  for (const e of entries) {
-    for (const id of e.from ?? []) { from.push(id); all.push(id); }
-    for (const id of e.to ?? []) all.push(id);
-  }
-  return { from: unique(from), all: unique(all) };
-}
-
-function switchMemberIds(op: HeldOp): Set<string> {
-  const ids = new Set<string>(changeMemberIds(op.change));
-  const payloadEntries = op.payload?.entries;
-  if (Array.isArray(payloadEntries)) {
-    for (const raw of payloadEntries) {
-      const e = raw as { subject_type?: string; subject_id?: string };
-      if (e.subject_type === 'member' && typeof e.subject_id === 'string') ids.add(e.subject_id);
-    }
-  }
-  return ids;
-}
-
-function discardSheetFor(op: HeldOp, hasRestored: boolean): HeldDiscardSheet | null {
-  if (op.kind !== 'remap.create') return null;
-  const plan = op.payload.plan as RemapPlan | undefined;
-  if (!plan || !Array.isArray(plan.edits) || plan.edits.length === 0) return null;
-  const unpacked = op.unpacked ?? [];
-  if (unpacked.length > 0) {
-    return {
-      title: 'Set this remap aside?',
-      choices: [],
-      lines: ['Edits already made stay as they are.'],
-    };
-  }
-  const hasNewMembers = Array.isArray(op.payload.companion_ids) && op.payload.companion_ids.length > 0;
+/** Trash's "Set-aside changes", the newest first: what core says was set aside. */
+export function trash(view: HeldView | null, words: HeldWords, erasable: ReadonlySet<string>, reach: HeldReach, remaps: Remaps = []): HeldSection {
+  if (!view?.on) return NONE;
+  const items = byOp(view);
+  const rows = trashed(view).map((id) => {
+    const c = card(view, id, items.get(id) ?? [], words, erasable, remaps, true);
+    return { ...c, reasons: [...c.reasons, RETURNS], whyNot: c.erase.length || c.disabled ? null : whyNot(view, id, items.get(id) ?? [], reach) };
+  }).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1));
   return {
-    title: 'Set this remap aside?',
-    choices: ['Keep these edits aside', 'Make these edits anyway'],
-    lines: [
-      hasNewMembers
-        ? "Nothing in this remap's plan is made. New members it created stay."
-        : "Nothing in this remap's plan is made.",
-      'Archives, handle moves and group changes only. Switches stay as they are.',
-    ],
+    ...NONE,
+    banners: rows.length ? state(view) : [],
+    empty: rows.length ? null : view.checking ? CHECKING_HELD : ASIDE_EMPTY,
+    groups: rows.length ? [{ device: ASIDE, apply: null, cards: rows }] : [],
+    quarantined: view.quarantined,
   };
 }
 
-/** Build the complete Waiting for you view model from core's `heldView`. */
-export function heldUi(input: HeldUiInput): HeldUiModel {
-  const { view, status, isLeader = true, formatDate, canErase } = input;
-  const nameOf = (id: string) => input.names[id] ?? 'Someone';
+/** What will never change comes first: neither another tab nor connecting helps there. */
+function whyNot(view: HeldView, id: string, items: HeldItem[], reach: HeldReach): string | null {
+  const op = view.ops[id];
+  if (op?.unpacked?.length) return "Can't be deleted forever: its edits were already handled.";
+  if ((op?.payload?.companion_ids as string[] | undefined)?.length) return "Can't be deleted forever: it created members.";
+  // whether it ever counted isn't known any more: nothing to say about it
+  if (items.some((i) => i.reason === 'restored')) return null;
+  return outOfReach(view, reach);
+}
 
-  if (!view?.on) {
-    return {
-      on: false,
-      badge: null,
-      badge_label: null,
-      front_banner: null,
-      notification: null,
-      remap_banner: null,
-      empty: null,
-      banners: [],
-      bulk: null,
-      groups: [],
-      discardAllConfirm: DISCARD_ALL_CONFIRM,
-    };
-  }
+const outOfReach = (view: HeldView | null, reach: HeldReach): string | null => (!reach.leader ? ONE_TAB : !reach.live ? CONNECT : view?.checking ? CHECKING : null);
 
-  const waitingOps = waitingOpsOf(view);
-  const badgeInfo = heldBadge(view);
-  const frontBanner = heldFrontBanner(view);
-  const notif = heldNotification(view, input.devices, input.myDeviceId);
-  const remapBanner = view.waiting_remaps > 0
-    ? (view.waiting_remaps === 1 ? '1 remap is waiting for you' : `${view.waiting_remaps} remaps are waiting for you`)
-    : null;
+/** What Trash says with nothing to list; `any`: something is there that isn't shown. Null: nothing yet, until core has
+ *  answered (`view` is null until then). */
+export const trashEmpty = (view: HeldView | null, any: boolean): string | null =>
+  (any ? 'Nothing here' : !view ? null : view.on && view.checking ? CHECKING_HELD : 'Trash is empty');
 
-  const banners: string[] = [];
-  if (view.quarantined) banners.push(QUARANTINED_BANNER);
-  if (view.paused) banners.push(PAUSED_BANNER);
-  if (view.checking) banners.push(CHECKING_BANNER);
+/** For Trash's search: `needle` in lower case. */
+export const matches = (c: HeldCard, needle: string): boolean => [c.title, c.meta, ...c.changes, ...c.reasons].some((t) => t.toLowerCase().includes(needle));
 
-  const empty = waitingOps.length === 0 && !view.checking && !view.quarantined
-    ? 'Nothing waiting for you.'
-    : null;
+/** Every item of it is answered, whichever of them core still waits for: it doesn't say which, and answering one again
+ *  changes nothing. Only who it was isn't asked twice. Out of Trash come only those that were set aside. */
+function card(view: HeldView, id: string, all: HeldItem[], words: HeldWords, erasable: ReadonlySet<string>, remaps: Remaps, inTrash: boolean): HeldCard {
+  const op = view.ops?.[id];
+  const payload = op?.payload ?? {};
+  const items = all.filter((i) => (inTrash ? i.resolution === 'discard' : i.resolution !== 'replaced'));
+  const lineage = items.find((i) => i.reason === 'lineage');
+  // a correction is in the item's change, never in the op's own payload
+  const change = lineage?.change ?? op?.change;
+  const placing: HeldPlacing | null = lineage ? {
+    item: lineage.item_id, others: items.filter((i) => i !== lineage).map((i) => i.item_id), front: lineage.front_id ?? null,
+    at: lineage.at ?? op?.at ?? 0, change: lineage.change ?? ({} as HeldChange), ask: asked(change, lineage.heirs ?? {}),
+  } : null;
+  const remap = op?.kind === 'remap.create';
+  const clashes = items.filter((i) => i.reason === 'late').flatMap((i) => i.detail ?? []).map((d) => view.ops[d]).filter((o): o is HeldOp => !!o);
+  const switches = clashes.filter((o) => o.kind.startsWith('front.') && !o.retracted && stateOf(view, o.id) !== 'trash');
+  const plan = remap ? planLines(payload, words) : [];
+  const front = op?.kind.startsWith('front.') && op.entity_id ? words.front(op.entity_id) : null;
+  const refused = op?.erase?.refused;
+  return {
+    id, device: op?.device_id ?? null, at: op?.at ?? 0, title: heading(op, change, words, view, remaps),
+    changes: remap ? ((payload.entries as Entry[] | undefined) ?? []).map((e) => changeLine(e, words.name)) : [],
+    plan: planLine(payload, plan), planAll: plan.length > PLAN_SHORT ? plan : [],
+    meta: [deviceName(words.devices, op?.device_id, words.me), front, op && words.time(op.at)].filter(Boolean).join(' · '),
+    reasons: reasonsOf(items, payload, clashes.filter((o) => o.kind === 'remap.create'), switches, placing, words),
+    items: items.map((i) => i.item_id), placing,
+    upTo: inTrash ? [] : switches.map((o) => ({ id: o.id, front: o.kind === 'front.change' ? o.entity_id : null })),
+    erase: all.length && all.every((i) => erasable.has(i.item_id)) ? all.map((i) => i.item_id) : [],
+    aside: !inTrash && remap && items.some((i) => i.reason === 'late') ? asideAsk(payload, !!op?.unpacked?.length) : null,
+    disabled: view.quarantined, eraseOff: view.quarantined || view.paused,
+    // with the server until it is gone, or refused
+    deleting: !!op?.erase && !refused, problem: refused ? eraseRefused(refused) : null, trash: inTrash, whyNot: null,
+  };
+}
 
-  const itemsByOp = new Map<string, HeldItem[]>();
-  for (const item of view.items) {
-    if (!isOpenItem(item)) continue;
-    const list = itemsByOp.get(item.op_id) ?? [];
-    list.push(item);
-    itemsByOp.set(item.op_id, list);
-  }
+/** What the card says of the change itself, to compare. Whether it can be deleted goes by the connection, and says
+ *  nothing about it. */
+export const changeOf = (c: HeldCard): string => JSON.stringify({ ...c, erase: [], eraseOff: false, deleting: false, problem: null, whyNot: null });
 
-  const byDevice = new Map<string, HeldOp[]>();
-  for (const op of waitingOps) {
-    const dev = deviceLabelOf(input.devices, op.device_id, input.myDeviceId);
-    const list = byDevice.get(dev) ?? [];
-    list.push(op);
-    byDevice.set(dev, list);
-  }
+export const actions = (c: HeldCard): string[] => (c.trash ? [RESTORE] : [c.placing ? PLACE : APPLY, SET_ASIDE]);
+export const more = (c: HeldCard): string[] => [...(c.upTo.length ? [UP_TO] : []), ...(c.erase.length ? [ERASE] : [])];
+/** Whether "More" has anything to show. */
+export const hasMore = (c: HeldCard): boolean => more(c).length > 0 || c.planAll.length > 0 || c.whyNot !== null;
 
-  // Groups: newest group first (max op.at descending, then device name). Within a group: oldest op first.
-  const sortedDevices = [...byDevice.entries()].sort((a, b) => {
-    const maxA = Math.max(...a[1].map((o) => o.at));
-    const maxB = Math.max(...b[1].map((o) => o.at));
-    return maxB - maxA || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+function reasonsOf(items: HeldItem[], remap: Record<string, unknown>, remaps: HeldOp[], switches: HeldOp[], placing: HeldPlacing | null, words: HeldWords): string[] {
+  const entries = (remap.entries as Entry[] | undefined) ?? [];
+  // in the order the remap names them
+  const order = [...new Set([...entries.flatMap((e) => e.from), ...entries.flatMap((e) => e.to)])];
+  const over = (verb: string, item: HeldItem, others: HeldOp[]): string => {
+    const whom = new Set(others.flatMap((o) => item.over?.[o.id] ?? []));
+    return whom.size ? ` ${verb} ${names(order.filter((id) => whom.has(id)).map(words.name))}` : '';
+  };
+  const lines = items.flatMap((item): string[] => {
+    const said = item.reason === 'late' ? [
+      ...(remaps.length ? [`Sent offline at the same time as another remap${over('touching', item, remaps)}.`] : []),
+      ...(switches.length ? [`Sent offline for ${words.date(Number(remap.effective_at))}, before ${switches.length} ${switches.length === 1 ? 'switch' : 'switches'}${over('naming', item, switches)}.`] : []),
+    ] : item.reason === 'lineage' ? (placing?.ask ?? []).map((a) => recorded(a, words)) : item.reason === 'restored' ? [RESTORED] : [];
+    return said.length ? said : [GENERAL];
   });
+  return lines.length ? [...new Set(lines)] : [GENERAL];
+}
 
-  const groups: HeldGroupModel[] = sortedDevices.map(([device, ops]) => {
-    const orderedOps = [...ops].sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const cards: HeldCardModel[] = orderedOps.map((op) => {
-      const openItems = itemsByOp.get(op.id) ?? [];
-      const hasLineage = openItems.some((i) => i.reason === 'lineage');
-      const hasRestored = openItems.some((i) => i.reason === 'restored');
-      const hasLocked = openItems.some((i) => i.reason === 'locked');
-      const reasons: string[] = [];
-      let clashingSwitches: HeldOp[] = [];
+export function recorded(a: HeldAsked, words: Pick<HeldWords, 'name'>): string {
+  const who = words.name(a.member);
+  if (a.ended) return `Recorded as ${who} after ${who}'s lineage ended.`;
+  return a.ids.length > 1 ? `Recorded as ${who} after ${who} became ${names(a.ids.map(words.name))}.` : `Recorded as ${who}. Check who this was.`;
+}
 
-      for (const item of openItems) {
-        if (item.reason === 'late') {
-          const detailOps = item.detail.map((id) => view.ops[id]).filter((o): o is HeldOp => !!o);
-          const remaps = detailOps.filter((d) => d.kind === 'remap.create');
-          const switches = detailOps.filter((d) => d.kind !== 'remap.create' && !d.retracted);
-          const mine = remapEntryIds(op);
-
-          if (remaps.length) {
-            const otherMembers = new Set(remaps.flatMap((r) => remapEntryIds(r).all));
-            const touched = mine.all.filter((id) => otherMembers.has(id));
-            const list = touched.length ? touched : mine.from;
-            reasons.push(`Sent offline at the same time as another remap touching ${names(list.map(nameOf))}.`);
-          }
-          if (switches.length) {
-            clashingSwitches = switches;
-            const swMembers = new Set<string>();
-            for (const sw of switches) for (const id of switchMemberIds(sw)) swMembers.add(id);
-            const named = mine.from.filter((id) => swMembers.has(id));
-            const list = named.length ? named : mine.from;
-            const effAt = Number(op.payload.effective_at ?? op.at);
-            const n = switches.length;
-            reasons.push(`Sent offline for ${formatDate(effAt)}, before ${n} ${n === 1 ? 'switch' : 'switches'} naming ${names(list.map(nameOf))}.`);
-          }
-          if (!remaps.length && !switches.length) {
-            reasons.push('Waiting for your review before applying.');
-          }
-        } else if (item.reason === 'lineage') {
-          const heirs = item.heirs ?? {};
-          const keys = item.detail;
-          if (!keys.length) {
-            reasons.push('Waiting for your review before applying.');
-          } else {
-            const inOrder = changeMemberIds(item.change).filter((id) => id in heirs);
-            for (const k of keys) if (!inOrder.includes(k)) inOrder.push(k);
-            for (const m of inOrder) {
-              const h = heirs[m];
-              const mName = nameOf(m);
-              if (h.ended) {
-                reasons.push(`Recorded as ${mName} after ${mName}'s lineage ended.`);
-              } else if (h.ids.length >= 2) {
-                reasons.push(`Recorded as ${mName} after ${mName} became ${names(h.ids.map(nameOf))}.`);
-              } else {
-                reasons.push(`Recorded as ${mName}. Check who this was.`);
-              }
-            }
-          }
-        } else if (item.reason === 'restored') {
-          reasons.push('Recovered after a restore. Waiting for you to check.');
-        } else {
-          reasons.push('Waiting for your review before applying.');
-        }
-      }
-
-      const actions: HeldCardModel['actions'] = hasLineage
-        ? ['Place this change', 'Set aside']
-        : ['Apply', 'Set aside'];
-
-      const wholeItems = openItems.filter(isWholeOpItem);
-      const eraseItemIds = wholeItems.map((i) => i.item_id);
-      const erasable =
-        !view.quarantined &&
-        !view.paused &&
-        status === 'live' &&
-        isLeader &&
-        !hasRestored &&
-        !hasLocked &&
-        eraseItemIds.length > 0 &&
-        eraseItemIds.every((id) => canErase(id));
-
-      const more: HeldCardModel['more'] = [];
-      if (!hasRestored && clashingSwitches.length > 0) more.push('Apply up to this remap');
-      if (erasable) more.push('Delete forever');
-
-      const applyUpToConfirm: [string, string] | null = clashingSwitches.length > 0
-        ? [
-            `Apply remap and move ${clashingSwitches.length} ${clashingSwitches.length === 1 ? 'switch' : 'switches'} to Trash?`,
-            `You can bring ${clashingSwitches.length === 1 ? 'it' : 'them'} back in Front history, under Saved entries.`,
-          ]
-        : null;
-
-      return {
-        op_id: op.id,
-        op,
-        items: openItems,
-        reasons,
-        actions,
-        more,
-        disabled: view.quarantined,
-        hasLineage,
-        hasRestored,
-        clashingSwitches,
-        discardSheet: discardSheetFor(op, hasRestored),
-        applyUpToConfirm,
-        eraseItemIds,
-      };
-    });
-
-    const hasApplicable = cards.some((c) => !c.hasLineage);
-    const apply = sortedDevices.length >= 2 && hasApplicable && !view.quarantined
-      ? `Apply ${device}'s`
-      : null;
-
-    return { device, apply, cards };
-  });
-
-  let bulk: HeldBulkModel | null = null;
-  if (waitingOps.length >= 2) {
-    const allCards = groups.flatMap((g) => g.cards);
-    const needPlacing = allCards.filter((c) => c.hasLineage).length;
-    const applicable = allCards.length - needPlacing;
-    bulk = {
-      apply_all: applicable > 0 && !view.quarantined,
-      note: needPlacing > 0 ? (needPlacing === 1 ? '1 needs placing first.' : `${needPlacing} need placing first.`) : null,
-      discard_all: !view.quarantined,
-    };
+function heading(op: HeldOp | undefined, change: HeldChange | undefined, words: HeldWords, view: HeldView, remaps: Remaps): string {
+  if (!op) return 'A change';
+  const p = op.payload ?? {};
+  if (op.kind === 'remap.create') return `Remap from ${words.time(Number(p.effective_at))}${p.until_at == null ? '' : ` until ${words.time(Number(p.until_at))}`}`;
+  if (op.kind === 'remap.reverse') {
+    const at = remaps.find((r) => r.id === op.entity_id)?.effective_at
+      ?? Object.values(view.ops).find((o) => o.kind === 'remap.create' && o.entity_id === op.entity_id)?.payload.effective_at;
+    return (p.reversed === true ? 'Reverse' : 'Apply') + (at == null ? ' a remap' : ` remap from ${words.date(Number(at))}`);
   }
+  const who = (e: { subject_type?: unknown; subject_id?: unknown }) => words.subject(String(e.subject_type), String(e.subject_id));
+  const placed = (e: { subject_type?: unknown; subject_id?: unknown; layer_id?: unknown }) => `${who(e)} (${words.layer(String(e.layer_id))})`;
+  switch (change?.action) {
+    case 'switch': return `Switch to ${names(named(change).map(placed)) || 'no one'}`;
+    case 'add': return `Add ${named(change).map(placed).join('')}`;
+    case 'remove': return `Remove ${who(change)}`;
+    case 'update': return change.layer_id == null ? `Change ${who(change)}` : `Move ${who(change)} to ${words.layer(String(change.layer_id))}`;
+    default: return 'A change to a front';
+  }
+}
 
+// ── what a remap would do beside its changes ──
+
+const PLAN_SHORT = 4;
+type Plan = { edits?: { kind: string; entity_id?: string | null; payload?: Record<string, unknown> }[]; trash?: unknown[] };
+const planOf = (payload: Record<string, unknown>): Plan => (payload.plan as Plan | undefined) ?? {};
+
+function planLines(payload: Record<string, unknown>, words: HeldWords): string[] {
+  const { edits = [], trash = [] } = planOf(payload);
+  return [
+    ...edits.map((e) => {
+      const p = e.payload ?? {};
+      if (e.kind === 'member.archive') return `archive ${words.name(String(e.entity_id))}`;
+      if (e.kind === 'handle.move') return `move @${p.handle} to ${words.name(String(p.to))}`;
+      if (e.kind === 'group.add_member') return `add ${words.name(String(p.member_id))} to ${words.subject('group', String(e.entity_id))}`;
+      return 'another edit';
+    }),
+    ...(trash.length ? [`move ${trash.length} ${trash.length === 1 ? 'switch' : 'switches'} to Trash`] : []),
+  ];
+}
+
+/** One line: what it is while that is short, else how many of each. */
+function planLine(payload: Record<string, unknown>, all: string[]): string | null {
+  if (!all.length) return null;
+  if (all.length <= PLAN_SHORT) return `Also: ${all.join(', ')}.`;
+  const { edits = [], trash = [] } = planOf(payload);
+  const some = (n: number, one: string, many: string) => (n ? [`${n} ${n === 1 ? one : many}`] : []);
+  const kind = (k: string) => edits.filter((e) => e.kind === k).length;
+  return `Also: ${[...some(kind('member.archive'), 'archive', 'archives'), ...some(kind('handle.move'), 'handle move', 'handle moves'),
+    ...some(kind('group.add_member'), 'group change', 'group changes'), ...some(trash.length, 'switch to Trash', 'switches to Trash')].join(', ')}.`;
+}
+
+function asideAsk(payload: Record<string, unknown>, handled: boolean): HeldQuestion | null {
+  if (!planOf(payload).edits?.length) return null;
+  if (handled) return { title: ASIDE_TITLE, lines: ['Edits already made stay as they are.'], choices: [] };
+  const stay = (payload.companion_ids as string[] | undefined)?.length ? ' New members it created stay.' : '';
   return {
-    on: true,
-    badge: badgeInfo?.badge ?? null,
-    badge_label: badgeInfo?.label ?? null,
-    front_banner: frontBanner,
-    notification: notif?.title ?? null,
-    remap_banner: remapBanner,
-    empty,
-    banners,
-    bulk,
-    groups,
-    discardAllConfirm: DISCARD_ALL_CONFIRM,
+    title: ASIDE_TITLE, choices: ['Keep these edits aside', 'Make these edits anyway'],
+    lines: [`Nothing in this remap's plan is made.${stay}`, 'Archives, handle moves and group changes only. Switches stay as they are.'],
   };
 }
 
-// ─── Resolution op builders ────────────────────────────────────────────────────────────────────
+export function upToAsk(c: HeldCard): HeldQuestion {
+  const one = c.upTo.length === 1;
+  return {
+    title: `Apply remap and move ${one ? '1 switch' : `${c.upTo.length} switches`} to Trash?`,
+    lines: [`You can bring ${one ? 'it' : 'them'} back in Front history, under Saved entries.`], choices: [],
+  };
+}
 
-const resolveOp = (accountId: string, reviewId: string, resolution: string, nextId: () => string, extra: Record<string, unknown> = {}): HeldWriteOp => ({
-  id: nextId(),
-  kind: 'front.review_resolve',
-  scope: `account:${accountId}`,
-  entity_id: reviewId,
-  payload: { review_id: reviewId, resolution, ...extra },
+// ── what a press writes ──
+
+type Next = () => string;
+const answer = (account: string, item: string, resolution: string, next: Next, release = false): HeldWrite => ({
+  id: next(), kind: 'front.review_resolve', scope: `account:${account}`, entity_id: null,
+  payload: { review_id: item, resolution, ...(release ? { companion_action: 'release' } : {}) },
 });
 
-const offlineToast = (status: string): string | null => (status === 'live' ? null : OFFLINE_SAVED_TOAST);
+/** Those that can be applied as they are; the ones to place stay. */
+export const applyOps = (account: string, cards: HeldCard[], next: Next): HeldWrite[] =>
+  cards.filter((c) => !c.placing).flatMap((c) => c.items.map((i) => answer(account, i, 'apply', next)));
 
-export function buildApplyOpOps(accountId: string, card: HeldCardModel, status: string, nextId: () => string): { ops: HeldWriteOp[]; toast: string | null } {
-  return {
-    ops: card.items.map((item) => resolveOp(accountId, item.item_id, 'apply', nextId)),
-    toast: offlineToast(status),
-  };
+/** `release`: "Make these edits anyway". Only the remap's own item can carry it. */
+export const asideOps = (account: string, cards: HeldCard[], next: Next, release = false): HeldWrite[] =>
+  cards.flatMap((c) => c.items.map((i) => answer(account, i, 'discard', next, release && !i.includes('#'))));
+
+/** Back to waiting: every item that was set aside. */
+export const restoreOps = (account: string, c: HeldCard, next: Next): HeldWrite[] => c.items.map((i) => answer(account, i, 'hold', next));
+
+export const upToOps = (account: string, c: HeldCard, next: Next): HeldWrite[] => [
+  ...applyOps(account, [c], next),
+  ...c.upTo.map(({ id, front }): HeldWrite => {
+    const op = next();
+    return front === null
+      ? { id: op, kind: 'front.retract', scope: `account:${account}`, entity_id: op, payload: { target_op_id: id } }
+      : { id: op, kind: 'front.change', scope: `account:${account}`, entity_id: front, payload: { action: 'retract', target_op_id: id } };
+  }),
+];
+
+/** All of them or none: they go as one unit (D-547). */
+export const eraseOps = (account: string, c: HeldCard, next: Next): HeldWrite[] => c.erase.map((i) => answer(account, i, 'erase', next));
+
+// ── what is said after it ──
+
+/** Of a press that is saved here; nothing claims that it is done before the server has it. */
+export const said = (live: boolean, paused: boolean): string => (!live ? SAVED : paused ? PAUSED : SAVING);
+
+/** Once the server has the answer: what became of the `changes` it was about, since another device's answer can have come
+ *  first or later. Null: something else became of them, which the lists show. */
+export function became(press: string, view: HeldView, changes: string[]): string | null {
+  const [fits, words] = press === SET_ASIDE || press === DISCARD_ALL ? ['trash', 'Set aside in Trash.']
+    : press === RESTORE ? ['waiting', 'Back in Waiting for you.'] : press === PLACE ? ['replaced', 'Applied.'] : ['applied', 'Applied.'];
+  const states = changes.map((id) => stateOf(view, id));
+  if (states.every((s) => s === fits)) return words;
+  return whole(view) && states.every((s) => !s || s === 'erased') ? ERASED_ELSEWHERE : null;
 }
 
-export function buildDiscardOpOps(
-  accountId: string,
-  card: HeldCardModel,
-  choice: number,
-  status: string,
-  nextId: () => string,
-): { ops: HeldWriteOp[]; toast: string | null } {
-  const release = choice === 1 && card.discardSheet !== null && card.discardSheet.choices.length > 1;
-  return {
-    ops: card.items.map((item) => {
-      const isWhole = !item.item_id.includes('#');
-      return resolveOp(accountId, item.item_id, 'discard', nextId, release && isWhole ? { companion_action: 'release' } : {});
-    }),
-    toast: offlineToast(status),
-  };
+/** What became of one that was being deleted here: it is gone, or something else came first. Undefined while it is still
+ *  listed, and while core can't tell. */
+export function goneSince(view: HeldView, id: string): 'deleted' | 'counts' | undefined {
+  if (!whole(view)) return undefined;
+  const s = stateOf(view, id);
+  return !s || s === 'erased' ? 'deleted' : s === 'applied' || s === 'replaced' ? 'counts' : undefined;
 }
 
-export function buildApplyUpToOps(accountId: string, card: HeldCardModel, status: string, nextId: () => string): { ops: HeldWriteOp[]; toast: string | null } {
-  const scope = `account:${accountId}`;
-  const ops: HeldWriteOp[] = card.items.map((item) => resolveOp(accountId, item.item_id, 'apply', nextId));
-  for (const sw of card.clashingSwitches) {
-    const id = nextId();
-    if (sw.kind === 'front.change') {
-      ops.push({ id, kind: 'front.change', scope, entity_id: sw.entity_id ?? accountId, payload: { action: 'retract', target_op_id: sw.id } });
-    } else {
-      ops.push({ id, kind: 'front.retract', scope, entity_id: id, payload: { target_op_id: sw.id } });
-    }
-  }
-  return { ops, toast: offlineToast(status) };
+/** What the card says when the server refused to delete it. */
+function eraseRefused(why: { code: string; message: string }): string {
+  if (why.code === 'already_applied') return NOT_ERASED;
+  const text = why.message.trim().replace(/\.+$/, '') || why.code.replaceAll('_', ' ');
+  return `Not deleted · ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 }
 
-export function buildApplyAllOps(accountId: string, model: HeldUiModel, status: string, nextId: () => string): { ops: HeldWriteOp[]; toast: string | null } {
-  const ops: HeldWriteOp[] = [];
-  for (const group of model.groups) {
-    for (const card of group.cards) {
-      if (card.hasLineage) continue;
-      for (const item of card.items) ops.push(resolveOp(accountId, item.item_id, 'apply', nextId));
-    }
-  }
-  return { ops, toast: offlineToast(status) };
-}
+/** Why a change can't be deleted for good after all, asked at the press; null: it only changed. */
+export const notErased = (view: HeldView | null, id: string, reach: HeldReach): string | null =>
+  (['applied', 'replaced'].includes(stateOf(view, id) ?? '') ? NOT_ERASED : outOfReach(view, reach));
 
-export function buildApplyDeviceOps(accountId: string, group: HeldGroupModel, status: string, nextId: () => string): { ops: HeldWriteOp[]; toast: string | null } {
-  const ops: HeldWriteOp[] = [];
-  for (const card of group.cards) {
-    if (card.hasLineage) continue;
-    for (const item of card.items) ops.push(resolveOp(accountId, item.item_id, 'apply', nextId));
-  }
-  return { ops, toast: offlineToast(status) };
-}
-
-export function buildDiscardAllOps(accountId: string, model: HeldUiModel, status: string, nextId: () => string): { ops: HeldWriteOp[]; toast: string | null } {
-  const ops: HeldWriteOp[] = [];
-  for (const group of model.groups) {
-    for (const card of group.cards) {
-      for (const item of card.items) ops.push(resolveOp(accountId, item.item_id, 'discard', nextId));
-    }
-  }
-  return { ops, toast: offlineToast(status) };
-}
-
-export function buildEraseOpOps(accountId: string, itemIds: string[], nextId: () => string): { ops: HeldWriteOp[]; unit: boolean } {
-  const ops = itemIds.map((id) => resolveOp(accountId, id, 'erase', nextId));
-  return { ops, unit: ops.length > 1 };
-}
-
-/** Explanation when Delete forever can no longer proceed (M7, L3, L5, S0 amendment). */
-export function nonErasableReason(
-  op: HeldOp,
-  view: HeldView | null,
-  status: string,
-  isLeader: boolean,
-): string {
-  if (view?.outcomes[op.id]?.state === 'applied') return 'It became part of your history on another device.';
-  if (!isLeader) return 'Open Chorus in one tab to delete forever.';
-  if (status !== 'live') return 'Connect to your server to delete forever.';
-  if (view?.checking) return 'Checking with your server.';
-  if (op.kind === 'remap.create') {
-    const companions = Array.isArray(op.payload.companion_ids) ? op.payload.companion_ids : [];
-    if (companions.length > 0) return "Can't be deleted forever: it created members.";
-    if ((op.unpacked?.length ?? 0) > 0) return "Can't be deleted forever: its edits were already handled.";
-  }
-  return 'It became part of your history on another device.';
-}
-
-// ─── Card headings and plan summaries ──────────────────────────────────────────────────────────
-
-/** Short human heading for a held op on its Waiting for you card. */
-export function heldOpHeading(
-  op: HeldOp,
-  nameOf: (id: string) => string,
-  layerName: (id: string) => string,
-  formatDate: (ms: number) => string,
-): { title: string; entries?: string[]; planSummary?: string; planDetails?: string[] } {
-  if (op.kind === 'remap.create') {
-    const rawEntries = Array.isArray(op.payload.entries) ? (op.payload.entries as Entry[]) : [];
-    const entries = rawEntries.map((e) => changeLine(e, nameOf));
-    const effAt = Number(op.payload.effective_at ?? op.at);
-    const untilAt = typeof op.payload.until_at === 'number' ? op.payload.until_at : null;
-    const title = untilAt !== null
-      ? `Remap from ${formatDate(effAt)} until ${formatDate(untilAt)}`
-      : `Remap from ${formatDate(effAt)}`;
-    const plan = op.payload.plan as RemapPlan | undefined;
-    let planSummary: string | undefined;
-    let planDetails: string[] | undefined;
-    if (plan && (plan.edits.length || plan.trash.length)) {
-      const parts: string[] = [];
-      if (plan.edits.length) parts.push(`${plan.edits.length} ${plan.edits.length === 1 ? 'edit' : 'edits'}`);
-      if (plan.trash.length) parts.push(`${plan.trash.length} ${plan.trash.length === 1 ? 'switch' : 'switches'} to Trash`);
-      planSummary = `Plan: ${parts.join(', ')}.`;
-      planDetails = plan.edits.map((e: RemapPlanEdit) => {
-        if (e.kind === 'member.archive') return `Archive ${nameOf(e.entity_id)}`;
-        if (e.kind === 'handle.move') return `Move @${e.payload.handle} to ${nameOf(e.payload.to)}`;
-        return `Add ${nameOf(e.payload.member_id)} to group`;
-      });
-    }
-    return { title, entries, planSummary, planDetails };
-  }
-  if (op.kind === 'remap.reverse') {
-    const reversed = op.payload.reversed === true;
-    return { title: `${reversed ? 'Reverse' : 'Apply'} remap from ${formatDate(op.at)}` };
-  }
-  const change = op.change;
-  const action = change?.action ?? (op.kind === 'front.switch' ? 'switch' : String(op.payload.action ?? 'switch'));
-  const memberIds = changeMemberIds(change);
-  const fallbackIds = memberIds.length ? memberIds : [...switchMemberIds(op)];
-  const who = fallbackIds.length ? names(fallbackIds.map(nameOf)) : 'No one';
-  const firstLayer = Array.isArray(change?.entries) && change.entries.length
-    ? String((change.entries[0] as { layer_id?: string }).layer_id ?? '')
-    : typeof change?.layer_id === 'string'
-      ? change.layer_id
-      : '';
-  const layerSuffix = firstLayer ? ` · ${layerName(firstLayer)}` : '';
-  if (action === 'add') return { title: `Add ${who}${layerSuffix}` };
-  if (action === 'remove') return { title: `Remove ${who}${layerSuffix}` };
-  if (action === 'update') return { title: `Update ${who}${layerSuffix}` };
-  return { title: `Switch: ${who}${layerSuffix}` };
+/** Where the focus goes once `gone` left: the next card, else the heading (null). */
+export function focusAfter(before: string[], gone: string[], now: string[]): string | null {
+  const at = before.reduce((last, id, i) => (gone.includes(id) ? i : last), -1);
+  return before.slice(at + 1).find((id) => now.includes(id)) ?? null;
 }
