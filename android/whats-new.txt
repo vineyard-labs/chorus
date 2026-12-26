@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-Relationships can now include groups, including one group to another
-Each group's card has a Relationships button to see and add them
-One-way relationships with several people show who is on which side
+A switch you undo or correct keeps the extra delay you gave it
+Changing who can see a channel now always reaches everyone's devices
+Please keep this update: the next one lets changes wait for your OK
