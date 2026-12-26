@@ -27,10 +27,13 @@ mod turn_on;
 pub struct Held {
     /// The op.
     pub id: String,
-    /// The op's kind: not all that waits is a message.
+    /// Message indicators use the kind independently of the retry deadline.
     pub kind: String,
     /// What it creates or changes (a message's id), for the UI to find it.
     pub entity_id: Option<String>,
+    /// It answers a held change, or goes with an answer: a paused server puts it off again each minute, for as long
+    /// as it is paused, so a closed phone doesn't wake for it.
+    pub review: bool,
     pub until: i64,
 }
 
@@ -48,6 +51,9 @@ pub struct SyncIssue {
     pub at: i64,
     pub code: String,
     pub message: String,
+    /// The held change it answers, or goes with an answer to (its op id): the hosts show one card for each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// The id of the `message.delete` a cancel of `sent` becomes (D-482): a UUIDv7 at the cancelled
@@ -722,6 +728,7 @@ impl Replica {
                     id: id.clone(),
                     kind: op.map(|o| o.kind.clone()).unwrap_or_default(),
                     entity_id: op.and_then(|o| o.entity_id.clone()),
+                    review: op.is_some_and(|o| held::change_of(&self.store, o).is_some()),
                     until: *until,
                 }
             })
@@ -872,6 +879,7 @@ impl Replica {
                 at: o.device_at,
                 code: e.code.clone(),
                 message: e.message.clone(),
+                held: held::change_of(&self.store, o).map(String::from),
             })
             .collect();
         self.store.outcome_issues(&mut v);

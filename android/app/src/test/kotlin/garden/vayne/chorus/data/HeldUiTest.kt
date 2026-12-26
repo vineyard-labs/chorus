@@ -13,6 +13,23 @@ import uniffi.chorus_ffi.CoreReplica
 
 /** "Waiting for you": what core's heldView becomes on the tab, over the front, in Notifications and on the cards (IDENTITY §8.5). */
 class HeldUiTest {
+    @Test fun heldLayersDoNotShowIds() {
+        val layers = listOf(FrontLayer("mine", "My layer", 0, false), FrontLayer("old", "Old", 1, true))
+        val model = Model(emptyList(), emptyList(), emptyMap(), emptyList(), null, emptyList(),
+            namedFronts = NamedFronts("{}", layers, emptyMap(), emptyMap()))
+        val words = garden.vayne.chorus.ui.heldWords(model, null)
+        assertEquals(listOf("My layer", "Removed layer", "Removed layer"), listOf("mine", "old", "unknown").map(words.layer))
+        assertEquals("Fronting", garden.vayne.chorus.ui.heldWords(Model.Empty, null).layer("front"))
+    }
+
+    @Test fun onlyCompleteEvidenceCanSayDeleted() {
+        fun result(flags: String) = HeldUi.became(HeldUi.APPLY, JSONObject(flags), setOf("a"))
+        assertNull(result("""{"on":false,"checking":false,"outcomes":{}}"""))
+        assertNull(result("""{"on":true,"quarantined":true}"""))
+        assertNull(result("""{"on":true,"checking":true}"""))
+        assertEquals(HeldUi.ERASED_ELSEWHERE, result("""{"on":true}"""))
+    }
+
     private fun JSONObject.optional(key: String) = if (isNull(key)) null else getString(key)
     private fun JSONObject.strings() = keys().asSequence().associateWith { getString(it) }
 

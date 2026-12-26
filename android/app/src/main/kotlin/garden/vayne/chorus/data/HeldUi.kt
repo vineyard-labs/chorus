@@ -408,22 +408,32 @@ internal object HeldUi {
     /** Said of a press that is saved here; nothing claims that it is done before the server has it. */
     fun said(press: String, live: Boolean, paused: Boolean = false): String = if (!live) SAVED else if (paused) PAUSED else SAVING
 
-    /** Said once the server has the answer: what became of the [changes] it was about, since another device's answer can
-     * have come first or later. Null: something else became of them, which the lists show. */
+    /** What became of the [changes] after a press, or of the card that left while More was open.
+     * Null leaves the result to the lists. Only More reports every outcome, including uncertainty. */
     fun became(press: String, view: JSONObject, changes: Set<String>): String? {
         val states = changes.map { view.state(it) }
-        val (fits, words) = when (press) {
-            SET_ASIDE, DISCARD_ALL -> "trash" to "Set aside in Trash."
-            RESTORE -> "waiting" to "Back in Waiting for you."
-            PLACE -> "replaced" to "Applied."
-            else -> "applied" to "Applied."
+        if (states.isEmpty()) return null
+        if (canConfirmAbsence(view) && states.all { it == null || it == "erased" }) {
+            return if (press == ERASE) DELETED else ERASED_ELSEWHERE
         }
-        return when {
-            states.all { it == fits } -> words
-            !view.says("checking") && states.all { it == null || it == "erased" } -> ERASED_ELSEWHERE
-            else -> null
+        val expected = when (press) {
+            SET_ASIDE, DISCARD_ALL -> "trash"
+            RESTORE -> "waiting"
+            PLACE -> "replaced"
+            MORE, ERASE -> null
+            else -> "applied"
+        }
+        val outcome = states.first()
+        if (states.any { it != outcome } || expected != null && outcome != expected) return null
+        return when (outcome) {
+            "trash" -> "Set aside in Trash.".takeUnless { press == ERASE }
+            "waiting" -> "Back in Waiting for you.".takeUnless { press == ERASE }
+            "applied", "replaced" -> if (expected == null) NOT_ERASED else "Applied."
+            else -> CHANGED.takeIf { press == MORE }
         }
     }
+
+    fun canConfirmAbsence(view: JSONObject) = view.says("on") && !view.says("checking") && !view.says("quarantined")
 
     /** What the card says when the server refused to delete it. */
     private fun eraseRefused(why: JSONObject): String = if (why.optString("code") == SyncIssues.APPLIED) NOT_ERASED

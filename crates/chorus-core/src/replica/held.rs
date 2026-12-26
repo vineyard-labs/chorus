@@ -40,7 +40,7 @@ use crate::identity::held_wire::{self, Assembly, Snapshot};
 use crate::identity::lineage::{self, Lineage, Reading, Remap};
 use crate::map::Set as BTreeSet;
 use crate::op::Op;
-use crate::sync::{CAP_IDENT3, ClientEngine, ClientStore, Frame, MemStore};
+use crate::sync::{CAP_IDENT3, ClientEngine, ClientStore, Frame, MemStore, Read};
 
 /// What a device keeps of its account's held evidence.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,20 +485,38 @@ fn remap_of(store: &MemStore, id: &str) -> Option<Remap> {
     serde_json::from_value(o.payload.clone()).ok()
 }
 
+/// The held change (its op id) that `o` answers or was to take the place of, by what it says itself.
+fn names(o: &Op) -> Option<&str> {
+    let item = match o.kind.as_str() {
+        "front.review_resolve" => &o.payload["review_id"],
+        "front.change" => &o.payload["replaces"][0],
+        _ => return None,
+    };
+    held::parse_item(item.as_str()?).map(|i| i.op_id)
+}
+
+/// The held change `o` is about: the one it [`names`], or an op of its unit does. Placing one can bring Body's
+/// `front.define` along (§8.2), which names none.
+pub(super) fn change_of<'a>(store: &'a MemStore, o: &'a Op) -> Option<&'a str> {
+    names(o).or_else(|| o.unit.iter().find_map(|id| names(store.readable(id, Read::Status)?)))
+}
+
 /// The ops asked to be deleted for good ("Delete forever"), by this device's own copies of the answers, so also after a
 /// restart: `refused` is null while the server hasn't answered, or has and its evidence doesn't say so yet; else why it
-/// refused. Asked again, an old refusal is over. One the evidence covers and still lists the change was no deletion (it
+/// refused. Asked again, or answered another way since, an old refusal is over. One the evidence covers and still lists the change was no deletion (it
 /// was written before the server knew any): it says nothing.
 fn erases(store: &MemStore) -> serde_json::Value {
-    fn about(o: &Op) -> Option<&str> {
-        let erase = o.kind == "front.review_resolve" && o.payload["resolution"] == "erase";
-        held::parse_item(o.payload["review_id"].as_str().filter(|_| erase)?).map(|i| i.op_id)
-    }
+    let erase = |o: &Op| o.payload["resolution"] == "erase";
+    let about = |o| names(o).filter(|_| erase(o));
     let mut out = json!({});
     for (o, why) in store.issues() {
         // of a unit, the one refused for its own sake says why
         if let Some(id) = about(o)
             && (out.get(id).is_none() || why.code != crate::sync::UNIT_REFUSED)
+            && !store
+                .visible()
+                .chain(store.issues().map(|i| i.0))
+                .any(|a| a.hlc > o.hlc && !erase(a) && names(a) == Some(id))
         {
             out[id] = json!({"refused": why});
         }

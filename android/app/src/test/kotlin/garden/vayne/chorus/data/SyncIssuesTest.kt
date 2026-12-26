@@ -54,7 +54,8 @@ class SyncIssuesTest {
     private fun rowsOf(o: JSONObject) = o.keys().asSequence().associateWith { o.getString(it) }
 
     private fun issueOf(o: JSONObject) = SyncIssue(o.getString("id"), o.getString("kind"), o.getLong("at"), o.getString("code"),
-        o.getString("message"), "", o.getString("scope"), o.optString("entity_id").takeUnless { o.isNull("entity_id") }, null, o.getJSONObject("payload"))
+        o.getString("message"), "", o.getString("scope"), o.optString("entity_id").takeUnless { o.isNull("entity_id") }, null,
+        o.getJSONObject("payload"), o.optString("held").takeUnless { o.isNull("held") })
 
     @Test
     fun android_sync_issues_held_fixture_conformance() {
@@ -88,8 +89,10 @@ class SyncIssuesTest {
         assertFalse(retry(issue("remap.create", """{"new_members":0,"partial_sent":false}""").copy(code = "made_before_update")))
         assertFalse(retry(issue("remap.unpacked", "{}").copy(code = "remap_unpacked")))
         assertFalse(retry(issue("remap.create", """{"plan":{"edits":[],"trash":["s"]}}"""), held = null))
-        assertFalse(retry(issue("front.review_resolve", """{"review_id":"held:sw","resolution":"apply"}""")))
-        assertFalse(retry(issue("front.change", """{"action":"switch","replaces":["held:sw#lineage"]}""")))
+        assertFalse(retry(issue("front.review_resolve", """{"review_id":"held:sw","resolution":"apply"}""").copy(held = "sw")))
+        assertFalse(retry(issue("front.change", """{"action":"switch","replaces":["held:sw#lineage"]}""").copy(held = "sw")))
+        assertFalse(retry(issue("front.define", """{"name":"Body"}""").copy(held = "sw")))
+        assertTrue(retry(issue("front.define", """{"name":"Body"}""")))
         // everything else can still be tried again
         assertTrue(retry(issue("message.send", """{"text":"hi"}""")))
         assertTrue(retry(issue("front.change", """{"action":"switch"}""")))

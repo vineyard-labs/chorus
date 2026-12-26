@@ -55,7 +55,7 @@ internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
     val all = remember(model, chatRefresh) { model.trash.filter { it.channelId == null || shown(it.channelId) } }
     val needle = query.trim().lowercase()
     val list = rememberLazyListState()
-    val aside = rememberHeld(chorus, model, trash = true, list)
+    val aside = rememberHeld(chorus, model, trash = true, list, needle = needle)
     val held = aside.screen.section?.cards.orEmpty()
     val heldRows = if (tab == 0) held.filter { it.matches(needle) } else emptyList()
     val heldShown = tab == 0 && (heldRows.isNotEmpty() || aside.screen.acted)

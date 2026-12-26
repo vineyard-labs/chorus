@@ -124,6 +124,27 @@ class HeldPlaceTrashTest {
     private fun one(change: String, vararg asked: HeldAsked) = HeldPlacing("held:x#lineage", emptyList(), "f", 9, change, asked.toList())
     private fun ops(p: HeldPlacing, picks: Map<String, List<HeldPick>>) = "abcdefg".map { "$it" }.iterator().let { ids -> HeldPlace.ops(p, picks, "acct", true, ids::next) }
 
+    @Test fun placementLimitMatchesCore() {
+        val fixtures = File(requireNotNull(System.getProperty("chorus.fixtures")))
+        val core = requireNotNull(fixtures.parentFile).resolve("crates/chorus-core/src/sync.rs").readText()
+        val limit = Regex("""pub const MAX_UNIT: usize = (\d+);""").find(core)!!.groupValues[1]
+        val source = File("src/main/kotlin/garden/vayne/chorus/data/HeldPlace.kt").readText()
+        assertTrue(source.lineSequence().any { it.trim() == "private const val MAX_UNIT = $limit" })
+        assertTrue(source.contains("check(size <= MAX_UNIT)"))
+    }
+
+    @Test fun placementLimitIncludesBodyAndEveryAnswer() {
+        val heirs = List(62) { "m$it" }
+        val p = one("""{"action":"add","entry":{"subject_type":"member","subject_id":"kit","layer_id":"front"}}""",
+            HeldAsked("kit", heirs, false)).copy(others = listOf("held:x#restored"))
+        var ids = 0
+        fun plan(configured: Boolean) = HeldPlace.ops(p, HeldPlace.start(p), "acct", configured) { (++ids).toString() }
+        assertEquals(64, plan(true).size)
+        ids = 0
+        assertEquals("This change is too large to place in one go.", runCatching { plan(false) }.exceptionOrNull()?.message)
+        assertEquals(0, ids)
+    }
+
     @Test fun aSwitchKeepsWhatIsNotAskedAbout() {
         fun entry(id: String, type: String = "member", primary: Boolean = false, layer: String = "front") =
             """{"subject_type":"$type","subject_id":"$id","layer_id":"$layer","is_primary":$primary,"text":"$id's"}"""

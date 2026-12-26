@@ -503,8 +503,22 @@ fn held_view_says_where_a_deletion_stands() {
     assert_eq!(stands(&mut j), Some(json!({"refused": null})));
     answer(&mut j, batch, &[(22, Err("unit_refused")), (23, Err("already_applied"))]);
     assert_eq!(stands(&mut j), why("already_applied"));
+    // answered another way since: that says what the person wants now, and the refusal is over, also were it refused
+    let about = |change: &str, n: u8| {
+        json!([{"id": id(n), "kind": "front.review_resolve", "scope": scope(), "entity_id": null, "payload": {"review_id": held::item_id(change, &held::Part::Whole), "resolution": "discard"}}]).to_string()
+    };
+    let now = r#"{"now": 9001, "tz_offset_min": 0}"#;
+    j.create_batch(&about(&id(90), 30), now).unwrap();
+    assert_eq!(stands(&mut j), why("already_applied"), "of another change");
+    let out: Value = serde_json::from_str(&j.create_batch(&about(&split, 31), now).unwrap()).unwrap();
+    assert_eq!(stands(&mut j), None);
+    let sent = out["frames"].as_array().unwrap().iter().map(|f| serde_json::from_str(f.as_str().unwrap()).unwrap());
+    let batch = sent.filter_map(|f| if let Frame::Push { batch, .. } = f { Some(batch) } else { None }).next();
+    answer(&mut j, batch.expect("the later answer was sent"), &[(31, Err("forbidden"))]);
+    assert_eq!(j.op_status(&id(31)), "refused");
+    assert_eq!(stands(&mut j), None);
     // let go of in Sync issues
-    for n in 20..24 {
+    for n in (20..24).chain([31]) {
         j.0.dismiss_issue(&id(n));
     }
     assert_eq!(stands(&mut j), None);
@@ -526,6 +540,86 @@ fn held_view_says_where_a_deletion_stands() {
     arrives(&mut j, &log, 0);
     assert_eq!(ask(&mut j)["outcomes"][&split]["state"], "trash");
     assert_eq!(stands(&mut j), None);
+}
+
+/// What goes in one unit with an answer to a held change belongs to that change, though Body's `front.define` doesn't
+/// name it: refused, it is no issue of its own, and put off by a paused server it wakes no closed phone. All else is
+/// as it was before held review.
+#[test]
+fn what_goes_with_an_answer_to_a_held_change_says_so() {
+    let log = history();
+    let split = log[3].id.clone();
+    let op = |n: u8, kind: &str, entity: Option<&str>, payload: Value| json!({"id": id(n), "kind": kind, "scope": scope(), "entity_id": entity, "payload": payload});
+    let me = account();
+    let item = held::item_id(&split, &held::Part::Lineage);
+    let placing = json!([
+        op(40, "front.define", Some(&me), json!({"name": "Body"})),
+        op(
+            41,
+            "front.change",
+            Some(&me),
+            json!({"action": "switch", "entries": entries(&[&id(6)]), "effective_at": 2000, "history_only": true, "replaces": [item]})
+        ),
+        op(42, "front.review_resolve", None, json!({"review_id": item, "resolution": "replaced", "by": [id(41)]})),
+    ]);
+    // the same two ops when nothing is placed, an answer to two switches made together, and what else the server puts off
+    let poll = json!({"member_ids": [kit()], "by_member_id": kit()});
+    let rest = [
+        op(50, "front.define", Some(&me), json!({"name": "Body"})),
+        op(51, "front.change", Some(&me), json!({"action": "switch", "entries": entries(&[&id(6)])})),
+        op(
+            52,
+            "front.review_resolve",
+            None,
+            json!({"review_id": format!("{}:{}", id(6), id(7)), "resolution": "keep_a"}),
+        ),
+        op(53, "poll.nudge", Some(&id(8)), poll),
+        op(54, "member.set", Some(&id(9)), json!({"name": "Kb"})),
+        op(55, "pref.set", None, json!({"device": "", "key": "theme", "value": "dark"})),
+    ];
+    let now = r#"{"now": 9000, "tz_offset_min": 0}"#;
+    for later in [false, true] {
+        let mut j = connected(true);
+        arrives(&mut j, &log, 0);
+        // Keep within the in-flight window so every op is in these initial pushes.
+        let out =
+            [j.create_unit(&placing.to_string(), now).unwrap(), j.create_batch(&json!(rest).to_string(), now).unwrap()];
+        for o in out {
+            let o: Value = serde_json::from_str(&o).unwrap();
+            for f in o["frames"].as_array().unwrap() {
+                let Frame::Push { batch, ops, .. } = serde_json::from_str(f.as_str().unwrap()).unwrap() else {
+                    continue;
+                };
+                let said = |o: &Op| {
+                    let wait = later.then_some(60_000);
+                    let error =
+                        AckError { code: "no".into(), message: String::new(), retry: later, retry_after_ms: wait };
+                    crate::sync::AckResult {
+                        error: Some(error),
+                        ..crate::sync::AckResult::err(o.id.clone(), "", String::new(), later)
+                    }
+                };
+                j.0.on_frame(Frame::Ack { batch, results: ops.iter().map(said).collect() }, 0);
+            }
+        }
+        // the queue as a restart finds it
+        let saved = j.0.take_record_changes();
+        let mut again = host(Replica::restore("tab", 3, saved.meta, saved.ops, Some(saved.hlc_last)));
+        again.0.set_caps(vec![CAP_IDENT3.into()]);
+        for j in [&mut j, &mut again] {
+            let listed: Value = serde_json::from_str(&if later { j.held() } else { j.sync_issues() }).unwrap();
+            let listed = listed.as_array().unwrap();
+            let of = |n: u8| listed.iter().find(|i| i["id"] == id(n)).unwrap_or_else(|| panic!("{n}: {listed:?}"));
+            for n in 40..43 {
+                let got = if later { of(n)["review"] == true } else { of(n)["held"] == split };
+                assert!(got, "{later}: {}", of(n));
+            }
+            for n in 50..56 {
+                let got = if later { of(n)["review"] == false } else { of(n).get("held").is_none() };
+                assert!(got, "{later}: {}", of(n));
+            }
+        }
+    }
 }
 
 fn resolve(n: u64, seq: i64, target: &Op, resolution: &str) -> Op {
