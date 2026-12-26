@@ -71,6 +71,10 @@ export interface RecordedRemap {
   unpacked?: RemapUnpackedPart[];
 }
 
+/** When each recorded remap starts, to date a held reversal of one. */
+export const remapTimes = (source: { remaps: () => RecordedRemap[] }): Pick<RecordedRemap, 'id' | 'effective_at'>[] =>
+  source.remaps().map(({ id, effective_at }) => ({ id, effective_at }));
+
 /** Plan metadata only (id, plan, unpacked — never lineage entries) for Sync issues (D-443, REMAP_SHEET §10). */
 export const remapPlans = (source: { remaps?: () => RecordedRemap[] }): Pick<RecordedRemap, 'id' | 'plan' | 'unpacked'>[] =>
   (source.remaps?.() ?? []).map(({ id, plan, unpacked }) => ({ id, plan, unpacked }));

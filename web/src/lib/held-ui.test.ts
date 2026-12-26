@@ -152,7 +152,7 @@ describe('web_held_ui_cards_fixture_conformance', () => {
         const batch = vi.fn();
         const desk = new HeldDesk({ account: 'acct', view: () => view, words: () => model.words,
           reach: () => ({ live: c.input.status === 'live', leader: true }), remapTimes: () => [], canErase: id => erasable.has(id),
-          newId: nextId, batch, unit: vi.fn(), refused: () => null, taken: async () => false, configured: () => true });
+          newId: nextId, batch, unit: vi.fn(), refused: () => [], taken: async () => false, configured: () => true });
         desk.show(view);
         const cards = ui.cardsOf(desk.screen.section);
         const card = cards.find(x => x.id === press.op_id) ?? null;
@@ -638,7 +638,7 @@ function setupDesk() {
   const model = heldUi({ ...input, accountId: 'acct', formatDate: String, canErase: () => true });
   const app = { account: 'acct', view: () => view, words: () => model.words, reach: () => ({ live: true, leader: true }),
     remapTimes: vi.fn(() => []), canErase: vi.fn(() => true), newId: () => 'answer', batch: vi.fn(), unit: vi.fn(),
-    refused: vi.fn<() => string | null>(() => null), taken: async () => false, configured: () => true } satisfies HeldApp;
+    refused: vi.fn<() => string[]>(() => []), taken: async () => false, configured: () => true } satisfies HeldApp;
   const desk = new HeldDesk(app);
   desk.show(view);
   const cards = () => ui.cardsOf(desk.screen.section);
@@ -683,7 +683,7 @@ it('paused keeps Apply and disables Delete forever', () => {
 it('does not claim deletion on an unavailable ledger, even after refusal', () => {
   const { desk, view, card, app, show } = setupDesk();
   desk.press(ui.APPLY, card);
-  app.refused.mockReturnValue('already_erased');
+  app.refused.mockReturnValue(['already_erased']);
   show({ ...view, quarantined: true });
   expect(desk.screen.error).not.toBe(ui.ERASED_ELSEWHERE);
 });

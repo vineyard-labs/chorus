@@ -18,10 +18,10 @@ export interface HeldApp {
   /** Whether the account has a front system. */
   configured(): boolean;
   batch(ops: HeldWrite[]): void;
-  /** The server takes all of them or none. */
+  /** The server takes all of them or none; at most `MAX_UNIT`. */
   unit(ops: HeldWrite[]): void;
-  /** The code an op was refused with. */
-  refused(op: string): string | null;
+  /** The codes of those the server refused. */
+  refused(ops: string[]): string[];
   /** Whether the server has every one of them. */
   taken(ops: string[]): Promise<boolean>;
   newId(): string;
@@ -86,13 +86,14 @@ export class HeldDesk {
 
   private render(): void {
     // put back by a refusal, core's answer can be word for word the one before the press, and isn't handed in again
-    if (this.sent?.ops.some((op) => this.app.refused(op) !== null)) this.newest = this.app.view() ?? this.newest;
+    const codes = this.sent ? this.app.refused(this.sent.ops) : [];
+    if (codes.length) this.newest = this.app.view() ?? this.newest;
     const view = this.newest;
     if (!view) return;
     const section = this.list(view);
     const cards = ui.cardsOf(section);
     this.set({ section });
-    this.tell(view);
+    this.tell(view, codes);
     for (const id of [...this.going]) {
       const end = ui.goneSince(view, id);
       if (!end) continue;
@@ -130,10 +131,9 @@ export class HeldDesk {
   }
 
   /** What to say of the last press. The server's answer to it ends it. */
-  private tell(view: HeldView): void {
+  private tell(view: HeldView, codes: string[]): void {
     const s = this.sent;
     if (!s) return;
-    const codes = s.ops.map((op) => this.app.refused(op)).filter((c) => c !== null);
     if (codes.length) {
       this.sent = null;
       this.left = null;
@@ -156,7 +156,7 @@ export class HeldDesk {
     if (!s || s.taken || !(await this.app.taken(s.ops).catch(() => false)) || this.sent !== s || s.taken) return;
     s.taken = true;
     this.newest = this.app.view() ?? this.newest;
-    if (this.newest) this.tell(this.newest);
+    if (this.newest) this.tell(this.newest, this.app.refused(s.ops));
   }
 
   /** A banner or a row in Notifications led here, the `at`th time (0: nothing did). Once for each. */
@@ -233,6 +233,7 @@ export class HeldDesk {
       const now = new Map(view ? ui.cardsOf(this.list(view, true)).map((c) => [c.id, c]) : []);
       if (!cards.every((c) => { const n = now.get(c.id); return n && !n.disabled && !n.deleting && ui.changeOf(n) === ui.changeOf(c); })) throw new Stop(ui.CHANGED);
       const written = ops(cards, () => this.app.newId());
+      if (unit && written.length > ui.MAX_UNIT) throw new Stop(ui.TOO_LARGE);
       if (unit) this.app.unit(written);
       else this.app.batch(written);
       const about = cards.map((c) => c.id);

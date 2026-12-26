@@ -1,137 +1,119 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { held } from '../held-state.svelte';
+  // "Waiting for you" at the top of Front history (IDENTITY §8.5; Android WaitingForYou.kt). What it says comes from
+  // `held-ui.ts`, what a press does from `held-desk.ts`; here are only the list, the focus and the timer.
+  import { onDestroy, tick } from 'svelte';
   import { heldApp, heldWords } from '../held-app';
   import { HeldDesk, off, type HeldScreen } from '../held-desk';
+  import { held } from '../held-state.svelte';
   import * as ui from '../held-ui';
+  import { folded } from '../sync-issues';
   import { sync, type Projection } from '../sync/client';
+  import HeldQuestions from './HeldQuestions.svelte';
   import Button from './kit/Button.svelte';
-  import Sheet from './Sheet.svelte';
 
-  let { projection, deepLinked = false, onback }: {
-    projection: Projection; dark?: boolean; deepLinked?: boolean; onback?: () => void;
-  } = $props();
+  let { projection, deepLinked = false, onback }: { projection: Projection; deepLinked?: boolean; onback?: () => void } = $props();
   const words = $derived(heldWords(projection));
-  const desk = new HeldDesk(heldApp(() => words), false, s => screen = s);
-  let screen = $state.raw<HeldScreen>(desk.screen);
-  const section = $derived(screen.section);
-  const ask = $derived(screen.ask);
+  let screen = $state.raw<HeldScreen | null>(null);
+  const desk = new HeldDesk(heldApp(() => words), false, (s) => (screen = s));
+  const section = $derived(screen?.section ?? null);
+  const cards = $derived(ui.cardsOf(section));
   let heading = $state<HTMLElement>();
   let expanded = $state<string[]>([]);
+
+  // the connection says why something can't be deleted, and no projection shows it
   let reach = $state('');
-  $effect(() => sync.subscribe(() => { reach = sync.status + sync.isLeader; }));
   $effect(() => {
-    void reach;
-    desk.show(held.view);
+    const look = () => { reach = `${sync.status} ${sync.isLeader}`; };
+    look();
+    return sync.subscribe(look);
   });
-  let visit = 0;
-  $effect(() => desk.linked(deepLinked ? ++visit : 0));
+  $effect(() => { void reach; desk.show(held.view); });
+  let visits = 0;
+  $effect(() => desk.linked(deepLinked ? ++visits : 0));
+  onDestroy(() => desk.leave());
+
+  // not under an open sheet: it keeps the focus, and gives it back when it goes
+  const focus = $derived(screen?.ask ? null : screen?.focus ?? null);
   $effect(() => {
-    const focus = screen.focus;
     if (!focus) return;
+    const { card, top } = focus;
     void tick().then(() => {
-      if (focus !== desk.screen.focus) return;
-      const target = (focus.card && document.getElementById('waiting-' + focus.card)) || heading;
+      const target = (card && document.getElementById(`held-${card}`)) || heading;
       target?.focus({ preventScroll: true });
-      target?.scrollIntoView({ block: focus.top ? 'start' : 'nearest' });
+      target?.scrollIntoView({ block: top ? 'start' : 'nearest' });
       desk.focused();
     });
   });
-  const said = $derived(screen.said);
+
+  const said = $derived(screen?.said ?? null);
   $effect(() => {
-    if (!said) return;
-    const timer = said === ui.SAVING ? setInterval(() => void desk.follow(), 1000) : setTimeout(() => desk.quiet(), 10000);
-    return () => clearTimeout(timer);
+    if (said === null) return;
+    // what is stored changes a moment after the list does
+    if (said === ui.SAVING) { const t = setInterval(() => void desk.follow(), 1000); return () => clearInterval(t); }
+    const t = setTimeout(() => desk.quiet(), 10_000);
+    return () => clearTimeout(t);
   });
-  $effect(() => () => desk.leave());
 </script>
 
-{#if section && ui.appears(section, deepLinked || screen.acted)}
-  <section class="waiting" aria-labelledby="held-heading">
+{#if section && ui.appears(section, deepLinked || !!screen?.acted)}
+  <section class="held" aria-labelledby="held-heading">
     <h2 id="held-heading" tabindex="-1" bind:this={heading}>{ui.TITLE}</h2>
-    {#each section.banners as line}<p class="notice">{line}</p>{/each}
-    <div role="status">{screen.said ?? ''}</div>
-    <div role="alert">{screen.error ?? ''}</div>
-    {#if section.empty}<p>{section.empty}</p>{/if}
+    {#each section.banners as line (line)}<p class="note">{line}</p>{/each}
+    {#if section.empty}<p class="quiet">{section.empty}</p>{/if}
+    {#if !cards.length && !section.quarantined}
+      <div class="actions"><Button size="sm" onclick={() => { desk.leave(); onback?.(); }}>Back to Front history</Button></div>
+    {/if}
     {#if section.bulk}
       <div class="actions">
-        {#if section.bulk.applyAll}<Button size="sm" variant="soft" onclick={() => desk.press(ui.APPLY_ALL, null, ui.cardsOf(section))}>{ui.APPLY_ALL}</Button>{/if}
-        <Button size="sm" variant="quiet" onclick={() => desk.press(ui.DISCARD_ALL, null, ui.cardsOf(section))}>{ui.DISCARD_ALL}</Button>
+        {#if section.bulk.applyAll}<Button size="sm" variant="soft" onclick={() => desk.press(ui.APPLY_ALL, null, cards)}>{ui.APPLY_ALL}</Button>{/if}
+        <Button size="sm" variant="danger-soft" onclick={() => desk.press(ui.DISCARD_ALL, null, cards)}>{ui.DISCARD_ALL}</Button>
       </div>
-      {#if section.bulk.note}<p>{section.bulk.note}</p>{/if}
+      {#if section.bulk.note}<p class="quiet">{section.bulk.note}</p>{/if}
     {/if}
-    {#each section.groups as group}
-      <div class="actions">
-        <h3>{group.device}</h3>
-        {#if group.apply}<Button size="sm" aria-label={group.apply + ' · ' + group.device} onclick={() => desk.press(group.apply!, null, group.cards)}>{group.apply}</Button>{/if}
-      </div>
+    {#each section.groups as group (group.cards[0].id)}
+      <h3>{group.device}</h3>
+      {#if group.apply}
+        <div class="actions"><Button size="sm" aria-label="{group.apply}, {group.device}" onclick={() => desk.press(group.apply!, null, group.cards)}>{group.apply}</Button></div>
+      {/if}
       {#each group.cards as card (card.id)}
-        <article id={'waiting-' + card.id} tabindex="-1" aria-label={card.title}>
+        {@const list = folded(card.changes, expanded.includes(card.id))}
+        <article id="held-{card.id}" tabindex="-1" aria-label={card.title}>
           <strong>{card.title}</strong>
-          <p class="meta">{card.meta}</p>
-          {#each card.changes.slice(0, expanded.includes(card.id) ? undefined : 4) as line}<p>{line}</p>{/each}
-          {#if card.changes.length > 4 && !expanded.includes(card.id)}
-            <Button size="sm" onclick={() => expanded = [...expanded, card.id]}>Show all {card.changes.length}</Button>
-          {/if}
+          <p class="quiet">{card.meta}</p>
+          {#each list.visible as line, i (i)}<p>{line}</p>{/each}
+          {#if list.all}<div class="actions"><Button size="sm" variant="quiet" aria-label="Show all {list.all}, {card.title}" onclick={() => (expanded = [...expanded, card.id])}>Show all {list.all}</Button></div>{/if}
           {#if card.plan}<p>{card.plan}</p>{/if}
-          {#each card.reasons as line}<p>{line}</p>{/each}
-          {#if card.deleting || card.problem}<p role="status">{card.problem ?? ui.DELETING}</p>{/if}
+          {#each card.reasons as line (line)}<p>{line}</p>{/each}
+          {#if card.deleting}<p>{ui.DELETING}</p>{:else if card.problem}<p class="problem">{card.problem}</p>{/if}
           <div class="actions">
-            {#each ui.actions(card) as label, i}
-              <Button size="sm" variant={i ? 'neutral' : 'soft'} disabled={off(card)} onclick={() => desk.press(label, card)}>{label}</Button>
+            {#each ui.actions(card) as label, i (label)}
+              <Button size="sm" variant={i ? 'neutral' : 'soft'} disabled={off(card)} aria-label="{label}, {card.title}" onclick={() => desk.press(label, card)}>{label}</Button>
             {/each}
-            {#if ui.hasMore(card)}<Button size="sm" variant="quiet" disabled={card.deleting} onclick={() => desk.press(ui.MORE, card)}>More</Button>{/if}
+            {#if ui.hasMore(card)}<Button size="sm" variant="quiet" disabled={card.deleting} aria-label="{ui.MORE}, {card.title}" onclick={() => desk.press(ui.MORE, card)}>{ui.MORE}</Button>{/if}
           </div>
         </article>
       {/each}
     {/each}
-    {#if deepLinked || (screen.acted && section.empty)}<Button variant="quiet" onclick={() => { desk.leave(); onback?.(); }}>Back to Front history</Button>{/if}
+    <!-- over the list, wherever in it one is; there before the words are, or a screen reader would not hear them come -->
+    <div class="said"><div role="status">{screen?.said ?? ''}</div><div role="alert" class="problem">{screen?.error ?? ''}</div></div>
   </section>
 {/if}
 
-{#if ask?.kind === 'more'}
-  {@const card = ask.card}
-  <Sheet title={card.title} onclose={() => desk.close()}>
-    {#each card.planAll as line}<p>{line}</p>{/each}
-    {#if card.whyNot}<p>{card.whyNot}</p>{/if}
-    {#each ui.more(card) as label}
-      <Button block variant={label === ui.ERASE ? 'danger-soft' : 'neutral'} disabled={off(card) || (label === ui.ERASE && card.eraseOff)}
-        onclick={() => desk.press(label, card)}>{label}</Button>
-    {/each}
-  </Sheet>
-{:else if ask && ask.kind !== 'place'}
-  {@const q = ask.kind === 'aside' ? ask.question : ask.kind === 'discardAll' ? ui.DISCARD_ASK : ask.kind === 'erase' ? ui.ERASE_ASK : ui.upToAsk(ask.card)}
-  {@const label = ask.kind === 'aside' ? ui.SET_ASIDE : ask.kind === 'discardAll' ? ui.DISCARD_ALL : ask.kind === 'erase' ? ui.ERASE : ui.APPLY}
-  <Sheet title={q.title} onclose={() => desk.close()}>
-    {#if ask.kind === 'aside' && q.choices.length}
-      {@const aside = ask}
-      {#each q.choices as choice, i}
-        <label><input type="radio" name="aside" checked={aside.release === !!i} onchange={() => desk.choose({ ...aside, release: !!i })} /> {choice}<br />{q.lines[i]}</label>
-      {/each}
-    {:else}
-      {#each q.lines as line}<p>{line}</p>{/each}
-    {/if}
-    {#snippet footer()}
-      <div class="actions">
-        <Button onclick={() => desk.close()}>Cancel</Button>
-        <Button variant={label === ui.ERASE || label === ui.DISCARD_ALL ? 'danger' : 'primary'} onclick={() => desk.confirm()}>{label}</Button>
-      </div>
-    {/snippet}
-  </Sheet>
-{/if}
+{#if screen?.ask}<HeldQuestions {desk} ask={screen.ask} />{/if}
 
 <style>
-  .waiting, article { display: grid; gap: var(--s-2); min-width: 0; overflow-wrap: anywhere; }
-  article { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--s-4); }
+  .held { display: grid; gap: var(--s-2); min-width: 0; overflow-wrap: anywhere; }
+  .held > * { min-width: 0; }
   h2, h3, p { margin: 0; }
-  h2, article { scroll-margin-block: 5rem; }
-  h2 { font-size: var(--fs-lg); }
-  h3 { font-size: var(--fs-md); }
-  .actions { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
-  .actions :global(.btn) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-  .meta { color: var(--ink-2); font-size: var(--fs-sm); }
-  .notice { color: var(--warn); }
-  [role=alert] { color: var(--danger); }
-  [role]:empty { display: none; }
-  label { display: block; padding: var(--s-3); }
+  h2 { font-size: var(--fs-lg); scroll-margin-top: var(--s-4); }
+  h3 { margin-top: var(--s-1); color: var(--accent); font-size: var(--fs-sm); font-weight: 600; }
+  article { display: grid; gap: 6px; padding: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); scroll-margin-block: 6rem; }
+  p { font-size: 14px; line-height: 1.4; }
+  .quiet { color: var(--ink-3); font-size: var(--fs-sm); }
+  .note { padding: 10px var(--s-3); border-radius: var(--r-row); background: color-mix(in srgb, var(--warn) 12%, var(--surface)); }
+  .problem { color: var(--danger); }
+  .actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+  .actions :global(.btn) { max-width: 100%; padding-block: var(--s-1); overflow-wrap: anywhere; }
+  .said { position: fixed; left: 50%; bottom: calc(76px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 20; width: max-content; max-width: min(420px, calc(100vw - 32px)); pointer-events: none; }
+  .said > :not(:empty) { padding: 10px var(--s-4); border-radius: 19px; background: var(--surface-3); box-shadow: var(--shadow-pop); font-size: 14px; line-height: 1.4; }
 </style>

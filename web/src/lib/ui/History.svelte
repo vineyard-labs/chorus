@@ -145,7 +145,7 @@
     <div class="fronts">{#each fronts as f (f.id)}<button class:on={f.id === front} aria-pressed={f.id === front} onclick={() => { frontingUi.front = f.id; shown = 200; }}>{f.name}</button>{/each}</div>
   {/if}
   <ReviewRow count={(configured ? named?.reviews ?? [] : projection.reviews?.[sync.accountId] ?? []).filter((r) => !projection.rows.front_review?.[r.id]?.fields?.resolution).length} front={configured ? front : ''} />
-  <WaitingForYou {projection} {dark} deepLinked={deepLinkedWaiting} onback={() => { deepLinkedWaiting = false; router.go('/history'); }} />
+  <WaitingForYou {projection} deepLinked={deepLinkedWaiting} onback={() => { deepLinkedWaiting = false; router.go('/history'); document.getElementById('main-content')?.focus(); }} />
 
   <div class="timeline" aria-label="Who was present" aria-busy={loading}>
     <div class="axis">

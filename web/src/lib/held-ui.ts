@@ -87,6 +87,9 @@ export const DELETED = 'Deleted forever.';
 export const SAVING = 'Saving…';
 /** The remap sheet's words, for one change among several. */
 export const CHANGED = 'Something changed while you were looking. Nothing was changed; check it over again.';
+/** Core's: more ops than this can't stand or fall together. */
+export const MAX_UNIT = 64;
+export const TOO_LARGE = 'This change is too large to place in one go.';
 const ASIDE_EMPTY = 'Nothing set aside.';
 const EMPTY = 'Nothing waiting for you.';
 const RETURNS = 'Returns to Waiting for you in Front history.';
