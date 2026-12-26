@@ -2911,6 +2911,7 @@ fn held_erase_long_history_budget() {
         let named = &waiting[150..];
         let mut placed = switch_op(&s1, 250_000, &kb, t + 1000);
         placed.v = 2;
+        placed.payload["history_only"] = true.into();
         placed.payload["replaces"] =
             named.iter().map(|op| core_held::item_id(op, &core_held::Part::Lineage)).collect::<Vec<_>>().into();
         push(&conn, &s1, placed, t, false);
