@@ -183,12 +183,15 @@ if [ "$IMPORT" = 1 ]; then
   say "Importing data"
   snap="$(find "$HERE/import" -mindepth 1 -maxdepth 1 -type d -name 'chorus-*' 2> /dev/null | sort | tail -n1)"
   [ -n "$snap" ] && [ -f "$snap/manifest.json" ] || fail "no snapshot in $HERE/import (pack with -WithData)"
+  old_data=()
   if [ -e "$OPT/data/chorus.db" ]; then
     [ "$REPLACE" = 1 ] || fail "$OPT/data already has a database; add --replace-data to set it aside and import"
     aside="$OPT/data.before-import-$(date +%Y%m%d-%H%M%S)"
     mv "$OPT/data" "$aside"
     install -d -o chorus -g chorus -m 750 "$OPT/data"
     warn "the previous data is in $aside"
+    # its purge.log names what people deleted for good after the snapshot (docs/OPS.md, D-555)
+    old_data=(--old-data "$aside")
   fi
   # The work tree holds plaintext, one directory below a 0755 /opt: create it owner-only BEFORE
   # anything is copied into it, and copy the bundle into a subdirectory so `cp -a` (whose Windows
@@ -197,7 +200,8 @@ if [ "$IMPORT" = 1 ]; then
   rm -rf "$work"
   install -d -o chorus -g chorus -m 700 "$work"
   cp -a "$HERE/import" "$work/in" && chown -R chorus:chorus "$work/in"
-  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/in/$(basename "$snap")" --into "$work/restored"; then
+  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/in/$(basename "$snap")" --into "$work/restored" \
+      ${old_data[@]+"${old_data[@]}"}; then
     rm -rf "$work"
     fail "the snapshot didn't verify; nothing was imported"
   fi
