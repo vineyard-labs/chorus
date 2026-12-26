@@ -73,6 +73,8 @@ Updating
   By hand: pwsh scripts/pack-linux.ps1, copy, unpack over the old folder, sudo bash install.sh
   The service restarts with the new program; schema migrations run by themselves after an
   automatic backup.
+  Before anything is replaced, the new program is asked whether it may use the data. Once the data has held changes,
+  an older program can't, and an older copy of the database must never be put back: docs/OPS.md section 6.
 
 
 On the public internet (unlike the PC, which only the tailnet could reach)

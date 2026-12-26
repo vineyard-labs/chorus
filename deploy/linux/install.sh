@@ -39,7 +39,7 @@ TOML="$ETC/chorus.toml"
 UNIT=/etc/systemd/system/chorus.service
 EXE="$OPT/app/chorus-server"
 
-# ── importing data: scripts/test_install_sh.py runs the functions from here to the end mark ──
+# ── functions: scripts/test_install_sh.py runs what is from here to the end mark ──
 IMPORT_WORK="$OPT/import-work"
 # there while the data directory is being replaced; it names where the previous one goes
 IMPORT_SWAP="$OPT/import-swap"
@@ -86,7 +86,7 @@ interrupted_swap() {
 
 import_data() {
   local snap work aside="" old_data=()
-  snap="$(find "$HERE/import" -mindepth 1 -maxdepth 1 -type d -name 'chorus-*' 2> /dev/null | sort | tail -n1)"
+  snap="$(import_snapshot)"
   [ -n "$snap" ] && [ -f "$snap/manifest.json" ] || fail "no snapshot in $HERE/import (pack with -WithData)"
   # the data is read, and then moved: nothing may write it meanwhile
   systemctl stop chorus 2> /dev/null || true
@@ -139,7 +139,74 @@ import_data() {
   # It is the operator's own file: named, never deleted by this script.
   warn "delete the unpacked bundle directory and its import/ now: they still hold a plaintext copy of the data"
 }
-# ── end of importing data ──
+
+import_snapshot() {
+  find "$HERE/import" -mindepth 1 -maxdepth 1 -type d -name 'chorus-*' 2> /dev/null | sort | tail -n1
+}
+
+# Stop the service and ask the new program whether it may use the data, and what is to be imported (D-556). Until
+# here nothing has moved, so a no leaves the server as it was.
+stop_and_ask() {
+  local was_running=0 snap no=""
+  if systemctl is-active --quiet chorus; then was_running=1; fi
+  systemctl stop chorus 2> /dev/null || true
+  if systemctl is-active --quiet chorus; then
+    rm -rf "$OPT/app.new"
+    fail "chorus is still running; nothing was changed"
+  fi
+  # as the service's user, so that nothing in its data becomes root's
+  runuser -u chorus -- "$OPT/app.new/chorus-server" --config "$TOML" may-use --data "$OPT/data" || no="the data in $OPT/data"
+  if [ -z "$no" ] && [ "$IMPORT" = 1 ]; then
+    snap="$(import_snapshot)"
+    if [ -n "$snap" ]; then
+      "$OPT/app.new/chorus-server" --config "$TOML" may-use --data "$snap" || no="the snapshot $snap"
+    fi
+  fi
+  [ -n "$no" ] || return 0
+  rm -rf "$OPT/app.new"
+  if [ "$was_running" = 1 ]; then systemctl start chorus || true; fi
+  fail "this program can't use $no (why is above); nothing was changed"
+}
+
+# Whether the data has the mark that only a program with held changes may use it (its name lies in the file as it is).
+uses_held_changes() {
+  grep -aqs held_activated_seq "$OPT/data/chorus.db" "$OPT/data/chorus.db-wal" "$OPT/data/chorus.db.before-rebuild"
+}
+
+# The new program has not answered yet: show the log and how to go on, then stop.
+not_running() {
+  journalctl -u chorus -n 40 --no-pager >&2 || true
+  if uses_held_changes; then
+    warn "this data uses held changes. Keep $OPT/data as it is and go forward (docs/OPS.md section 5):"
+    note "  Install a bundle with the fix. Never put back a copy of the database from before (pre-migrate-*.db):"
+    note "  what everybody wrote since would be lost. Never start an older program on this data."
+    if [ -d "$OPT/app.old" ] &&
+      runuser -u chorus -- "$OPT/app.old/chorus-server" --config "$TOML" may-use --data "$OPT/data" > /dev/null 2>&1; then
+      note "  The previous program can use this data as it is now. To run it until then:"
+      note "  systemctl stop chorus; rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl reset-failed chorus; systemctl start chorus"
+    fi
+  elif [ -d "$OPT/app.old" ]; then
+    warn "the previous program is kept in $OPT/app.old. To go back to it (docs/OPS.md section 5):"
+    note "  1. systemctl stop chorus"
+    note "  2. Only if the log above says the database was migrated or its projections were rebuilt:"
+    note "     set it aside WITH its -wal and -shm files (a leftover -wal damages the copy you put back),"
+    # the copy this install's first start took (the first one newer than what was there before);
+    # a later restart may have copied the already-migrated database, which the old program refuses
+    first_copy="$(ls -1 "$OPT"/backups/pre-migrate-*.db 2> /dev/null | sort | awk -v b="$copy_before" '$0 > b' | head -n 1)"
+    note "     then put back the copy taken before this install migrated or rebuilt it:"
+    note "     mkdir $OPT/data/migrated-aside && mv $OPT/data/chorus.db* $OPT/data/migrated-aside/"
+    if [ -n "$first_copy" ]; then
+      note "     cp -p $first_copy $OPT/data/chorus.db"
+    else
+      note "     cp -p $OPT/backups/pre-migrate-<time>.db $OPT/data/chorus.db   (the first one taken today)"
+    fi
+    note "     chown chorus:chorus $OPT/data/chorus.db"
+    note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl reset-failed chorus; systemctl start chorus"
+    note "  (Upgrading again later rebuilds automatically when needed; docs/OPS.md section 5.)"
+  fi
+  fail "$1"
+}
+# ── end of functions ──
 
 DOMAIN="" EMAIL="" NTFY="" IMPORT=0 REPLACE=0 CADDY=1 TAILNET=0 CF_TOKEN_FILE=""
 while [ $# -gt 0 ]; do
@@ -229,19 +296,17 @@ install -d -o chorus -g chorus -m 750 "$OPT/data" "$OPT/backups"
 ok "chorus user, $OPT/{app,data,backups}, $ETC"
 
 say "Program"
-was_running=0
-systemctl is-active --quiet chorus && was_running=1
 rm -rf "$OPT/app.new"
 cp -a "$HERE/app" "$OPT/app.new"
 chown -R root:root "$OPT/app.new"
 chmod -R u=rwX,go=rX "$OPT/app.new"
 chmod 755 "$OPT/app.new/chorus-server"
 "$OPT/app.new/chorus-server" --help > /dev/null 2>&1 || fail "the new chorus-server doesn't run on this machine"
-[ "$was_running" = 1 ] && systemctl stop chorus
+stop_and_ask
 rm -rf "$OPT/app.old"
 [ -d "$OPT/app" ] && mv "$OPT/app" "$OPT/app.old"
 mv "$OPT/app.new" "$OPT/app"
-# app.old stays until the new service is up and answering (see "Service" below): it is the way back
+# app.old stays until the new service is up and answering (see "Service" below, and not_running)
 ok "$("$EXE" --version 2>/dev/null || echo chorus-server) in $OPT/app"
 
 say "Settings"
@@ -294,30 +359,6 @@ fill "$HERE/files/chorus.service" > "$TMP/chorus.service"
 install -m 644 "$TMP/chorus.service" "$UNIT"
 systemctl daemon-reload
 systemctl enable -q chorus
-# The new program has not answered yet: show the log and how to go back, then stop.
-not_running() {
-  journalctl -u chorus -n 40 --no-pager >&2 || true
-  if [ -d "$OPT/app.old" ]; then
-    warn "the previous program is kept in $OPT/app.old. To go back to it (docs/OPS.md section 5):"
-    note "  1. systemctl stop chorus"
-    note "  2. Only if the log above says the database was migrated or its projections were rebuilt:"
-    note "     set it aside WITH its -wal and -shm files (a leftover -wal damages the copy you put back),"
-    # the copy this install's first start took (the first one newer than what was there before);
-    # a later restart may have copied the already-migrated database, which the old program refuses
-    first_copy="$(ls -1 "$OPT"/backups/pre-migrate-*.db 2> /dev/null | sort | awk -v b="$copy_before" '$0 > b' | head -n 1)"
-    note "     then put back the copy taken before this install migrated or rebuilt it:"
-    note "     mkdir $OPT/data/migrated-aside && mv $OPT/data/chorus.db* $OPT/data/migrated-aside/"
-    if [ -n "$first_copy" ]; then
-      note "     cp -p $first_copy $OPT/data/chorus.db"
-    else
-      note "     cp -p $OPT/backups/pre-migrate-<time>.db $OPT/data/chorus.db   (the first one taken today)"
-    fi
-    note "     chown chorus:chorus $OPT/data/chorus.db"
-    note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl reset-failed chorus; systemctl start chorus"
-    note "  (Upgrading again later rebuilds automatically when needed; docs/OPS.md section 5.)"
-  fi
-  fail "$1"
-}
 # the newest pre-migration copy before this start, so a failure can name the copy this start takes
 copy_before="$(ls -1 "$OPT"/backups/pre-migrate-*.db 2> /dev/null | sort | tail -n 1 || true)"
 # a start limit tripped by an earlier failed attempt would refuse this restart without a word

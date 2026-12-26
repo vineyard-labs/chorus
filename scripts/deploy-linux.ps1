@@ -25,11 +25,17 @@ if (-not $tar) { throw 'no bundle to send' }
 Write-Host "== $($tar.Name) -> $Remote" -ForegroundColor Cyan
 scp -q $tar.FullName "${Remote}:/root/chorus-update.tar.gz"
 if ($LASTEXITCODE) { throw 'copy failed' }
-# install.sh keeps the domain, the tailnet setup and the data from the last install
-$remoteScript = 'set -e; rm -rf /root/chorus-update; mkdir /root/chorus-update; ' +
+scp -q (Join-Path $PSScriptRoot 'ask-linux-bundle.sh') "${Remote}:/root/chorus-ask.sh"
+if ($LASTEXITCODE) { throw 'copy failed' }
+# Before the bundle's own install.sh, which may be older than the question: may its program use the live data (D-556)?
+$ask = 'set -e; rm -rf /root/chorus-update; mkdir /root/chorus-update; ' +
     'tar xzf /root/chorus-update.tar.gz -C /root/chorus-update; ' +
-    'bash /root/chorus-update/chorus/install.sh; ' +
-    'rm -rf /root/chorus-update /root/chorus-update.tar.gz'
+    'bash /root/chorus-ask.sh /root/chorus-update/chorus /opt/chorus/data'
+ssh $Remote $ask
+if ($LASTEXITCODE) { throw "this bundle may not be installed on $Remote (why is above); nothing was changed there" }
+# install.sh keeps the domain, the tailnet setup and the data from the last install
+$remoteScript = 'set -e; bash /root/chorus-update/chorus/install.sh; ' +
+    'rm -rf /root/chorus-update /root/chorus-update.tar.gz /root/chorus-ask.sh'
 ssh $Remote $remoteScript
 if ($LASTEXITCODE) { throw "install.sh failed on $Remote (its output above says how far it got)" }
 $server = ssh $Remote 'curl -fsS http://127.0.0.1:5250/api/v1/server'
