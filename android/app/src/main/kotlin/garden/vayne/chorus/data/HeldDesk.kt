@@ -237,6 +237,7 @@ internal class HeldDesk(private val app: HeldApp, private val trash: Boolean = f
         catch (e: Exception) {
             val why = when (e.message) {
                 RemapDraft.CHANGED -> HeldUi.CHANGED
+                HeldPlace.TOO_LARGE -> HeldPlace.TOO_LARGE
                 in HeldUi.NOT_ERASABLE -> e.message
                 else -> "Nothing was changed. ${e.message.orEmpty()}".trim()
             }

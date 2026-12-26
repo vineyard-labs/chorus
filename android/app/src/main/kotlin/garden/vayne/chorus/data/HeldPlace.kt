@@ -25,6 +25,7 @@ internal data class HeldPlacing(val item: String, val others: List<String>, val 
  */
 internal object HeldPlace {
     const val WHO = "Pick who this was."
+    const val TOO_LARGE = "This change is too large to place in one go."
     private val OWN = setOf("based_on", "notify")
 
     /** Those of [heirs] in the order the change names them. */
@@ -79,7 +80,11 @@ internal object HeldPlace {
     fun ops(p: HeldPlacing, picks: Map<String, List<HeldPick>>, account: String, configured: Boolean, next: () -> String): List<RemapOp> {
         check(problem(p, picks) == null) { WHO }
         val changes = replacements(p, picks)
-        val define = if (configured || changes.isEmpty()) null else RemapOp(next(), "front.define", account, JSONObject().put("name", "Body"))
+        val needsBody = !configured && changes.isNotEmpty()
+        // Count the entire unit before allocating ids. Core enforces sync::MAX_UNIT at the write.
+        val size = changes.size + 1 + p.others.size + (if (needsBody) 1 else 0)
+        check(size <= 64) { TOO_LARGE }
+        val define = if (needsBody) RemapOp(next(), "front.define", account, JSONObject().put("name", "Body")) else null
         val placed = changes.map { RemapOp(next(), "front.change", p.front ?: account, it) }
         fun answer(item: String) = JSONObject().put("review_id", item)
         return listOfNotNull(define) + placed +
