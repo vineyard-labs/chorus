@@ -65,27 +65,6 @@ export const ERASED_ELSEWHERE = 'This change was deleted forever on another devi
 export const NOT_ERASED = 'It became part of your history on another device.';
 export const HELD_REFUSED = 'Not saved. Look at it again in Waiting for you.';
 
-const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
-
-/** The held change an item is of: a held item's id is `held:<op>`, or `held:<op>#<reason>`. */
-const heldOp = (item: unknown): string | null => (typeof item === 'string' && item.startsWith('held:') ? item.slice('held:'.length).split('#')[0] : null);
-
-/** The held change an issue is about: an answer to it, or what was to take its place. */
-function about(issue: SyncIssue): string | null {
-  if (issue.kind === 'front.review_resolve') return heldOp(issue.payload.review_id);
-  if (issue.kind === 'front.change') return strings(issue.payload.replaces).map(heldOp).find((op) => op !== null) ?? null;
-  return null;
-}
-
-/** The same, for one among the others: placing a change can define the account's body on the spot, in one unit with what
- *  takes the change's place (D-547). Core lists the two one after the other, and only one of a unit has a reason of its own. */
-function aboutAmong(issues: SyncIssue[], n: number): string | null {
-  const issue = issues[n];
-  if (issue.kind !== 'front.define') return about(issue);
-  const next = issues.slice(n + 1).find((i) => i.kind === 'front.change' && i.entity_id === issue.entity_id);
-  return next && [issue.code, next.code].includes('unit_refused') ? about(next) : null;
-}
-
 /** The server's own words, if it gave any, as a sentence: a code is not one of them. */
 function sentence(message: string): string[] {
   const text = message.trim().replace(/\.+$/, '');
@@ -138,8 +117,8 @@ export function syncIssueCards(input: SyncIssueCardInput): SyncIssueCard[] {
   const name = (id: unknown) => input.names[String(id)] ?? 'Someone';
   const group = (id: unknown) => input.groups[String(id)] ?? 'a group';
   const grouped = new Map<string, { op: string | null; issues: SyncIssue[] }>();
-  input.issues.forEach((issue, n) => {
-    const op = aboutAmong(input.issues, n);
+  input.issues.forEach((issue) => {
+    const op = issue.held ?? null;
     const key = op === null ? `issue ${issue.id}` : `change ${op}`;
     grouped.set(key, { op, issues: [...(grouped.get(key)?.issues ?? []), issue] });
   });

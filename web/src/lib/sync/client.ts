@@ -29,6 +29,8 @@ export type { Status } from './lifecycle';
 export const WINDOW_DAYS = 90;
 
 export interface SyncIssue {
+  /** Core groups the refused answers and replacements, including Body, by change. */
+  held?: string;
   id: string;
   kind: string;
   scope: string;

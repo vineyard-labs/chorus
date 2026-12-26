@@ -26,7 +26,7 @@ const fixture = JSON.parse(readFileSync(new URL('../../../fixtures/identity/held
 const none = { names: {}, groups: {}, remaps: [], held_ops: {}, held_on: true };
 
 describe('web_sync_issues_held_fixture_conformance', () => {
-  it('has the cases', () => expect(fixture.cases.length).toBeGreaterThanOrEqual(21));
+  it('has the cases', () => expect(fixture.cases.length).toBeGreaterThanOrEqual(22));
 
   it.each(fixture.cases.map((c) => [c.name, c] as const))('%s', (_, c) => {
     const cards = syncIssueCards({ ...c.input, held_on: true });
@@ -36,8 +36,8 @@ describe('web_sync_issues_held_fixture_conformance', () => {
 });
 
 it('a held change refused in several ways is one card, in the first one\'s place, titled by the worst', () => {
-  const answer = (id: string, code = 'forbidden') => ({ ...issue('front.review_resolve', { review_id: 'held:sw#late', resolution: 'apply' }), id, code });
-  const placed = (id: string, code = 'forbidden') => ({ ...issue('front.change', { action: 'switch', replaces: ['held:sw#lineage'] }), id, code });
+  const answer = (id: string, code = 'forbidden') => ({ ...issue('front.review_resolve', { review_id: 'held:sw#late', resolution: 'apply' }), id, code, held: 'sw' });
+  const placed = (id: string, code = 'forbidden') => ({ ...issue('front.change', { action: 'switch', replaces: ['held:sw#lineage'] }), id, code, held: 'sw' });
   const title = (issues: SyncIssue[]) => syncIssueCards({ ...none, issues }).map((c) => [c.ids.join(), c.title]);
   expect(title([answer('1'), issue('message.create'), placed('2')])).toEqual([['1,2', 'Change not saved'], ['i', 'Message not sent']]);
   expect(title([answer('1'), placed('2', 'already_applied')])).toEqual([['1,2', 'Change not deleted']]);
@@ -48,14 +48,15 @@ it('a held change refused in several ways is one card, in the first one\'s place
 });
 
 it('a body defined on the spot goes with the change it was placed for', () => {
-  const at = (id: string, kind: string, code: string, payload: Record<string, unknown>) => ({ ...issue(kind, payload), id, code, entity_id: 'acct' });
+  const at = (id: string, kind: string, code: string, payload: Record<string, unknown>) => ({ ...issue(kind, payload), id, code, held: 'sw', entity_id: 'acct' });
   const define = (id: string, code: string) => at(id, 'front.define', code, { name: 'Body' });
   const placed = (id: string, code: string) => at(id, 'front.change', code, { action: 'switch', replaces: ['held:sw#lineage'] });
   const cards = (issues: SyncIssue[]) => syncIssueCards({ ...none, issues }).map((c) => [c.ids.join(), c.title, c.retry]);
   expect(cards([define('1', 'unit_refused'), placed('2', 'already_erased')])).toEqual([['1,2', 'Change not placed', false]]);
   expect(cards([define('1', 'forbidden'), placed('2', 'unit_refused')])).toEqual([['1,2', 'Change not saved', false]]);
+  expect(cards([placed('1', 'forbidden'), define('2', 'unit_refused')])).toEqual([['1,2', 'Change not saved', false]]);
   // one refused for itself, with a placing refused for itself later, are two things
-  expect(cards([define('1', 'forbidden'), placed('2', 'forbidden')])).toEqual([['1', 'front define not saved', true], ['2', 'Change not saved', false]]);
+  expect(cards([{ ...define('1', 'forbidden'), held: undefined }, placed('2', 'forbidden')])).toEqual([['1', 'front define not saved', true], ['2', 'Change not saved', false]]);
 });
 
 it('without held review the list is as it was', () => {
