@@ -4,7 +4,7 @@
 import { channels, memberListItems, memberLists, members, reactions, spaces } from './data';
 import type { CurrentFrontSystem, FrontHistoryRow } from './core/fronts';
 import { closedAt, pollOf } from './polls';
-import { payloadEntries, type Answers, type Archive, type Draft, type PastSwitches, type SwitchRef } from './remap';
+import { maintainerOf, payloadEntries, type Answers, type Archive, type Draft, type PastSwitches, type SwitchRef } from './remap';
 import { readSetting } from './room-speakers';
 import type { Projection } from './sync/client';
 
@@ -19,7 +19,7 @@ export interface Preview {
   swapped: string[];
   gains: { heir: string; what: What; id: string; via: string; count?: number }[];
   losses: { member: string; what: What; id: string }[];
-  dangling: { what: What; id: string; members: string[]; fate: 'no_longer_present' | 'inactive' }[];
+  dangling: { what: What; id: string; members: string[]; fate: 'no_longer_present' | 'maintainer' | 'inactive' }[];
   converging: { heir: string; from: string[]; polls: number; reactions: number; counts: 'merged' | 'split' }[];
   handles: { entry: string; member: string; handles: string[]; choice: 'keep' | 'pass' }[];
   conflicts: Conflict[];
@@ -200,7 +200,7 @@ export function previewInput(base: PreviewBase, remapId: string, draft: Draft, a
     inputs: { ...base.inputs, archive: answers.archive, archive_swapped: archiveSwapped },
     remap: {
       id: remapId, effective_at: draft.effective_at, until_at: draft.until_at, scope: draft.scope,
-      root: draft.scope === 'local' ? draft.root : null, entries: payloadEntries(draft.entries),
+      root: draft.scope === 'local' ? draft.root : null, entries: payloadEntries(draft.entries), ...maintainerOf(draft),
     },
   };
 }

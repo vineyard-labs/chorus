@@ -61,10 +61,12 @@ export function joins(p: Pick<Preview, 'gains' | 'losses'>, w: Words): { member:
 
 const dormant = (p: Preview) => new Set(p.members.filter((m) => m.mode === 'dormant').flatMap((m) => m.from));
 
-/** Chats nobody of ours is left in. */
+/** Chats nobody they list is left in: closed for us, or kept open by the maintainer (§4.5). Who that is stands
+ *  under "Chats they join". */
 export function nobodyLeft(p: Preview, w: Words): string[] {
-  return chatsFirst(p.dangling.filter((d) => d.fate === 'no_longer_present' && isChat(d.what)))
-    .map((d) => `${q(w.chat(d.id))}: ${names(d.members.map(w.member))} ${s(d.members.length, 'is', 'are')} no longer present. Nobody here will see this chat.`);
+  return chatsFirst(p.dangling.filter((d) => d.fate !== 'inactive' && isChat(d.what)))
+    .map((d) => `${q(w.chat(d.id))}: ${names(d.members.map(w.member))} ${s(d.members.length, 'is', 'are')} no longer present. `
+      + (d.fate === 'maintainer' ? 'The temporary maintainer keeps this chat open.' : 'Nobody here will see this chat.'));
 }
 
 /** Chats each member stops seeing, without those said elsewhere: a dormant member's stand beside

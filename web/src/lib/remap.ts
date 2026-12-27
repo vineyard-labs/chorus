@@ -28,7 +28,7 @@ export interface Draft {
   until_at: number | null;
   entries: Entry[];
   new_members: { id: string; name: string }[];
-  /** Who looks after the private chats of a member who ended (§4.5). No screen sets it yet. */
+  /** Who keeps the private chats of a member who ended open (§4.5). */
   maintainer?: string | null;
 }
 
@@ -216,8 +216,21 @@ export const payloadEntries = (entries: Entry[]): Record<string, unknown>[] =>
   entries.map((e) => ({ id: e.id, from: e.from, to: e.to, mode: e.mode, past: e.past, counts: e.counts, handles: e.handles }));
 
 /** The payload's maintainer: only beside an ended entry, and no key at all when there is none (§4.5). */
-const maintainerOf = (d: Draft): Record<string, unknown> =>
+export const maintainerOf = (d: Draft): Record<string, unknown> =>
   d.maintainer && d.entries.some((e) => e.mode === 'ended') ? { maintainer: d.maintainer } : {};
+
+/** Whom the sheet offers as maintainer: active members the remap doesn't move, and nobody while no change is `ended`. */
+export function maintainerChoices(d: Draft, members: BatchInput['members']): string[] {
+  if (!d.entries.some((e) => e.mode === 'ended')) return [];
+  const moved = new Set(d.entries.flatMap((e) => e.from));
+  return Object.keys(members).filter((id) => members[id].active && !moved.has(id));
+}
+
+/** The draft without a maintainer who can't be offered any more. */
+export function settleMaintainer(d: Draft, members: BatchInput['members']): Draft {
+  const { maintainer, ...rest } = d;
+  return maintainer && maintainerChoices(d, members).includes(maintainer) ? d : rest;
+}
 
 const PRIVATE = { mode: 'private' };
 

@@ -1,7 +1,7 @@
 // The remap sheet's batches (IDENTITY §4.11), from the fixtures Android's I3c runs too.
 import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { changeLine, names, opCount, problem, recordBatch, reverseBatch, TOO_BIG, withCounts, type BatchInput, type Entry } from './remap';
+import { changeLine, maintainerChoices, names, opCount, settleMaintainer, problem, recordBatch, reverseBatch, TOO_BIG, withCounts, type BatchInput, type Entry } from './remap';
 
 interface Case {
   name: string; why: string; build: 'record' | 'reverse' | 'apply_again';
@@ -55,5 +55,26 @@ describe('the remap lines', () => {
     const list = [entry('1', ['a'], ['x']), entry('2', ['b'], ['x', 'y']), entry('3', ['c'], ['y']), entry('4', ['d'], ['z']), entry('5', ['e'], [])];
     expect(withCounts(list, 'x', 'split').map((e) => e.counts)).toEqual(['split', 'split', 'split', 'merged', 'merged']);
     expect(list.every((e) => e.counts === 'merged')).toBe(true);
+  });
+});
+
+describe('who may look after the chats of someone who ended (§4.5)', () => {
+  const people = { wren: { name: 'Wren', active: true }, kai: { name: 'Kai', active: true }, moss: { name: 'Moss', active: true }, ember: { name: 'Ember', active: true }, old: { name: 'Old Oak', active: false } };
+  const draft = (entries: Entry[], maintainer?: string | null) =>
+    ({ scope: 'partial' as const, root: null, effective_at: 1, until_at: null, entries, new_members: [], ...(maintainer === undefined ? {} : { maintainer }) });
+  const ends = entry('e1', ['wren'], [], { mode: 'ended' });
+
+  it('is asked only beside an ended entry, about active members the remap does not move', () => {
+    expect(maintainerChoices(draft([entry('e1', ['wren'], [])]), people)).toEqual([]);
+    expect(maintainerChoices(draft([]), people)).toEqual([]);
+    expect(maintainerChoices(draft([ends]), people)).toEqual(['kai', 'moss', 'ember']);
+    expect(maintainerChoices(draft([ends, entry('e2', ['kai'], ['ember']), entry('e3', ['moss'], ['ember'], { mode: 'shared' })]), people)).toEqual(['ember']);
+  });
+
+  it('forgets the choice with the last ended entry, or once that member is moved or away', () => {
+    expect(settleMaintainer(draft([ends], 'moss'), people)).toEqual(draft([ends], 'moss'));
+    for (const d of [draft([entry('e1', ['wren'], [])], 'moss'), draft([], 'moss'), draft([ends, entry('e2', ['moss'], ['ember'])], 'moss'), draft([ends], 'old'), draft([ends], null)])
+      expect(settleMaintainer(d, people)).toEqual(draft(d.entries));
+    expect(settleMaintainer(draft([ends, entry('e2', ['kai'], [], { mode: 'ended' })], 'moss'), people).maintainer).toBe('moss');
   });
 });

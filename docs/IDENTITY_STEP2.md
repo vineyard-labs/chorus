@@ -419,7 +419,7 @@ urgency; terminology substitutions apply everywhere).
   - Actions: `Apply all` · `Apply <Device>'s` · `Discard all` (`Keep the last online state and set these aside in Trash?`) · `Apply` · `Apply up to this remap` · `Place this change` · `Set aside` (for a held remap with companions: `Keep companion edits staged` / `Release companion edits` / `Undo companion edits`) · `Delete forever` (`Delete this unsaved change forever? This can't be undone. It was never part of your history.`).
   - Trash section: `Set-aside changes` (`Restore` returns to `Waiting for you`).
 - **Maintainer (`I3m`, §4.5):**
-  - Remap sheet (when an entry is `ended`): `Temporary maintainer (optional)` — `Keeps private chats and lists open instead of closing them. Doesn't take over relationships.`
+  - Remap sheet (when an entry is `ended`): `Temporary maintainer (optional)` — `Keeps private chats open instead of closing them. Doesn't take over relationships.`
   - Chat info: `Kept open by <Maintainer> after <Kai>'s remap.`
 
 ---

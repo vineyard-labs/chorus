@@ -99,3 +99,14 @@ it('hides a hidden chat’s title behind who is in it', () => {
   const w = wordsFor(away, 'me', new Map(), [], new Map(), () => undefined);
   expect([w.chat('c-in'), w.chat('c-dm')]).toEqual(['A chat with Wren and Moss', 'A chat with Wren']);
 });
+
+it('asks core about the maintainer only beside an ended entry', () => {
+  const base = previewBase(projection, 'me', [], switches, 300);
+  const draft = (mode: 'ended' | 'dormant', maintainer?: string | null): Draft => ({ scope: 'partial', root: null, effective_at: 100, until_at: null, new_members: [], maintainer,
+    entries: [{ id: 'e', from: ['wren'], to: [], mode, past: 'keep', counts: 'merged', handles: 'keep' }] });
+  const ask = (d: Draft) => previewInput(base, 'rm', d, { archive: {} }, false);
+  const fates = (d: Draft) => (core.remapPreview(ask(d)) as unknown as Preview).dangling.filter((x) => x.id === 'c-dm').map((x) => x.fate);
+  expect(fates(draft('ended', 'ember'))).toEqual(['maintainer']);
+  expect(fates(draft('ended'))).toEqual(['no_longer_present']);
+  for (const d of [draft('ended'), draft('ended', null), draft('dormant', 'ember')]) expect(ask(d).remap).not.toHaveProperty('maintainer');
+});
