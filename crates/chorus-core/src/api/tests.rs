@@ -46,6 +46,111 @@ fn relationship_warnings_review_matrix() {
     assert_eq!(warn(&restored, &input).unwrap(), "[]");
 }
 
+/// The flip of a subsystem's switch (IDENTITY §5.6), and a remap that names a maintainer (§4.5).
+fn capability_ops() -> (String, Vec<Value>, Vec<Value>) {
+    use serde_json::json;
+    let account = "0190a000-0000-7000-8000-00000000acc1";
+    let id = |n| crate::id::new_id(1000, [n; 10]);
+    let row = json!({"id": id(1), "scope": format!("account:{account}"), "kind": "relationship.set",
+        "entity_id": crate::identity::legacy_contains_id(account, &id(5)),
+        "payload": {"form": "v2", "type_id": crate::identity::contains_type_id(account), "ends": [
+            {"role": "from", "kind": "member", "id": id(5)}, {"role": "to", "kind": "group", "id": id(6)}],
+            "visibility": {"mode": "private"}, "see": {"forward": true, "back": "inherit"}}});
+    let remap = json!({"id": id(2), "scope": format!("account:{account}"), "kind": "remap.create", "entity_id": id(7),
+        "payload": {"effective_at": 1, "scope": "partial", "maintainer": id(6), "visibility": {"mode": "private"},
+            "entries": [{"id": "e", "from": [id(5)], "to": [], "mode": "ended", "past": "keep"}]}});
+    (account.into(), vec![row], vec![remap])
+}
+
+fn warned(needs: &[&str], enabled: &[&str], devices: &[(&str, &[&str])], ops: &[Value]) -> Vec<String> {
+    use serde_json::json;
+    let devices: Vec<Value> = devices
+        .iter()
+        .enumerate()
+        .map(|(i, (n, caps))| json!({"id": format!("d{i}"), "name": n, "caps": caps}))
+        .collect();
+    let input = json!({"now": 2000, "snapshot": "a", "enabled": enabled, "device": "here", "ops": ops,
+        "me": {"account": {"id": capability_ops().0}, "needs": needs, "devices": devices}});
+    let out = JsonReplica::new("here", 1).relationship_warnings(&input.to_string()).unwrap();
+    serde_json::from_str(&out).unwrap()
+}
+
+/// Each capability is asked on its own: whether the server has it, whether the account needs it already, which
+/// devices lack it, and whether this change brings it.
+#[test]
+fn warnings_name_each_missing_capability() {
+    let (_, switch, maintainer) = capability_ops();
+    let all = ["ident1", "ident4", "ident4m", "ident2"];
+    let devices: [(&str, &[&str]); 5] = [
+        ("Phone", &[]),
+        ("Tablet", &["ident4", "ident4m"]),
+        ("Laptop", &["ident1", "ident4m"]),
+        ("Desk", &["ident1", "ident4"]),
+        ("New", &all),
+    ];
+    let locked = |n: &str| format!("{n} will be read-only until it updates Chorus.");
+    let showing = |n: &str| format!("{n} will keep showing these chats until it updates.");
+    let says = |needs: &[&str], enabled: &[&str], ops: &[Value]| warned(needs, enabled, &devices, ops);
+    assert_eq!(says(&[], &all, &switch), [locked("Phone"), locked("Laptop"), showing("Phone"), showing("Tablet")]);
+    assert_eq!(says(&[], &all, &maintainer), [locked("Phone"), locked("Desk")]);
+    let both: Vec<Value> = switch.iter().chain(&maintainer).cloned().collect();
+    assert_eq!(
+        says(&[], &all, &both),
+        [locked("Phone"), locked("Laptop"), locked("Desk"), showing("Phone"), showing("Tablet")],
+        "a device is said once however many it lacks of the same sentence"
+    );
+    // only what the server has, and only what is new to the account
+    assert_eq!(says(&[], &["ident4"], &both), [locked("Phone"), locked("Laptop")], "as the release today says it");
+    assert_eq!(says(&[], &["ident1"], &both), [showing("Phone"), showing("Tablet")]);
+    assert_eq!(says(&[], &["ident4m"], &both), [locked("Phone"), locked("Desk")]);
+    assert_eq!(says(&["ident1", "ident4"], &all, &both), [locked("Phone"), locked("Desk")]);
+    assert!(says(&["ident1", "ident4", "ident4m"], &all, &both).is_empty());
+    assert!(says(&[], &["ident2", "ident3", "seal1"], &both).is_empty());
+    assert!(warned(&[], &all, &[("New", &all)], &both).is_empty());
+}
+
+#[test]
+fn an_account_on_ident4_is_still_warned_about_ident1() {
+    use serde_json::json;
+    let (account, switch, _) = capability_ops();
+    let all = ["ident1", "ident4", "ident4m"];
+    let line = ["Phone will keep showing these chats until it updates."];
+    assert_eq!(warned(&["ident4"], &all, &[("Phone", &["ident4"])], &switch), line);
+    // the same when this device's own log says so and the server doesn't yet, and the other way round
+    let id = |n| crate::id::new_id(1000, [n; 10]);
+    let stored = |kind: &str, v: u8, entity: String, payload: Value| {
+        json!([{"id": id(30), "scope": format!("account:{account}"), "kind": kind, "v": v, "entity_id": entity,
+            "hlc": "000000000001-0000-00000002", "device_at": 1, "device_id": "other", "payload": payload}])
+    };
+    let ask = |history: Value| {
+        let mut r = JsonReplica::new("here", 1);
+        r.absorb(&history.to_string(), "[]").unwrap();
+        let input = json!({"now": 2000, "snapshot": "a", "enabled": all, "device": "here", "ops": switch,
+            "me": {"account": {"id": account}, "needs": [], "devices": [{"id": "old", "name": "Phone"}]}});
+        r.relationship_warnings(&input.to_string()).unwrap()
+    };
+    let on4 = stored("reltype.set", 2, id(9), json!({"see": "forward"}));
+    assert_eq!(ask(on4), json!(line).to_string());
+    let on1 =
+        stored("pref.set", 1, id(30), json!({"key": "identity.fronting_layers", "device": "", "value": ["front"]}));
+    assert_eq!(ask(on1), r#"["Phone will be read-only until it updates Chorus."]"#);
+    // a sparse edit of the link's row is read with that row's own history
+    let mut sparse = switch[0].clone();
+    sparse["id"] = json!(id(31));
+    sparse["payload"] = json!({"see": null});
+    let mut whole = switch[0].clone();
+    for (k, v) in [("v", json!(2)), ("hlc", json!("000000000001-0000-00000002")), ("device_at", json!(1))] {
+        whole[k] = v;
+    }
+    let bare = ["form", "type_id", "ends", "visibility"].map(|k| (k.to_string(), whole["payload"][k].clone()));
+    whole["payload"] = Value::Object(bare.into_iter().collect());
+    let mut r = JsonReplica::new("here", 1);
+    r.absorb(&json!([whole]).to_string(), "[]").unwrap();
+    let input = json!({"now": 2000, "snapshot": "a", "enabled": all, "device": "here", "ops": [sparse],
+        "me": {"account": {"id": account}, "needs": [], "devices": [{"id": "old", "name": "Phone"}]}});
+    assert_eq!(r.relationship_warnings(&input.to_string()).unwrap(), json!(line).to_string());
+}
+
 #[test]
 #[ignore = "manual timing of open vs repeated edits on a 50k-op account"]
 fn relationship_warnings_large_account() {

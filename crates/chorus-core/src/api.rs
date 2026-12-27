@@ -814,7 +814,7 @@ struct ReviewPrefix {
     snapshot: String,
     scope: String,
     clock: Hlc,
-    already_needed: bool,
+    already_needed: Vec<String>,
     rows: BTreeMap<String, Vec<String>>,
 }
 
@@ -1113,26 +1113,35 @@ impl JsonReplica {
 
     /// §6.3. Preview the same NewOps as create_batch, without advancing the real clock,
     /// enqueueing edits or copying the replica's history across the bindings.
+    ///
+    /// Each capability is asked on its own (IDENTITY §11.1): one the server has, the account
+    /// doesn't need yet and these ops bring names the devices that lack that one. `ident1` says
+    /// what such a device goes on showing; the others that it can't write.
     pub fn relationship_warnings(&self, input: &str) -> Result<String, String> {
+        use crate::sync::{CAP_IDENT1, CAP_IDENT4, CAP_IDENT4M};
         let v: Value = parse("relationship review", input)?;
         let me = &v["me"];
         let account = me["account"]["id"].as_str().ok_or("missing account")?;
         let device = v["device"].as_str().ok_or("missing device")?;
         let scope = format!("account:{account}");
-        let cap = crate::sync::CAP_IDENT4;
-        let has = |list: &Value| list.as_array().is_some_and(|a| a.iter().any(|c| c == cap));
-        if !has(&v["enabled"]) || has(&me["needs"]) || !me["needs"].is_array() {
+        let has = |list: &Value, cap: &str| list.as_array().is_some_and(|a| a.iter().any(|c| c == cap));
+        if !me["needs"].is_array() {
             return Ok("[]".into());
         }
-        let mut seen = crate::map::Set::new();
-        let lagging: Vec<_> = me["devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|d| d["id"] != device && d["seal_blocked"] != true && !has(&d["caps"]))
-            .filter_map(|d| d["name"].as_str())
-            .filter(|name| seen.insert(*name))
-            .collect();
+        let mut lagging: Vec<(&str, &str)> = Vec::new();
+        for cap in [CAP_IDENT4, CAP_IDENT4M, CAP_IDENT1] {
+            if has(&v["enabled"], cap) && !has(&me["needs"], cap) {
+                for d in me["devices"].as_array().into_iter().flatten() {
+                    if d["id"] != device
+                        && d["seal_blocked"] != true
+                        && !has(&d["caps"], cap)
+                        && let Some(name) = d["name"].as_str()
+                    {
+                        lagging.push((cap, name));
+                    }
+                }
+            }
+        }
         if lagging.is_empty() {
             return Ok("[]".into());
         }
@@ -1151,7 +1160,7 @@ impl JsonReplica {
         if planned.is_empty() {
             return Ok("[]".into());
         }
-        let enabled = &[cap];
+        let caps = &[CAP_IDENT1, CAP_IDENT4, CAP_IDENT4M];
         let snapshot = v["snapshot"].as_str();
         let mut cache = self.2.borrow_mut();
         let clock = self.0.clock.last;
@@ -1160,15 +1169,13 @@ impl JsonReplica {
             .is_some_and(|c| Some(c.snapshot.as_str()) == snapshot && c.scope == scope && c.clock == clock)
         {
             let prefix: Vec<_> = self.0.store.visible().filter(|o| o.scope == scope).collect();
-            let already_needed = !crate::sync::needs_for(prefix.iter().copied(), enabled).is_empty();
+            let already_needed = crate::sync::needs_for(prefix.iter().copied(), caps);
             let mut rows = BTreeMap::<String, Vec<String>>::new();
-            if !already_needed {
-                for o in prefix {
-                    if o.kind == "relationship.set"
-                        && let Some(id) = o.entity()
-                    {
-                        rows.entry(id.to_owned()).or_default().push(o.id.clone());
-                    }
+            for o in prefix {
+                if o.kind == "relationship.set"
+                    && let Some(id) = o.entity()
+                {
+                    rows.entry(id.to_owned()).or_default().push(o.id.clone());
                 }
             }
             *cache = Some(ReviewPrefix {
@@ -1180,22 +1187,26 @@ impl JsonReplica {
             });
         }
         let cached = cache.as_ref().expect("review initialized");
-        if cached.already_needed {
-            return Ok("[]".into());
-        }
         // needs_for's sparse patches need their own row history. A functional custom
-        // type in the prefix would itself have raised ident4, handled above.
+        // type in the prefix would itself have raised ident4, handled below.
         let touched: crate::map::Set<_> =
             planned.iter().filter(|o| o.kind == "relationship.set").filter_map(Op::entity).collect();
         let context =
             touched.into_iter().filter_map(|id| cached.rows.get(id)).flatten().filter_map(|id| self.0.store.shown(id));
-        if needs_for_ops_with_prefix(context, &planned, enabled).is_empty() {
-            return Ok("[]".into());
+        let mut brings = needs_for_ops_with_prefix(context, &planned, caps);
+        brings.retain(|cap| !cached.already_needed.contains(cap));
+        let mut lines: Vec<String> = Vec::new();
+        for (cap, name) in lagging {
+            let line = if cap == CAP_IDENT1 {
+                format!("{name} will keep showing these chats until it updates.")
+            } else {
+                format!("{name} will be read-only until it updates Chorus.")
+            };
+            if brings.iter().any(|b| b == cap) && !lines.contains(&line) {
+                lines.push(line);
+            }
         }
-        Ok(js(&lagging
-            .iter()
-            .map(|name| format!("{name} will be read-only until it updates Chorus."))
-            .collect::<Vec<_>>()))
+        Ok(js(&lines))
     }
 
     fn create_together(&mut self, ops_json: &str, device_now_json: &str, unit: bool) -> Result<String, String> {
