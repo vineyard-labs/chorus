@@ -74,6 +74,42 @@ impl Fix {
         patch["form"] = json!("v2");
         self.edit(rel, patch);
     }
+    /// Kai's own subsystem, with June inside.
+    fn subsystem_of_kai(&mut self) -> String {
+        self.w.caps.extend(["ident1", "ident4m"].map(String::from));
+        let (a, kai, june) = (self.a.clone(), self.kai.clone(), self.june.clone());
+        let group = self.w.group(&a, "Attic", "subsystem");
+        self.w.group_member(&a, &group, &june);
+        self.w.subsystem(&a, &kai, &group);
+        group
+    }
+    /// A switch of that subsystem, as the apps write it.
+    fn flip(&mut self, group: &str, effects: Value) -> String {
+        let (a, scope) = (self.a.clone(), self.scope());
+        let (ty, patches) = chorus_core::identity::template_patches(&a, "contains").unwrap();
+        for patch in patches {
+            self.w.push(&a, "reltype.set", &scope, &ty, patch).expect("reltype.set");
+        }
+        let source: String = self
+            .w
+            .c
+            .query_row("SELECT op_id FROM pref WHERE key = ?1", [format!("member_subsystem:{}", self.kai)], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut row = json!({"form": "v2", "type_id": ty, "visibility": {"mode": "private"}, "migration_source": source,
+            "ends": [{"role": "from", "kind": "member", "id": self.kai}, {"role": "to", "kind": "group", "id": group}]});
+        row.as_object_mut().unwrap().extend(effects.as_object().unwrap().clone());
+        let id = chorus_core::identity::legacy_contains_id(&a, &self.kai);
+        self.w.push(&a, "relationship.set", &scope, &id, row).expect("relationship.set");
+        id
+    }
+    fn layers(&mut self, layers: Value) {
+        let (a, scope) = (self.a.clone(), self.scope());
+        let pref = json!({"device": "", "key": "identity.fronting_layers", "value": layers});
+        let id = self.w.id();
+        self.w.push(&a, "pref.set", &scope, &id, pref).expect("pref.set");
+    }
     fn release(&self, now: i64) -> usize {
         identity_release::tick(&self.w.c, now).unwrap().len()
     }
@@ -333,6 +369,26 @@ fn external_release_reader_matrix() {
     f.release(LATER);
     assert_eq!(f.ids_to(&f.b), vec![public], "(7) a tick changes nothing");
     f.no_leak(&["note-base-private", "note-base-fox", fox.as_str()], "(7) after a tick");
+
+    // (8) S1a: the row a subsystem's switches write, whatever they are, is no relation to anybody else, not even
+    // when its type and both ends may be seen; nothing waits because of it, and a change of layers stages nothing.
+    let mut f = fix();
+    let group = f.subsystem_of_kai();
+    let public = f.relate(&f.june.clone(), "note-public", json!({"mode": "server"}), json!({}));
+    f.release(LATER);
+    let (before, staged) = (f.surfaces(), f.staged());
+    for see in [json!(true), json!(null), json!("inherit")] {
+        let row = f.flip(
+            &group,
+            json!({"see": {"forward": see, "back": "inherit"}, "shown": {"forward": "inherit", "back": see}}),
+        );
+        f.layers(json!(["front"]));
+        assert_eq!((f.surfaces(), f.staged()), (before.clone(), staged.clone()), "(8) at once");
+        f.release(LATER);
+        assert_eq!(f.surfaces(), before, "(8) after a release");
+        assert_eq!(f.ids_to(&f.b), vec![public.clone()], "(8)");
+        f.no_leak(&[row.as_str(), group.as_str()], "(8)");
+    }
 }
 
 /// An account with no relation rows: nothing is staged, nothing is released, and every surface
@@ -645,6 +701,7 @@ fn follower_surfaces_only_change_at_reveal_times() {
         let mut dir = f.directory();
         let mut wren_seen = f.ids_to(&wren);
         let mut clock = common::identity::NOW;
+        let group = f.subsystem_of_kai();
         for step in 0..40 {
             let ctx = format!("seed {seed} step {step}");
             let wren_now = f.ids_to(&wren);
@@ -652,7 +709,7 @@ fn follower_surfaces_only_change_at_reveal_times() {
                 assert!(wren_seen.contains(id), "{ctx}: wren was shown {id}, not in the baseline left");
             }
             wren_seen = wren_now;
-            match rng.below(7) {
+            match rng.below(8) {
                 0 | 1 => {
                     let to = if rng.below(4) == 0 { f.fox.clone() } else { f.june.clone() };
                     let vis = if rng.below(3) == 0 { json!({"mode": "private"}) } else { json!({"mode": "server"}) };
@@ -671,6 +728,21 @@ fn follower_surfaces_only_change_at_reveal_times() {
                     let r = rels.remove(rng.below(rels.len() as u64) as usize);
                     let (a, scope) = (f.a.clone(), f.scope());
                     f.w.op(&a, "relationship.delete", &scope, &r, json!({}));
+                }
+                5 => {
+                    // S1a: our own settings, which may neither show nor move anything
+                    let on = [json!(true), json!(null), json!("inherit")][rng.below(3) as usize].clone();
+                    match rng.below(3) {
+                        0 => f.layers(json!(["front"])),
+                        1 => f.layers(json!(["front", "cocon"])),
+                        _ => {
+                            f.flip(
+                                &group,
+                                json!({"see": {"forward": on, "back": on}, "shown": {"forward": on, "back": on}}),
+                            );
+                        }
+                    }
+                    assert_eq!(f.shown(), seen, "{ctx}: a switch or the layers changed the view");
                 }
                 _ => {
                     clock = clock.max(f.w.at()) + rng.below(4) as i64 * 600_000;

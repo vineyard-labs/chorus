@@ -25,6 +25,7 @@ mod identity_held_repair;
 mod identity_held_replay;
 mod identity_lineage_access;
 mod identity_needs;
+mod identity_next_privacy;
 mod identity_r7_invariants;
 mod identity_release;
 mod identity_switch_perms;
