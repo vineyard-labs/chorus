@@ -96,6 +96,17 @@ internal fun SendAsSheet(model: Model, channelId: String, members: List<Member>,
 }
 
 
+/** What a remap did to this chat; it opens that remap. */
+@Composable
+private fun RemapLine(text: String, remap: String?) {
+    val p = LocalChorusPalette.current
+    val openRemap = LocalOpenRemap.current
+    val mod = Modifier.padding(top = 4.dp).let { m ->
+        if (remap != null && openRemap != null) m.clickable(role = Role.Button, onClickLabel = "Open remap") { openRemap(remap) } else m
+    }
+    Text(text, color = if (remap != null) p.accent else p.ink2, fontSize = 13.sp, modifier = mod)
+}
+
 /** F5.26 chat info: who is here and what the channel has shared, from local data only. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -108,12 +119,13 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
     onSpaceChanged: () -> Unit = {}, onOpenChannel: (String) -> Unit = {}, onLeft: () -> Unit = {},
     /** The chat's folders (D-113): saving them, and starting a new folder with this chat. */
     onFolders: ((ChatFolders.Settings) -> Unit)? = null, onNewFolder: ((String) -> Unit)? = null,
-    closedForUs: ChatManage.ClosedChatState? = null, lockedOut: Boolean = false) {
+    closedForUs: ChatManage.ClosedChatState? = null, keptOpen: ChatManage.KeptOpen? = null, lockedOut: Boolean = false) {
     val p = LocalChorusPalette.current
     val presence = Lineage.resolveEntries(model.lineage, ChatPresentation.presence(model, channel.id))
     // a members' chat, or a channel kept to some members, lists just them (D-097, D-099), with
     // everyone inside a subsystem among them
-    val included = remember(model, channel.memberIds) { garden.vayne.chorus.data.Subsystems.including(model, channel.memberIds).toSet() }
+    val listed = keptOpen?.by ?: channel.memberIds
+    val included = remember(model, listed) { garden.vayne.chorus.data.Subsystems.including(model, listed).toSet() }
     val members = if (space.kind == "internal") model.active.filter { channel.memberIds.isEmpty() || it.id in included } else emptyList()
     var editChannel by rememberSaveable(channel.id) { mutableStateOf(false) }
     var editGroup by rememberSaveable(channel.id) { mutableStateOf(false) }
@@ -160,14 +172,7 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             ChannelDisc(channel.copy(name = title), size = 72.dp)
             Text(title, color = p.ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp))
-            if (closedForUs != null) {
-                val openRemap = LocalOpenRemap.current
-                val mod = Modifier.padding(top = 4.dp).let { m ->
-                    val rid = closedForUs.remapId
-                    if (rid != null && openRemap != null) m.clickable(role = Role.Button, onClickLabel = "Open remap") { openRemap(rid) } else m
-                }
-                Text(closedForUs.text, color = if (closedForUs.remapId != null) p.accent else p.ink2, fontSize = 13.sp, modifier = mod)
-            } else {
+            if (closedForUs != null) RemapLine(closedForUs.text, closedForUs.remapId) else {
                 // Handover and Notes say what they are; a person's Notes has no space to name (D-093)
                 val kind = subtitle ?: if (channel.special != null) Special.subtitle(channel.special, model.isPerson)
                     else when { space.kind == "dm" || channel.isMemberDm -> "Direct"; space.kind == "internal" -> "Internal"
@@ -183,6 +188,7 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
                     Text(it, color = p.ink3, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
                 }
             }
+            keptOpen?.let { RemapLine(Lineage.keptOpenLine(it.by, it.ended.memberIds, model::memberName), it.ended.remapId) }
             if (!lockedOut) {
                 Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val tile = Modifier.weight(1f)

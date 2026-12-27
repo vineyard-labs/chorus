@@ -66,14 +66,28 @@ internal data class RemapDraft(
     val trash: Set<String> = emptySet(),
     val split: Set<String> = emptySet(),
     val groups: Set<Pair<String, String>> = emptySet(),
-    /** Who looks after the private chats of a member who ended (IDENTITY §4.5). No screen sets it yet. */
+    /** Who keeps the private chats of a member who ended open (IDENTITY §4.5). */
     val maintainer: String? = null,
 ) {
     fun withChanges(entries: List<RemapChange>): RemapDraft {
         val used = entries.flatMapTo(HashSet()) { it.to }
-        return copy(changes = entries, newNames = newNames.filterKeys { it in used },
+        return copy(changes = entries, maintainer = maintainer?.takeIf { mayMaintain(it, entries) }, newNames = newNames.filterKeys { it in used },
             archive = emptyMap(), groups = emptySet(), swapped = false, split = emptySet(), trash = emptySet())
     }
+
+    private fun mayMaintain(id: String, entries: List<RemapChange>) =
+        entries.any { it.mode == ChangeMode.ended } && entries.none { id in it.from }
+
+    /** Whom the sheet offers as maintainer: active members the remap doesn't move, and nobody while no change is `ended`. */
+    fun maintainerChoices(model: Model): List<Member> = model.ownActive.filter { mayMaintain(it.id, changes) }
+
+    /** The draft as it can be written now: without a maintainer who can't be offered, or whom the account may not
+     * write ([mayKeep]: `ident4m`). */
+    fun asWritten(model: Model, mayKeep: Boolean): RemapDraft =
+        copy(maintainer = maintainer?.takeIf { id -> mayKeep && maintainerChoices(model).any { it.id == id } })
+
+    /** The remap alone, for the devices that would have to update before they can read it. */
+    fun warningOps(op: String): List<DualOp> = listOf(DualOp(op, "remap.create", id, payload(emptyList())))
 
     fun name(model: Model, id: String) = newNames[id] ?: model.member(id)?.shownName ?: "Someone"
     fun names(model: Model, ids: List<String>) = namesOf(ids.map { name(model, it) })

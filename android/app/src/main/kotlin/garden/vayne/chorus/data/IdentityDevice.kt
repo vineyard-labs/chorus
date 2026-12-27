@@ -241,8 +241,10 @@ internal class DeviceIdentity(
 
     fun aligned(ids: Collection<String>) = query(JSONObject().put("speakers", JSONArray(ids.distinct()))).ids("side")
 
-    fun privateSpeakers(channel: String) = composer(channel, System.currentTimeMillis())
-        .optJSONObject("chatAccess")?.ids("speakers").orEmpty().toList()
+    /** Core's whole answer about one chat; null when it couldn't be asked. */
+    fun access(channel: String, now: Long): JSONObject? = composer(channel, now).optJSONObject("chatAccess")
+
+    fun privateSpeakers(channel: String) = access(channel, System.currentTimeMillis())?.ids("speakers").orEmpty().toList()
 
     private var lastComposer: JSONObject? = null
     private var allowed = emptySet<String>()

@@ -58,6 +58,9 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
     val online by chorus.upToDate.collectAsState()
     val chatRefresh = rememberDeviceChatRevision(model)
     val reviewShown = remember(model, chatRefresh) { ChatOrganize.shown(model) }
+    // §4.5: the maintainer. Without `ident4m` nobody is offered and none is written.
+    val caps by chorus.capabilities.collectAsState()
+    val mayKeep = caps.mayWrite("ident4m")
     var step by remember { mutableStateOf(session.step.coerceAtMost(RemapStep.Preview)) }
     var draft by remember { mutableStateOf(session.draft ?: RemapDraft(chorus.newId())) }
     var change by remember { mutableStateOf(session.change ?: RemapChange(chorus.newId())) }
@@ -138,14 +141,14 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
         chorus.heldView()?.optJSONObject("ops")?.let { ops ->
             ops.keys().asSequence().any { ops.getJSONObject(it).optString("entity_id") == draft.id }
         } == true
-    LaunchedEffect(step, draft, retry) {
+    LaunchedEffect(step, draft, retry, mayKeep) {
         if (step != RemapStep.Preview) return@LaunchedEffect
         val request = draft
         reviewedDraft = null
         failed = null
         try {
             if (alreadySaved()) return@LaunchedEffect close(RECORDED)
-            val checked = checkPreview(request, model)
+            val checked = checkPreview(request.asWritten(model, mayKeep), model)
             if (draft == request) {
                 preview = checked
                 reviewedDraft = request
@@ -167,13 +170,16 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                 // and go back only when the answer differs, or the model never holds still.
                 for (left in 3 downTo 0) {
                     val current = chorus.model.value
-                    val fresh = checkPreview(draft, current)
+                    fun written() = draft.asWritten(current, chorus.mayWriteCapability("ident4m"))
+                    val toWrite = written()
+                    val fresh = checkPreview(toWrite, current)
                     check(draft.problem(current) == null && fresh.settled && fresh.sameAs(reviewed, draft)) { RemapDraft.CHANGED }
                     if (left > 0 && current !== chorus.model.value) continue
                     val held = chorus.heldView()
                     chorus.saveRemap(owner, current) { next ->
                         val planMode = remapPlanMode(held, chorus.mayWriteCapability("ident3"))
-                        draft.offeredBy(fresh).batch(current, fresh, planMode, next).also { plan = planned(it.last { op -> op.entity == draft.id }.payload) }
+                        check(written() == toWrite) { RemapDraft.CHANGED }
+                        toWrite.offeredBy(fresh).batch(current, fresh, planMode, next).also { plan = planned(it.last { op -> op.entity == draft.id }.payload) }
                     }
                     break
                 }
@@ -330,6 +336,16 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                             if (draft.missing(model).isNotEmpty()) FormNote("Still to name: ${names(draft.missing(model))}.")
                             DrawerButton("Add a change", { edit() }, ButtonKind.Neutral)
                         }
+                        val keepers = if (mayKeep) draft.maintainerChoices(model) else emptyList()
+                        if (keepers.isNotEmpty()) {
+                            block {
+                                SectionLabel("Temporary maintainer (optional)")
+                                FormNote("Keeps private chats open instead of closing them. Doesn't take over relationships.")
+                            }
+                            pickMembers(picker, keepers, listOfNotNull(draft.maintainer)) { id ->
+                                draft = draft.copy(maintainer = id.takeIf { it != draft.maintainer })
+                            }
+                        }
                     }
                     RemapStep.Who -> {
                         item { RemapText("Pick several only if the same thing happened to all of them.") }
@@ -434,6 +450,10 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                             val count = p.countedSwitches(draft.trash).size
                             if (count > 0) RemapText(if (count == 1) "1 switch will move to Trash." else "$count switches will move to Trash.")
                             FormNote("You can reverse a remap later.")
+                            val written = draft.asWritten(model, mayKeep)
+                            if (written.maintainer != null) RelationshipWarnings(chorus, rememberReviewDevices(chorus), written) {
+                                written.warningOps(chorus.newId())
+                            }
                         }
                     }
                 }
