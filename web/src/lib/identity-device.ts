@@ -6,7 +6,7 @@ import { core, type IdentityCfg, type ImpactPreview, type IdentityMoment, type I
 import { channels } from './data';
 import { remapRows, wakeAt } from './lineage';
 import { bodyPresence } from './front-view';
-import { hasRelationRows, identityRows, TABLES } from './duals';
+import { useResolver, identityRows, TABLES } from './duals';
 import type { Projection } from './sync/client';
 
 type Row = { exists?: boolean; fields: Record<string, unknown> };
@@ -242,11 +242,19 @@ export function deviceIdentity(
 interface Edge { from: string; to: string; reltype: string }
 interface Entry { member: string; primary?: boolean; layers?: string[]; why: { edge?: Edge; here?: { layers: string[] } }[] }
 interface Counted {
+  fronting?: Entry[];
   present: Record<string, Record<string, Entry[]>>;
   edges?: { see_messages?: Edge[] };
 }
 
-export function purposePool(p: Projection, account: string, front: string, purpose: 'reading' | 'mentions' | 'authorship') {
+export function countedFronting(p: Projection, account: string): Set<string> {
+  const ids = useResolver(p, account)
+    ? ((deviceIdentity(p, account).counted().counted as Counted).fronting ?? []).map(e => e.member)
+    : bodyPresence(p, account).filter(e => e.subject_type === 'member' && (e.level === 'front' || e.level === 'cocon')).map(e => e.subject_id);
+  return new Set(ids);
+}
+
+export function purposePool(p: Projection, account: string, front: string, purpose: 'access' | 'reading' | 'mentions' | 'authorship') {
   const counted = deviceIdentity(p, account).counted().counted as Counted;
   return counted.present[front]?.[purpose] ?? [];
 }
@@ -259,7 +267,7 @@ export function authorshipPool(p: Projection, account: string, front: string) {
 export function shownBody(p: Projection, account: string) {
   const entries = [...bodyPresence(p, account)];
   const via = new Map<string, string>();
-  if (hasRelationRows(p)) {
+  if (useResolver(p, account)) {
     for (const e of deviceIdentity(p, account).counted().shown as Entry[]) {
       const source = e.why.find(r => r.edge)?.edge?.to;
       if (!source || entries.some(r => r.subject_type === 'member' && r.subject_id === e.member)) continue;
@@ -276,7 +284,7 @@ function typeName(p: Projection, edge: Edge) {
 }
 
 export function listedBeside(p: Projection, account: string, id: string) {
-  if (!hasRelationRows(p)) return [];
+  if (!useResolver(p, account)) return [];
   return (deviceIdentity(p, account).counted().listed as Edge[])
     .filter(edge => edge.to === id).map(edge => ({ member: edge.from, name: typeName(p, edge) }));
 }
@@ -288,7 +296,7 @@ export function audienceReaders(p: Projection, account: string, listed: string[]
 
 // Only describe readers granted by core. Edges supply labels, never authorization.
 export function audienceInfo(p: Projection, account: string, listed: string[], readers: string[]) {
-  if (!hasRelationRows(p)) return [];
+  if (!useResolver(p, account)) return [];
   const allowed = audienceReaders(p, account, listed);
   const counted = deviceIdentity(p, account).counted().counted as Counted;
   return (counted.edges?.see_messages ?? []).filter(edge =>

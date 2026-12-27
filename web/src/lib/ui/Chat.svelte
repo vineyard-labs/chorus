@@ -28,8 +28,8 @@
   import AttachmentView from './AttachmentView.svelte';
   import AttachSheet from './AttachSheet.svelte';
   import { linkTo } from '../share-links';
-  import { deviceIdentity, shownBody, purposePool, audienceInfo } from '../identity-device';
-  import { hasRelationRows } from '../duals';
+  import { countedFronting, deviceIdentity, shownBody, purposePool, audienceInfo } from '../identity-device';
+  import { useResolver } from '../duals';
   import { chatMembers, expandFront } from '../subsystems';
   import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
@@ -159,7 +159,7 @@
   const closedKey = $derived(closedForUs && closedIds.length ? (closedForUs.remapId ?? closedForUs.memberIds.join(',')) : null);
   let closedAnnouncementState: ClosedAnnouncementState = { closedKey: null };
   let liveClosed = $state('');
-  const acting = $derived(hasRelationRows(projection));
+  const acting = $derived(useResolver(projection, sync.accountId));
   const allowedMine = $derived(!sides?.mine.length ? [] : acting && current
     ? privateSpeakers(projection, sync.accountId, current.id, viewingAs)
     : chatMembers(projection, sync.accountId, lineage)(sides.mine));
@@ -206,7 +206,7 @@
     .map((e) => ({ member_id: e.subject_id, is_primary: !!e.is_primary, level: e.level })));
   // a person account always speaks as its self member (D-003)
   const self = $derived(selfMember(projection));
-  const activeMembers = $derived(activeViewers(fronting, lineage));
+  const activeMembers = $derived(activeViewers(fronting, lineage, projection, sync.accountId));
   const canSeeMsg = (m: { visibility?: MessageRow['visibility'] }, homeKind: string | undefined) =>
     memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id), projection, sync.accountId);
   // a chat cleared for us (D-097) keeps its earlier messages out of view
@@ -234,7 +234,9 @@
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
   const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side
+  const channelFront = $derived(current ? channelFrontId(projection, sync.accountId, current.id) : sync.accountId);
   const roomSpeakerIds = $derived(roomSpeakers(autoproxy, {
+    authors: acting ? purposePool(projection, sync.accountId, channelFront, 'authorship') : undefined,
     fronting: frontingMembers,
     lastAuthors: lastOwnAuthors,
     writable: (id) => ownSenders.some((m) => m.id === id),
@@ -251,7 +253,6 @@
   }, lineage, autoproxy.mode === 'members' ? autoproxy.members : null));
   // the channel's front (D-080/D-085): authorship, @front, per-member reads and chat alerts
   const frontChoices = $derived(channelFrontChoices(projection, sync.accountId));
-  const channelFront = $derived(current ? channelFrontId(projection, sync.accountId, current.id) : sync.accountId);
   function setChannelFront(front: string) {
     if (!current) return;
     sync.create('pref.set', sync.accountScope, null, { device: '', key: channelFrontKey(current.id), value: front });
@@ -1260,7 +1261,7 @@
       on ? { add: [speaker] } : { remove: [speaker] }, { viewingAs });
   }
   // D-142: the same reaction as several of our members at once (in a private chat only its own)
-  const frontingIds = $derived(new Set(fronting.filter((e) => e.subject_type === 'member').map((e) => e.subject_id)));
+  const frontingIds = $derived(countedFronting(projection, sync.accountId));
   function reactAs(m: MessageRow, emoji: string, change: MemberChange) {
     if (!current) return;
     const create = (kind: string, opScope: string, id: string | null, payload: Record<string, unknown>) => sync.create(kind, opScope, id, payload);

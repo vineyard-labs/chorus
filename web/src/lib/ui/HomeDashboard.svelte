@@ -121,7 +121,7 @@
     const prefs = projection.rows.pref ?? {};
     const organize = chatPrefs(prefs, accountId);
     const switched = bodyPresence(projection, accountId);
-    const active = activeViewers(switched, lineage);
+    const active = activeViewers(switched, lineage, projection, accountId);
     const inside = chatMembers(projection, accountId, lineage);
     const mine = new Set(members(projection).map((m) => m.id));
     const ss = spaces(projection);

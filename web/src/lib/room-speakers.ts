@@ -28,8 +28,11 @@ export interface RoomFront { member_id: string; is_primary: boolean; level: stri
  * members, the one member, or the authors of our latest message; only those we may write as. */
 export function roomSpeakers(
   s: SpeakerSetting,
-  ctx: { fronting: RoomFront[]; lastAuthors: string[]; writable: (id: string) => boolean; resolve?: (id: string) => string[] },
+  ctx: { authors?: { member: string; primary?: boolean }[]; fronting: RoomFront[]; lastAuthors: string[]; writable: (id: string) => boolean; resolve?: (id: string) => string[] },
 ): string[] {
+  // Core's authorship pool already contains Current ids, including inferred speakers.
+  if (s.mode === 'front' && ctx.authors) return [...ctx.authors]
+    .sort((a, b) => Number(!!b.primary) - Number(!!a.primary)).map(e => e.member).filter(ctx.writable);
   const resolve = ctx.resolve ?? ((id: string) => [id]);
   const ids = s.mode === 'front'
     ? [...ctx.fronting].filter((f) => f.level === 'front' || f.level === 'cocon')

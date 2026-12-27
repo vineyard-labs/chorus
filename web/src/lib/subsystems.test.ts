@@ -178,3 +178,10 @@ it('chatMembers resolves Current lineage through containers and subsystem parts'
   expect(chatMembers(archivedProj, 'acct', new Lineage(archivedProj, 'acct', 150))(['garden'])).toEqual(['grove', 'fern']);
   expect(chatMembers(archivedProj, 'acct', new Lineage(archivedProj, 'acct', 50))(['garden'])).toEqual(['garden']);
 });
+
+it('subsystem_posts_one_level_own_device_only', () => {
+  const local: Projection = { ...p, rows: { ...p.rows, pref: { ...p.rows.pref,
+    'acct||identity.fronting_layers': row({ value: ['front'] }) } } };
+  expect([...profilePostAuthors(local, 'acct', 'garden')].sort()).toEqual(['garden', 'kai', 'wren']);
+  expect([...profilePostAuthors(local, 'other', 'garden')]).toEqual(['garden']);
+});

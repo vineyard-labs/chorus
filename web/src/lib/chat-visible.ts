@@ -5,7 +5,7 @@ import { chatMembers } from './subsystems';
 import { channels, members, messageById, spaces, type ChannelRow } from './data';
 import { canWriteAs } from './posts';
 import { chatExclusions, chatPrefs, privateVisible } from './chat-list';
-import { hasRelationRows } from './duals';
+import { useResolver } from './duals';
 import { deviceIdentity } from './identity-device';
 import { privateSides } from './chat-manage';
 import { bodyPresence } from './front-view';
@@ -86,7 +86,7 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
   const exclusions = chatExclusions(p.rows.pref ?? {}, accountId);
   const affected = new Set<string>();
   for (const [channel, ids] of exclusions) if (ids && ids.length) affected.add(channel);
-  const acting = hasRelationRows(p);
+  const acting = useResolver(p, accountId);
   if (!affected.size && !acting) return {
     acting,
     hasExclusions: false,

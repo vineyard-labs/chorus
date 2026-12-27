@@ -49,8 +49,15 @@
   const sharing = $derived(buckets(projection));
   // a dual is made in its own sheet (IDENTITY §5.4.1), never as a plain pair
   const dualType = $derived(own ? core.dualTemplate(sync.accountId).id : '');
-  const types = $derived(relationshipTypes(projection).filter((t) => t.id !== dualType));
-  const listed = $derived(relationships(projection).filter((r) => r.type_id !== dualType
+  const contains = $derived(own ? core.relationTemplates(sync.accountId).contains.id : '');
+  const editable = $derived(relationshipTypes(projection).filter((t) => t.id !== dualType));
+  const types = $derived(editable.filter(t => t.id !== contains));
+  function stableLink(row: (ReturnType<typeof relationships>)[number]) {
+    if (!own || row.type_id !== contains) return false;
+    const ends = storedRelationship(projection, row.id)?.fields.ends;
+    return Array.isArray(ends) && ends.some(e => e.kind === 'member' && row.id === core.containsRowId(sync.accountId, e.id));
+  }
+  const listed = $derived(relationships(projection).filter((r) => r.type_id !== dualType && !stableLink(r)
     // someone else's profile shows the pairs their server sent us, and nothing about groups
     && (own || (!group && r.from_member_id))));
   const views = $derived(relationshipRows(projection, sync.accountId, listed.map((r) => r.id), { kind, id },
@@ -209,7 +216,7 @@
 {/if}
 {#if dualOpen}<Lazy load={screens.dual} {projection} {id} dual={dualOpen.dual} {dark} onclose={() => (dualOpen = null)} />{/if}
 {#if past}<Lazy load={screens.dualEnded} {projection} {past} title="Dual with {whoText(past.who)}" name={nameOf} onclose={() => (past = null)} />{/if}
-{#if adding && !types.length}
+{#if adding && !editable.length}
   <Lazy load={screens.typeEditor} {projection} {layer} onclose={() => (adding = false)} />
 {:else if adding}
   <Sheet title="Add relationship" {layer} onclose={() => (adding = false)}>
@@ -241,12 +248,14 @@
         <Button variant="primary" block class="primary" disabled={picking ? blocked || !picker.patches : !(selectedType || types.length === 1)}>Add relationship</Button>
         <Button variant="quiet" block type="button" onclick={() => { adding = false; typesOpen = true; }}>Types</Button>
       </form>
+    {:else}
+      <Button block onclick={() => { adding = false; typesOpen = true; }}>Types</Button>
     {/if}
   </Sheet>
 {/if}
 {#if typesOpen}
   <Sheet title="Types" {layer} onclose={() => (typesOpen = false)}>
-    {#each types as type (type.id)}<div class="type">{type.name}{#if !type.is_symmetric && type.inverse_name} / {type.inverse_name}{/if}
+    {#each editable as type (type.id)}<div class="type">{type.name}{#if !type.is_symmetric && type.inverse_name} / {type.inverse_name}{/if}
       <button type="button" onclick={() => (typeEdit = { id: type.id })}>Edit</button></div>{/each}
     <Button variant="primary" block class="primary" type="button" onclick={() => (typeEdit = { id: null })}>New relationship type</Button>
   </Sheet>

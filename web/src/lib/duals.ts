@@ -52,7 +52,18 @@ export function identityRows(p: Projection) {
   return { ...Object.fromEntries(TABLES.map((t) => [t, p.rows[t] ?? {}])), ...remapRows(p) };
 }
 
-export const hasRelationRows = (p: Projection) => !!p.rows.relationship && !!p.rows.relationship_type;
+export const FRONTING_LAYERS = 'identity.fronting_layers';
+export function frontingLayers(p: Projection, account: string): string[] | null {
+  const prefs = p.rows.pref;
+  const row = prefs?.[`||${FRONTING_LAYERS}`] ?? prefs?.[`${account}||${FRONTING_LAYERS}`];
+  return row?.exists && Array.isArray(row.fields.value) ? row.fields.value : null;
+}
+
+/** Stored settings keep acting even when a fallback release has its writers off. */
+export function useResolver(p: Projection, account: string): boolean {
+  return !!(p.rows.relationship && p.rows.relationship_type) || !!frontingLayers(p, account)
+    || !!lineageOf(p, account)?.hasMaintainer;
+}
 
 /** §3.2's fields of a v2 row besides who is in it and when. */
 const KEPT = ['certain', 'priority', 'condition', 'note', 'to_label', 'visibility', 'see', 'act', 'side', 'shown', 'listed', 'posts', 'see_messages', 'inseparable', 'one_shown', 'present'];
@@ -311,7 +322,7 @@ let bound: { from: unknown[]; me: string; duals: Duals | null; at: number; until
 /** The account's duals over this projection, or null when it has none. Read in a `$derived`, it is
  *  read again when a dual starts or ends on its own. */
 export function dualsOf(p: Projection | null | undefined, me: string = sync.accountId, now: number = Date.now()): Duals | null {
-  if (!p || !hasRelationRows(p)) return null;
+  if (!p || !useResolver(p, me)) return null;
   // new objects when a row changes (sync/delta.ts)
   const from = [...TABLES.map((t) => p.rows[t]), ...Object.values(remapRows(p)), p.rows.system, p.sets.group_membership, p.front_systems?.[me]?.resolved, p.fronts[me]?.current];
   if (!bound || bound.me !== me || !bound.from.every((t, i) => t === from[i]) || now < bound.at || now >= bound.until) {

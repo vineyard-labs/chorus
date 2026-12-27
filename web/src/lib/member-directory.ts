@@ -4,7 +4,7 @@
 // Mirrors Android's MemberDirectory.kt.
 import { groups, members, membership, type GroupRow, type MemberRow } from './data';
 import { dualsOf } from './duals';
-import { shownBody } from './identity-device';
+import { countedFronting as frontingIds, shownBody } from './identity-device';
 import { frontLayers } from './front-view';
 import { orderedMembers } from './member-order';
 import { audienceLabel, audienceOf, isPrivate } from './profile-audience';
@@ -24,9 +24,7 @@ export function eligible(p: Projection, accountId: string | null | undefined, ar
 }
 
 /** Members in the front as switched (D-102): a fronting subsystem's parts aren't counted. */
-export function frontingIds(p: Projection, accountId: string): Set<string> {
-  return new Set(shownBody(p, accountId).entries.filter((e) => e.subject_type === 'member').map((e) => e.subject_id));
-}
+export { frontingIds };
 
 /** What each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1); `everyone`
  *  while searching or selecting, where the list holds every alternate. */

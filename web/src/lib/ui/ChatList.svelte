@@ -92,7 +92,7 @@ import { activeViewers, memberVisible } from '../hidden';
     const front = switched;
     const inside = chatMembers(projection, sync.accountId, lineage);
     const own = new Set(members(projection).map((m) => m.id));
-    const active = activeViewers(switched, lineage);
+    const active = activeViewers(switched, lineage, projection, sync.accountId);
     const exclusions = deviceChatGuard(projection, sync.accountId, viewingAs);
     const list: Row[] = [];
     for (const c of all) {

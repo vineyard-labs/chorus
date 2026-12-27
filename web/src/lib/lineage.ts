@@ -43,6 +43,7 @@ const number = (v: unknown): number | null => (typeof v === 'number' ? v : null)
 export class Lineage {
   /** The next moment an answer changes on its own: a remap dated later starts, or one ends. */
   readonly until: number;
+  readonly hasMaintainer: boolean;
   private readonly rows: { remaps: unknown[]; entries: unknown[]; members: unknown[] };
   private rowsJsonCache: string | undefined;
   private readonly byEntry = new Map<string, Change>();
@@ -63,6 +64,7 @@ export class Lineage {
       reversed_at: number(f.reversed_at), hlc: text(f.hlc),
     }));
     const live = new Map(remaps.filter((r) => r.reversed_at === null).map((r) => [r.id, r]));
+    this.hasMaintainer = [...live.values()].some(r => !!r.maintainer_id);
     const entries = table('remap_entry').map(([, r]) => r.fields).filter((f) => live.has(text(f.remap_id)));
     const sides = table('remap_member').map(([, r]) => r.fields).filter((f) => live.has(text(f.remap_id)));
     this.rows = { remaps: [...live.values()], entries, members: sides };

@@ -1,5 +1,6 @@
 <script lang="ts">
   // Everything that is not Basic (DESIGN §6), reached from Account.
+  import FrontingLayers from './FrontingLayers.svelte';
   import FormCard from '../kit/FormCard.svelte';
   import PageHeader from '../kit/PageHeader.svelte';
   import Switch from '../kit/Switch.svelte';
@@ -22,6 +23,7 @@
     <Switch label="Parse speaker annotations in chat" checked={segmentParsing(projection, sync.accountId)} onchange={(on) => savePref('chat.segment_parsing', on)} />
     {#if isSystem}<Switch label="Track reading per member" sub="A dot shows who hasn't seen a message" checked={readPerMember(projection, sync.accountId)} onchange={(on) => savePref('chat.read_per_member', on)} />{/if}
   </FormCard>
+  {#if isSystem}<FrontingLayers {projection} />{/if}
 </section>
 
 <style>

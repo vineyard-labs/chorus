@@ -589,3 +589,16 @@ describe('D-443 device adapter and action choke points', () => {
     }
   });
 });
+
+it.each([
+  ['chat list', (p: Projection) => deviceChatGuard(p, ACCOUNT).visible(chan(p, 'general')!)],
+  ['chat and send guard', (p: Projection) => chatShown(p, ACCOUNT)(chan(p, 'general'))],
+  ['search', (p: Projection) => searchView(p, ACCOUNT)(messageById(p, 'mGeneral'))],
+] as const)('%s follows access layers without relationship rows', (_, visible) => {
+  for (const legacy of [true, false]) for (const layer of ['front', 'present']) {
+    const p = buildProjection([{ id: 'a', level: 'present' }], {}, { legacy });
+    p.rows.pref['acct||identity.fronting_layers'] = row({ value: [layer] });
+    p.rows.channel.general.fields.member_ids = ['a'];
+    expect(visible(p), JSON.stringify({ legacy, layer })).toBe(layer === 'present');
+  }
+});
