@@ -238,7 +238,7 @@ fn a_restore_drops_the_need_of_an_erased_maintainer() {
     sound(&a, "erased");
 
     let (b, replayed) = restore_over(&a, &snapshot);
-    assert_eq!(replayed.deleted, [held.id.clone()]);
+    assert_eq!(replayed.deleted, std::slice::from_ref(&held.id));
     assert_eq!(needs(&b), ["ident2", "ident3"], "the replay forgets it as well");
     sound(&b, "replayed");
 }
