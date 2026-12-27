@@ -3,13 +3,25 @@
 // on one goes away on the other; nothing answered offline or during `held pause` is lost.
 import { execFileSync } from 'node:child_process';
 import { type BrowserContext, type Page, expect, test } from '@playwright/test';
-import { addMember, enrol, fronting, go, invite, live, switchIn, watch } from './helpers';
+import { addMember, enrol, fronting, go, invite, live, switchIn } from './helpers';
 
 const [bin, ...rest] = (process.env.CHORUS_E2E_CLI ?? '').trim().split(/\s+/);
 const server = (...args: string[]) => execFileSync(bin, [...rest, ...args], { encoding: 'utf8' });
 
 test.describe.configure({ mode: 'serial' });
 test.use({ serviceWorkers: 'allow' });
+
+// this suite's own list: its devices lose their connection on purpose, and the other suites' "no console errors"
+// shouldn't see that
+const problems: string[] = [];
+function watch(page: Page, who: string): Page {
+  page.on('console', (m) => {
+    if (m.type() === 'error' && !m.text().includes('ERR_INTERNET_DISCONNECTED')) problems.push(`${who}: console: ${m.text()}`);
+  });
+  page.on('pageerror', (e) => problems.push(`${who}: pageerror: ${e.message}`));
+  page.on('response', (r) => { if (r.status() >= 400) problems.push(`${who}: ${r.status()} ${new URL(r.url()).pathname}`); });
+  return page;
+}
 
 let phone: Page;
 let laptop: Page;
@@ -182,4 +194,8 @@ test('deleted for good: gone from both devices, also after a reload', async ({},
     await go(p, 'history?waiting=1');
     await expect(held(p)).toContainText('Nothing waiting for you.');
   }
+});
+
+test('no errors but the lost connection', () => {
+  expect(problems).toEqual([]);
 });
