@@ -1272,6 +1272,519 @@
           }
         ]
       }
+    },
+    {
+      "name": "a maintainer who is gone keeps nothing open",
+      "why": "§4.5: only a member who exists and is not deleted stands in, an archived one just as if the chat listed them; a deleted one still hands on to who their own remap names",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "kai": {
+            "id": "kai"
+          },
+          "june": {
+            "id": "june"
+          },
+          "rin": {
+            "id": "rin"
+          },
+          "ivy": {
+            "id": "ivy"
+          },
+          "mox": {
+            "id": "mox",
+            "deleted": true
+          },
+          "ned": {
+            "id": "ned"
+          },
+          "arc": {
+            "id": "arc",
+            "archived": true
+          },
+          "old": {
+            "id": "old",
+            "deleted": true
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "mox"
+            },
+            {
+              "id": "r2",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "june"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "nobody"
+            },
+            {
+              "id": "r3",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e3",
+                  "from": [
+                    "rin"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "arc"
+            },
+            {
+              "id": "r4",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e4",
+                  "from": [
+                    "ivy"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "old"
+            },
+            {
+              "id": "r5",
+              "effective_at": 120,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e5",
+                  "from": [
+                    "old"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "ned"
+            }
+          ]
+        }
+      },
+      "at": 200,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "ned",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "deleted": {
+          "id": "deleted",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai"
+          ]
+        },
+        "unknown": {
+          "id": "unknown",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "june"
+          ]
+        },
+        "archived": {
+          "id": "archived",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "rin"
+          ]
+        },
+        "handed_on": {
+          "id": "handed_on",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "ivy"
+          ]
+        },
+        "listed_archived": {
+          "id": "listed_archived",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "arc"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "ned",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "ned",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "ned",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "deleted",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": true,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "deleted",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r1",
+                    "entry": "e1",
+                    "from": "kai"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "no_longer_present"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "unknown",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": true,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "unknown",
+                    "member": "june"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r2",
+                    "entry": "e2",
+                    "from": "june"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "no_longer_present"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "archived",
+            "expect": {
+              "visible": false,
+              "kept": [
+                "arc"
+              ],
+              "speakers": [
+                "arc"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "archived",
+                    "member": "rin"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r3",
+                    "entry": "e3",
+                    "from": "rin"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r3"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "listed_archived",
+            "expect": {
+              "visible": false,
+              "kept": [
+                "arc"
+              ],
+              "speakers": [
+                "arc"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "listed_archived",
+                    "member": "arc"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "handed_on",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "ned"
+              ],
+              "speakers": [
+                "ned"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "handed_on",
+                    "member": "ivy"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r4",
+                    "entry": "e4",
+                    "from": "ivy"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r4"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r5",
+                    "entry": "e5",
+                    "from": "old"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r5"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "deleted",
+            "member": "mox",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "unknown",
+            "member": "nobody",
+            "expect": false
+          }
+        ]
+      }
     }
   ]
 }

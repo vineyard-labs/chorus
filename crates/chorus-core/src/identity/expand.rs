@@ -1721,11 +1721,13 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64, conditions: &
             match &link.group {
                 Some(group) => {
                     let r = r.to_mut();
-                    replace_group(r, group);
+                    link_group(r, Some(group));
                     r.deleted = false;
                 }
                 None => continue, // an unlink: no link while the pref says so
             }
+        } else if r.effects_for.is_some() {
+            link_group(r.to_mut(), None);
         }
         if r.deleted || !in_force(&r, at) {
             continue;
@@ -1881,14 +1883,16 @@ fn member_of(r: &Relation) -> Option<&str> {
     r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member).map(|e| e.id.as_str())
 }
 
-/// The pref's group in place of the row's own (§3.6). The row's switches were chosen for its own group, so they do
-/// not count for another: that link is as its type ships it (S1a).
-fn replace_group(r: &mut Relation, group: &str) {
-    for e in &mut r.ends {
-        if e.role == EndRole::To && e.kind == EndKind::Group && e.id != group {
-            e.id = group.to_string();
-            r.effects = Default::default();
-        }
+/// The group a Contains row links, `to` when the pref decides it (§3.6), and THE rule for whose switches count: those
+/// written for that very group. For another the link is as its type ships it, whichever write won the link (S1a).
+fn link_group(r: &mut Relation, to: Option<&str>) {
+    let Some(e) = r.ends.iter_mut().find(|e| e.role == EndRole::To && e.kind == EndKind::Group) else { return };
+    let written = r.effects_for.take().unwrap_or_else(|| e.id.clone());
+    if let Some(to) = to {
+        e.id = to.to_string();
+    }
+    if e.id != written {
+        r.effects = Default::default();
     }
 }
 
@@ -1922,9 +1926,12 @@ pub(super) fn preview_rows(cfg: &Config) -> Vec<Relation> {
         } else if let Some(r) = rows.iter_mut().find(|r| Some(&r.id) == link.replaces.as_ref()) {
             r.deleted = link.group.is_none();
             if let Some(g) = link.group {
-                replace_group(r, &g);
+                link_group(r, Some(&g));
             }
         }
+    }
+    for r in rows.iter_mut().filter(|r| r.effects_for.is_some()) {
+        link_group(r, None);
     }
     rows.retain(|r| !r.deleted);
     rows
@@ -1957,6 +1964,36 @@ struct Link {
     from_pref_only: bool,
     /// The row the pref replaced, by id: a pref write applies to that row only.
     replaces: Option<String>,
+}
+
+/// §5.6: what the subsystem switches of `member` would act on at `at`, the one answer both apps ask before they
+/// offer one: `{"group": id}`, the pref's group, whose link is in force; `{"relationship": id}`, that one decides it
+/// instead; `{"unlinked": true}`, nothing links them now; null while the pref names no group.
+pub fn subsystem_link(cfg: &Config, member: &str, at: i64) -> serde_json::Value {
+    let Some((Some(wanted), ..)) = cfg.prefs.member_subsystem.get(member) else { return serde_json::Value::Null };
+    let stable = super::legacy_contains_id(&cfg.account_id, member);
+    let over = |r: &Relation| r.until_at.is_some_and(|u| u <= at);
+    // Any other Contains row of theirs wins over the link (D-521), the first by §5.3 step 2's visit order. A row at
+    // the stable id that is no bridge sits where a switch would be written, deleted or not.
+    let order = |r: &Relation| (r.id == stable, row_order(r));
+    let mut decides: Option<Relation> = None;
+    for r in preview_rows(cfg) {
+        let theirs = super::is_contains(&r.type_id, &cfg.account_id) && member_of(&r) == Some(member);
+        if theirs && (r.id == stable || !over(&r)) && decides.as_ref().is_none_or(|d| order(&r) < order(d)) {
+            decides = Some(r);
+        }
+    }
+    let foreign = |r: &Relation| {
+        r.id == stable
+            && !super::is_stable_bridge(&cfg.account_id, &r.id, Some(&r.type_id), super::RowEnds::Decoded(&r.ends))
+    };
+    let (kind, id) = match decides {
+        _ if cfg.relations.iter().any(foreign) => ("relationship", stable),
+        Some(r) if r.id != stable || over(&r) || !r.ends.iter().any(|e| e.id == *wanted) => ("relationship", r.id),
+        Some(_) if cfg.groups.get(wanted).is_some_and(|g| !g.deleted) => ("group", wanted.clone()),
+        _ => return serde_json::json!({"unlinked": true}),
+    };
+    serde_json::json!({kind: id})
 }
 
 /// §3.6: among the legacy row's own link controls (`ends`, delete, restore) and a pref write, the

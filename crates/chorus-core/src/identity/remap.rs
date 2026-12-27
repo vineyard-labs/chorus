@@ -445,7 +445,8 @@ impl Side<'_> {
     fn listed(&self, chat: &Chat, remap: &str, at: i64) -> Vec<(String, String)> {
         let stored = chat.listed.as_deref().unwrap_or_default();
         let mut out = reach(&self.cfg.lineage, remap, stored, at);
-        for (heir, path) in lineage::stand_in(&self.cfg.lineage, &access::own_listed(self.cfg, stored), at) {
+        let own = access::own_listed(self.cfg, stored);
+        for (heir, path) in lineage::stand_in(&self.cfg.lineage, &|id| self.cfg.has_member(id), &own, at) {
             let via = step_from(remap, path).unwrap_or_else(|| heir.clone());
             out.push((heir, via));
         }

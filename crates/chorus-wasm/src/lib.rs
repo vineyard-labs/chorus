@@ -220,6 +220,12 @@ pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
     api::contains_row_id(account_id, member_id)
 }
 
+/// What a member's subsystem switches would act on (IDENTITY §5.6).
+#[wasm_bindgen(js_name = subsystemLink)]
+pub fn subsystem_link(projection: &str, account: &str, member: &str, at: f64) -> Result<String, JsError> {
+    wrap(api::subsystem_link(projection, account, member, at as i64))
+}
+
 /// The shipped Dual type's id and the payloads that write it (IDENTITY §5.4.1).
 #[wasm_bindgen(js_name = dualTemplate)]
 pub fn dual_template(account_id: &str) -> String {

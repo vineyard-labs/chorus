@@ -89,21 +89,21 @@ fn warnings_name_each_missing_capability() {
         ("New", &all),
     ];
     let locked = |n: &str| format!("{n} will be read-only until it updates Chorus.");
-    let showing = |n: &str| format!("{n} will keep showing these chats until it updates.");
+    let showing = |n: &str| format!("{n} will be read-only and keep showing these chats until it updates Chorus.");
     let says = |needs: &[&str], enabled: &[&str], ops: &[Value]| warned(needs, enabled, &devices, ops);
-    assert_eq!(says(&[], &all, &switch), [locked("Phone"), locked("Laptop"), showing("Phone"), showing("Tablet")]);
+    // one line for a device, and the one that says more when it lacks `ident1` too
+    assert_eq!(says(&[], &all, &switch), [showing("Phone"), showing("Tablet"), locked("Laptop")]);
     assert_eq!(says(&[], &all, &maintainer), [locked("Phone"), locked("Desk")]);
     let both: Vec<Value> = switch.iter().chain(&maintainer).cloned().collect();
-    assert_eq!(
-        says(&[], &all, &both),
-        [locked("Phone"), locked("Laptop"), locked("Desk"), showing("Phone"), showing("Tablet")],
-        "a device is said once however many it lacks of the same sentence"
-    );
+    assert_eq!(says(&[], &all, &both), [showing("Phone"), showing("Tablet"), locked("Laptop"), locked("Desk")]);
     // only what the server has, and only what is new to the account
     assert_eq!(says(&[], &["ident4"], &both), [locked("Phone"), locked("Laptop")], "as the release today says it");
     assert_eq!(says(&[], &["ident1"], &both), [showing("Phone"), showing("Tablet")]);
     assert_eq!(says(&[], &["ident4m"], &both), [locked("Phone"), locked("Desk")]);
     assert_eq!(says(&["ident1", "ident4"], &all, &both), [locked("Phone"), locked("Desk")]);
+    // two devices of one name are two devices, and the same line is said once
+    let twins: [(&str, &[&str]); 3] = [("Phone", &["ident4"]), ("Phone", &["ident1"]), ("Phone", &[])];
+    assert_eq!(warned(&[], &all, &twins, &switch), [showing("Phone"), locked("Phone")]);
     assert!(says(&["ident1", "ident4", "ident4m"], &all, &both).is_empty());
     assert!(says(&[], &["ident2", "ident3", "seal1"], &both).is_empty());
     assert!(warned(&[], &all, &[("New", &all)], &both).is_empty());
@@ -114,7 +114,7 @@ fn an_account_on_ident4_is_still_warned_about_ident1() {
     use serde_json::json;
     let (account, switch, _) = capability_ops();
     let all = ["ident1", "ident4", "ident4m"];
-    let line = ["Phone will keep showing these chats until it updates."];
+    let line = ["Phone will be read-only and keep showing these chats until it updates Chorus."];
     assert_eq!(warned(&["ident4"], &all, &[("Phone", &["ident4"])], &switch), line);
     // the same when this device's own log says so and the server doesn't yet, and the other way round
     let id = |n| crate::id::new_id(1000, [n; 10]);

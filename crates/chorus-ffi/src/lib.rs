@@ -242,6 +242,12 @@ pub fn contains_row_id(account_id: String, member_id: String) -> String {
     api::contains_row_id(&account_id, &member_id)
 }
 
+/// What a member's subsystem switches would act on (IDENTITY §5.6).
+#[uniffi::export]
+pub fn subsystem_link(projection: String, account: String, member: String, at: i64) -> Result<String, CoreError> {
+    wrap(api::subsystem_link(&projection, &account, &member, at))
+}
+
 /// The shipped Dual type's id and the payloads that write it (IDENTITY §5.4.1).
 #[uniffi::export]
 pub fn dual_template(account_id: String) -> String {
