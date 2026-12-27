@@ -1251,6 +1251,9 @@ class ChatExclusionsTest {
                 "ui/RelationMoreSheet.kt" -> code.replace(Regex("""private fun Overrides\([\s\S]*?\n}"""), "")
                     // Only a condition node may use the presence operator outside the effect form.
                     .replace("node.optJSONObject(\"present\")", "node.optJSONObject(\"conditionNode\")")
+                // The switches write these fields back whole (fixtures/subsystem_switches): only their table may spell them.
+                "data/SubsystemSwitches.kt" -> code.replace(Regex("""\b(?:Slot|Switch)\("(?:see|act)", """"), "form(")
+                    .replace("private val PLAIN = listOf(\"inseparable\", \"one_shown\")", "")
                 "data/FriendsFeed.kt" -> code.replace("sources.flatMap { s -> s.posts.map", "")
                 "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
                 "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
@@ -1272,7 +1275,7 @@ class ChatExclusionsTest {
             assertTrue(violation(file, "row.see"))
             assertTrue(violation(file, "row.optString(\"see_messages\")"))
         }
-        for (path in listOf("data/RelationMore.kt", "ui/RelationMoreSheet.kt"))
+        for (path in listOf("data/RelationMore.kt", "ui/RelationMoreSheet.kt", "data/SubsystemSwitches.kt"))
             for (bad in listOf("row.optString(\"see\")", "f.optJSONObject(\"present\")"))
                 assertTrue(violation(path, bad))
         val offenders = sourceFiles().filter { (path, source) -> violation(path, source) }

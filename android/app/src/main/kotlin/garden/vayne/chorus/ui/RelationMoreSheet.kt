@@ -20,17 +20,23 @@ catch (_: Exception) { null }
 
 internal class ReviewDevices(val me: JSONObject, val token: String)
 
-/** A new plan must get its own warning result before Save becomes available.
- * A failed device lookup is advisory, as in the other editors. */
+/** Who this account's devices are, asked once; empty when they couldn't be, null until that is known. */
 @Composable
-internal fun reviewedPlan(chorus: Chorus, plan: List<DualOp>): Boolean {
+internal fun rememberReviewSnapshot(chorus: Chorus): ReviewDevices? {
     val enabled by chorus.enabledCaps.collectAsState()
-    val device = chorus.device?.deviceId ?: return false
+    val device = chorus.device?.deviceId ?: return null
     val snapshot by produceState<ReviewDevices?>(null, device, enabled) {
         val me = if (RelationMore.reviewDevicesEnabled(enabled)) fetchReviewDevices(chorus) else null
         value = ReviewDevices(me ?: JSONObject(), chorus.newId())
     }
-    val review = snapshot ?: return false
+    return snapshot
+}
+
+/** A new plan must get its own warning result before Save becomes available.
+ * A failed device lookup is advisory, as in the other editors. */
+@Composable
+internal fun reviewedPlan(chorus: Chorus, plan: List<DualOp>): Boolean {
+    val review = rememberReviewSnapshot(chorus) ?: return false
     var lines by remember(review, plan) { mutableStateOf<List<String>?>(null) }
     LaunchedEffect(review, plan) {
         lines = if (!review.me.has("account")) emptyList() else try {

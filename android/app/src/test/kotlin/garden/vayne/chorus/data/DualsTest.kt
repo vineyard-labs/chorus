@@ -736,6 +736,7 @@ class DualsTest {
         "garden/vayne/chorus/data/IdentityDevice.kt" to "device projection inputs",
         "garden/vayne/chorus/data/Duals.kt" to "the choke point",
         "garden/vayne/chorus/data/LocalRelationships.kt" to "the plain links of a profile (a v2 row is nobody's plain link)",
+        "garden/vayne/chorus/data/SubsystemSwitches.kt" to "a subsystem's own Contains link and its effects, never a dual",
     )
     private val reads = Regex("""\bidentityShown\b|hidden_(lists|fronts)|"template"|"relationship"""")
 

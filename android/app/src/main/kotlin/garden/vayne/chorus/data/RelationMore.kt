@@ -131,10 +131,10 @@ internal object RelationMore {
 
     fun replaces(ops: List<DualOp>) = ops.any { it.payload.has("supersedes") }
 
-    /** D-547. Replacement and any Journal companion share the same acceptance decision. */
-    fun write(live: uniffi.chorus_ffi.CoreReplica, ops: List<DualOp>, account: String, now: String): String {
+    /** D-547. Replacement and any Journal companion share the same acceptance decision, and so does a [unit]. */
+    fun write(live: uniffi.chorus_ffi.CoreReplica, ops: List<DualOp>, account: String, now: String, unit: Boolean = false): String {
         val json = JSONArray(ops.map { it.json(account) }).toString()
-        if (!replaces(ops)) return live.createBatch(json, now)
+        if (!unit && !replaces(ops)) return live.createBatch(json, now)
         return try {
             live.createUnit(json, now)
         } catch (e: uniffi.chorus_ffi.CoreException) {

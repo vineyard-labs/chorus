@@ -16,8 +16,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
@@ -31,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
@@ -478,7 +481,33 @@ class Chorus private constructor(private val ctx: Context) {
             plan(dualWriter(p, account))
         }
 
-    internal suspend fun saveRelationshipBatch(plan: (JSONObject, String, Long) -> List<DualOp>) =
+    /**
+     * Turn subsystem switches (IDENTITY §5.6), each one unit planned on the store as the one before left it. Runs in
+     * this object's own scope and in order, so quick taps all arrive and closing the sheet drops none. Unless
+     * [accepted], device warnings come back instead and nothing is written.
+     */
+    internal fun turnSubsystemSwitches(owner: String, member: String, group: String, flips: List<SubsystemSwitches.Flip>,
+        me: JSONObject, snapshot: String, accepted: Boolean): Deferred<Result<List<String>>> = scope.async {
+        try {
+            var warnings = emptyList<String>()
+            for (flip in flips) {
+                saveRelationshipBatch(unit = true) { p, account, now ->
+                    check(mayWriteCapability("ident1") && mayWriteCapability("ident4")) { SubsystemSwitches.CHANGED }
+                    check(account == owner) { SubsystemSwitches.CHANGED }
+                    val ops = SubsystemSwitches.plan(p, account, member, group, flip, now, ::newId)
+                    if (!accepted) warnings = try { reviewOps(me, snapshot, ops) } catch (_: Exception) { emptyList() }
+                    if (warnings.isEmpty()) ops else emptyList()
+                }
+                if (warnings.isNotEmpty()) break
+            }
+            // let the rebuild these writes queued go first: whoever waits then reads the new state
+            yield()
+            Result.success(warnings)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
+    }
+
+    internal suspend fun saveRelationshipBatch(unit: Boolean = false, plan: (JSONObject, String, Long) -> List<DualOp>) =
         withContext(dispatcher) {
             check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
             val dev = checkNotNull(device)
@@ -492,7 +521,7 @@ class Chorus private constructor(private val ctx: Context) {
             val system = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(account)?.optJSONObject("fields")
             val ops = schedule.forRelationships("${dev.base}|$account", account, scheduleReady(), system, at, planned, p, ::newId)
             if (RelationMore.replaces(ops)) check(mayWriteCapability("ident4")) { RelationMore.OFFLINE }
-            val out = JSONObject(RelationMore.write(live, ops, account, deviceNow()))
+            val out = JSONObject(RelationMore.write(live, ops, account, deviceNow(), unit))
             try {
                 store.save(live.takeRecordChanges())
             } catch (e: Exception) {
@@ -994,13 +1023,17 @@ class Chorus private constructor(private val ctx: Context) {
     }
 
     /** This account's devices, this one first (F1.6). */
-    internal suspend fun relationshipWarnings(me: JSONObject, snapshot: String, ops: List<DualOp>): List<String> = withContext(dispatcher) {
-        val dev = device ?: return@withContext emptyList()
-        if (ops.isEmpty() || me.getJSONObject("account").getString("id") != dev.accountId) return@withContext emptyList()
+    internal suspend fun relationshipWarnings(me: JSONObject, snapshot: String, ops: List<DualOp>): List<String> =
+        withContext(dispatcher) { reviewOps(me, snapshot, ops) }
+
+    /** On the store thread. */
+    private fun reviewOps(me: JSONObject, snapshot: String, ops: List<DualOp>): List<String> {
+        val dev = device ?: return emptyList()
+        if (ops.isEmpty() || me.optJSONObject("account")?.optString("id") != dev.accountId) return emptyList()
         val input = JSONObject().put("me", me).put("snapshot", snapshot).put("device", dev.deviceId).put("enabled", JSONArray(enabledCaps.value))
             .put("now", System.currentTimeMillis()).put("ops", JSONArray(ops.map { it.json(dev.accountId) }))
         val lines = JSONArray(checkNotNull(replica).relationshipWarnings(input.toString()))
-        List(lines.length()) { lines.getString(it) }
+        return List(lines.length()) { lines.getString(it) }
     }
 
     suspend fun linkedDevices(): List<LinkedDevice> = DeviceLinks.devices(authedCall("GET", "/me"), device?.deviceId)
