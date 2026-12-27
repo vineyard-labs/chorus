@@ -66,6 +66,8 @@ write `ident4m`. Label **Temporary maintainer (optional)**, line "Keeps private 
 Then the active members no change has in its "who" (someone who takes over is offered), one at a time; pressing the chosen one again takes
 it back. Nobody is chosen at first. Search when over 8. The choice goes when the last ended change goes, or when a change moves that member;
 it doesn't come back by itself. If the capability goes before **Record remap**, the remap is written without it.
+The list isn't there at all while the server's Welcome doesn't name `ident4m`. What a stored maintainer does is not asked
+of the capability: it goes on (D-560, D-562).
 Button: **Next**
 
 **2a. "Who changed?"** Line: "Pick several only if the same thing happened to all of them."

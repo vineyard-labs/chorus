@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-An offline switch to someone who has split since now waits for you
-Find it in Front history, under Waiting for you, on all your devices
-There you can say who it was, set it aside or delete it forever
+Member counts now count only who is fronting or co-conscious
+In Advanced: pick what counts as fronting and what a subsystem opens
+When a lineage ends, a maintainer can keep its private chats open

@@ -626,7 +626,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | Android `data/ChatSpeaker.kt`, `data/ReadTracking.kt` | speakers, readers | stage 3 `present` | as core |
 | Android `data/ProfilePresentation.kt` `frontStatus` | "Fronting" on a profile | stage 3 `shown` | D-102: no "fronting with" until a `shown` edge exists |
 | Android `ui/Members.kt`, `ui/MemberProfile.kt`, `ui/SubsystemSheet.kt`, `data/MemberDirectory.kt` | subsystem labels, parts, linking | Contains rows (§5.6) with the pref as fallback | D-092 refusal of loops in Basic flows |
-| Android `data/MemberDirectory.kt` `frontingIds`, `counts`, `candidates` (D7) | who is fronting, member counts, picker candidates | `Counted.fronting` (§1.4, D-260); candidates through the Contains rows | `frontingIds` counts **any** layer today; D-260 replaces that with the account's fronting layers (default Fronting and Co-conscious), the one deliberate change on this row |
+| Android `data/MemberDirectory.kt` `frontingIds`, `counts`, `candidates` (D7) | who is fronting, member counts, picker candidates | `Counted.fronting` (§1.4, D-260); candidates through the Contains rows | counted **any** layer until S1a; now the account's fronting layers (default Fronting and Co-conscious), on both apps, so some counts dropped for people who changed nothing |
 | Android `widget/QuickSwitchWidget.kt`, `data/Front.kt` `tap` | widget switch | unchanged; on an I6 account writes v2 equivalents | D-013, D-014, D-058 |
 | Android `data/Front.kt` `tap` layer choice (D7) | which layer a tap switches into: `namedFronts.liveLayers.firstOrNull()?.id ?: "front"` | `FrontScene.layers(model)`, as the rest of the app (owner default: unify) | D-013/D-014 tap and Undo; Body's Fronting layer when the scene has none |
 | Android `widget/WidgetTiles.kt` `widgetTiles`, `widgetFolder` (D7) | the root grid's folder rule (which members a tile folds into a subsystem) | Contains rows with the pref as fallback, as `Subsystems` | D-058; the grid unchanged for an account with no Contains row |
@@ -718,7 +718,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `view.rule` (new; entity: the rule; an upsert like `feed.set`) and `view.delete`, `view.restore` | `target`, `enabled`, `name`, `condition`, `result`, `mode`, `on_unknown`, `sort_key` | LWW-F per field; delete is a tombstone (SYNC §5.4a) | shape only on the server (the rest is sealed): `target` in the set, `enabled` a bool; devices check the grammar (§9.2) | `target`, `enabled` plain; the rest sealed (Private): the server never reads them |
 | `pref.set` `chat_exclude:<channel>` (new key) | `[member ids]` or null | LWW (pref) | own members (D-119, like `member_status:`) | plain (the server reads it; add it to ENCRYPTION §2.2's list of server-read keys) |
 | `pref.set` `identity.limit` (new key) | integer 1–32 | LWW (pref) | range | plain |
-| `pref.set` `identity.fronting_layers` (new key, D-260) | `[layer ids]` (1–16, unique, in the order shown in Settings) or null (= `["front", "cocon"]`) | LWW (pref) | shape only: an empty list is refused (a setting naming no layer would silently empty counts, alerts and `access`); unknown layer ids pass (offline) and select nobody. Any of the account's devices may set it, like every account pref (D-010): Settings › Fronting › "What counts as fronting", Advanced; an account that never sets it reads the default; a value omitting `front` or `cocon` sets `ident1` (§11.1) | plain (the server's `chat_alerts` and `access` defaults read it; add it to ENCRYPTION §2.2's server-read keys) |
+| `pref.set` `identity.fronting_layers` (new key, D-260) | `[layer ids]` (1–16, unique, in the order shown in Settings) or null (= `["front", "cocon"]`) | LWW (pref) | shape only: an empty list is refused (a setting naming no layer would silently empty counts, alerts and `access`); unknown layer ids pass (offline) and select nobody. Any of the account's devices may set it, like every account pref (D-010): Settings › Advanced › "What counts as fronting"; an account that never sets it reads the default; a value omitting `front` or `cocon` sets `ident1` (§11.1) | plain (the server's `chat_alerts` and `access` defaults read it; add it to ENCRYPTION §2.2's server-read keys) |
 | `pref.set` `identity.holds_on` (new key, I2) | bool (`device: ""`, account-scoped): first `true` permanently sets the I2 remap/lineage hold watermark `T_held` (§8.2); a later `false` is ignored | first `true` seq is immutable | a bool, account-scoped | plain (the server's ingest ledger reads it; register in `seal/classes.rs`) |
 | `pref.set` `identity.hold_late` (new key, I6) | bool: hold late offline switches (§8.2) | LWW (pref) | a bool | plain (the server's clash test reads it) |
 | `pref.set` `member_subsystem:<member>` (existing) | group id or null | LWW (pref) | unchanged | plain (already in E §2.2) |
@@ -877,13 +877,15 @@ version, bumped whenever `Config`'s shape changes.
 
 ### 3.6 The `member_subsystem:` pref is migrated, never deleted
 
-The first device with `ident1` (§11.1) that finds a pref `member_subsystem:<m>` = G with no
-Contains row for `m` writes, in one batch: `reltype.set` for the Contains template (stable id,
-v1 and v2 ops, if absent) and the row `relationship.set` v2 `{form: "v2", type_id, ends: [{role: from, kind:
+**Nothing is written until a person turns a switch (D-559).** Until then the pref `member_subsystem:<m>` = G reads as
+a Contains link with no overrides, which is what the row below would say. The first switch turned for `m` (§5.6)
+writes, in one unit: `reltype.set` for the Contains template (stable id,
+v1 and v2 ops, if absent) and the row `relationship.set` `{form: "v2", type_id, ends: [{role: from, kind:
 member, id: m}, {role: to, kind: group, id: G}]}` (a member→group row has no v1 form, §3.1) at id `stable_id(account, "contains:" + m)`.
-No effect overrides: the type's defaults equal today (§5.6). The pref stays.
+It is v3 there, with every effect. An older pref copy, or an API token's, may be v2 with no
+overrides: the type's defaults equal today (§5.6). The pref stays.
 
-The migration records `migration_source`, the exact pref op copied. It is a materialized fallback,
+The row records `migration_source`, the exact pref op copied. It is a materialized fallback,
 with **no new link clock**: its effective link value/clock is the current winning pref, not its
 own creation HLC. An old device may still edit while the account needs no identity level (§11.1);
 a later-arriving old pref edit therefore still wins. Do not manufacture a
@@ -1021,7 +1023,7 @@ rewritten: every reference keeps the id it was written with and is read through 
 
 | Reference | Read through lineage? | Reading | Notes |
 | --- | --- | --- | --- |
-| Chat lists `member_ids` (D-097, D-098, D-110) | yes | Current | heirs see the chat, may speak where the list allows; dormant and unknown keep it; ended → §4.5 |
+| Chat lists `member_ids` (D-097, D-098, D-110) | yes | Current | heirs see the chat, may speak where the list allows; dormant and unknown keep it; ended → §4.5, the one place that reads the maintainer (D-560) |
 | Chat exclusions (§5.7) | yes | Current | an ended member's exclusion drops |
 | Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence; widened only by `see_messages` edges toward a listed member (D-265), never by `see` or `present`; a list whose members all ended reads as nobody (`Readers::Only([])`), never as unrestricted |
 | Relation ends | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
@@ -1050,9 +1052,12 @@ of its own (I3f r2 finding 10 records this as the current behaviour, not a new d
 A reference is **dangling** when its Current reading is nobody (an `ended` entry).
 
 - **With a maintainer** (`maintainer`, a member the remap may also create, owner: "a temporary
-  member"): chat lists, member lists, sticky speakers and notification rules read the maintainer
-  instead (`Reason::Maintainer`). Relation ends and composition parts never do: a maintainer must
-  not become someone's duality. Only a member of ours who exists and is not deleted can stand in; an archived one
+  member"; D-560): a chat kept to certain members that would otherwise close, because every one of ours it lists
+  has ended, stays open for the maintainer (`Reason::Maintainer`): they see it, speak in it, and it rings for them.
+  Nothing else reads the maintainer: not member lists, sticky speakers, the ended member's own notification rules, chat
+  exclusions or message audiences, and never relation ends or composition parts: a maintainer must
+  not become someone's duality. Chat info says who keeps it ("Kept open by Moss after Kai's remap.").
+  Only a member of ours who exists and is not deleted can stand in; an archived one
   does as an archived listed member would. That is asked of the member the chain ends at, not of those on the way: one
   who is gone may still read as somebody, or have ended naming another. A candidate who falls away leaves it to the
   next generation, and with none left the chat is closed. One function answers it (core's `lineage::stand_in`), for
@@ -1324,8 +1329,8 @@ judged again.
 - **Converging groups**: the preview asks "Count as one in polls and reactions?" (default yes,
   §4.9) and stores it, but step 1 keeps recorded counts everywhere; the line under the choice
   says "Counts change when Chorus learns to count by lineage." (I3g).
-- **Not in step 1:** merged tallies and reaction counts (§4.9, I3g), the maintainer (§4.5; an
-  `ended` member's D-098 chats follow "no longer present" on our side, I3f), sharing a remap with
+- **Not in step 1:** merged tallies and reaction counts (§4.9, I3g), the maintainer (§4.5; built in step 2,
+  I3m: until a remap names one, an `ended` member's D-098 chats follow "no longer present" on our side, I3f), sharing a remap with
   other accounts (§4.8, I3x), remap notes (E3).
 
 ---
@@ -1670,6 +1675,9 @@ value, the words it comes from, and the step that makes it act (§13.1):
 - **SYNC §5.3 stays**: `parent_id` cycles still cut the latest-clock edge so the tree, units and
   handle paths have a tree. The plan's "replaced by the bounded iteration" is withdrawn (§0.4).
 - **Handles** are unchanged: D-126 default paths come from groups.
+- **Where the switches are not** (D-559): the stable row isn't listed under Relationships, and the picker there doesn't
+  offer the account's Contains type. The type itself stays editable under Relationship types, and a changed default
+  reaches every switch left at `"inherit"`.
 - **Several containers (D-521).** Every rule that assumed one member per subsystem group, and what
   it does now:
   - **Selection** (§5.3 step 2): Contains claims its `from` only; every container's row acts.
@@ -2974,6 +2982,8 @@ held review runs here (`held::enabled_caps`, which the Welcome names too).
 unshipped capability early, and always preserving previously recorded `account.needs` on replay);
 each client states every capability it implements and enables gated writers **only after** server
 `welcome` acknowledges that capability.
+`ident1` and `ident4m` are on from the same release, after `ident4` and `ident3`; its way back is the same build without
+the two (D-562, NOTES).
 
 | Capability | Slice | Set by the account's first accepted |
 | --- | --- | --- |
@@ -3396,7 +3406,9 @@ before shipping the slice; no measurement or performance waiver is claimed by th
 | View rules | Advanced › Views | Advanced |
 | Front widget cycling | widget configuration | Advanced |
 | Idle time before a widget change is saved (D-266) | widget configuration, beside cycling | Advanced |
-| What counts as fronting (D-260) | Settings › Fronting | Advanced |
+| What counts as fronting (D-260) | Settings › Advanced, for systems | Advanced |
+| Per-subsystem switches (§5.6) | subsystem sheet › Advanced › More | Advanced |
+| Temporary maintainer (§4.5) | the remap sheet, beside a change whose lineage ended | contextual |
 | Delete forever, for a held change never applied (D-262) | its card in Waiting for you and in Trash, confirmed | contextual |
 | `see_messages` on a relation (D-265) | the relation editor, as its own switch with its warning | Advanced |
 | Attributed time | Insights › Advanced | Advanced |
@@ -3469,7 +3481,7 @@ exact owner-facing copy (web and Android), and the wasm budget baseline live in
 
 **Deploy pairings (exact-name frozen capabilities per D-536, atomic per-release activation & backfill; matches `IDENTITY_STEP2.md` §3):**
 1. **Deploy #1 (`ident4`):** Server `R2a1` + `R2a2` + `R2b` + `R2c` + `R2f1` + `R2f2a` + `R2f2b` + bindings `R2r` + `R2p` **together with** Web `R2d1` and Android `R2e1` (both stating `CAP_IDENT4` and running `time_rules` maintenance). Editors (`R2d2a`, `R2d2b`, `R2e2a`, `R2e2b`) ride with Deploy #1 or follow with no capability change.
-2. **Deploy #2 (`ident1`):** `S1a` server + Web + Android stating `CAP_IDENT1` together.
+2. **Deploy #2 (`ident1`):** `S1a` server + Web + Android stating `CAP_IDENT1` together. Goes out with #4 (D-562), after #3.
 3. **Deploy #3 (`ident3`):** Server `I2a1` + `I2a2a` + `I2a2b` + `I2a2c` **together with** Web `I2b` and Android `I2c` stating `CAP_IDENT3`.
 4. **Deploy #4 (`ident4m`):** `I3m` server + Web + Android stating `CAP_IDENT4M` together (or bundled into Deploy #1).
 
@@ -3596,7 +3608,7 @@ every other point keeps its stated default as the settled rule.
 8. **A blend and its parts co-authoring**: the composer prevents it; the server doesn't refuse.
 9. **State ends** of a relation are blend states only, because ordinary states are sealed and the
    server couldn't enforce them.
-10. **The maintainer** takes chats, lists, speakers and rules, never relation ends or parts.
+10. **The maintainer** keeps private chats open that would close, and takes nothing else (D-560).
 11. **Holding late switches** starts with an account's first layer-model feature or the Advanced
     switch; accounts that never use either keep D-037's review cards. Alternative: hold for every
     account from the deploy of I6.
