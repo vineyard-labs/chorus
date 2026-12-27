@@ -29,6 +29,7 @@ mod seal_known_answers;
 #[cfg(feature = "seal")]
 mod seal_op_props;
 mod stage1_vectors;
+mod subsystem_switches;
 mod text_props;
 mod upgrade_recovery;
 mod welcome_caps;
