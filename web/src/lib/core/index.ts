@@ -180,12 +180,12 @@ export function loadCore(bytes?: BufferSource): Promise<void> {
 /** `relationship_view::picker` in core. */
 export interface RelationshipPick {
   kinds: string[]; swappable: boolean; role: 'from' | 'to' | 'peer' | null; many: boolean; left: number; groups: boolean;
-  needs: boolean; patches?: Record<string, unknown>[];
+  /** capabilities (`ident4`) the draft needs */ needs: string[]; patches?: Record<string, unknown>[];
 }
 /** `relationship_view::rows` in core. */
 export interface RelationshipView {
   id: string; role: string; outgoing: boolean; label: string; name: string; others: { kind: string; id: string }[]; other_id: string | null;
-  title: string; everyone: string; sides: [string, string] | null; members: string[]; groups: boolean; needs: boolean;
+  title: string; everyone: string; sides: [string, string] | null; members: string[]; groups: boolean; /** capabilities a plain edit needs */ needs: string[];
 }
 
 export const core = {

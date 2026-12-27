@@ -274,7 +274,7 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
         val patches = result.getJSONArray("patches")
         return (0 until patches.length()).map { DualOp(chorus.newId(), "relationship.set", entity, patches.getJSONObject(it)) }
     }
-    val needs = result.optBoolean("needs")
+    val needs = LocalRelationships.needsIdent4(result)
     val blocked = advanced && needs && !writable
     val ready = if (advanced) !blocked && result.has("patches") else typeId.isNotBlank() && (if (external) label.isNotBlank() else target.isNotBlank())
     Drawer(onDismiss, "Add relationship", footer = {

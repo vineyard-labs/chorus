@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::identity::{End, EndKind, EndRole, RelType, directional_or_default, ends_fit_type};
 use crate::map::{Map, Set};
 use crate::op::{self, Op};
-use crate::sync::{CAP_IDENT4, needs_for};
+use crate::sync::{CAP_IDENT1, CAP_IDENT4, needs_for};
 
 fn flag(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))
@@ -23,10 +23,11 @@ fn shape(f: &Value) -> RelType {
     }
 }
 
-/// Whether writing `payload` on a row of type `type_id` needs `ident4`: `needs_for`'s own answer
-/// over the projected type. An effect the type once had and lost is not here, but the account
-/// already needs `ident4` for it, so this write adds nothing.
-fn needs_ident4(account: &str, type_id: &str, fields: &Value, payload: &Value) -> bool {
+/// The capabilities that writing `payload` on row `row` of type `type_id` needs, whether or not the
+/// server has them yet: `needs_for`'s own answer over the projected type. An effect the type once
+/// had and lost is not here, but the account already needs `ident4` for it, so this write adds
+/// nothing.
+fn row_needs(account: &str, row: &str, type_id: &str, fields: &Value, payload: &Value) -> Vec<String> {
     let effects: serde_json::Map<String, Value> = crate::identity::EFFECT_KEYS
         .iter()
         .filter(|k| !fields[**k].is_null())
@@ -40,14 +41,13 @@ fn needs_ident4(account: &str, type_id: &str, fields: &Value, payload: &Value) -
         }))
         .ok()
     };
-    let row = crate::id::new_id(1, [3; 10]);
     let ops: Vec<Op> = (!effects.is_empty())
         .then(|| make(1, "reltype.set", type_id, Value::Object(effects)))
         .flatten()
         .into_iter()
-        .chain(make(2, "relationship.set", &row, payload.clone()))
+        .chain(make(2, "relationship.set", row, payload.clone()))
         .collect();
-    !needs_for(&ops, &[CAP_IDENT4]).is_empty()
+    needs_for(&ops, &[CAP_IDENT1, CAP_IDENT4])
 }
 
 /// The Advanced picker. In: `{account, type (projected fields), type_id, kind, id, swap, targets:
@@ -55,8 +55,12 @@ fn needs_ident4(account: &str, type_id: &str, fields: &Value, payload: &Value) -
 /// - `kinds`: what may be picked now; `swappable`: whether the other direction works too;
 /// - `role`: the screen's own end (`from`, `to`, `peer`), null when it does not fit the type;
 /// - `many`: several may be picked, up to `left` more; `groups`: the type takes groups here;
-/// - once the draft is whole, `patches` (each valid for `op::validate_new`) and `needs`, whether
-///   they need `ident4`.
+/// - once the draft is whole, `patches` (each valid for `op::validate_new`) and `needs`, the
+///   capabilities they need (`["ident4"]`).
+///
+/// The account's Contains type takes nobody here: a row of it at another id would win over the
+/// subsystem link and leave the link's switches without effect (IDENTITY §5.6). A subsystem is
+/// linked in its own sheet.
 ///
 /// Two members keep the row's v1 form (IDENTITY §3.1), so older devices show it as any pair.
 pub fn picker(d: &Value) -> Value {
@@ -69,12 +73,17 @@ pub fn picker(d: &Value) -> Value {
         (true, false) => (EndRole::From, EndRole::To),
         (true, true) => (EndRole::To, EndRole::From),
     };
+    let account = d["account"].as_str().unwrap_or_default();
+    let type_id = d["type_id"].as_str().unwrap_or_default();
+    let offered = !crate::identity::is_contains_type(account, type_id);
     let kinds = |reverse: bool| -> Vec<EndKind> {
         let (role, other) = roles(reverse);
         let end = |role, kind| End { role, kind, id: String::new() };
         [EndKind::Member, EndKind::Group]
             .into_iter()
-            .filter(|k| (!reverse || ty.directional) && ends_fit_type(&ty, &[end(role, kind), end(other, *k)]))
+            .filter(|k| {
+                offered && (!reverse || ty.directional) && ends_fit_type(&ty, &[end(role, kind), end(other, *k)])
+            })
             .collect()
     };
     let (forward, back) = (kinds(false), kinds(true));
@@ -83,7 +92,7 @@ pub fn picker(d: &Value) -> Value {
     let (role, other) = roles(reverse);
     let open = if reverse { back } else { forward };
     let mut out = json!({
-        "kinds": open, "swappable": swappable, "many": many, "left": limit - 1, "needs": false,
+        "kinds": open, "swappable": swappable, "many": many, "left": limit - 1, "needs": [],
         "role": (!open.is_empty()).then_some(role),
         "groups": !open.is_empty() && (kind == EndKind::Group || open.contains(&EndKind::Group)),
     });
@@ -98,7 +107,6 @@ pub fn picker(d: &Value) -> Value {
         ends.push(End { role: other, kind, id: id.into() });
     }
     out["left"] = json!(limit - ends.len().min(limit));
-    let type_id = d["type_id"].as_str().unwrap_or_default();
     if !(2..=limit).contains(&ends.len()) || type_id.is_empty() || ends.iter().any(|e| e.id.is_empty()) {
         return out;
     }
@@ -119,8 +127,9 @@ pub fn picker(d: &Value) -> Value {
         row["ends"] = json!(ends);
         vec![row]
     };
-    let account = d["account"].as_str().unwrap_or_default();
-    out["needs"] = json!(patches.iter().any(|p| needs_ident4(account, type_id, &d["type"], p)));
+    let row = crate::id::new_id(1, [3; 10]);
+    let needs: Set<String> = patches.iter().flat_map(|p| row_needs(account, &row, type_id, &d["type"], p)).collect();
+    out["needs"] = json!(needs.iter().collect::<Vec<_>>());
     out["patches"] = json!(patches);
     out
 }
@@ -145,7 +154,7 @@ fn and_names(names: &[String]) -> String {
 /// - `title`: `A and B` for two names, `A → B and C` for a directional row of more;
 /// - `everyone`: all the names; `sides`: the two sides' names when the type is directional;
 /// - `members`: member ids as stored, in end order; `groups`: a group is an end;
-/// - `needs`: whether a note or visibility edit needs `ident4`. A row with a v1 form never does.
+/// - `needs`: the capabilities a note or visibility edit needs. A row with a v1 form needs none.
 pub fn rows(d: &Value) -> Value {
     let account = d["account"].as_str().unwrap_or_default();
     let here = &d["self"];
@@ -245,7 +254,7 @@ pub fn rows(d: &Value) -> Value {
             "sides": directional.then_some(sides),
             "members": ends.iter().filter(|e| e.1 == "member").map(|e| e.2).collect::<Vec<_>>(),
             "groups": ends.iter().any(|e| e.1 == "group"),
-            "needs": v2 && needs_ident4(account, type_id, fields, &json!({"form": "v2", "type_id": type_id, "note": null, "ends": f["ends"]})),
+            "needs": if v2 { row_needs(account, id, type_id, fields, &json!({"form": "v2", "type_id": type_id, "note": null, "ends": f["ends"]})) } else { Vec::new() },
         }));
     }
     json!(out)
@@ -274,6 +283,34 @@ mod tests {
                 assert!(op::validate_new(&made).is_ok(), "{name}: {:?}", op::validate_new(&made));
             }
         }
+    }
+
+    /// D-521, IDENTITY §5.6: a Contains row at another id would win over the subsystem link, and its switches would
+    /// say one thing and do another. So the picker answers nothing, however the type or the draft looks.
+    #[test]
+    fn the_picker_never_makes_a_contains_row() {
+        let id = |n: u8| crate::id::new_id(2, [n; 10]);
+        let account = id(200);
+        for type_id in [crate::identity::contains_type_id(&account), "contains".into()] {
+            for (kind, other) in [("member", "group"), ("group", "member"), ("member", "member"), ("group", "group")] {
+                for swap in [false, true] {
+                    for ty in [json!({}), json!({"is_symmetric": true}), json!({"arity": "group", "see": "both"})] {
+                        let out = picker(&json!({"account": account, "type": ty, "type_id": type_id, "kind": kind,
+                            "id": id(1), "swap": swap, "targets": [{"kind": other, "id": id(2)}]}));
+                        assert_eq!(
+                            (&out["kinds"], &out["patches"], &out["needs"], &out["role"]),
+                            (&json!([]), &Value::Null, &json!([]), &Value::Null),
+                            "{type_id} {kind} {other} {swap} {ty}"
+                        );
+                    }
+                }
+            }
+        }
+        // another account's Contains type is some type to this one
+        let theirs = crate::identity::contains_type_id(&id(201));
+        let out = picker(&json!({"account": account, "type": {}, "type_id": theirs, "kind": "member", "id": id(1),
+            "targets": [{"kind": "group", "id": id(2)}]}));
+        assert!(out["patches"].is_array());
     }
 
     /// The most a row may have, one more, and the same one twice.

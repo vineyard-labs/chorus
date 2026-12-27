@@ -78,7 +78,7 @@
   const outside = $derived(links.filter((r) => !isInside(r)));
   const viewHref = (r: (typeof links)[number]) => { const m = remote.find((x) => x.id === r.view.other_id); return m ? '#/people/' + encodeURIComponent(m.account_id) + '/' + encodeURIComponent(m.id) : null; };
   // only what needs `ident4` waits for it (core says which): never Remove, never a plain edit
-  const locked = (r: (typeof links)[number]) => r.view.needs && !writable;
+  const locked = (r: (typeof links)[number]) => r.view.needs.includes('ident4') && !writable;
   // duals: one line each, naming the others, with since when each has been their alternate
   const duals = $derived(own && !group ? dualsOf(projection) : null);
   const mine = $derived((duals?.of(id) ?? []).map((d) => ({ d, who: duals!.with(d, id) })));
@@ -111,7 +111,7 @@
   const picking = $derived(group || advanced);
   const picker = $derived(core.relationshipPicker({account:sync.accountId, type:projection.rows.relationship_type?.[selectedType]?.fields,
     type_id:selectedType, kind, id, targets, swap, note:note.trim() || null, visibility:audience}));
-  const blocked = $derived(picker.needs && !writable);
+  const blocked = $derived(picker.needs.includes('ident4') && !writable);
   const options = $derived([
     ...ownMembers(projection, sync.accountId).filter(m => !m.archived && !m.deleted).map(m => ({kind:'member', id:m.id,name:m.display_name ?? m.name})),
     ...gs.map(g => ({kind:'group',id:g.id,name:g.name})),
@@ -127,7 +127,7 @@
     if (group) adding = true; else menu = true;
   }
   function patch(r: (typeof links)[number], fields: Record<string, unknown>) {
-    if (r.view.needs && !canWriteExclusions(sync)) return;
+    if (r.view.needs.includes('ident4') && !canWriteExclusions(sync)) return;
     sync.create('relationship.set', sync.accountScope, r.id, r.v2 ? {form:'v2', ...fields} : fields);
   }
   function plan() {
@@ -137,7 +137,7 @@
   function createLink(e: SubmitEvent) {
     e.preventDefault();
     if (picking) {
-      if (!own || !selectedType || !picker.patches || (picker.needs && !canWriteExclusions(sync))) return;
+      if (!own || !selectedType || !picker.patches || (picker.needs.includes('ident4') && !canWriteExclusions(sync))) return;
       try {
         sync.createBatch(plan());
         adding = false;

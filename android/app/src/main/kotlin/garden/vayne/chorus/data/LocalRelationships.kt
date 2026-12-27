@@ -52,6 +52,10 @@ object LocalRelationships {
     private fun typeFields(model: Model, id: String): JSONObject = RelationMore.fields(model.identityProjection, id, "relationship_type")
         ?: model.relationshipTypes.find { it.id == id }?.let { typePayload(it.name, it.inverseName, it.symmetric) } ?: JSONObject()
 
+    /** Core's `needs` is a list of capabilities; what waits for the server's grant today is `ident4`. */
+    internal fun needsIdent4(answer: JSONObject): Boolean =
+        answer.optJSONArray("needs")?.let { a -> (0 until a.length()).any { a.getString(it) == "ident4" } } ?: false
+
     internal data class View(val rows: List<RelationshipRow>, val pairs: List<RelationMore.PairRow>)
 
     private val ROW = listOf("type_id", "form", "ends", "from_member_id", "to_kind", "to_id", "to_label")
@@ -126,7 +130,7 @@ object LocalRelationships {
             if (ended || dual) continue
             plain += RelationshipRow(link.id, v.string("other_id"), v.getString("name"),
                 opposite.all { it.getString("kind") == "group" || model.member(it.getString("id")) != null },
-                v.getString("label"), link.note, v.getBoolean("outgoing"), groups, v.getBoolean("needs"))
+                v.getString("label"), link.note, v.getBoolean("outgoing"), groups, needsIdent4(v))
         }
         return View(plain.sortedWith(compareByDescending<RelationshipRow> { it.inside }
             .thenBy { it.name.lowercase() }.thenBy { it.id }), pairs)

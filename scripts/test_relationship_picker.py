@@ -42,4 +42,4 @@ class RelationshipPickerTest(unittest.TestCase):
                 self.assertTrue(bypass(source + planted, calls), planted)
         core = (ROOT / "crates/chorus-core/src/relationship_view.rs").read_text(encoding="utf-8")
         self.assertIn("ends_fit_type(", core.split("pub fn picker(", 1)[1].split("\n}", 1)[0])
-        self.assertIn("needs_for(", core.split("fn needs_ident4(", 1)[1].split("\n}", 1)[0])
+        self.assertIn("needs_for(", core.split("fn row_needs(", 1)[1].split("\n}", 1)[0])
