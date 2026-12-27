@@ -27,6 +27,7 @@ export const screens = {
   relationships: () => import('./ui/ProfileRelationships.svelte'),
   relationMore: () => import('./ui/RelationMore.svelte'),
   remap: () => import('./ui/RemapList.svelte'),
+  subsystemSwitches: () => import('./ui/SubsystemSwitches.svelte'),
   relationshipTypes: () => import('./ui/RelationshipTypes.svelte'),
   typeEditor: () => import('./ui/RelationshipTypeEditor.svelte'),
 };

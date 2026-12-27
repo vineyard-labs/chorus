@@ -5,7 +5,7 @@ import { beforeAll, expect, it } from 'vitest';
 import { loadCore } from './core';
 import { Lineage } from './lineage';
 import { partsOf } from './member-directory';
-import { chatMembers, directParts, expandFront, memberSubsystems, profilePostAuthors, subsystemParts } from './subsystems';
+import { chatMembers, directParts, expandFront, memberSubsystems, profilePostAuthors, subsystemParts, subsystemPref } from './subsystems';
 import type { Projection } from './sync/client';
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
@@ -62,6 +62,15 @@ it('directParts and profilePostAuthors include only one level down (D-441)', () 
   expect([...profilePostAuthors(p, 'acct', 'fox')]).toEqual(['fox']);
 });
 
+it('the pref that links a member now is the unsent one while there is one, with its op', () => {
+  const sent = { 'acct||member_subsystem:a': row({ value: 'g', op_id: 'sent' }) };
+  const of = (pref: object) => subsystemPref({ rows: { pref } } as unknown as Projection, 'acct', 'a');
+  expect(of(sent)).toEqual({ group: 'g', op: 'sent' });
+  expect(of({ ...sent, '||member_subsystem:a': row({ value: 'h', op_id: 'unsent' }) })).toEqual({ group: 'h', op: 'unsent' });
+  expect(of({ ...sent, '||member_subsystem:a': row({ value: null, op_id: 'unsent' }) })).toBeNull();
+  expect(of({ 'other||member_subsystem:a': row({ value: 'g', op_id: 'sent' }), 'acct|phone|member_subsystem:a': row({ value: 'g', op_id: 'sent' }) })).toBeNull();
+});
+
 // D-443: "who is directly inside this member" has one answer, subsystemParts; every caller agrees
 it('every caller of "who is directly inside" gives the same one-level answer (D-443)', () => {
   const parts = subsystemParts(p, 'acct');
@@ -82,6 +91,7 @@ it('every caller of "who is directly inside" gives the same one-level answer (D-
 // D-443: reading the member→subsystem link is where "who is inside" starts; only these may read it
 const LINK_READERS: Record<string, string> = {
   'subsystems.ts': 'the choke point (subsystemParts)',
+  'subsystem-switches.ts': 'the switches (subsystemPref): the group they are for and the op that says so (§5.6)',
   'member-directory.ts': 'subsystemOf / subsystemOwners: which group a member is; partsOf delegates',
   'remap-input.ts': "hands the links to core's remap preview, which answers who is inside itself",
   'dual-edit.ts': 'offers and writes one subsystem for a dual (D-521), asking subsystemOf',
@@ -99,7 +109,7 @@ it('only the listed modules read member_subsystem links (D-443)', () => {
     }
   };
   walk(root);
-  const readers = files.filter((f) => /\bmemberSubsystems\(|\bsubsystemOf\(|member_subsystem:/.test(readFileSync(f, 'utf8')))
+  const readers = files.filter((f) => /\bmemberSubsystems\(|\bsubsystemPref\(|\bsubsystemOf\(|member_subsystem:/.test(readFileSync(f, 'utf8')))
     .map((f) => f.slice(root.length).replaceAll('\\', '/'));
   expect(readers.filter((f) => !(f in LINK_READERS))).toEqual([]);
   // partsOf must not answer it again

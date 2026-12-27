@@ -14,6 +14,9 @@
   import Sheet from './Sheet.svelte';
   import FormCard from './kit/FormCard.svelte';
   import SectionLabel from './kit/SectionLabel.svelte';
+  import Lazy from './Lazy.svelte';
+  import { screens } from '../lazy-screens';
+  import { mayTurnSwitches } from '../subsystem-switches';
 
   let { projection, member, dark, onclose, layer = 0 }: { projection: Projection; member: MemberRow; dark: boolean; onclose: () => void; layer?: number } = $props();
   const account = $derived(sync.accountId);
@@ -30,6 +33,10 @@
     sync.create('group.create', sync.accountScope, id, { name, kind: 'subsystem', color: member.color, can_front: false, ...(inside.length === 1 ? { parent_id: inside[0].id } : {}) });
     link(id);
   }
+
+  let switches = $state(mayTurnSwitches(sync));
+  $effect(() => sync.subscribe(() => { switches = mayTurnSwitches(sync); }));
+  let advanced = $state(false);
 
   let query = $state('');
   const all = $derived(group ? candidates(projection, account, group) : []);
@@ -57,6 +64,13 @@
           onclick={() => sync.create(membershipOp(c.inside), sync.accountScope, group.id, { member_id: c.member.id })} />
       {/each}
     </FormCard>
+    {#if switches}
+      <details class="advanced" bind:open={advanced}>
+        <summary>Advanced</summary>
+        <SectionLabel label="More" />
+        {#if advanced}{#key member.id}<Lazy load={screens.subsystemSwitches} {projection} {member} {layer} />{/key}{/if}
+      </details>
+    {/if}
     <button class="stop" onclick={() => link(null)}><Icon name="close" size={20} />Stop being a subsystem</button>
   {/if}
   {#snippet footer()}
@@ -69,5 +83,7 @@
   .existing:disabled { cursor: default; color: var(--ink-3); }
   .existing span { display: grid; }
   .existing span span { color: var(--ink-3); font-size: var(--fs-xs); }
+  summary { min-height: 44px; display: list-item; align-content: center; cursor: pointer; color: var(--accent); font-weight: 600; }
+  .advanced[open] { display: grid; gap: var(--s-3); }
   .stop { display: flex; align-items: center; gap: var(--s-3); min-height: 48px; border: 0; background: none; color: var(--danger); font: inherit; cursor: pointer; padding: 0 var(--s-1); }
 </style>

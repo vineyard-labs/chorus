@@ -25,6 +25,17 @@ export function memberSubsystems(p: Projection, accountId: string): Map<string, 
   return out;
 }
 
+/** The pref that links one member now: its group, and the op that says so (unsent before sent). */
+export function subsystemPref(p: Projection, accountId: string, memberId: string): { group: string; op: string } | null {
+  for (const account of ['', accountId]) {
+    const row = p.rows.pref?.[`${account}||${KEY}${memberId}`];
+    if (!row?.exists) continue;
+    const { value, op_id } = row.fields;
+    return typeof value === 'string' && value && typeof op_id === 'string' ? { group: value, op: op_id } : null;
+  }
+  return null;
+}
+
 /** The one answer to "who is directly inside this member" (D-092, D-443), bound once per projection:
  * the active members of the live subsystem group the member is linked to, never the member
  * themselves. Every caller (fronts, chats, profiles, the Members screens) asks here. */

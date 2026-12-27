@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { sync } from '../sync/client';
 
-  let { plan, onready }: { plan: () => unknown[]; onready?: () => void } = $props();
+  let { plan, onready }: { plan: () => unknown[]; /** the device check is over, and what it said */ onready?: (lines: string[]) => void } = $props();
   let me = $state.raw<unknown>();
   onMount(() => {
     // Offline or an older server: this is advisory and never gates Save.
@@ -10,9 +10,9 @@
       snapshot = sync.newId();
       void sync.relationshipDevices().then(result => {
         if (result) me = result;
-        else onready?.();
-      }, () => onready?.());
-    } else onready?.();
+        else onready?.([]);
+      }, () => onready?.([]));
+    } else onready?.([]);
   });
   let snapshot: string;
   let lines = $state<string[]>([]);
@@ -22,11 +22,11 @@
     // Read reactive draft inputs here, then coalesce changes before crossing into wasm.
     let ops: unknown[];
     try { ops = plan(); }
-    catch { lines = []; onready?.(); return; }
+    catch { lines = []; onready?.([]); return; }
     const timer = setTimeout(() => {
       try { lines = sync.relationshipWarnings(devices, ops, snapshot); }
       catch { lines = []; } // A partially edited batch can be invalid.
-      onready?.();
+      onready?.(lines);
     }, 180);
     return () => clearTimeout(timer);
   });
