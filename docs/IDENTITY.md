@@ -2979,7 +2979,8 @@ Fronting-and-Co-conscious rule and still holds the chats' ops. That is a reader 
 like `chat_exclude:*` (the other setting that hides chats): the first such value sets `ident1`,
 so every device below it becomes read-only and shows "Update Chorus" (§11.2), and the settings
 screen, before saving, names the account's devices whose last `hello` lacked `ident1` ("Phone
-will keep showing these chats until it updates"). As §0.20 says, the gate withholds nothing an
+will be read-only and keep showing these chats until it updates Chorus."; such a device gets this
+one line, also when it lacks another capability the change needs). As §0.20 says, the gate withholds nothing an
 old device already holds: until it updates it can still show what its own core shows, as for
 `chat_exclude:*` and every soft in-account rule (D-010, D-098). A value that keeps both layers
 (a wider one, or null) sets no level: an old device then shows no more than the setting allows,
