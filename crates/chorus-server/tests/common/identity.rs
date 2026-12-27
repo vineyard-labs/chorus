@@ -187,13 +187,41 @@ impl World {
     /// relation patch, v3 with an `"inherit"` reset): the accepted op, or the refusal's text.
     pub fn push(&mut self, who: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> Result<Op, String> {
         let at = self.at();
+        self.push_at(at, Hlc::new(at as u64, 0, self.n), who, kind, scope, entity, payload)
+    }
+
+    /// [`World::push`] with a clock of the caller's, so that a write can arrive after a newer one.
+    pub fn push_hlc(
+        &mut self,
+        who: &str,
+        kind: &str,
+        scope: &str,
+        entity: &str,
+        payload: Value,
+        hlc: Hlc,
+    ) -> Result<Op, String> {
+        let at = self.at();
+        self.push_at(at, hlc, who, kind, scope, entity, payload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_at(
+        &mut self,
+        at: i64,
+        hlc: Hlc,
+        who: &str,
+        kind: &str,
+        scope: &str,
+        entity: &str,
+        payload: Value,
+    ) -> Result<Op, String> {
         let o = Op {
             id: new_id(at as u64, [self.n as u8; 10]),
             kind: kind.into(),
             v: chorus_core::op::patch_version(kind, &payload),
             scope: scope.into(),
             entity_id: Some(entity.into()),
-            hlc: Hlc::new(at as u64, 0, self.n),
+            hlc,
             device_at: at,
             tz_offset_min: 0,
             mono: None,

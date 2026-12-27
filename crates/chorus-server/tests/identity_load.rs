@@ -477,6 +477,75 @@ fn the_server_loads_relations_exactly_as_the_device_reads_them() {
     assert!(!op.is_empty(), "the pref's own op id (migration 0044), not the empty id");
 }
 
+/// Astra H1 (§3.6): switches turned for one group act for no other, whichever write won the link and in whichever
+/// order the ops came, live and after a rebuild; and they count again once the pref is back. The server reads the
+/// same rows as a device does at every step.
+#[test]
+fn switches_turned_for_one_group_act_for_no_other_on_the_server() {
+    use chorus_core::hlc::Hlc;
+    use chorus_core::identity;
+    for flip_first in [true, false] {
+        let mut w = World::new();
+        w.enable_release_caps();
+        w.caps.push("ident1".into());
+        let a = w.account("system", "a");
+        let scope = format!("account:{a}");
+        let (garden, group) = w.subsystem_named(&a, "Garden");
+        let fern = w.member(&a, "Fern");
+        w.group_member(&a, &group, &fern);
+        let hill = w.group(&a, "Hill", "subsystem");
+        w.group_member(&a, &hill, &fern);
+        let (ty, patches) = identity::template_patches(&a, "contains").unwrap();
+        for patch in patches {
+            w.push(&a, "reltype.set", &scope, &ty, patch).unwrap();
+        }
+        let bridge = identity::legacy_contains_id(&a, &garden);
+        let source: String = w
+            .c
+            .query_row("SELECT op_id FROM pref WHERE key = ?1", [format!("member_subsystem:{garden}")], |r| r.get(0))
+            .unwrap();
+        let row = |to: &str| {
+            json!({"form": "v2", "type_id": ty, "visibility": {"mode": "private"}, "ends": [
+                {"role": "from", "kind": "member", "id": garden}, {"role": "to", "kind": "group", "id": to}]})
+        };
+        let mut flip = row(&group);
+        flip["migration_source"] = json!(source);
+        flip["see"] = json!("both");
+        let check = |c: &rusqlite::Connection, what: &str, both: bool| {
+            let at = common::identity::NOW + 3_600_000;
+            let server = chorus_server::access::identity::load(c, &a, at).unwrap().config;
+            let ops = chorus_server::oplog::scope_after(c, &scope, 0, 100_000).unwrap();
+            let device = identity::device_config(&chorus_core::model::project(ops.iter()).canonical(), &a);
+            assert_eq!(server.relations, device.relations, "{what}, flip first: {flip_first}");
+            let system: chorus_core::front_system::System =
+                serde_json::from_value(json!({"layers": {}, "fronts": {}})).unwrap();
+            let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
+            let answer = identity::resolve(&server, &identity::Moment { at, presence: &presence, reader: None });
+            let sees = &answer.counted.value().edges[&identity::Effect::See];
+            let has = |from: &str, to: &str| sees.iter().any(|e| e.from == from && e.to == to);
+            assert_eq!((has(&garden, &fern), has(&fern, &garden)), (both, true), "{what}, flip first: {flip_first}");
+            let link = identity::expand::subsystem_link(&server, &garden, at);
+            assert_eq!(link == json!({"group": group}), both, "{what}: whether the switches can be turned");
+        };
+        // the flip is the newer write of the two, and one of them arrives late
+        let (moved_at, flip_at) = (w.at() as u64 + 50, w.at() as u64 + 60);
+        let mut ops = vec![(Hlc::new(moved_at, 0, 1), row(&hill)), (Hlc::new(flip_at, 0, 1), flip)];
+        if flip_first {
+            ops.reverse();
+        }
+        for (hlc, payload) in ops {
+            w.push_hlc(&a, "relationship.set", &scope, &bridge, payload, hlc).unwrap();
+        }
+        check(&w.c, "the move wins the link", false);
+        chorus_server::project::rebuild(&mut w.c).unwrap();
+        check(&w.c, "rebuilt", false);
+        w.pref(&a, &format!("member_subsystem:{garden}"), json!(group));
+        check(&w.c, "the pref is back", true);
+        chorus_server::project::rebuild(&mut w.c).unwrap();
+        check(&w.c, "and rebuilt", true);
+    }
+}
+
 /// R2a2 (Astra's R2a1 r4 Medium): a pair type's arity does not depend on arrival order. With the
 /// type stored, a three-end row is refused at the door; written before the type arrived, it is
 /// stored but gives no effect once the type says `pair`, on the server's resolver as on a device

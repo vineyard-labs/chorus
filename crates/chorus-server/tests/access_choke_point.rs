@@ -1123,11 +1123,6 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-server/src/access/identity.rs",
-                func: "REL_ENDS",
-                reason: "the loader's relation ends",
-            },
-            FnAllow {
-                file: "crates/chorus-server/src/access/identity.rs",
                 func: "lineage_unscoped",
                 reason: "the one server remap probe (`remap::has_any`), never a fast-path answer",
             },

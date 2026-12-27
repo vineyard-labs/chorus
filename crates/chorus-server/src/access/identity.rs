@@ -23,7 +23,7 @@
 //! | `Config.groups[].members` | `group_membership` rows with `is_present`, by member id |
 //! | `Config.states[]` | `custom_state`: `id`, `deleted_at` (I1 never reads states) |
 //! | `Config.types` | `relationship_type` (R2a2): the stored columns under the projection's field names, effects four-state (D-537), read by core's `type_from_fields` exactly as `device_config` reads the projection |
-//! | `Config.relations` | `relationship` with its provenance columns (`created_seq`, `created_hlc`, `link_hlc`, `link_op_id`, `explicit_ends`, `explicit_deleted`, migration 0044) and `relation_end` (the winning link control's ends, a deleted row's included), read by core's `relation_from_fields`: deletion through `RelationshipProvenance::row_deleted`, ends through `link_ends` (R2a2). Every reader that keeps a cheaper legacy answer asks [`uses_legacy_fast_path`] first |
+//! | `Config.relations` | `relationship` with its provenance columns (`created_seq`, `created_hlc`, `link_hlc`, `link_op_id`, `explicit_ends`, `explicit_deleted`, migration 0044) and `ends` as last written, read by core's `relation_from_fields`: deletion through `RelationshipProvenance::row_deleted`, ends through `link_ends` (R2a2), and the group its effects were written for from `ends` itself (§3.6, S1a). Every reader that keeps a cheaper legacy answer asks [`uses_legacy_fast_path`] first |
 //! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value, `pref.hlc` (the winning clock) and `pref.op_id` (§3.6's tie-break, migration 0044) |
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
@@ -1935,8 +1935,8 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
 /// `relationship_type` and `relationship` row of the account, deleted ones included (the resolver
 /// decides what is live), each read by core's one reading of a stored row
 /// (`relations::type_from_fields`, `relation_from_fields`) from the same field names a device's
-/// projection holds. A row's ends are its `relation_end` rows (the winning link control's), its
-/// deletion `RelationshipProvenance::row_deleted` exactly as `device_config` decides it: the stable
+/// projection holds: `ends` as last written beside `explicit_ends`, so that core picks the ends of the
+/// winning link control and sees whose the effects are (§3.6). Its deletion is `RelationshipProvenance::row_deleted` exactly as `device_config` decides it: the stable
 /// bridge with a link clock follows its winning explicit link control both ways, and a deleted
 /// bridge keeps its ends, so an older pref cannot relink it.
 fn relation_rows(
@@ -2015,16 +2015,6 @@ fn relation_rows(
             }
         }
     }
-    let mut ends: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    {
-        let mut st = conn.prepare_cached(REL_ENDS)?;
-        let mut rows = st.query(params![account])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let (role, kind, end): (String, String, String) = (row.get(1)?, row.get(2)?, row.get(3)?);
-            ends.entry(id).or_default().push(serde_json::json!({"role": role, "kind": kind, "id": end}));
-        }
-    }
     let mut relations = Vec::new();
     {
         let mut st = conn.prepare_cached(RELATIONS)?;
@@ -2055,10 +2045,8 @@ fn relation_rows(
             for (i, key) in EFFECTS.iter().enumerate() {
                 put(key, effect(key, row.get(17 + i)?));
             }
+            put("ends", json(row.get(27)?));
             chorus_core::identity::condition::insert_projected(&mut f, json(row.get(8)?));
-            if let Some(list) = ends.remove(&id) {
-                f.insert("ends".into(), Value::Array(list));
-            }
             if let Some(rel) =
                 chorus_core::identity::relation_from_fields(account, &id, &Value::Object(f), &types, members)
             {
@@ -2253,17 +2241,11 @@ const REL_TYPES: &str = "SELECT id, is_symmetric, is_directional, is_reciprocal,
         one_shown, present FROM relationship_type WHERE account_id = ?1 ORDER BY id";
 
 /// The account's relationship rows with their provenance (migration 0044) and effect overrides
-/// (four-state, D-537). Their ends come from [`REL_ENDS`].
+/// (four-state, D-537).
 const RELATIONS: &str = "SELECT id, type_id, from_member_id, to_kind, to_id, since_at, until_at, is_certain,
         condition, priority, deleted_at, created_seq, created_hlc, link_hlc, link_op_id, explicit_ends,
-        explicit_deleted, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present
+        explicit_deleted, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present, ends
         FROM relationship WHERE account_id = ?1 ORDER BY id";
-
-/// The `relation_end` index of those rows, in order: the projector writes it from the winning link
-/// control's ends (`RelationshipProvenance::link_ends`), a deleted row's included.
-const REL_ENDS: &str = "SELECT e.relationship_id, e.role, e.kind, e.end_id FROM relation_end e
-        JOIN relationship r ON r.id = e.relationship_id WHERE r.account_id = ?1
-        ORDER BY e.relationship_id, e.idx";
 
 /// The channels of `PREFS`'s `chat_exclude:` keys (the key after its 13-character prefix): `':'` is
 /// followed by `';'` in byte order, so the range is exactly the prefix, served by the primary key
@@ -2413,7 +2395,6 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("prefs", PREFS.to_string()),
         ("relation types", REL_TYPES.to_string()),
         ("relations", RELATIONS.to_string()),
-        ("relation ends", REL_ENDS.to_string()),
         ("pref value", PREF_VALUE.to_string()),
         ("excluded channels", EXCLUDED_CHANNELS.to_string()),
         ("space for policy", SPACE_FOR_POLICY.to_string()),
