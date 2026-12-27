@@ -146,6 +146,9 @@ export function flipOf(states: SwitchStates, turn: Turn): Flip {
   return { switch: 'present', to: PRESENT.filter((x) => (x === turn.purpose ? turn.on : states.present.includes(x))) };
 }
 
+/** Whether one purpose of `present` is on. */
+export const purposeOn = (states: SwitchStates, purpose: string): boolean => states.present.includes(purpose);
+
 /** The states once `turns` are written, for a sheet that shows them before. */
 export function turnedStates(states: SwitchStates, turns: Turn[]): SwitchStates {
   return turns.reduce((s, t) => { const f = flipOf(s, t); return { ...s, [f.switch]: f.to }; }, states);

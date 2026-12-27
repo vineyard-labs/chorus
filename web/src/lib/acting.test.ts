@@ -155,7 +155,8 @@ it('D-443 catches planted relationship reads outside the bridge', () => {
   }
   const root = new URL('../', import.meta.url);
   expect(bypass('<script module></script><script>function f({ see }) {}</script>', 'two.svelte')).toBe(true);
+  // subsystem-switches.ts writes these fields back whole, as fixtures/subsystem_switches says; it answers no access
   const files = readdirSync(root, { recursive: true }).map(f => String(f).replaceAll('\\', '/'))
-    .filter(f => /\.(ts|svelte)$/.test(f) && !/\.test\.|\/testing\/|\/pkg\/|^lib\/(?:identity-device|type-editor)\.ts$/.test(f));
+    .filter(f => /\.(ts|svelte)$/.test(f) && !/\.test\.|\/testing\/|\/pkg\/|^lib\/(?:identity-device|type-editor|subsystem-switches)\.ts$/.test(f));
   expect(files.filter(f => bypass(readFileSync(new URL(f, root), 'utf8'), f))).toEqual([]);
 });

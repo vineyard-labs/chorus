@@ -4,7 +4,7 @@
   import { untrack } from 'svelte';
   import type { MemberRow } from '../data';
   import { PURPOSES } from '../relation-edit';
-  import { decidingRelationship, flipOf, mayTurnSwitches, planFlip, SWITCHES, switchesOf, turnedStates, turnSwitch, type Turn } from '../subsystem-switches';
+  import { decidingRelationship, flipOf, mayTurnSwitches, planFlip, purposeOn, SWITCHES, switchesOf, turnedStates, turnSwitch, type Turn } from '../subsystem-switches';
   import { sync, type Projection } from '../sync/client';
   import RelationshipSheet from './RelationshipSheet.svelte';
   import RelationshipWarnings from './RelationshipWarnings.svelte';
@@ -73,7 +73,7 @@
         <div role="group" aria-labelledby="{uid}-present">
           <p class="of" id="{uid}-present">{label}</p>
           {#each PURPOSES as [purpose, words] (purpose)}
-            <Switch label={words} disabled={!!blocked} bind:checked={() => states.present.includes(purpose), (on) => press({ switch: 'present', purpose, on })} />
+            <Switch label={words} disabled={!!blocked} bind:checked={() => purposeOn(states, purpose), (on) => press({ switch: 'present', purpose, on })} />
           {/each}
         </div>
       {:else}
