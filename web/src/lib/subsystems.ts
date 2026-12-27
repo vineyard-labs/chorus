@@ -1,5 +1,5 @@
 import { deviceIdentity } from './identity-device';
-import { hasRelationRows } from './duals';
+import { useResolver } from './duals';
 // Members who are subsystems (D-092): an account pref `member_subsystem:<member id>` = subsystem
 // group id links a member to the group whose members are inside them. Display only: while a
 // subsystem member (or a subsystem group fronting as a unit) is in a front, everyone inside reads
@@ -23,6 +23,17 @@ export function memberSubsystems(p: Projection, accountId: string): Map<string, 
   const out = new Map<string, string>();
   for (const [member, value] of new Map([...stamped, ...pending])) if (typeof value === 'string' && value) out.set(member, value);
   return out;
+}
+
+/** The pref that links one member now: its group, and the op that says so (unsent before sent). */
+export function subsystemPref(p: Projection, accountId: string, memberId: string): { group: string; op: string } | null {
+  for (const account of ['', accountId]) {
+    const row = p.rows.pref?.[`${account}||${KEY}${memberId}`];
+    if (!row?.exists) continue;
+    const { value, op_id } = row.fields;
+    return typeof value === 'string' && value && typeof op_id === 'string' ? { group: value, op: op_id } : null;
+  }
+  return null;
 }
 
 /** The one answer to "who is directly inside this member" (D-092, D-443), bound once per projection:
@@ -126,7 +137,7 @@ export function directParts(p: Projection, accountId: string, memberId: string):
 /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs (D-441): [memberId] plus
  * active direct members when [memberId] is a subsystem (one level down only). */
 export function profilePostAuthors(p: Projection, accountId: string, memberId: string): Set<string> {
-  if (hasRelationRows(p)) return new Set(deviceIdentity(p, accountId).query({ member: memberId }).profilePosts ?? []);
+  if (useResolver(p, accountId)) return new Set(deviceIdentity(p, accountId).query({ member: memberId }).profilePosts ?? []);
   return new Set([memberId, ...directParts(p, accountId, memberId)]);
 }
 

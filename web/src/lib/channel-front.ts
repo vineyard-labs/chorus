@@ -1,4 +1,4 @@
-import { hasRelationRows } from './duals';
+import { useResolver } from './duals';
 import { visibleReaders } from './chat-visible';
 import { authorshipPool, purposePool } from './identity-device';
 import { core, type SpeakerContext } from './core';
@@ -57,7 +57,7 @@ export function channelReaders(
   fronting: NonNullable<SpeakerContext['fronting']>, ownMembers: string[],
 ): string[] {
   const named = p.front_systems?.[account];
-  if (hasRelationRows(p)) {
+  if (useResolver(p, account)) {
     const pool = purposePool(p, account, channelFrontId(p, account, channel), 'reading');
     return core.readReadersForFront(perMember, pool.map(e => ({
       subject_type: 'member', subject_id: e.member, layer_id: e.layers?.[0] ?? '', is_primary: !!e.primary,

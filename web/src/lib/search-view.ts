@@ -27,7 +27,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
   const front = bodyPresence(p, account);
   const own = new Set(members(p).map(m => m.id));
   const lineage = lineageOf(p, account);
-  const active = activeViewers(front, lineage);
+  let active: string[] | undefined;
   const inside = chatMembers(p, account, lineage);
   const prefs = chatPrefs(p.rows.pref ?? {}, account);
   // Search always applies private membership, even if the list preference is off.
@@ -82,6 +82,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
     if (mode === 'system_only' && m.account_id && m.account_id !== account) return false;
     if (mode === 'members') {
       if (m.account_id && m.account_id !== account) return false;
+      active ??= activeViewers(front, lineage, p, account);
       if (!memberVisible(m, 'internal', active, null, lineage, id => own.has(id), p, account)) return false;
     } else if (mode && !['all', 'system_only'].includes(mode)) return false;
     return true;

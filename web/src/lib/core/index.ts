@@ -183,6 +183,9 @@ export interface RelationshipPick {
   /** capabilities (`ident4`) the draft needs */ needs: string[]; patches?: Record<string, unknown>[];
 }
 /** `relationship_view::rows` in core. */
+/** The group a subsystem's switches are for, or what keeps them from being turned (fixtures/subsystem_switches). */
+export type SubsystemLink = { group: string } | { relationship: string } | { unlinked: true };
+
 export interface RelationshipView {
   id: string; role: string; outgoing: boolean; label: string; name: string; others: { kind: string; id: string }[]; other_id: string | null;
   title: string; everyone: string; sides: [string, string] | null; members: string[]; groups: boolean; /** capabilities a plain edit needs */ needs: string[];
@@ -223,6 +226,10 @@ export const core = {
   remapPreview: (input: Json): Json => JSON.parse(wasm.remapPreview(JSON.stringify(input))),
   /** The id a preview's `contains` lines give a member's own subsystem link (IDENTITY §3.6). */
   containsRowId: (accountId: string, memberId: string): string => wasm.containsRowId(accountId, memberId),
+  /** What a member's subsystem switches would act on (IDENTITY §5.6); null without a subsystem.
+   *  Only `lib/subsystem-switches.ts` asks (D-443). */
+  subsystemLink: (projection: Json, accountId: string, memberId: string, at: number): SubsystemLink | null =>
+    JSON.parse(wasm.subsystemLink(JSON.stringify(projection), accountId, memberId, at)),
   /** The shipped Dual type (IDENTITY §5.4.1): its stable id, and the `reltype.set` payloads that
    *  write it, in order, when the account has none yet. */
   dualTemplate: (accountId: string): { id: string; patches: Record<string, unknown>[] } => JSON.parse(wasm.dualTemplate(accountId)),

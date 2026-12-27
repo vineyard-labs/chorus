@@ -1,11 +1,12 @@
 <script lang="ts">
+  import RelationshipSheet from './RelationshipSheet.svelte';
   import RelationshipWarnings from './RelationshipWarnings.svelte';
   import { ownMembers } from '../remap-input';
   import Pill from './kit/Pill.svelte';
   import Button from './kit/Button.svelte';
-  import { buckets, groups, members, storedRelationship, relationshipTypes, relationships } from '../data';
+  import { buckets, groups, members, relationshipTypes, relationships } from '../data';
   import AudienceChip from './AudienceChip.svelte';
-  import { audienceOf, type Audience } from '../profile-audience';
+  import type { Audience } from '../profile-audience';
   import { apiFetch } from '../http';
   import { apiBase } from '../sync/device';
   import { sync, type Projection } from '../sync/client';
@@ -18,7 +19,7 @@
   import { dualsOf, endName, type Dual, type Past, type With } from '../duals';
   import { andNames, dateText } from '../lineage';
   import { canWriteExclusions } from '../chat-exclusions';
-  import { relationshipRows } from '../relationship-rows';
+  import { isSubsystemLink, relationshipRows } from '../relationship-rows';
   import { screens } from '../lazy-screens';
   import Lazy from './Lazy.svelte';
   import MenuRow from './kit/MenuRow.svelte';
@@ -49,15 +50,17 @@
   const sharing = $derived(buckets(projection));
   // a dual is made in its own sheet (IDENTITY §5.4.1), never as a plain pair
   const dualType = $derived(own ? core.dualTemplate(sync.accountId).id : '');
-  const types = $derived(relationshipTypes(projection).filter((t) => t.id !== dualType));
-  const listed = $derived(relationships(projection).filter((r) => r.type_id !== dualType
+  const contains = $derived(own ? core.relationTemplates(sync.accountId).contains.id : '');
+  const editable = $derived(relationshipTypes(projection).filter((t) => t.id !== dualType));
+  const types = $derived(editable.filter(t => t.id !== contains));
+  const listed = $derived(relationships(projection).filter((r) => r.type_id !== dualType && !(own && isSubsystemLink(projection, sync.accountId, r.id))
     // someone else's profile shows the pairs their server sent us, and nothing about groups
     && (own || (!group && r.from_member_id))));
   const views = $derived(relationshipRows(projection, sync.accountId, listed.map((r) => r.id), { kind, id },
     Object.fromEntries(remote.map((m) => [m.id, m.display_name ?? m.name]))));
   const every = $derived(listed.flatMap((r) => {
     const view = views.get(r.id);
-    return view ? [{ ...r, view, v2: storedRelationship(projection, r.id)!.fields.form === 'v2' }] : [];
+    return view ? [{ ...r, view }] : [];
   }));
   // one that ended stays as the record, folded with the ended duals (IDENTITY §5.5)
   const over = (r: (typeof every)[number]) => r.until_at !== null && r.until_at <= Date.now();
@@ -67,9 +70,7 @@
   let tab = $state<'inside' | 'friends'>('inside');
   let adding = $state(false);
   let typesOpen = $state(false);
-  let editLink = $state('');
-  let moreLink = $state('');
-  let editedNote = $state('');
+  let editing = $state<{ id: string; title: string; more: boolean } | null>(null);
   const ownIds = $derived(new Set(people.map((m) => m.id)));
   /** Everyone on the other side is ours, removed ones too: only such a row has More. */
   const allOwn = $derived(new Set(members(projection).map((m) => m.id)));
@@ -77,8 +78,6 @@
   const inside = $derived(links.filter(isInside));
   const outside = $derived(links.filter((r) => !isInside(r)));
   const viewHref = (r: (typeof links)[number]) => { const m = remote.find((x) => x.id === r.view.other_id); return m ? '#/people/' + encodeURIComponent(m.account_id) + '/' + encodeURIComponent(m.id) : null; };
-  // only what needs `ident4` waits for it (core says which): never Remove, never a plain edit
-  const locked = (r: (typeof links)[number]) => r.view.needs.includes('ident4') && !writable;
   // duals: one line each, naming the others, with since when each has been their alternate
   const duals = $derived(own && !group ? dualsOf(projection) : null);
   const mine = $derived((duals?.of(id) ?? []).map((d) => ({ d, who: duals!.with(d, id) })));
@@ -125,10 +124,6 @@
     targetKind = 'member'; targetMember = targetLabel = '';
     targets = []; swap = advanced = false; selectedType = ''; error = ''; note = '';
     if (group) adding = true; else menu = true;
-  }
-  function patch(r: (typeof links)[number], fields: Record<string, unknown>) {
-    if (r.view.needs.includes('ident4') && !canWriteExclusions(sync)) return;
-    sync.create('relationship.set', sync.accountScope, r.id, r.v2 ? {form:'v2', ...fields} : fields);
   }
   function plan() {
     const entity_id = sync.newId();
@@ -179,7 +174,7 @@
         <span class="who"><strong>{link.view.name}</strong><Pill tone="accent">{link.view.label}</Pill>{#if !link.certain}<small>Uncertain</small>{/if}{#if link.note}<small>{link.note}</small>{/if}</span>
         {#if tab === 'inside' && other && own && !group && ownIds.has(other)}<button type="button" class="act" onclick={() => openMemberDm(projection, id, other)}>Message</button>
         {:else if tab === 'friends' && viewHref(link)}<a class="act" href={viewHref(link)}>View</a>{/if}
-        {#if own}<button type="button" class="more" aria-label="Edit {link.view.name}" onclick={() => { editedNote = link.note ?? ''; editLink = link.id; }}><Icon name="more" size={18} /></button>{/if}
+        {#if own}<button type="button" class="more" aria-label="Edit {link.view.name}" onclick={() => (editing = { id: link.id, title: link.view.name, more: isInside(link) })}><Icon name="more" size={18} /></button>{/if}
       </li>
     {:else}{#if tab !== 'inside' || !mine.length}<EmptyState icon="members" label="No relationships yet" action={own ? 'Add relationship' : undefined} onaction={add} />{/if}{/each}
   </ul>
@@ -209,7 +204,7 @@
 {/if}
 {#if dualOpen}<Lazy load={screens.dual} {projection} {id} dual={dualOpen.dual} {dark} onclose={() => (dualOpen = null)} />{/if}
 {#if past}<Lazy load={screens.dualEnded} {projection} {past} title="Dual with {whoText(past.who)}" name={nameOf} onclose={() => (past = null)} />{/if}
-{#if adding && !types.length}
+{#if adding && !editable.length}
   <Lazy load={screens.typeEditor} {projection} {layer} onclose={() => (adding = false)} />
 {:else if adding}
   <Sheet title="Add relationship" {layer} onclose={() => (adding = false)}>
@@ -241,32 +236,20 @@
         <Button variant="primary" block class="primary" disabled={picking ? blocked || !picker.patches : !(selectedType || types.length === 1)}>Add relationship</Button>
         <Button variant="quiet" block type="button" onclick={() => { adding = false; typesOpen = true; }}>Types</Button>
       </form>
+    {:else}
+      <Button block onclick={() => { adding = false; typesOpen = true; }}>Types</Button>
     {/if}
   </Sheet>
 {/if}
 {#if typesOpen}
   <Sheet title="Types" {layer} onclose={() => (typesOpen = false)}>
-    {#each types as type (type.id)}<div class="type">{type.name}{#if !type.is_symmetric && type.inverse_name} / {type.inverse_name}{/if}
+    {#each editable as type (type.id)}<div class="type">{type.name}{#if !type.is_symmetric && type.inverse_name} / {type.inverse_name}{/if}
       <button type="button" onclick={() => (typeEdit = { id: type.id })}>Edit</button></div>{/each}
     <Button variant="primary" block class="primary" type="button" onclick={() => (typeEdit = { id: null })}>New relationship type</Button>
   </Sheet>
 {/if}
 {#if typeEdit}<Lazy load={screens.typeEditor} {projection} typeId={typeEdit.id} {layer} onclose={() => (typeEdit = null)} />{/if}
-{#if editLink}
-  {@const link = links.find((l) => l.id === editLink)}
-  {#if link}
-    <Sheet title={link.view.name} {layer} onclose={() => (editLink = '')}>
-      {#if link.view.groups}<small>{hint}</small>{/if}
-      {#if locked(link)}<p role="status">{offline}</p>{/if}
-      <label>Note <input bind:value={editedNote} maxlength="300" /></label>
-      <Button type="button" disabled={locked(link)} onclick={() => { patch(link,{note:editedNote.trim() || null}); editLink = ''; }}>Save</Button>
-      <AudienceChip label="Relationship" value={audienceOf(link.visibility)} own={!locked(link)} buckets={sharing} onchange={(a) => patch(link, { visibility: a ?? { mode: 'private' } })} />
-      {#if isInside(link)}<Button variant="quiet" block type="button" onclick={() => { moreLink = link.id; editLink = ''; }}>More</Button>{/if}
-      <Button variant="danger-soft" type="button" class="danger" onclick={() => { sync.create('relationship.delete', sync.accountScope, link.id, {}); editLink = ''; }}>Remove</Button>
-    </Sheet>
-  {/if}
-{/if}
-{#if moreLink}<Lazy load={screens.relationMore} {projection} id={moreLink} {layer} onclose={() => (moreLink = '')} />{/if}
+{#if editing}<RelationshipSheet {projection} {...editing} {layer} onclose={() => (editing = null)} />{/if}
 
 <style>
   .target { display:flex; align-items:center; gap:8px; }

@@ -8,7 +8,7 @@
   import { spaces, type MemberRow } from '../data';
   import { eligible } from '../member-directory';
   import {
-    batchTrashCount, changeLine, dateProblem, entryProblem, HALF_DATE, hasHeirs, MODES, names, opCount, pastDefault, problem, recordBatch, remapPlanMode, remapSaved, STALE, stillToName, withCounts,
+    batchTrashCount, changeLine, dateProblem, entryProblem, HALF_DATE, hasHeirs, maintainerChoices, MODES, names, opCount, pastDefault, problem, recordBatch, remapPlanMode, remapSaved, settleMaintainer, STALE, stillToName, withCounts,
     type Answers, type BatchInput, type Draft, type Entry, type Mode,
   } from '../remap';
   import { previewBase, previewInput, recordedFronts, switchesByMember, type Preview, type PreviewBase } from '../remap-input';
@@ -17,6 +17,8 @@
   import { authorCards, spaceTitle } from '../spaces';
   import { sync, type Projection } from '../sync/client';
   import ExportBundle from './ExportBundle.svelte';
+  import RelationshipWarnings from './RelationshipWarnings.svelte';
+  import RemapMaintainer from './RemapMaintainer.svelte';
   import RemapMembers from './RemapMembers.svelte';
   import RemapPreview from './RemapPreview.svelte';
   import Icon from './Icon.svelte';
@@ -71,6 +73,21 @@
     return others.length ? `Also inside ${names(others.map(nameOf))}` : null;
   };
 
+  // §4.5: the maintainer. Without `ident4m` nobody is offered and none is written.
+  const mayKeep = () => sync.mayWriteCapability('ident4m');
+  let keeping = $state(false);
+  $effect(() => {
+    const look = () => { keeping = mayKeep(); };
+    look();
+    return sync.subscribe(look);
+  });
+  const keepers = $derived.by(() => { const ids = keeping ? maintainerChoices(draft, people) : []; return active.filter((m) => ids.includes(m.id)); });
+  /** The draft as it can be written at this moment. */
+  const asWritten = (): Draft => {
+    const d = $state.snapshot(draft) as Draft;
+    return settleMaintainer(mayKeep() ? d : { ...d, maintainer: null }, people);
+  };
+
   // ── moving between the steps ──
   const go = (to: Step) => { error = ''; step = to; };
   const TITLES: Record<Step, () => string> = {
@@ -112,7 +129,7 @@
   }
   const prune = (d: Draft): Draft => ({ ...d, new_members: d.new_members.filter((n) => d.entries.some((e) => e.to.includes(n.id))) });
   function remove(id: string) {
-    draft = prune({ ...draft, entries: draft.entries.filter((e) => e.id !== id) });
+    draft = settleMaintainer(prune({ ...draft, entries: draft.entries.filter((e) => e.id !== id) }), people);
     resetAnswers();
   }
   const flip = (list: string[], id: string) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
@@ -150,7 +167,7 @@
     };
     const why = entryProblem({ members: people, inside: inside.map((i) => i.id), draft: next }, entry, draft.entries.filter((e) => e.id !== entry.id));
     if (why) { error = why; return; }
-    draft = prune(next);
+    draft = settleMaintainer(prune(next), people);
     editing = null;
     fresh = [];
     resetAnswers();
@@ -215,7 +232,7 @@
     return { base: previewBase(projection, account, sync.remaps(), switches, openedAt), switches };
   }
   const ask = (g: Gathered): Preview =>
-    core.remapPreview(previewInput(g.base, remapId, $state.snapshot(draft) as Draft, $state.snapshot(answers) as Answers, swappedToo)) as unknown as Preview;
+    core.remapPreview(previewInput(g.base, remapId, asWritten(), $state.snapshot(answers) as Answers, swappedToo)) as unknown as Preview;
   const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
   /** Let a line show before a long front history is read. */
   const breathe = async () => { await tick(); await new Promise((r) => setTimeout(r)); };
@@ -261,7 +278,7 @@
     const offers = groupOffers(p);
     const plan_mode = remapPlanMode(sync.heldView()?.on ?? false, sync.mayWriteCapability('ident3'));
     const whole = $state.snapshot({
-      account_id: account, remap_id: remapId, plan_mode, members: people, inside: inside.map((i) => i.id), draft, handles: claimed, preview: p, switches,
+      account_id: account, remap_id: remapId, plan_mode, members: people, inside: inside.map((i) => i.id), draft: asWritten(), handles: claimed, preview: p, switches,
       answers: { ...answers, groups: answers.groups.filter((g) => offers.some((o) => o.group === g.group && o.member === g.member)) },
     }) as Omit<BatchInput, 'op_ids'>;
     return recordBatch({ ...whole, op_ids: Array.from({ length: opCount(whole) }, () => sync.newId()) });
@@ -271,6 +288,12 @@
     const b = batch(preview, gathered.switches);
     return 'ops' in b ? batchTrashCount(b.ops) : 0;
   });
+
+  /** The remap alone, for the devices that would have to update before they can read it. */
+  function planned(): unknown[] {
+    const b = preview && gathered ? batch(preview, gathered.switches) : { error: '' };
+    return 'ops' in b ? b.ops.filter((o) => o.kind === 'remap.create') : [];
+  }
 
   async function record() {
     if (!preview || recording) return;
@@ -335,6 +358,7 @@
     {/each}
     {#if left.length && !error}<p class="quiet">Still to name: {names(left.map(nameOf))}.</p>{/if}
     <Button variant="soft" onclick={add}>Add a change</Button>
+    {#if keepers.length}<RemapMaintainer {dark} members={keepers} chosen={draft.maintainer ?? null} onchoose={(id) => (draft.maintainer = id)} />{/if}
   {:else if step === 'pick' && editing}
     <p class="quiet">Pick several only if the same thing happened to all of them.</p>
     {#if draft.scope === 'full' && left.length > 1}
@@ -430,6 +454,7 @@
       {#if moving}<li>{moving} {moving === 1 ? 'switch' : 'switches'} will move to Trash.</li>{/if}
     </ul>
     <p class="quiet">You can reverse a remap later.</p>
+    {#if keeping && draft.maintainer}<RelationshipWarnings plan={planned} />{/if}
   {/if}
   {#if exporting}
     <!-- kept while the steps around it show, so coming back doesn't start another export -->

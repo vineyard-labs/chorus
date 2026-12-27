@@ -8,7 +8,7 @@ import type { Preview } from './remap-input';
 
 beforeAll(async () => { await loadCore(readFileSync(fileURLToPath(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url)))); });
 
-const NAMES: Record<string, string> = { wren: 'Wren', ember: 'Ember', kai: 'Kai', kai2: 'Kai II', moss: 'Moss', sol: 'Foxglove', tia: 'San Tiago' };
+const NAMES: Record<string, string> = { wren: 'Wren', ember: 'Ember', kai: 'Kai', kai2: 'Kai II', moss: 'Moss', sol: 'Foxglove', tia: 'San Tiago', mox: 'Mox', ned: 'Ned' };
 const CHATS: Record<string, string> = { 'c-wren': 'Night crew', 'c-dm': 'Sam', 'c-sol': 'Robin', 'c-own': 'Garden' };
 const words: Words = {
   member: (id) => NAMES[id] ?? id, chat: (id) => CHATS[id] ?? id, list: () => 'Favourites', group: () => 'Garden folk',
@@ -57,6 +57,15 @@ describe('the remap preview in words', () => {
     expect(nobodyLeft(p, words)).toEqual(['“Night crew”: Wren is no longer present. Nobody here will see this chat.']);
     expect(leaves(p, words)).toEqual([{ member: 'wren', chats: ['“Sam”'] }]);
     expect(rest(p, words, [])).toContain('The relationship “Friend” between Wren and Moss rests: one side has nobody left.');
+  });
+
+  it('says which chat a maintainer keeps, and who joins it', () => {
+    const kept = preview('maintainer', 'kai ends with a maintainer');
+    expect(nobodyLeft(kept, words)).toEqual(['“Sam”: Kai is no longer present. The temporary maintainer keeps this chat open.']);
+    expect(joins(kept, words)).toEqual([{ member: 'mox', chats: [{ id: 'c-dm', title: 'Sam', kind: "Private chat · was Kai's" }] }]);
+    expect(leaves(kept, words)).toEqual([{ member: 'kai', chats: ['“c-in”'] }]);
+    expect(nobodyLeft(preview('maintainer', 'the maintainer ends too'), words)).toEqual(['“Sam”: Mox is no longer present. The temporary maintainer keeps this chat open.']);
+    expect(nobodyLeft(preview('maintainer', 'the maintainer ends with none'), words)).toEqual(['“Sam”: Mox is no longer present. Nobody here will see this chat.']);
   });
 
   it('refuses in sentences when it does not settle', () => {

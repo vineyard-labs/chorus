@@ -7,7 +7,7 @@ import { chromium, type Browser, type Page } from '@playwright/test';
 import { rolldown } from 'rolldown';
 import { compile, compileModule } from 'svelte/compiler';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { loadCore } from '../core';
+import { core, loadCore } from '../core';
 import { WebReplica } from '../core/pkg/chorus_wasm.js';
 import type { Projection } from '../sync/client';
 import { dualOps, dualRow, typeOps } from '../testing/dual-fixture';
@@ -42,6 +42,8 @@ const mocks: Record<string, string> = {
     import { loadCore } from '${root}/src/lib/core/index.ts';
     import ProfileRelationships from '${root}/src/lib/ui/ProfileRelationships.svelte';
     import MemberGroups from '${root}/src/lib/ui/MemberGroups.svelte';
+    import Advanced from '${root}/src/lib/ui/settings/AdvancedPage.svelte';
+    window.advanced = (projection) => { document.body.replaceChildren(); mount(Advanced, { target: document.body, props: { projection } }); flushSync(); };
     window.groups = (projection) => { document.body.replaceChildren(); mount(MemberGroups, { target: document.body, props: { projection, dark: false } }); flushSync(); };
     window.saved = [];
     window.units = [];
@@ -615,3 +617,48 @@ it("the dual sheet says what this account's Dual type does now, with or without 
     expect(await about(page)).toContain("Wren sees Kai's private chats while Wren is here.");
   }, wren, false);
 }, 60_000);
+
+it('keeps the stable row and Contains out of both pickers, leaving the type editable', async () => {
+  const g = uuid(91), type = core.relationTemplates(ME).contains;
+  account({}, [
+    [DEC1+2, 'group.create', g, { name: 'Garden', kind: 'subsystem' }],
+    ...type.patches.map((patch, i): Op => [DEC1+3+i, 'reltype.set', type.id, patch]),
+    [DEC1+5, 'relationship.set', core.containsRowId(ME, wren), { form: 'v2', type_id: type.id,
+      ends: [{ role: 'from', kind: 'member', id: wren }, { role: 'to', kind: 'group', id: g }] }],
+  ]);
+  for (const id of [wren, g]) await open(async page => {
+    expect(await page.getByText('Contains', { exact: true }).count()).toBe(0);
+    await page.getByRole('button', { name: 'Add relationship' }).first().click();
+    if (id === wren) await page.getByText('Relationship', { exact: true }).click();
+    expect(await choices(page, 'Type')).toEqual(['Choose a type', 'Guide']);
+    await page.getByText('Types', { exact: true }).click();
+    await page.getByRole('dialog', { name: 'Types' }).getByText(/^Contains/).waitFor();
+  }, id, false);
+});
+
+it('offers layers only with ident1, previews the actual preference and saves the default as null', async () => {
+  await open(async page => {
+    await page.evaluate(p => (window as any).advanced(p), projection());
+    expect(await page.getByText('What counts as fronting').count()).toBe(0);
+    await page.evaluate(p => {
+      const host = window as any;
+      host.sync.enabledCaps = ['ident1'];
+      host.sync.mayWriteCapability = (c: string) => c === 'ident1' && host.sync.granted;
+      host.sync.relationshipDevices = async () => ({});
+      host.sync.relationshipWarnings = (_: unknown, ops: Saved) => [JSON.stringify(ops[0].payload.value)];
+      host.advanced(p);
+    }, projection());
+    await page.getByRole('switch', { name: 'Co-conscious' }).click();
+    await page.getByText('["front"]', { exact: true }).waitFor();
+    await page.getByRole('switch', { name: 'Fronting', exact: true }).click();
+    expect(await save(page).isDisabled()).toBe(true);
+    await page.getByRole('switch', { name: 'Present' }).click();
+    await save(page).click();
+    expect((await saved(page))[0][0].payload).toEqual({ device: '', key: 'identity.fronting_layers', value: ['present'] });
+    make((await saved(page))[0]);
+    await page.evaluate(p => (window as any).advanced(p), projection());
+    await page.getByText('Use default').click();
+    await save(page).click();
+    expect((await saved(page))[1][0].payload.value).toBeNull();
+  }, wren, false);
+});

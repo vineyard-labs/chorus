@@ -28,8 +28,8 @@
   import AttachmentView from './AttachmentView.svelte';
   import AttachSheet from './AttachSheet.svelte';
   import { linkTo } from '../share-links';
-  import { deviceIdentity, shownBody, purposePool, audienceInfo } from '../identity-device';
-  import { hasRelationRows } from '../duals';
+  import { countedFronting, deviceIdentity, shownBody, purposePool, audienceInfo } from '../identity-device';
+  import { useResolver } from '../duals';
   import { chatMembers, expandFront } from '../subsystems';
   import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
@@ -64,9 +64,9 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatSpeakerCheck, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
+  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatSpeakerCheck, privateChatState, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
   import { executeStagedSend, type SendSnapshot } from '../chat-send';
-  import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
+  import { andNames, asRead, authorIds, authorText, closedLine, COMPOSER_CLOSED, keptOpenLine, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
   import { groups } from '../data';
@@ -153,13 +153,13 @@
   const lineage = $derived(lineageOf(projection));
   const privacyRoot = $derived(privacyChannel(projection, current));
   const sides = $derived(privacyRoot && space ? privateSides(privacyRoot, space, (id) => ownIds.has(id)) : null);
-  const closedIds = $derived(sides?.mine.length ? sides.mine : privacyRoot && space?.kind === 'internal' && privacyRoot.member_ids?.length ? privacyRoot.member_ids : []);
-  const closedForUs = $derived(closedFor(lineage, closedIds));
+  const chatState = $derived(privateChatState(projection, sync.accountId, current));
+  const closedForUs = $derived(chatState.closed);
   const isDmClosed = $derived(!!closedForUs && !!sides);
-  const closedKey = $derived(closedForUs && closedIds.length ? (closedForUs.remapId ?? closedForUs.memberIds.join(',')) : null);
+  const closedKey = $derived(closedForUs ? (closedForUs.remapId ?? closedForUs.memberIds.join(',')) : null);
   let closedAnnouncementState: ClosedAnnouncementState = { closedKey: null };
   let liveClosed = $state('');
-  const acting = $derived(hasRelationRows(projection));
+  const acting = $derived(useResolver(projection, sync.accountId));
   const allowedMine = $derived(!sides?.mine.length ? [] : acting && current
     ? privateSpeakers(projection, sync.accountId, current.id, viewingAs)
     : chatMembers(projection, sync.accountId, lineage)(sides.mine));
@@ -206,7 +206,7 @@
     .map((e) => ({ member_id: e.subject_id, is_primary: !!e.is_primary, level: e.level })));
   // a person account always speaks as its self member (D-003)
   const self = $derived(selfMember(projection));
-  const activeMembers = $derived(activeViewers(fronting, lineage));
+  const activeMembers = $derived(activeViewers(fronting, lineage, projection, sync.accountId));
   const canSeeMsg = (m: { visibility?: MessageRow['visibility'] }, homeKind: string | undefined) =>
     memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id), projection, sync.accountId);
   // a chat cleared for us (D-097) keeps its earlier messages out of view
@@ -234,7 +234,9 @@
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
   const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side
+  const channelFront = $derived(current ? channelFrontId(projection, sync.accountId, current.id) : sync.accountId);
   const roomSpeakerIds = $derived(roomSpeakers(autoproxy, {
+    authors: acting ? purposePool(projection, sync.accountId, channelFront, 'authorship') : undefined,
     fronting: frontingMembers,
     lastAuthors: lastOwnAuthors,
     writable: (id) => ownSenders.some((m) => m.id === id),
@@ -251,7 +253,6 @@
   }, lineage, autoproxy.mode === 'members' ? autoproxy.members : null));
   // the channel's front (D-080/D-085): authorship, @front, per-member reads and chat alerts
   const frontChoices = $derived(channelFrontChoices(projection, sync.accountId));
-  const channelFront = $derived(current ? channelFrontId(projection, sync.accountId, current.id) : sync.accountId);
   function setChannelFront(front: string) {
     if (!current) return;
     sync.create('pref.set', sync.accountScope, null, { device: '', key: channelFrontKey(current.id), value: front });
@@ -1056,6 +1057,8 @@
   // the conversation's face and words (Figma F5.21 header and info)
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
   const closedText = $derived(closedForUs ? closedLine(closedForUs.memberIds, nameOf) : null);
+  // who keeps it open, only for those who may look at it now
+  const keptOpen = $derived(lockedOut ? null : chatState.keptOpen);
   $effect(() => {
     const res = nextClosedAnnouncement(closedAnnouncementState, current?.id, closedKey, closedText ?? '');
     const switchedChannel = res.state.channelId !== closedAnnouncementState.channelId;
@@ -1084,7 +1087,7 @@
       return current.special === 'handover' && line ? `${line} · ${roomMembers.length} members` : line ?? '';
     }
     if (sides && space) {
-      const liveMine = lineage ? lineage.currentIds(sides.mine) : sides.mine;
+      const liveMine = chatState.members;
       return liveMine.length ? `Private · ${liveMine.map(nameOf).join(' & ')}`
         : `Private chat · ${spaceTitle(space, directory.get(space.id), sync.accountId)}`;
     }
@@ -1260,7 +1263,7 @@
       on ? { add: [speaker] } : { remove: [speaker] }, { viewingAs });
   }
   // D-142: the same reaction as several of our members at once (in a private chat only its own)
-  const frontingIds = $derived(new Set(fronting.filter((e) => e.subject_type === 'member').map((e) => e.subject_id)));
+  const frontingIds = $derived(countedFronting(projection, sync.accountId));
   function reactAs(m: MessageRow, emoji: string, change: MemberChange) {
     if (!current) return;
     const create = (kind: string, opScope: string, id: string | null, payload: Record<string, unknown>) => sync.create(kind, opScope, id, payload);
@@ -1958,6 +1961,10 @@
           <p class="info-kind info-closed">{#if closedForUs.remapId}<a href="#/members/remap/{encodeURIComponent(closedForUs.remapId)}">{closedText}</a>{:else}{closedText}{/if}</p>
         {:else if !homeHidden}<p class="info-kind">{space?.kind === 'internal' ? `Internal · only ${systemName}` : sides ? roomSubtitle : space?.kind === 'dm' ? 'Direct message'
           : spaceChannels.length > 1 ? `Shared · ${space?.name ?? 'space'}` : `Group · ${accountsLabel(directory.get(space?.id ?? '')?.accounts ?? []) || 'shared'}`}</p>{/if}
+        {#if keptOpen}
+          {@const line = keptOpenLine(keptOpen.by, keptOpen.memberIds, nameOf)}
+          <p class="info-kind info-kept">{#if keptOpen.remapId}<a href="#/members/remap/{encodeURIComponent(keptOpen.remapId)}">{line}</a>{:else}{line}{/if}</p>
+        {/if}
         {#if current?.topic && !lockedOut}<p class="info-topic">{current.topic}</p>{/if}
       </div>
       <div class="info-actions" hidden={lockedOut}>
@@ -2353,8 +2360,8 @@
   .service.closure { margin: auto 0; }
   .service.closure a { color: var(--accent); }
   .service.closure a:hover { text-decoration: underline; }
-  .info-closed a { color: var(--accent); text-decoration: none; }
-  .info-closed a:hover { text-decoration: underline; }
+  .info-closed a, .info-kept a { color: var(--accent); text-decoration: none; }
+  .info-closed a:hover, .info-kept a:hover { text-decoration: underline; }
   .composer-closed { margin: 0; padding: var(--s-3) var(--s-4); text-align: center; color: var(--ink-3); font-size: var(--fs-xs); border-top: 1px solid var(--line); }
   .composer { align-items: center; gap: var(--s-2); padding: var(--s-2); }
   .composer .chip-wrap { flex: none; }

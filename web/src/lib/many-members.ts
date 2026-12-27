@@ -1,7 +1,6 @@
 // One action as several of our members at once (D-142; Android's ManyMembers): hold a heart, a
 // reaction or a poll option and choose who does it. Each member's part is still its own op, as if
 // each had tapped it, so nothing new is stored or revealed.
-import { bodyPresence } from './front-view';
 import { members, type MemberRow } from './data';
 import { canWriteAs } from './posts';
 import type { Projection } from './sync/client';
@@ -34,9 +33,7 @@ export function actors(p: Projection, account: string): MemberRow[] {
 }
 
 /** Who fronts now, for the sheet's Fronting pick. */
-export function frontingIds(p: Projection, account: string): Set<string> {
-  return new Set(bodyPresence(p, account).filter((e) => e.subject_type === 'member').map((e) => e.subject_id));
-}
+export { countedFronting as frontingIds } from './identity-device';
 
 /** A member as the round face draws them. */
 export const faceOf = (m: MemberRow) => ({ type: 'member' as const, id: m.id, name: m.display_name ?? m.name, color: m.color,

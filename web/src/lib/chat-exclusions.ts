@@ -6,7 +6,7 @@
 import { CHAT_EXCLUDE, chatExclusions } from './chat-list';
 import { threadChain } from './chat-visible';
 import { channels } from './data';
-import { hasRelationRows } from './duals';
+import { useResolver } from './duals';
 import { ownMembers } from './remap-input';
 import { andNames, lineageOf } from './lineage';
 import { deviceIdentity } from './identity-device';
@@ -141,7 +141,7 @@ export function exclusionNotes(opts: {
 }
 
 export function deviceInseparable(p: Projection, accountId: string, now = Date.now()): Record<string, string[]> {
-  if (!hasRelationRows(p)) return {};
+  if (!useResolver(p, accountId)) return {};
   const counted = deviceIdentity(p, accountId).counted(now).counted as { inseparable?: Record<string, string[]> } | undefined;
   return counted?.inseparable ?? {};
 }

@@ -1,5 +1,5 @@
-import { hasRelationRows } from './duals';
-import { audienceReaders } from './identity-device';
+import { useResolver } from './duals';
+import { audienceReaders, purposePool } from './identity-device';
 import type { Projection } from './sync/client';
 import type { MessageRow } from './data';
 import type { Lineage } from './lineage';
@@ -19,7 +19,7 @@ export function memberVisible(
   if (message.visibility?.mode !== 'members' || spaceKind !== 'internal') return true;
   const raw = message.visibility.member_ids ?? [];
   const listed = own ? raw.filter(own) : raw;
-  const allowed = p && account && hasRelationRows(p) ? audienceReaders(p, account, listed) : lineage ? lineage.currentIds(listed) : listed;
+  const allowed = p && account && useResolver(p, account) ? audienceReaders(p, account, listed) : lineage ? lineage.currentIds(listed) : listed;
   if (!allowed.length) return false;
   return (viewingAs !== null && allowed.includes(viewingAs)) || [...active].some((id) => allowed.includes(id));
 }
@@ -34,8 +34,9 @@ export function filterOlderMessages<T extends Pick<MessageRow, 'visibility'>>(
 
 export function activeViewers(
   front: { subject_type: string; subject_id: string; level: string }[],
-  lineage: Lineage | null = null,
+  lineage: Lineage | null = null, p?: Projection, account?: string,
 ): string[] {
+  if (p && account && useResolver(p, account)) return purposePool(p, account, account, 'access').map(e => e.member);
   const out = new Set<string>();
   for (const entry of front) {
     if (entry.subject_type !== 'member' || (entry.level !== 'front' && entry.level !== 'cocon')) continue;

@@ -10,6 +10,13 @@ type Fields = Record<string, unknown>;
 const pick = (f: Fields, keys: string[]): Fields => Object.fromEntries(keys.filter((k) => f[k] != null).map((k) => [k, f[k]]));
 const ROW = ['type_id', 'form', 'ends', 'from_member_id', 'to_kind', 'to_id', 'to_label'];
 
+/** The row a subsystem's own link is stored in (IDENTITY §3.6): the subsystem sheet has it, no list shows it. */
+export function isSubsystemLink(p: Projection, account: string, id: string): boolean {
+  const { type_id, ends } = storedRelationship(p, id)?.fields ?? {};
+  return type_id === core.relationTemplates(account).contains.id && Array.isArray(ends)
+    && ends.some((e) => e.kind === 'member' && id === core.containsRowId(account, e.id));
+}
+
 /** `self` is the screen's own member or group; without it every row in `ids` is described.
  *  `names` adds people who are not in our own projection. */
 export function relationshipRows(p: Projection, account: string, ids: string[], self?: { kind: string; id: string }, names: Record<string, string> = {}): Map<string, RelationshipView> {

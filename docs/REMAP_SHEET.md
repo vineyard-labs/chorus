@@ -60,6 +60,12 @@ buttons with accessible names "Edit Wren's change" / "Remove Wren's change"). Th
 With no change yet the step opens 2a at once.
 For "Everyone": "Still to name: Kai, Moss and Ash." (nothing when all are named), and in 2a a
 button **Pick everyone left**.
+
+**The maintainer** (IDENTITY §4.5): under **Add a change**, only while a change is **Lineage ended** and the account may
+write `ident4m`. Label **Temporary maintainer (optional)**, line "Keeps private chats open instead of closing them. Doesn't take over relationships."
+Then the active members no change has in its "who" (someone who takes over is offered), one at a time; pressing the chosen one again takes
+it back. Nobody is chosen at first. Search when over 8. The choice goes when the last ended change goes, or when a change moves that member;
+it doesn't come back by itself. If the capability goes before **Record remap**, the remap is written without it.
 Button: **Next**
 
 **2a. "Who changed?"** Line: "Pick several only if the same thing happened to all of them."
@@ -116,6 +122,8 @@ The change lines again, the date, and:
 - "Wren will be archived." / "Wren and Kai will be archived." (when any)
 - "3 switches will move to Trash." / "1 switch will move to Trash." (when any)
 - always: "You can reverse a remap later."
+- with a maintainer chosen: core's line for each device that would have to update (`relationshipWarnings` over the
+  `remap.create`), e.g. "Old phone will be read-only until it updates Chorus." It never holds the button back.
 Button: **Record remap** (primary)
 
 ## 3. The preview, part by part
@@ -140,7 +148,9 @@ Core answers everything (`remapPreview`); the sheet only words it. Preview again
 4. **Chats they leave** (from `losses`, same order), one block per member: one line, "Wren will stop seeing: “Night crew”, “Sam”."
    A member whose change is **dormant** is left out here: their losses stand beside the archive tick (5).
    A chat in `dangling` with `no_longer_present`: "“Wren & Kai”: Wren is no longer present. Nobody here will see this chat."
-   (several: "Wren and Kai are no longer present.") Members of a dangling chat are not repeated in the leave list for it.
+   (several: "Wren and Kai are no longer present.")
+   A chat in `dangling` with `maintainer`: "“Wren & Kai”: Wren is no longer present. The temporary maintainer keeps this chat open."
+   Who that is stands under "Chats they join", as core's gains have it ("Private chat · was Wren's"). Members of a dangling chat are not repeated in the leave list for it.
 5. **Archive**: a tick per `members[].archive`: "Archive Wren", as core ticks it.
    `beyond_us`: "Friends who can see Wren will see Wren archived as soon as you confirm." [fixed]
    A dormant member's chat losses, while ticked: "Archiving takes Wren out of: “Night crew”, “Wren & Kai”."
@@ -239,7 +249,7 @@ Scope is always `account:<account id>`. `op_ids` are taken one per op in that or
 - An account with named fronts writes `front.change {action: retract}` on the switch's front; one without (no `front_systems`)
   writes the legacy `front.retract`, with the op's own id as its entity (undo today takes another fresh id; either is fine to the server, the fixture has the op's own; `front: null` there).
 - `maintainer` (IDENTITY §4.5) is in the payload only when one is chosen and an entry is `ended`; otherwise there is no
-  such key, because the key alone makes the account need `ident4m`. No screen chooses one yet (`maintainer.json`).
+  such key, because the key alone makes the account need `ident4m`. The sheet offers it in step 2 (`maintainer.json`). The preview gets the same key, under the same rule.
 - A new member is created with `name`, the app's default colour `#C0694E` and `visibility: {"mode":"private"}`.
 - Core's calls: `Replica.remaps(account)` → `{"remaps": [Remap + "companions": [{id, kind, entity_id}]]}`, which is also
   what goes in the preview's `config.lineage`; `Replica.createBatch(ops, now)` → every op checked first, then all written,
@@ -303,6 +313,15 @@ device's own locale and zone.
 - Several recorded names changed: `recorded as Wren and Kai`.
 - The recorded name in the note opens that member's profile (heir's name opens the heir's).
 - Grouped messages: a new author line starts when the names or the note differ from the message above.
+
+### Private chats of someone who ended
+- Core's `closed_for_us` decides, never the app's own reading of the lineage, wherever stored rows make core answer for chats
+  (a live maintainer always does). On web one function answers: `chat-visible.ts` `privateChatState`.
+- Closed: `Wren is no longer present` (several: `Wren and Kai are no longer present`), and `You can't write here any more.`
+- Kept open: in Chat info `Kept open by Moss after Wren's remap.`, a link to the remap that ended Wren. Moss is whoever the
+  maintainer reads as now, not everyone who sees the chat through them. Several: `Kept open by Moss and Ember after Wren and Kai's remap.`
+  Only while the chat may be looked at. The line under the title and the note about whose private chat it is name Moss.
+- The other side of the chat sees none of this.
 
 ### Mentions
 - `@Wren` stays as written. Its tooltip: `Reads as Ember` / `Reads as Wren and Ember`. Nothing when it reads as itself.
