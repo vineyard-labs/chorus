@@ -967,6 +967,11 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-server/src/access/identity.rs",
+                func: "chat_heirs",
+                reason: "who a members' chat is for now, a maintainer included (§4.5)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
                 func: "member_notify_rule",
                 reason: "`notify_member:<id>` fallback through lineage ancestors",
             },
@@ -980,7 +985,7 @@ const RULES: &[Rule] = &[
             MatchKind::Imported { module: "remap", names: &["load", "has_any"] },
             MatchKind::Imported {
                 module: "lineage",
-                names: &["resolve", "resolve_current", "ancestors", "paths_and_why"],
+                names: &["resolve", "resolve_current", "ancestors", "paths_and_why", "stand_in"],
             },
         ],
         allow: &[
@@ -2132,6 +2137,30 @@ fn clients_never_read_the_remap_rows_themselves() {
     }
     let hits: Vec<&String> = readers.iter().map(|(name, _)| name).filter(|n| !LOADERS.contains(&n.as_str())).collect();
     assert!(hits.is_empty(), "read a remap through core's lineage, not its rows: {hits:?}");
+}
+
+/// I3m (IDENTITY §4.5, D-443): who stands in for an ended member is core's `stand_in`, over the lineage. The stored
+/// `maintainer_id` itself is read by the lineage and written by the projections of it, here and on a device. Whoever
+/// reads it elsewhere would keep a chat for somebody who is gone, or who has ended themselves.
+#[test]
+fn only_the_lineage_reads_a_remaps_maintainer() {
+    const READERS: &[&str] = &[
+        "crates/chorus-core/src/identity/lineage.rs",
+        "crates/chorus-core/src/model.rs",
+        "crates/chorus-server/src/remap.rs",
+    ];
+    let root = workspace_root();
+    let mut paths = Vec::new();
+    for dir in ["chorus-server", "chorus-core", "chorus-wasm", "chorus-ffi"] {
+        collect_rs_files(&root.join("crates").join(dir).join("src"), &mut paths);
+    }
+    let mut readers: Vec<String> = paths
+        .iter()
+        .filter(|p| std::fs::read_to_string(p).unwrap().contains("maintainer_id"))
+        .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    readers.sort();
+    assert_eq!(readers, READERS, "ask `lineage::stand_in`, or `access::identity::chat_heirs`");
 }
 
 /// I2a2a (D-443, D-544, Opus M6, Astra M7): function-scoped D-443 scans with planted bypasses for:

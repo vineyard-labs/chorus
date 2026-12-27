@@ -364,7 +364,7 @@ fn own_kind(
     if kind.is_none()
         && let Some(members) = member_dm
     {
-        for heir in crate::access::identity::resolve_current(conn, account, &members, at)? {
+        for heir in crate::access::identity::chat_heirs(conn, account, &members, at)? {
             if wants(&heir, "dms")? {
                 kind = Some("member_dm");
                 break;

@@ -544,6 +544,21 @@ pub fn resolve_current(conn: &Connection, account: &str, ids: &[String], at: i64
     Ok(chorus_core::identity::lineage::resolve_current(lineage(conn, account)?.as_ref(), ids, at))
 }
 
+/// Who a members' chat that lists `own`, members of `account`, is for now (IDENTITY §4.4, §4.5): whoever they read as,
+/// or, once every one of them has ended, whoever stands in for them. Stage 4 has the same answer for who may see it
+/// (core's `stand_in`, over the same members). Another account's id would read as somebody here: leave those out.
+pub fn chat_heirs(conn: &Connection, account: &str, own: &[String], at: i64) -> anyhow::Result<Vec<String>> {
+    let heirs = resolve_current(conn, account, own, at)?;
+    let lineage = lineage(conn, account)?;
+    if !heirs.is_empty() || lineage.remaps.iter().all(|r| r.maintainer.is_none()) {
+        return Ok(heirs);
+    }
+    let (config, _) = identity(conn, account, at)?;
+    let listed: Vec<&String> = own.iter().collect();
+    let kept = chorus_core::identity::lineage::stand_in(&lineage, &|id| config.has_member(id), &listed, at);
+    Ok(kept.into_iter().map(|(member, _)| member).collect())
+}
+
 /// "Reply as the mentioned member" for `account` (IDENTITY §4.4): core's one rule,
 /// `identity::access::reply_as_mentioned`, over the warm identity's members and lineage (a unique
 /// active, non-author heir the chat's `speakers` allow, or nobody). The caller checks the pref.
