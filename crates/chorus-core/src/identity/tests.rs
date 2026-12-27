@@ -1343,3 +1343,53 @@ fn starter_templates_match_d540_and_omit_duality() {
     assert_eq!(dual.effects.see_messages, Some(Directed::OFF));
     assert!(matches!(dual.effects.one_shown, Some(OneShown::In(ref s)) if s.len() == 3));
 }
+
+/// §3.6 (S1a): a row's own switches were chosen for "M in G". While the pref points M at another group the link is
+/// as shipped, in the resolver and in the effect preview alike; back at G they count again, tombstone or not.
+#[test]
+fn switches_count_only_for_the_group_they_were_set_for() {
+    let account = "acct";
+    let bridge = |group: &str, effects: serde_json::Value| -> Relation {
+        serde_json::from_value(serde_json::json!({"id": legacy_contains_id(account, "m"),
+            "type_id": contains_type_id(account), "created_seq": 1, "link_clock": "000000000001-0000-00000001",
+            "effects": effects, "ends": [{"role": "from", "kind": "member", "id": "m"},
+                {"role": "to", "kind": "group", "id": group}]}))
+        .unwrap()
+    };
+    let switches = || serde_json::json!({"see": null, "inseparable": true});
+    let config = |row: Relation, pref: Option<&str>| {
+        let mut cfg = Config { account_id: account.into(), relations: vec![row], ..Default::default() };
+        for id in ["m", "p", "q"] {
+            cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+        }
+        for (id, part) in [("g", "p"), ("g2", "q")] {
+            let members = vec![part.to_string()];
+            cfg.groups
+                .insert(id.into(), Group { id: id.into(), kind: GroupKind::Subsystem, members, ..Default::default() });
+        }
+        cfg.types.insert(contains_type_id(account), RelType::contains_for(account));
+        if let Some(group) = pref {
+            let link = (Some(group.to_string()), Hlc::new(9, 0, 1), String::new());
+            cfg.prefs.member_subsystem.insert("m".into(), link);
+        }
+        cfg
+    };
+    let presence = quiet_body(vec![entry("m", "front")]);
+    let answer = |cfg: &Config| {
+        let r = resolve(cfg, &Moment { at: 1, presence: &presence, reader: None });
+        serde_json::to_value(r.counted.value()).unwrap()
+    };
+    let rows = |cfg: &Config| expand::preview_rows(cfg).into_iter().map(|r| r.effects).collect::<Vec<_>>();
+    let chosen = config(bridge("g", switches()), None);
+    assert_ne!(answer(&chosen), answer(&config(bridge("g", serde_json::json!({})), None)), "the switches do something");
+
+    let moved = config(bridge("g", switches()), Some("g2"));
+    assert_eq!(answer(&moved), answer(&config(bridge("g", serde_json::json!({})), Some("g2"))));
+    assert_eq!(rows(&moved), [EffectOverrides::default()]);
+    for deleted in [false, true] {
+        let mut back = config(bridge("g", switches()), Some("g"));
+        back.relations[0].deleted = deleted;
+        assert_eq!(answer(&back), answer(&chosen), "deleted: {deleted}");
+        assert_eq!(rows(&back), [chosen.relations[0].effects.clone()]);
+    }
+}

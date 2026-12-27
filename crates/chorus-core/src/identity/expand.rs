@@ -1881,10 +1881,13 @@ fn member_of(r: &Relation) -> Option<&str> {
     r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member).map(|e| e.id.as_str())
 }
 
+/// The pref's group in place of the row's own (§3.6). The row's switches were chosen for its own group, so they do
+/// not count for another: that link is as its type ships it (S1a).
 fn replace_group(r: &mut Relation, group: &str) {
     for e in &mut r.ends {
-        if e.role == EndRole::To && e.kind == EndKind::Group {
+        if e.role == EndRole::To && e.kind == EndKind::Group && e.id != group {
             e.id = group.to_string();
+            r.effects = Default::default();
         }
     }
 }

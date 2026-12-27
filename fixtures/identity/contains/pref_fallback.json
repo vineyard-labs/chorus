@@ -239,6 +239,308 @@
         "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
         "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
       }
+    },
+    {
+      "name": "a newer pref to another group leaves the row's switches behind",
+      "why": "S1a, §3.6: the row's overrides were chosen for garden in gA, so garden in gB is as the type ships it",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "garden": {
+            "id": "garden"
+          },
+          "moss": {
+            "id": "moss"
+          },
+          "fern": {
+            "id": "fern"
+          }
+        },
+        "groups": {
+          "gA": {
+            "id": "gA",
+            "kind": "subsystem",
+            "members": [
+              "moss"
+            ]
+          },
+          "gB": {
+            "id": "gB",
+            "kind": "subsystem",
+            "members": [
+              "fern"
+            ]
+          }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "garden"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gA"
+              }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000000",
+            "effects": {
+              "see": null,
+              "act": null,
+              "inseparable": true
+            }
+          }
+        ],
+        "prefs": {
+          "member_subsystem": {
+            "garden": [
+              "gB",
+              "000000000002-0000-00000000"
+            ]
+          }
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              {
+                "from": "fern",
+                "to": "garden",
+                "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "garden",
+                "to": "fern",
+                "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "fern",
+                "to": "garden",
+                "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "fern",
+                "to": "garden",
+                "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "garden",
+            "expect": [
+              "garden",
+              "fern"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a newer pref to the row's own group counts its switches again",
+      "why": "S1a, §3.6: linked to gA again; see and act are off and the two are inseparable",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "garden": {
+            "id": "garden"
+          },
+          "moss": {
+            "id": "moss"
+          },
+          "fern": {
+            "id": "fern"
+          }
+        },
+        "groups": {
+          "gA": {
+            "id": "gA",
+            "kind": "subsystem",
+            "members": [
+              "moss"
+            ]
+          },
+          "gB": {
+            "id": "gB",
+            "kind": "subsystem",
+            "members": [
+              "fern"
+            ]
+          }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "garden"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gA"
+              }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000000",
+            "effects": {
+              "see": null,
+              "act": null,
+              "inseparable": true
+            }
+          }
+        ],
+        "prefs": {
+          "member_subsystem": {
+            "garden": [
+              "gA",
+              "000000000002-0000-00000000"
+            ]
+          }
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "posts": [
+              {
+                "from": "garden",
+                "to": "moss",
+                "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          },
+          "inseparable": {
+            "garden": [
+              "garden",
+              "moss"
+            ],
+            "moss": [
+              "garden",
+              "moss"
+            ]
+          }
+        },
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "garden",
+            "expect": [
+              "garden",
+              "moss"
+            ]
+          }
+        ]
+      }
     }
   ]
 }
