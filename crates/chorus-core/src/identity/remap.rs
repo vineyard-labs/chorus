@@ -12,8 +12,8 @@
 //!   Contains and other relation rows (through stage 3's own rows, `expand::row_views`), member
 //!   lists, groups, sticky speakers (`autoproxy:` prefs) and `notify_member:` fallback rules. The
 //!   caller passes what `Config` does not hold ([`Inputs`]). Post-alert subscribers are I3f's.
-//! - `dangling` is step 1's: no maintainer (§4.5 is I3f's), so a chat whose listed members all
-//!   read as nobody is "no longer present", and a relation row an `ended` member leaves is inactive.
+//! - `dangling` (§4.5): a chat whose listed members all read as nobody is "no longer present", or kept by a
+//!   maintainer, and a relation row an `ended` member leaves is inactive.
 //! - `converging` counts open polls and reactions the caller passes; step 1 keeps recorded counts
 //!   everywhere (I3g), the choice is only stored.
 //! - `past_switches` (§4.11): the switches recorded at or after `effective_at` that name a `from`
@@ -172,6 +172,8 @@ pub enum Fate {
     /// A chat whose listed members all read as nobody (§4.5): hidden or closed for us, and Chat
     /// info says "Kai is no longer present".
     NoLongerPresent,
+    /// Such a chat that a maintainer keeps open (§4.5); the gains name who.
+    Maintainer,
     /// A relation row an end of which now reads as nobody (§4.4: never the maintainer).
     Inactive,
 }
@@ -350,6 +352,14 @@ fn with_remap(cfg: &Config, remap: &Remap, changes: &[MemberChange]) -> Config {
     after
 }
 
+/// The `from` of `remap`'s step on a heir's own path.
+fn step_from(remap: &str, path: Vec<Reason>) -> Option<String> {
+    path.into_iter().find_map(|w| match w {
+        Reason::Lineage { remap: r, from, .. } if r == remap => Some(from),
+        _ => None,
+    })
+}
+
 /// Every id `ids` reads as now (§4.2 `Current`), first positions kept, each with the id it came
 /// through: the `from` of this remap's step on that heir's own path, else the recorded id.
 fn reach(l: &Lineage, remap: &str, ids: &[String], at: i64) -> Vec<(String, String)> {
@@ -359,11 +369,8 @@ fn reach(l: &Lineage, remap: &str, ids: &[String], at: i64) -> Vec<(String, Stri
             if out.iter().any(|(h, _)| *h == heir) {
                 continue;
             }
-            let via = path.into_iter().find_map(|w| match w {
-                Reason::Lineage { remap: r, from, .. } if r == remap => Some(from),
-                _ => None,
-            });
-            out.push((heir, via.unwrap_or_else(|| id.clone())));
+            let via = step_from(remap, path).unwrap_or_else(|| id.clone());
+            out.push((heir, via));
         }
     }
     out
@@ -434,13 +441,21 @@ struct Side<'a> {
 }
 
 impl Side<'_> {
+    /// Who `chat` counts as listing (§4.4), or who stands in for them (§4.5), each with what they came through.
+    fn listed(&self, chat: &Chat, remap: &str, at: i64) -> Vec<(String, String)> {
+        let stored = chat.listed.as_deref().unwrap_or_default();
+        let mut out = reach(&self.cfg.lineage, remap, stored, at);
+        for (heir, path) in lineage::stand_in(&self.cfg.lineage, &access::own_listed(self.cfg, stored), at) {
+            let via = step_from(remap, path).unwrap_or_else(|| heir.clone());
+            out.push((heir, via));
+        }
+        out
+    }
+
     /// Everyone of ours who can see `chat` (D-097, D-098): the members it lists and everyone inside
-    /// them, however deep (D-110). Stage 4 answers it (`ChatAccess.kept`), reading `chat.listed`
-    /// through lineage itself (I3f).
-    fn seers(&self, chat: &Chat, remap: &str, at: i64, answer: &access::ChatAccess) -> Vec<(String, String)> {
-        let Ok(stored) = &chat.listed else { return Vec::new() };
-        let listed = reach(&self.cfg.lineage, remap, stored, at);
-        let via = |h: &String| self.came_through(h, &listed, &answer.why);
+    /// them, however deep (D-110). Stage 4 answers it (`ChatAccess.kept`); `listed` is [`Side::listed`].
+    fn seers(&self, listed: &[(String, String)], answer: &access::ChatAccess) -> Vec<(String, String)> {
+        let via = |h: &String| self.came_through(h, listed, &answer.why);
         answer.kept.iter().map(|h| (h.clone(), via(h))).collect()
     }
 
@@ -535,8 +550,9 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         }
         let old = access::chat(cfg, was.counted, chats, id, None);
         let new = access::chat(&after, now_reads.counted, chats, id, None);
-        let had = was.seers(chat, &remap.id, at, &old);
-        let has = now_reads.seers(chat, &remap.id, at, &new);
+        let (old_listed, new_listed) = (was.listed(chat, &remap.id, at), now_reads.listed(chat, &remap.id, at));
+        let had = was.seers(&old_listed, &old);
+        let has = now_reads.seers(&new_listed, &new);
         if chat.space == SpaceKind::Dm
             && old.speakers != new.speakers
             && (old.kept != old.speakers || new.kept != new.speakers)
@@ -546,6 +562,12 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         let (before, after_ids) = diff.sets(what, id, &had, &has);
         if !before.is_empty() && after_ids.is_empty() {
             dangling.push(Dangling { what, id: id.clone(), members: before, fate: Fate::NoLongerPresent });
+        } else if new.why.iter().any(|w| matches!(w, Reason::Maintainer { .. }))
+            && old_listed.iter().any(|(x, _)| !new_listed.iter().any(|(y, _)| x == y))
+        {
+            // The remap took off the last listed member, or whoever stood in until now.
+            let members = before.into_iter().filter(|x| !after_ids.contains(x)).collect();
+            dangling.push(Dangling { what, id: id.clone(), members, fate: Fate::Maintainer });
         }
     }
 
@@ -635,7 +657,10 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
     let mut head: Vec<Conflict> = Vec::new();
     for r in overlaps {
         let theirs: BTreeSet<&String> = sort::set(r.entries.iter().flat_map(|e| e.from.iter().chain(&e.to)));
-        let members: Vec<String> = touched.intersection(&theirs).map(|x| (*x).clone()).collect();
+        let mut members: Vec<String> = touched.intersection(&theirs).map(|x| (*x).clone()).collect();
+        members.extend(super::held::touching(remap, r));
+        sort::by(&mut members, Ord::cmp);
+        members.dedup();
         if !members.is_empty() {
             head.push(Conflict::Overlap { remap: r.id.clone(), members });
         }

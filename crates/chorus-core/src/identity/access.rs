@@ -173,7 +173,7 @@ pub struct ChatAccess {
     pub kept: Vec<String>,
     /// Display ids for a D-098 composer. Use [`may_speak`] for an access decision.
     pub speakers: Vec<String>,
-    /// Our listed members all ended with no maintainer (§4.5). I3: never true in I1.
+    /// Our listed members all ended and nobody stands in for them (§4.5).
     pub closed_for_us: bool,
     pub why: Vec<Reason>,
 }
@@ -777,7 +777,7 @@ pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> 
 
 /// Our own members among a chat's `listed` ids (today's `listed_in` joins `member`): archived and
 /// deleted ones included, others' never.
-fn own_listed<'a>(cfg: &Config, listed: &'a [String]) -> Vec<&'a String> {
+pub(super) fn own_listed<'a>(cfg: &Config, listed: &'a [String]) -> Vec<&'a String> {
     listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect()
 }
 
@@ -800,7 +800,8 @@ pub fn may_keep(space: SpaceKind, kind: ChannelKind, listed: &[String]) -> bool 
 }
 
 /// The kept set's seeds: our listed members `own` read through lineage (`Current` at `c.at`,
-/// §4.4), each once, with the reasons (the listing, then the lineage steps).
+/// §4.4), each once, with the reasons (the listing, then the lineage steps); once all of them have
+/// ended, whoever stands in for them (§4.5, [`lineage::stand_in`]).
 fn listed_seeds(cfg: &Config, c: &Counted, chat: &str, own: &[&String]) -> (Pool, Vec<Reason>) {
     let mut seeds: Pool = Vec::new();
     let mut seen_seeds: BTreeSet<String> = BTreeSet::new();
@@ -820,6 +821,16 @@ fn listed_seeds(cfg: &Config, c: &Counted, chat: &str, own: &[&String]) -> (Pool
                 why.extend(steps);
                 seeds.push(Entry { member: heir, layers: Vec::new(), primary: false, why });
             }
+        }
+    }
+    if seeds.is_empty() {
+        for (member, why) in lineage::stand_in(&cfg.lineage, own, c.at) {
+            for reason in &why {
+                if !listed_why.contains(reason) {
+                    listed_why.push(reason.clone());
+                }
+            }
+            seeds.push(Entry { member, layers: Vec::new(), primary: false, why });
         }
     }
     (seeds, listed_why)

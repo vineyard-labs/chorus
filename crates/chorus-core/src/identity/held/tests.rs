@@ -98,3 +98,19 @@ fn one_pass_finds_what_every_look_at_the_log_finds() {
     }
     assert!(answers.iter().all(|n| *n > 10_000), "{answers:?}");
 }
+
+/// §4.3/§4.5 (I3m): who one remap changes and the other names as its maintainer is a clash, both ways round;
+/// two remaps with the same maintainer are none.
+#[test]
+fn remaps_meeting_at_a_maintainer_touch() {
+    let remap = |from: &str, maintainer: Option<&str>| Remap {
+        entries: vec![lineage::RemapEntry { from: vec![from.into()], ..Default::default() }],
+        maintainer: maintainer.map(Into::into),
+        ..Default::default()
+    };
+    let (ends_kai, changes_mox) = (remap("kai", Some("mox")), remap("mox", None));
+    assert_eq!(touching(&ends_kai, &changes_mox), ["mox"]);
+    assert_eq!(touching(&changes_mox, &ends_kai), ["mox"]);
+    assert!(touching(&ends_kai, &remap("ivy", Some("mox"))).is_empty());
+    assert!(touching(&remap("kai", None), &changes_mox).is_empty());
+}

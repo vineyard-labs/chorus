@@ -11,6 +11,7 @@ mod identity;
 mod identity_conditions;
 mod identity_held;
 mod identity_held_frontier;
+mod identity_maintainer;
 mod identity_preview;
 mod identity_props;
 mod identity_release;

@@ -18,11 +18,11 @@ entry onto the optional `moment.query` fields, with unrequested query results nu
 | File | Pins |
 | --- | --- |
 | `contains/*.json` | stage 3 with containment only: §5.3 steps 1–5, §5.4's Contains template, §5.6's pref fallback and cycles |
-| `access/*.json` | stage 4: §5.3 step 5's pools, D-097/D-098/D-110/D-155 chats, §5.6's per-subsystem switches, §5.9's profile posts |
+| `access/*.json` | stage 4: §5.3 step 5's pools, D-097/D-098/D-110/D-155 chats, §5.6's per-subsystem switches, §5.9's profile posts, §4.5's maintainer (`maintainer.json`) |
 | `worked/r05.json` | §12.4's worked example (a subsystem inside a subsystem) |
 | `lineage/current_and_reversed.json` | §4.2 Current through stage 3: a relation end reads as its heir; a reversed remap applies nowhere |
 | `lineage/*.json` (call cases) | §4.2's fold through `lineage_resolve` / `lineage_resolve_many`: D-270's bounded example, chains and `recorded_as`, `past: both`, swaps, ended |
-| `remap_preview/*.json` | §4.6's preview, step 1's subset (§4.11): one entry per mode, a past date with switches after it, a bounded remap, a swap, a local remap inside a shared subsystem group, conflicts |
+| `remap_preview/*.json` | §4.6's preview, step 1's subset (§4.11): one entry per mode, a past date with switches after it, a bounded remap, a swap, a local remap inside a shared subsystem group, conflicts, a maintainer (§4.5) |
 | `held/ledger.json` | §8's ledger, op by op (`tests/suite/identity_held.rs`) |
 | `held/ui_cards.json`, `place_trash.json`, `sync_issues.json` | what the held-changes screens say and write, for both apps; each file says its own format; every view in them is core's answer to the log beside it |
 

@@ -54,9 +54,7 @@ pub struct Remap {
     pub root: Option<String>,
     #[serde(default)]
     pub entries: Vec<RemapEntry>,
-    /// §4.5: a member (often a temporary one the remap creates) who stands in for references
-    /// that would otherwise dangle: chat lists, member lists, sticky speakers, notification rules.
-    /// Never a relation end or a composition part.
+    /// §4.5: a member who keeps a private chat open that would otherwise close ([`stand_in`]), and nothing else.
     #[serde(default)]
     pub maintainer: Option<String>,
     /// Who sees the record (§4.8). Step 1 keeps every remap private (D-520, §4.11): absent, null
@@ -239,6 +237,53 @@ pub fn resolve_current(l: &Lineage, ids: &[String], at: i64) -> Vec<String> {
         }
     }
     out
+}
+
+/// §4.5 (I3m), THE stand-in: who keeps a private chat open once all of our members it lists, `listed`, have ended,
+/// each with their steps from the member who ended. Nobody while one of `listed` still reads as somebody, so a caller
+/// adds this to the `Current` reading; leave out ids of other accounts, which always read as themselves.
+///
+/// Each ended member gives the maintainer of the remap that ended them (their last step), read as `Current` like any
+/// reference. Whoever has ended there too gives their own maintainer in turn, never a member already asked: two who
+/// maintain each other keep nothing open. Exclusions, audiences, rules, speakers and relation ends never ask this.
+pub fn stand_in(l: &Lineage, listed: &[&String], at: i64) -> Vec<(String, Vec<Reason>)> {
+    let read = |id: &str| paths_and_why(l, id, 0, at, Reading::Current);
+    let mut found: Paths = Vec::new();
+    let mut ended: Paths = listed.iter().map(|id| ((*id).clone(), Vec::new())).collect();
+    if listed.iter().any(|id| !read(id).0.is_empty()) {
+        return found;
+    }
+    let mut asked: BTreeSet<String> = sort::set(listed.iter().map(|id| (*id).clone()));
+    while found.is_empty() && !ended.is_empty() {
+        for (id, mut path) in std::mem::take(&mut ended) {
+            path.extend(read(&id).1);
+            let Some(Reason::Lineage { remap, .. }) = path.last() else { continue };
+            let remap = remap.clone();
+            let Some(maintainer) = l.remaps.iter().find(|r| r.id == remap).and_then(|r| r.maintainer.as_ref()) else {
+                continue;
+            };
+            if !asked.insert(maintainer.clone()) {
+                continue;
+            }
+            path.push(Reason::Maintainer { remap });
+            let heirs = read(maintainer).0;
+            if heirs.is_empty() {
+                ended.push((maintainer.clone(), path));
+                continue;
+            }
+            for (heir, steps) in heirs {
+                let path = path.iter().cloned().chain(steps).collect();
+                if !read(&heir).0.is_empty() {
+                    if !found.iter().any(|(id, _)| *id == heir) {
+                        found.push((heir, path));
+                    }
+                } else if asked.insert(heir.clone()) {
+                    ended.push((heir, path));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// §4.4: recorded member ids that currently read as `member` at `at` (`Reading::Current`), ordered

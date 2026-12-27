@@ -1112,11 +1112,15 @@ pub(crate) fn members(change: &Change) -> Vec<String> {
     }
 }
 
-/// Whom two remaps clash over (§4.3): those one of them changes and the other names. Nobody: they don't clash.
+/// Whom two remaps clash over (§4.3): those one of them changes and the other names, as its maintainer too (§4.5).
+/// Nobody: they don't clash.
 pub(crate) fn touching(a: &Remap, b: &Remap) -> Vec<String> {
     let mut out = Vec::new();
     for (one, other) in [(a, b), (b, a)] {
-        let named = |id: &String| other.entries.iter().any(|e| e.from.contains(id) || e.to.contains(id));
+        let named = |id: &String| {
+            other.maintainer.as_ref() == Some(id)
+                || other.entries.iter().any(|e| e.from.contains(id) || e.to.contains(id))
+        };
         for id in one.entries.iter().flat_map(|e| e.from.iter()) {
             if named(id) && !out.contains(id) {
                 out.push(id.clone());

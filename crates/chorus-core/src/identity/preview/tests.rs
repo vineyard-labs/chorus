@@ -173,8 +173,12 @@ fn case(r: &mut Rng) -> (Value, Value, Value, bool) {
     if r.often(4) {
         for (i, (from, to)) in [("a", "b"), ("h", "i"), ("e", "a")].into_iter().enumerate() {
             if r.often(5) {
+                // Some end instead, and a maintainer may keep their chats (§4.5).
+                let mode = *r.pick(&["replaced", "dormant", "shared", "ended"]);
+                let to = if mode == "ended" { json!([]) } else { json!([to]) };
+                let maintainer = r.often(5).then(|| *r.pick(&PARTS));
                 remaps.push(json!({"id":format!("m{i}"),"effective_at":-100 + i as i64,"reversed":r.often(1),
-                    "entries":[{"id":format!("me{i}"),"from":[from],"to":[to],"mode":r.pick(&["replaced", "dormant", "shared"])}]}));
+                    "maintainer": maintainer, "entries":[{"id":format!("me{i}"),"from":[from],"to":to,"mode":mode}]}));
             }
         }
     }

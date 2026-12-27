@@ -1,0 +1,1277 @@
+{
+  "description": "IDENTITY §4.5 (I3m): the maintainer a remap names keeps a private chat open once all of our members it lists have ended, and takes over nothing else.",
+  "cases": [
+    {
+      "name": "the maintainer keeps a chat only the ended member was listed in",
+      "why": "§4.5: they see and speak in both kinds of private chat while here; another listed member leaves no room; messages kept to the ended member stay with nobody",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "kai": {
+            "id": "kai"
+          },
+          "june": {
+            "id": "june"
+          },
+          "mox": {
+            "id": "mox"
+          },
+          "ned": {
+            "id": "ned"
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "mox"
+            }
+          ]
+        }
+      },
+      "at": 200,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "mox",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dm": {
+          "id": "dm",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai"
+          ]
+        },
+        "room": {
+          "id": "room",
+          "kind": "member_dm",
+          "space": "internal",
+          "listed": [
+            "kai"
+          ]
+        },
+        "both": {
+          "id": "both",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai",
+            "june"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "mox",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "mox",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "mox",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "dm",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "mox"
+              ],
+              "speakers": [
+                "mox"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "dm",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r1",
+                    "entry": "e1",
+                    "from": "kai"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r1"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "room",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "mox"
+              ],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "room",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r1",
+                    "entry": "e1",
+                    "from": "kai"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r1"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "both",
+            "expect": {
+              "visible": false,
+              "kept": [
+                "june"
+              ],
+              "speakers": [
+                "june"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "both",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r1",
+                    "entry": "e1",
+                    "from": "kai"
+                  }
+                },
+                {
+                  "listed": {
+                    "chat": "both",
+                    "member": "june"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "dm",
+            "member": "mox",
+            "expect": true
+          },
+          {
+            "call": "may_speak",
+            "channel": "dm",
+            "member": "ned",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "dm",
+            "member": "kai",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "both",
+            "member": "mox",
+            "expect": false
+          },
+          {
+            "call": "audience",
+            "listed": [
+              "kai"
+            ],
+            "expect": {
+              "only": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "the maintainer is read through every remap, and an ended one hands on to their own",
+      "why": "§4.5: mox ends too, naming ned; ned reads as june",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "kai": {
+            "id": "kai"
+          },
+          "june": {
+            "id": "june"
+          },
+          "mox": {
+            "id": "mox"
+          },
+          "ned": {
+            "id": "ned"
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "mox"
+            },
+            {
+              "id": "r2",
+              "effective_at": 120,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "mox"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "ned"
+            },
+            {
+              "id": "r3",
+              "effective_at": 140,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e3",
+                  "from": [
+                    "ned"
+                  ],
+                  "to": [
+                    "june"
+                  ],
+                  "mode": "replaced"
+                }
+              ],
+              "maintainer": null
+            }
+          ]
+        }
+      },
+      "at": 200,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "june",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dm": {
+          "id": "dm",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "june",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "june",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "june",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "june",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "june",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "june",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "june",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "june",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "dm",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "june"
+              ],
+              "speakers": [
+                "june"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "dm",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r1",
+                    "entry": "e1",
+                    "from": "kai"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r1"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r2",
+                    "entry": "e2",
+                    "from": "mox"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r2"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r3",
+                    "entry": "e3",
+                    "from": "ned"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "dm",
+            "member": "june",
+            "expect": true
+          },
+          {
+            "call": "may_speak",
+            "channel": "dm",
+            "member": "ned",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "two who maintain each other keep nothing open",
+      "why": "§4.5: a member is never asked twice, and nobody who has ended comes back",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "kai": {
+            "id": "kai"
+          },
+          "june": {
+            "id": "june"
+          },
+          "mox": {
+            "id": "mox"
+          },
+          "ned": {
+            "id": "ned"
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "mox"
+            },
+            {
+              "id": "r2",
+              "effective_at": 120,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "mox"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "kai"
+            }
+          ]
+        }
+      },
+      "at": 200,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "ned",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dm": {
+          "id": "dm",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "ned",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "ned",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "ned",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "ned",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "dm",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": true,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "dm",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r1",
+                    "entry": "e1",
+                    "from": "kai"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "no_longer_present"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "dm",
+            "member": "ned",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "an exclusion stays each member's own",
+      "why": "§4.5/§5.7: kai's exclusion drops with kai; mox's own one closes the chat while mox is here",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "kai": {
+            "id": "kai"
+          },
+          "june": {
+            "id": "june"
+          },
+          "mox": {
+            "id": "mox"
+          },
+          "ned": {
+            "id": "ned"
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [],
+                  "mode": "ended"
+                }
+              ],
+              "maintainer": "mox"
+            }
+          ]
+        },
+        "prefs": {
+          "chat_exclude": {
+            "was_kai": [
+              "kai"
+            ],
+            "not_mox": [
+              "mox"
+            ]
+          }
+        }
+      },
+      "at": 200,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "mox",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "was_kai": {
+          "id": "was_kai",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai"
+          ]
+        },
+        "not_mox": {
+          "id": "not_mox",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "mox",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "mox",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "mox",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "mox",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "was_kai",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "mox"
+              ],
+              "speakers": [
+                "mox"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "was_kai",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "lineage": {
+                    "remap": "r1",
+                    "entry": "e1",
+                    "from": "kai"
+                  }
+                },
+                {
+                  "maintainer": {
+                    "remap": "r1"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "not_mox",
+            "member": "mox",
+            "expect": false
+          }
+        ]
+      }
+    }
+  ]
+}

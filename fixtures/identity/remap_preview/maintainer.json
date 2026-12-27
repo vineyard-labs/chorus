@@ -1,0 +1,512 @@
+{
+  "description": "IDENTITY §4.5, §4.6 (I3m): what the preview says of a private chat a maintainer keeps open.",
+  "cases": [
+    {
+      "name": "kai ends with a maintainer: the chat only kai was listed in stays open for mox",
+      "why": "§4.5/§4.6: fate maintainer, and the gain comes through kai; the other chat still has june",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "kai": {
+              "id": "kai"
+            },
+            "june": {
+              "id": "june"
+            },
+            "mox": {
+              "id": "mox"
+            },
+            "ned": {
+              "id": "ned"
+            }
+          },
+          "lineage": {
+            "remaps": []
+          }
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "kai"
+            ]
+          },
+          "c-in": {
+            "id": "c-in",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "kai",
+              "june"
+            ]
+          }
+        },
+        "inputs": {
+          "polls": {}
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "kai"
+              ],
+              "to": [],
+              "mode": "ended",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ],
+          "maintainer": "mox"
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "kai"
+            ],
+            "to": [],
+            "mode": "ended",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "kai",
+                "ticked": true,
+                "beyond_us": false
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [],
+        "gains": [
+          {
+            "heir": "mox",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "kai"
+          }
+        ],
+        "losses": [
+          {
+            "member": "kai",
+            "what": "chat",
+            "id": "c-in"
+          },
+          {
+            "member": "kai",
+            "what": "private_chat",
+            "id": "c-dm"
+          }
+        ],
+        "dangling": [
+          {
+            "what": "private_chat",
+            "id": "c-dm",
+            "members": [
+              "kai"
+            ],
+            "fate": "maintainer"
+          }
+        ],
+        "converging": [],
+        "handles": [],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [],
+        "past_switches": [],
+        "export_first": true
+      }
+    },
+    {
+      "name": "the maintainer ends too: the chat goes to theirs, and the two remaps meet at mox",
+      "why": "§4.5: ned stands in for mox; §4.3: a from of one is the other's maintainer",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "kai": {
+              "id": "kai"
+            },
+            "june": {
+              "id": "june"
+            },
+            "mox": {
+              "id": "mox"
+            },
+            "ned": {
+              "id": "ned"
+            }
+          },
+          "lineage": {
+            "remaps": [
+              {
+                "id": "r1",
+                "effective_at": 100,
+                "scope": "partial",
+                "entries": [
+                  {
+                    "id": "e1",
+                    "from": [
+                      "kai"
+                    ],
+                    "to": [],
+                    "mode": "ended",
+                    "past": "keep",
+                    "counts": "merged",
+                    "handles": "keep"
+                  }
+                ],
+                "maintainer": "mox"
+              }
+            ]
+          }
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "kai"
+            ]
+          },
+          "c-in": {
+            "id": "c-in",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "kai",
+              "june"
+            ]
+          }
+        },
+        "inputs": {
+          "polls": {}
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e2",
+              "from": [
+                "mox"
+              ],
+              "to": [],
+              "mode": "ended",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ],
+          "maintainer": "ned"
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e2",
+            "from": [
+              "mox"
+            ],
+            "to": [],
+            "mode": "ended",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "mox",
+                "ticked": true,
+                "beyond_us": false
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [],
+        "gains": [
+          {
+            "heir": "ned",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "mox"
+          }
+        ],
+        "losses": [
+          {
+            "member": "mox",
+            "what": "private_chat",
+            "id": "c-dm"
+          }
+        ],
+        "dangling": [
+          {
+            "what": "private_chat",
+            "id": "c-dm",
+            "members": [
+              "mox"
+            ],
+            "fate": "maintainer"
+          }
+        ],
+        "converging": [],
+        "handles": [],
+        "conflicts": [
+          {
+            "kind": "overlap",
+            "remap": "r1",
+            "members": [
+              "mox"
+            ]
+          }
+        ],
+        "bounded": null,
+        "fronting": [],
+        "past_switches": [],
+        "export_first": true
+      }
+    },
+    {
+      "name": "the maintainer ends with none of their own: the chat closes",
+      "why": "§4.5: nobody is left to stand in",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "kai": {
+              "id": "kai"
+            },
+            "june": {
+              "id": "june"
+            },
+            "mox": {
+              "id": "mox"
+            },
+            "ned": {
+              "id": "ned"
+            }
+          },
+          "lineage": {
+            "remaps": [
+              {
+                "id": "r1",
+                "effective_at": 100,
+                "scope": "partial",
+                "entries": [
+                  {
+                    "id": "e1",
+                    "from": [
+                      "kai"
+                    ],
+                    "to": [],
+                    "mode": "ended",
+                    "past": "keep",
+                    "counts": "merged",
+                    "handles": "keep"
+                  }
+                ],
+                "maintainer": "mox"
+              }
+            ]
+          }
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "kai"
+            ]
+          },
+          "c-in": {
+            "id": "c-in",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "kai",
+              "june"
+            ]
+          }
+        },
+        "inputs": {
+          "polls": {}
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e2",
+              "from": [
+                "mox"
+              ],
+              "to": [],
+              "mode": "ended",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ],
+          "maintainer": null
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e2",
+            "from": [
+              "mox"
+            ],
+            "to": [],
+            "mode": "ended",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "mox",
+                "ticked": true,
+                "beyond_us": false
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [],
+        "gains": [],
+        "losses": [
+          {
+            "member": "mox",
+            "what": "private_chat",
+            "id": "c-dm"
+          }
+        ],
+        "dangling": [
+          {
+            "what": "private_chat",
+            "id": "c-dm",
+            "members": [
+              "mox"
+            ],
+            "fate": "no_longer_present"
+          }
+        ],
+        "converging": [],
+        "handles": [],
+        "conflicts": [
+          {
+            "kind": "overlap",
+            "remap": "r1",
+            "members": [
+              "mox"
+            ]
+          }
+        ],
+        "bounded": null,
+        "fronting": [],
+        "past_switches": [],
+        "export_first": true
+      }
+    }
+  ]
+}

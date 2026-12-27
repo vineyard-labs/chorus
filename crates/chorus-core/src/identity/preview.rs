@@ -1393,6 +1393,8 @@ fn impact_by(
         for e in &rm.entries {
             rm_ids.extend(e.from.iter().chain(e.to.iter()).cloned());
         }
+        // a chat of an ended member may be the maintainer's now (§4.5)
+        rm_ids.extend(rm.maintainer.clone());
         link_all(&mut adj, &rm_ids);
         link_all(&mut remap_adj, &rm_ids);
     }
