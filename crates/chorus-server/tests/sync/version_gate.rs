@@ -1428,6 +1428,14 @@ fn the_release_backfill_catch_up_closes_relation_prefixes_per_account() {
 /// `chorus_core::sync::needs_for` choke point.
 #[test]
 fn needs_for_caller_matrix() {
+    caller_matrix(&[]);
+    // I3m, as the release that turns `ident4m` on will have it: a remap that names a maintainer
+    let next: &'static [&'static str] = &[chorus_core::sync::CAP_IDENT4M];
+    let _on = chorus_server::held::enable_next_caps_for_test(next);
+    caller_matrix(next);
+}
+
+fn caller_matrix(next: &'static [&'static str]) {
     use chorus_core::access::reference::{AccountRecord, Facts, Mode, Principal, Subject, World, judge_write};
 
     let mut conn = db::open_memory().unwrap();
@@ -1445,31 +1453,19 @@ fn needs_for_caller_matrix() {
     chorus_server::ingest::server_op(&conn, &acct, "member.create", &scope, Some(&m2), json!({"name": "B"}), now + 1)
         .unwrap();
     let remap_id = new_id(now as u64 + 2, [13; 10]);
-    chorus_server::ingest::server_op(
-        &conn,
-        &acct,
-        "remap.create",
-        &scope,
-        Some(&remap_id),
-        json!({
-            "effective_at": now + 2,
-            "scope": "partial",
-            "entries": [{
-                "id": "e1",
-                "from": [m1],
-                "to": [m2],
-                "mode": "replaced",
-                "past": "heirs",
-                "counts": "merged",
-                "handles": "keep"
-            }]
-        }),
-        now + 2,
-    )
-    .unwrap();
+    let entry = |mode: &str, to: &[&String], past: &str, counts: &str| json!([{"id": "e1", "from": [m1], "to": to, "mode": mode, "past": past, "counts": counts, "handles": "keep"}]);
+    let mut remap = json!({"effective_at": now + 2, "scope": "partial"});
+    if next.is_empty() {
+        remap["entries"] = entry("replaced", &[&m2], "heirs", "merged");
+    } else {
+        remap["entries"] = entry("ended", &[], "keep", "split");
+        remap["maintainer"] = json!(m2);
+    }
+    chorus_server::ingest::server_op(&conn, &acct, "remap.create", &scope, Some(&remap_id), remap, now + 2).unwrap();
 
     let all_ops = oplog::for_scope_kinds(&conn, &scope, "").unwrap();
-    let expected = vec![chorus_core::sync::CAP_IDENT2.to_string()];
+    let mut expected = vec![chorus_core::sync::CAP_IDENT2.to_string()];
+    expected.extend(next.iter().map(|c| c.to_string()));
 
     // 1. Live projection (`remap::project` -> `accounts::sync_needs`).
     assert_eq!(accounts::needs(&conn, &acct).unwrap(), expected, "caller 1: live projection");
@@ -1480,12 +1476,12 @@ fn needs_for_caller_matrix() {
 
     // 3. Backfill (`accounts::backfill_needs`).
     conn.execute("UPDATE account SET needs = '[]' WHERE id = ?1", [&acct]).unwrap();
-    accounts::backfill_needs(&conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE).unwrap();
+    accounts::backfill_needs(&conn, &chorus_server::held::enabled_caps()).unwrap();
     assert_eq!(accounts::needs(&conn, &acct).unwrap(), expected, "caller 3: backfill");
 
     // 4. Device upgrade warning preview (`chorus_core::sync::needs_for` with prefix).
     assert_eq!(
-        chorus_core::sync::needs_for(all_ops.iter(), chorus_core::sync::ENABLED_CAPS_FOR_RELEASE),
+        chorus_core::sync::needs_for(all_ops.iter(), &chorus_server::held::enabled_caps()),
         expected,
         "caller 4: warnings preview"
     );
@@ -1496,7 +1492,8 @@ fn needs_for_caller_matrix() {
         acct.clone(),
         AccountRecord { id: acct.clone(), kind: "system".into(), exists: true, ..AccountRecord::default() },
     );
-    let w = World::from_log(&all_ops, &facts);
+    let held = chorus_core::access::reference::HeldInputs { next_caps: next, ..Default::default() };
+    let w = World::from_log_with_evidence(&all_ops, &facts, &held);
     assert_eq!(w.accounts[&acct].needs, expected, "caller 5: reference world needs");
     let candidate = Op {
         id: new_id(now as u64 + 10, [19; 10]),
@@ -1522,12 +1519,12 @@ fn needs_for_caller_matrix() {
     };
     let old_dev = Subject {
         account: acct.clone(),
-        principal: Principal::Device { device_id: "d1".into(), caps: Vec::new() },
+        principal: Principal::Device { device_id: "d1".into(), caps: expected[..expected.len() - 1].to_vec() },
         is_admin: false,
     };
     let new_dev = Subject {
         account: acct.clone(),
-        principal: Principal::Device { device_id: "d1".into(), caps: vec![chorus_core::sync::CAP_IDENT2.into()] },
+        principal: Principal::Device { device_id: "d1".into(), caps: expected.clone() },
         is_admin: false,
     };
     assert_eq!(judge_write(&w, &old_dev, &candidate, Mode::Live, now + 10).code(), Some("upgrade_required"));
@@ -1600,4 +1597,124 @@ mod relationship_warning_ownership {
             }
         }
     }
+}
+
+/// S1a and I3m (IDENTITY §11.1): what a release does that turns one of the two on, before one does. `write` makes the
+/// data of the capability `cap`, all of it by this release, which records no need for it.
+fn activation_of(cap: &'static str, write: impl Fn(&rusqlite::Connection, &str, &[String; 3])) {
+    use chorus_core::sync::{ALL_CAPS, ENABLED_CAPS_FOR_RELEASE};
+    use chorus_server::held::enable_next_caps_for_test;
+    assert!(!ENABLED_CAPS_FOR_RELEASE.contains(&cap), "{cap} is on: this rehearsal is over, and its caps are not next");
+    let on: &'static [&'static str] = Box::leak(vec![cap].into_boxed_slice());
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    let now = 1_790_000_300_000i64;
+    let account = |seed: u8, members: [&str; 3]| {
+        let acct = new_id(now as u64, [seed; 10]);
+        let scope = format!("account:{acct}");
+        conn.execute(
+            "INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', ?2, 0)",
+            [&acct, &format!("h{seed}")],
+        )
+        .unwrap();
+        chorus_server::access::scope::grant(&conn, &acct, &scope).unwrap();
+        let mut i = seed;
+        let members = members.map(|name| {
+            i += 1;
+            let id = new_id(now as u64, [i; 10]);
+            let at = now + i64::from(i);
+            let made = json!({"name": name});
+            chorus_server::ingest::server_op(&conn, &acct, "member.create", &scope, Some(&id), made, at).unwrap();
+            id
+        });
+        (acct, members)
+    };
+    let (theirs, members) = account(80, ["A", "B", "C"]);
+    let (untouched, _) = account(90, ["D", "E", "F"]);
+    write(&conn, &theirs, &members);
+    accounts::ensure_release_needs(&conn).unwrap();
+    let needs = |conn: &rusqlite::Connection| [&theirs, &untouched].map(|a| accounts::needs(conn, a).unwrap());
+    let meta = |conn: &rusqlite::Connection| -> Vec<(String, String)> {
+        let mut st = conn.prepare("SELECT key, value FROM server_meta ORDER BY key").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let before = needs(&conn);
+    assert!(!before[0].contains(&cap.to_string()), "off: nothing says so");
+    let mut with = before.clone();
+    with[0].push(cap.into());
+    with[0].sort();
+
+    // a start that breaks off after the backfill, at the mark it leaves last, leaves nothing of either behind
+    let marks = meta(&conn);
+    {
+        let _next = enable_next_caps_for_test(on);
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER broken BEFORE UPDATE ON server_meta WHEN NEW.key LIKE '%release%'
+             BEGIN SELECT raise(ABORT, 'broken off'); END;
+             CREATE TEMP TRIGGER broken_new BEFORE INSERT ON server_meta WHEN NEW.key LIKE '%release%'
+             BEGIN SELECT raise(ABORT, 'broken off'); END;",
+        )
+        .unwrap();
+        assert!(accounts::ensure_release_needs(&conn).unwrap_err().to_string().contains("broken off"));
+        assert_eq!((needs(&conn), meta(&conn)), (before.clone(), marks), "neither or both");
+        conn.execute_batch("DROP TRIGGER broken; DROP TRIGGER broken_new;").unwrap();
+
+        // the next start does it, once, for those who have it and nobody else
+        assert!(accounts::ensure_release_needs(&conn).unwrap());
+        assert_eq!(needs(&conn), with, "{cap}");
+        assert!(!accounts::ensure_release_needs(&conn).unwrap(), "caught up");
+        chorus_server::project::rebuild(&mut conn).unwrap();
+        assert_eq!(needs(&conn), with, "a rebuild finds the same");
+        // devices: an app that doesn't know it stops for that account, one that does goes on
+        let caps = |c: &[&str]| c.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let old = caps(&ALL_CAPS.iter().copied().filter(|c| *c != cap).collect::<Vec<_>>());
+        let met = |caps: &[String], account: usize| chorus_core::sync::gates_met(caps, &with[account]);
+        assert!(!met(&old, 0) && met(&caps(ALL_CAPS), 0));
+        assert!(met(&old, 1), "nobody else is stopped");
+    }
+
+    // §3.3's way back: the build with it off again keeps the need, through a rebuild too, and on again it is right
+    assert!(accounts::ensure_release_needs(&conn).unwrap(), "another release");
+    assert_eq!(needs(&conn), with, "the fallback takes nothing away");
+    chorus_server::project::rebuild(&mut conn).unwrap();
+    assert_eq!(needs(&conn), with, "nor by a rebuild");
+    let _next = enable_next_caps_for_test(on);
+    accounts::ensure_release_needs(&conn).unwrap();
+    assert_eq!(needs(&conn), with);
+    conn.execute("UPDATE account SET needs = '[]'", []).unwrap();
+    accounts::backfill_needs(&conn, &chorus_server::held::enabled_caps()).unwrap();
+    assert_eq!(needs(&conn), with, "and the log says so by itself, as a backup's check asks");
+}
+
+#[test]
+fn ident1_atomic_activation_and_backfill() {
+    activation_of(chorus_core::sync::CAP_IDENT1, |conn, acct, [garden, ..]| {
+        let scope = format!("account:{acct}");
+        let mut at = 1_790_000_400_000i64;
+        let mut write = |kind: &str, entity: &str, payload: Value| {
+            at += 1;
+            chorus_server::ingest::server_op(conn, acct, kind, &scope, Some(entity), payload, at).unwrap().op
+        };
+        let group = new_id(1_790_000_400_000, [101; 10]);
+        write("group.create", &group, json!({"name": "G", "kind": "subsystem", "can_front": false}));
+        let pref = json!({"device": "", "key": format!("member_subsystem:{garden}"), "value": group});
+        let pref = write("pref.set", &new_id(1_790_000_400_000, [102; 10]), pref);
+        let (ty, [v1, v2]) = chorus_core::identity::template_patches(acct, "contains").unwrap();
+        write("reltype.set", &ty, v1);
+        write("reltype.set", &ty, v2);
+        let row = json!({"form": "v2", "type_id": ty, "migration_source": pref.id, "see": {"forward": true, "back": "inherit"},
+            "ends": [{"role": "from", "kind": "member", "id": garden}, {"role": "to", "kind": "group", "id": group}]});
+        write("relationship.set", &chorus_core::identity::legacy_contains_id(acct, garden), row);
+    });
+}
+
+#[test]
+fn ident4m_atomic_activation_and_backfill() {
+    activation_of(chorus_core::sync::CAP_IDENT4M, |conn, acct, [ended, _, maintainer]| {
+        let at = 1_790_000_400_000i64;
+        let remap = json!({"effective_at": at, "scope": "partial", "maintainer": maintainer, "entries": [
+            {"id": "e1", "from": [ended], "to": [], "mode": "ended", "past": "keep", "counts": "split", "handles": "keep"}]});
+        let (scope, id) = (format!("account:{acct}"), new_id(at as u64, [103; 10]));
+        chorus_server::ingest::server_op(conn, acct, "remap.create", &scope, Some(&id), remap, at).unwrap();
+    });
 }
