@@ -183,8 +183,9 @@
     <ul class="people">
       {#each privates as c (c.id)}
         {@const s = privateSides(c, space, own)}
+        {@const mine = privateChatState(projection, me, c).members}
         <li><a class="person link-row" href="#/chat/{c.id}" class:on={c.id === channel?.id}><span class="face"><Icon name="lock" size={16} /></span>
-          <span class="who">{s?.mine.length ? `As ${s.mine.map(nameOf).join(' & ')}` : `With ${s?.theirs.map(nameOf).join(' & ') ?? c.name}`}</span></a></li>
+          <span class="who">{mine.length ? `As ${mine.map(nameOf).join(' & ')}` : `With ${s?.theirs.map(nameOf).join(' & ') ?? c.name}`}</span></a></li>
       {/each}
     </ul>
   {/if}
