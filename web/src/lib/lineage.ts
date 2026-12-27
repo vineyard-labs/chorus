@@ -208,6 +208,12 @@ export class Lineage {
     return h.ids.length ? null : (h.why.at(-1)?.lineage.remap ?? null);
   }
 
+  /** §4.5: who the maintainer this remap names reads as now; nobody without one, or once they ended. */
+  maintainersOf(remapId: string): string[] {
+    const id = (this.rows.remaps as { id: string; maintainer_id: string | null }[]).find((r) => r.id === remapId)?.maintainer_id;
+    return id ? this.current(id) : [];
+  }
+
   private today(id: string): Heirs { return (this.now ??= this.ask(this.named, this.at, 'current')).get(id)!; }
 
   /** The change that last moved `id` on, when it is in force. */
@@ -238,6 +244,10 @@ export class Lineage {
 export const closedLine = (memberIds: readonly string[], name: (id: string) => string): string =>
   `${andNames(memberIds.map(name))} ${memberIds.length === 1 ? 'is' : 'are'} no longer present`;
 
+/** §4.5, for Chat info: "Kept open by Moss after Kai's remap." `by` is who the maintainer reads as now. */
+export const keptOpenLine = (by: readonly string[], ended: readonly string[], name: (id: string) => string): string =>
+  `Kept open by ${andNames(by.map(name))} after ${andNames(ended.map(name))}'s remap.`;
+
 export const COMPOSER_CLOSED = "You can't write here any more.";
 
 export interface ClosedAnnouncementState {
@@ -264,7 +274,8 @@ export function nextClosedAnnouncement(
 }
 
 /** §4.5: when all of our kept members in a private chat ended with no live heirs, return them and
- * the ending remap id so Chat / Chat info can show `"<name> is no longer present"`. */
+ * the ending remap id so Chat / Chat info can show `"<name> is no longer present"`. It knows nothing of a
+ * maintainer: only chat-visible.ts `privateChatState` asks it, and answers everyone else. */
 export function closedFor(
   l: Lineage | null | undefined,
   mine: readonly string[],

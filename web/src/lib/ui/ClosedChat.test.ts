@@ -20,7 +20,7 @@ vi.hoisted(() => Object.assign(globalThis, {
 
 const row = (fields: Record<string, unknown>) => ({ exists: true, fields, clocks: {} });
 
-function closedProjection(memberIds: string[], opts: { reversed?: boolean; hideMembers?: boolean; spaceKind?: 'dm' | 'internal'; remapId?: string } = {}): Projection {
+function closedProjection(memberIds: string[], opts: { reversed?: boolean; hideMembers?: boolean; spaceKind?: 'dm' | 'internal'; remapId?: string; maintainer?: string; here?: string } = {}): Projection {
   const rid = opts.remapId ?? 'r_end';
   const spaceKind = opts.spaceKind ?? 'dm';
   const entries: Record<string, ReturnType<typeof row>> = {};
@@ -33,7 +33,7 @@ function closedProjection(memberIds: string[], opts: { reversed?: boolean; hideM
     opaque: 1,
     fronts: {
       [ACCOUNT]: {
-        current: [{ subject_type: 'member', subject_id: memberIds[0], level: 'front', is_primary: true }],
+        current: [{ subject_type: 'member', subject_id: opts.here ?? memberIds[0], level: 'front', is_primary: true }],
         switches: [],
         intervals: [],
       },
@@ -63,7 +63,7 @@ function closedProjection(memberIds: string[], opts: { reversed?: boolean; hideM
       remap: {
         [rid]: row({
           id: rid, account_id: ACCOUNT, effective_at: 100, until_at: null,
-          scope: 'partial', root_id: null, maintainer_id: null,
+          scope: 'partial', root_id: null, maintainer_id: opts.maintainer ?? null, companion_ids: [],
           reversed_at: opts.reversed ? 200 : null, hlc: '000000000001-0000-00000001',
         }),
       },
@@ -128,6 +128,27 @@ describe('closed_for_us chat notice, info line, and composer', () => {
     expect(body).not.toContain('composer-closed');
     expect(body).toContain('secret past text');
     expect(body).toMatch(/<div class="composer\b/);
+  });
+
+  it('says in Chat info who keeps a chat open, and reads as theirs', () => {
+    const draw = (p: Projection) => render(Chat as never, { props: { projection: p, dark: false, channelId: 'ch1' } } as never).body;
+    for (const spaceKind of ['dm', 'internal'] as const) {
+      const body = draw(closedProjection(['gone'], { maintainer: 'ash', here: 'ash', remapId: 'r/end', spaceKind }));
+      expect(body).toMatch(/<p class="info-kind info-kept[^"]*">(?:<!--[^>]*-->)*<a href="#\/members\/remap\/r%2Fend"[^>]*>Kept open by Ash after Gone(?:&#39;|')s remap\.<\/a>/);
+      expect(body).toContain('secret past text');
+      expect(body).toMatch(/<div class="composer\b/);
+      expect(body).not.toContain('no longer present');
+      expect(body).not.toContain('composer-closed');
+    }
+    const dm = draw(closedProjection(['gone'], { maintainer: 'ash', here: 'ash' }));
+    expect(dm).toMatch(/<span class="sub[^"]*">Private · Ash<\/span>/);
+    expect(dm).toContain('Private to Ash. It shows only');
+    // nobody the chat is open for is here: not a word of whose it is
+    const away = draw(closedProjection(['gone'], { maintainer: 'ash', here: 'other' }));
+    expect(away).toContain('This chat is private');
+    expect(away).not.toContain('Kept open by');
+    // no maintainer, or one whose remap is reversed: no line
+    for (const p of [closedProjection(['gone'], { here: 'ash' }), closedProjection(['ash'], { maintainer: 'gone', reversed: true })]) expect(draw(p)).not.toContain('Kept open by');
   });
 
   it('announces closed transition once while open, stays silent on initial load, refresh, or rename, and resets on reopen', () => {

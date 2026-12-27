@@ -5,7 +5,10 @@ import { privateVisible } from './chat-list';
 import { memberVisible } from './hidden';
 import { privateSides } from './chat-manage';
 import { members as liveMembers } from './data';
-import { closedFor, Lineage, resolveMemberPool } from './lineage';
+import { canSpeakInChat, chatShown, privateChatState, privateSpeakers, visibleReaders } from './chat-visible';
+import { channels } from './data';
+import { useResolver } from './duals';
+import { Lineage, resolveMemberPool } from './lineage';
 import { roomSpeakers } from './room-speakers';
 import { chatMembers } from './subsystems';
 import type { Projection } from './sync/client';
@@ -27,7 +30,7 @@ type FixtureCase = {
   chats: Record<string, { id: string; kind: string; space: string; listed: string[] }>;
   expect: {
     queries: (
-      | { call: 'chat'; channel: string; reader?: string | null; expect: { visible: boolean; kept: string[]; speakers: string[]; closed_for_us: boolean } }
+      | { call: 'chat'; channel: string; reader?: string | null; expect: { visible: boolean; kept: string[]; speakers: string[]; closed_for_us: boolean; why?: Record<string, unknown>[] } }
       | { call: 'may_speak'; channel: string; member: string; expect: boolean }
       | { call: 'audience'; listed: string[]; expect: { only: string[] } }
     )[];
@@ -58,7 +61,7 @@ function buildProjection(c: FixtureCase): Projection {
   c.config.lineage.remaps.forEach((r, ri) => {
     remap[r.id] = row({
       id: r.id, account_id: accountId, effective_at: r.effective_at, until_at: r.until_at ?? null,
-      scope: r.scope ?? 'partial', root_id: r.root ?? null, maintainer_id: r.maintainer ?? null,
+      scope: r.scope ?? 'partial', root_id: r.root ?? null, maintainer_id: r.maintainer ?? null, companion_ids: [],
       reversed_at: r.reversed ? 1 : null, hlc: r.hlc || `${(ri + 1).toString(16).padStart(12, '0')}-0000-00000001`,
     });
     r.entries.forEach((e, ei) => {
@@ -74,10 +77,22 @@ function buildProjection(c: FixtureCase): Projection {
       });
     });
   });
-  return { opaque: 0, fronts: {}, sets: { group_membership }, rows: { member, member_group, pref, remap, remap_entry, remap_member } } as unknown as Projection;
+  for (const [chat, ids] of Object.entries(c.config.prefs?.chat_exclude ?? {})) {
+    pref[`${accountId}||chat_exclude:${chat}`] = row({ account_id: accountId, key: `chat_exclude:${chat}`, value: ids });
+  }
+  const space: Record<string, Row> = {};
+  const channel: Record<string, Row> = {};
+  for (const ch of Object.values(c.chats)) {
+    space[ch.space] = row({ id: ch.space, kind: ch.space, name: ch.space });
+    channel[ch.id] = row({ id: ch.id, kind: ch.kind, space_id: ch.space, name: ch.id, member_ids: ch.listed });
+  }
+  const current = (c.presence.fronts[accountId]?.own ?? []).map((e) => ({ ...e, level: e.layer_id }));
+  return { opaque: 0, fronts: { [accountId]: { current, switches: [], intervals: [] } }, sets: { group_membership },
+    rows: { member, member_group, pref, remap, remap_entry, remap_member, space, channel, message: {} } } as unknown as Projection;
 }
 
-const raw = JSON.parse(readFileSync(new URL('../../../fixtures/identity/access/lineage.json', import.meta.url), 'utf8')) as { cases: FixtureCase[] };
+const read = (file: string) => JSON.parse(readFileSync(new URL(`../../../fixtures/identity/access/${file}.json`, import.meta.url), 'utf8')) as { cases: FixtureCase[] };
+const raw = read('lineage');
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
@@ -97,8 +112,7 @@ describe('identity/access/lineage.json conformance on web', () => {
       const liveSenders = (ch: { id: string; kind: string; space_id: string; member_ids: string[] }) => {
         const space = { id: ch.space_id, kind: ch.space_id, name: ch.space_id };
         const sides = privateSides(ch as never, space as never, (id) => own.has(id));
-        const closedIds = sides?.mine.length ? sides.mine : space.kind === 'internal' && ch.member_ids.length ? ch.member_ids : [];
-        const closed = Boolean(closedFor(lineage, closedIds));
+        const closed = privateChatState(p, accountId, channels(p).find((x) => x.id === ch.id), c.at).closed !== null;
         if (closed) return { closed, senders: [] as string[] };
         const allowed = sides?.mine.length ? inside(sides.mine) : null;
         const senders = liveMembers(p)
@@ -146,6 +160,33 @@ describe('identity/access/lineage.json conformance on web', () => {
             expect(memberVisible(msg, 'internal', [], id, lineage, (m) => own.has(m)), `${c.name} / audience visible(${id})`).toBe(q.expect.only.includes(id));
           }
         }
+      }
+    });
+  }
+});
+
+// §4.5 (I3m): what the app itself asks, with nothing of the maintainer worked out here.
+describe('identity/access/maintainer.json conformance on web', () => {
+  for (const c of read('maintainer').cases) {
+    it(c.name, () => {
+      const p = buildProjection(c);
+      const me = c.config.account_id;
+      const own = Object.keys(c.config.members);
+      expect(useResolver(p, me)).toBe(true);
+      for (const q of c.expect.queries) {
+        if (q.call === 'audience') { expect(new Lineage(p, me, c.at).currentIds(q.listed)).toEqual(q.expect.only); continue; }
+        const channel = channels(p).find((x) => x.id === q.channel)!;
+        const speaks = (id: string) => canSpeakInChat(p, me, channel.id, id, { now: c.at });
+        if (q.call === 'may_speak') { expect(speaks(q.member), `${q.channel} may_speak(${q.member})`).toBe(q.expect); continue; }
+        expect(chatShown(p, me, q.reader ?? null)(channel), `${q.channel} visible`).toBe(q.expect.visible);
+        if (q.expect.visible) expect(visibleReaders(p, me, channel.id, own), `${q.channel} kept`).toEqual(q.expect.kept);
+        expect(privateSpeakers(p, me, channel.id, q.reader ?? null), `${q.channel} speakers`).toEqual(q.expect.speakers);
+        if (channel.space_id === 'dm') expect(own.filter(speaks), `${q.channel} who may speak now`).toEqual(q.expect.visible ? q.expect.speakers : []);
+        const state = privateChatState(p, me, channel, c.at);
+        expect(state.closed !== null, `${q.channel} closed_for_us`).toBe(q.expect.closed_for_us);
+        const stands = q.expect.why!.some((w) => 'maintainer' in w);
+        expect(state.keptOpen, `${q.channel} kept open`).toEqual(stands ? { by: q.expect.kept, memberIds: channel.member_ids, remapId: expect.any(String) } : null);
+        expect(state.members, `${q.channel} members`).toEqual(q.expect.kept);
       }
     });
   }

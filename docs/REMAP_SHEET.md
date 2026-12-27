@@ -304,6 +304,15 @@ device's own locale and zone.
 - The recorded name in the note opens that member's profile (heir's name opens the heir's).
 - Grouped messages: a new author line starts when the names or the note differ from the message above.
 
+### Private chats of someone who ended
+- Core's `closed_for_us` decides, never the app's own reading of the lineage, wherever stored rows make core answer for chats
+  (a live maintainer always does). On web one function answers: `chat-visible.ts` `privateChatState`.
+- Closed: `Wren is no longer present` (several: `Wren and Kai are no longer present`), and `You can't write here any more.`
+- Kept open: in Chat info `Kept open by Moss after Wren's remap.`, a link to the remap that ended Wren. Moss is whoever the
+  maintainer reads as now, not everyone who sees the chat through them. Several: `Kept open by Moss and Ember after Wren and Kai's remap.`
+  Only while the chat may be looked at. The line under the title and the note about whose private chat it is name Moss.
+- The other side of the chat sees none of this.
+
 ### Mentions
 - `@Wren` stays as written. Its tooltip: `Reads as Ember` / `Reads as Wren and Ember`. Nothing when it reads as itself.
   Not only on hover: a screen reader says it after the name, and it shows while the keyboard is in that message or post.

@@ -9,7 +9,7 @@ import { useResolver } from './duals';
 import { deviceIdentity } from './identity-device';
 import { privateSides } from './chat-manage';
 import { bodyPresence } from './front-view';
-import { closedFor, lineageOf, type Lineage } from './lineage';
+import { closedFor, COMPOSER_CLOSED, lineageOf, type Lineage } from './lineage';
 import type { Projection } from './sync/client';
 
 function indexChatView(p: Projection) {
@@ -49,6 +49,18 @@ export function privacyChannel(p: Projection, channel: ChannelRow | undefined, b
   return chain?.[chain.length - 1];
 }
 
+/** The account's own members (a friend's card can be in the same table). */
+function ownMemberIds(p: Projection, accountId: string): Set<string> {
+  const ids = new Set<string>();
+  for (const [id, row] of Object.entries(p.rows.member ?? {})) {
+    if (!row?.exists) continue;
+    const owner = row.fields.account_id;
+    const by = row.fields.created_by_account_id;
+    if ((!owner || owner === accountId) && (!by || by === accountId)) ids.add(id);
+  }
+  return ids;
+}
+
 export interface DeviceChatGuard {
   readonly acting: boolean;
   readonly hasExclusions: boolean;
@@ -65,16 +77,7 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
   let ownIds: Set<string> | undefined;
   const isOwnMember = (id: unknown): id is string => {
     if (typeof id !== 'string' || !id) return false;
-    if (!ownIds) {
-      ownIds = new Set();
-      for (const [memberId, row] of Object.entries(p.rows.member ?? {})) {
-        if (!row?.exists) continue;
-        const owner = row.fields.account_id;
-        const by = row.fields.created_by_account_id;
-        if ((!owner || owner === accountId) && (!by || by === accountId)) ownIds.add(memberId);
-      }
-    }
-    return ownIds.has(id);
+    return (ownIds ??= ownMemberIds(p, accountId)).has(id);
   };
   const knownChannel = (channel: ChannelRow | undefined): channel is ChannelRow => {
     if (!channel || channel.invalid_membership) return false;
@@ -142,6 +145,42 @@ export function privateSpeakers(p: Projection, account: string, channel: string,
   return access?.speakers ?? [];
 }
 
+/** Our members a private chat lists: ours of a private chat in a DM (D-098), everyone listed in our own space. */
+function listedMine(root: ChannelRow | undefined, space: { kind: string } | undefined, own: (id: string) => boolean): string[] {
+  if (!root || !space) return [];
+  const mine = space.kind === 'internal' ? root.member_ids ?? [] : privateSides(root, space, own)?.mine ?? [];
+  return [...new Set(mine)];
+}
+
+export interface PrivateChatState {
+  /** Everyone of ours it lists has ended and nobody stands in: who, and the remap that did it. */
+  closed: { memberIds: string[]; remapId: string | null } | null;
+  /** The same, but a maintainer keeps it open: `by`, who the maintainer reads as now. */
+  keptOpen: { by: string[]; memberIds: string[]; remapId: string | null } | null;
+  /** Whose chat it is now on our side: who the listed members read as, or whoever keeps it open. */
+  members: string[];
+}
+
+/** THE answer to "did this private chat close for us, or does somebody keep it open?" (§4.5, D-443), for a thread
+ *  too. Core's, wherever stored rows make core answer for chats at all (`useResolver`: every live maintainer
+ *  does); without them lineage alone says the same. */
+export function privateChatState(p: Projection, account: string, channel: ChannelRow | undefined, now = Date.now()): PrivateChatState {
+  const ours = ownMemberIds(p, account);
+  const root = privacyChannel(p, channel);
+  const listed = listedMine(root, spaces(p).find((s) => s.id === root?.space_id), (id) => ours.has(id));
+  const lineage = lineageOf(p, account, now);
+  const open = { closed: null, keptOpen: null, members: lineage ? lineage.currentIds(listed) : listed };
+  if (!root || !lineage || !listed.length) return open;
+  if (!useResolver(p, account)) return { ...open, closed: closedFor(lineage, listed) };
+  const access = deviceIdentity(p, account).resolution(root.id, null, now).chatAccess as
+    { kept: string[]; closed_for_us: boolean; why: { maintainer?: { remap: string } }[] } | null;
+  const ended = { memberIds: listed, remapId: listed.map((id) => lineage.endedBy(id)).find((id) => id !== null) ?? null };
+  if (access?.closed_for_us) return { closed: ended, keptOpen: null, members: [] };
+  const stood = (access?.why ?? []).flatMap((w) => (w.maintainer ? lineage.maintainersOf(w.maintainer.remap) : []));
+  const by = stood.filter((id) => access!.kept.includes(id));
+  return by.length ? { closed: null, keptOpen: { by, ...ended }, members: by } : open;
+}
+
 function chatShownFrom(
   p: Projection,
   index: ReturnType<typeof indexChatView>,
@@ -197,9 +236,8 @@ export function canSendNow(
   const now = opts.now ?? Date.now();
   const lineage = lineageOf(p, accountId, now);
   const sides = privateSides(root, sp, (id) => index.ownIds.has(id));
-  const closedIds = sides?.mine.length ? sides.mine : sp.kind === 'internal' && root.member_ids?.length ? root.member_ids : [];
-  if (closedFor(lineage, closedIds)) {
-    return { ok: false, reason: "You can't write here any more.", authors: [] };
+  if (privateChatState(p, accountId, root, now).closed) {
+    return { ok: false, reason: COMPOSER_CLOSED, authors: [] };
   }
   const inside = chatMembers(p, accountId, lineage);
   const guard = deviceChatGuard(p, accountId, opts.viewingAs ?? null, now);
