@@ -117,6 +117,7 @@ pub(crate) fn erase_never_applied_held_op(conn: &Connection, change: &crate::ing
     data_locations::erase_rows(conn, TargetKind::NeverAppliedHeldOp, None, &marked)?;
     step(12)?;
     crate::remap::erase_create(conn, account, id)?;
+    crate::accounts::forget_erased_maintainer(conn, account, &op)?;
     let group: Vec<i64> = change.group().iter().map(|id| seq_of(conn, id)).collect::<anyhow::Result<_>>()?;
     let first = match group.iter().min() {
         Some(first) => *first,

@@ -52,6 +52,8 @@ pub const PURGE_WIN_OP: &str = "DELETE FROM identity_ledger_win WHERE op_id IN (
 thread_local! {
     #[cfg(any(test, feature = "test-hooks"))]
     static IDENT3_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    #[cfg(any(test, feature = "test-hooks"))]
+    static NEXT_CAPS: Cell<&'static [&'static str]> = const { Cell::new(&[]) };
     static SUPPRESS_IMPORTING: Cell<bool> = const { Cell::new(false) };
     static OFF_HERE: Cell<bool> = const { Cell::new(false) };
 }
@@ -109,10 +111,36 @@ pub fn is_enabled() -> bool {
 pub fn enabled_caps() -> Vec<&'static str> {
     let ident3 = chorus_core::sync::CAP_IDENT3;
     let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().copied();
+    #[cfg(any(test, feature = "test-hooks"))]
+    let release = {
+        let next = NEXT_CAPS.with(Cell::get).iter().copied();
+        release.chain(next.filter(|c| !chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(c)))
+    };
     if is_enabled() == chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&ident3) {
         return release.collect();
     }
     release.filter(|c| *c != ident3).chain(is_enabled().then_some(ident3)).collect()
+}
+
+/// [`enable_next_caps_for_test`] until it is dropped.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct NextCapsGuard {
+    prev: &'static [&'static str],
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for NextCapsGuard {
+    fn drop(&mut self) {
+        NEXT_CAPS.with(|c| c.set(self.prev));
+    }
+}
+
+/// The release with `caps` on as well, on the current thread until the guard is dropped: a capability is on for
+/// tests before the release that turns it on, and off again to rehearse the way back.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn enable_next_caps_for_test(caps: &'static [&'static str]) -> NextCapsGuard {
+    NextCapsGuard { prev: NEXT_CAPS.with(|c| c.replace(caps)), _not_send: std::marker::PhantomData }
 }
 
 /// The capability names a Welcome acknowledges (D-536, SYNC §6.2), sorted: a device folds held evidence only under

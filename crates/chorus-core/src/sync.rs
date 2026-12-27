@@ -508,8 +508,9 @@ pub const ALL_CAPS: &[&str] =
 /// Contains patches evaluate identically across live projection, rebuilds, backfills, the access
 /// reference evaluator, and device upgrade warnings). Purged ops are ignored, with two exceptions, since what an
 /// account needs never shrinks in the app:
-/// - a held change that was deleted for good (`op::is_held_erased`): its kind and version still count. (Its fields
-///   are gone: `ident4m`, which reads one, has to settle this with I3m.)
+/// - a held change that was deleted for good (`op::is_held_erased`): its kind and version still count. Its fields
+///   are gone, so `ident4m`, which reads one, goes with the last remap that names a maintainer (IDENTITY §4.5; the
+///   server's `accounts::forget_erased_maintainer`).
 /// - the tombstone of a turn-on (`held::is_purged_holds_on_pref`, D-546, D-558): it may be all that is left of it, and
 ///   the account's held changes go on without it. No other preference's tombstone counts.
 pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_caps: &[&str]) -> Vec<String> {

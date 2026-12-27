@@ -423,6 +423,8 @@ pub struct World {
 #[derive(Clone, Debug, Default)]
 pub struct HeldInputs {
     pub ident3_enabled: bool,
+    /// Capabilities that are on beside the release's own, for a server that rehearses the release that turns them on.
+    pub next_caps: &'static [&'static str],
     pub evidence: BTreeMap<String, identity::held::Evidence>,
     pub unproven: BTreeSet<String>,
     pub erase_fence_seq: i64,
@@ -451,7 +453,7 @@ impl World {
         w.load_keys(&valid_ops, facts);
         w.load_accounts_and_identity_base(&proj, &valid_ops);
         // (tombstones too: `needs_for` knows which of them still count)
-        w.load_needs(&ordered, held.ident3_enabled);
+        w.load_needs(&ordered, held);
         w.load_spaces(&proj, &valid_ops, facts);
         w.load_channels_and_guest_grants(&proj, &ordered, facts);
         w.load_messages_and_attachments(&proj, &valid_ops, facts);
@@ -745,12 +747,15 @@ impl World {
         self.erased.retain(|id, _| !live_entities.contains(id));
     }
 
-    /// What each account needs of its devices (IDENTITY §11.1), under the release's capabilities, and `ident3` where
-    /// held review runs.
-    fn load_needs(&mut self, ordered: &[&Op], ident3: bool) {
+    /// What each account needs of its devices (IDENTITY §11.1), under the release's capabilities, `ident3` where
+    /// held review runs, and those that are rehearsed.
+    fn load_needs(&mut self, ordered: &[&Op], held: &HeldInputs) {
         let mut enabled = crate::sync::ENABLED_CAPS_FOR_RELEASE.to_vec();
-        if ident3 && !enabled.contains(&crate::sync::CAP_IDENT3) {
-            enabled.push(crate::sync::CAP_IDENT3);
+        let ident3 = held.ident3_enabled.then_some(crate::sync::CAP_IDENT3);
+        for cap in ident3.into_iter().chain(held.next_caps.iter().copied()) {
+            if !enabled.contains(&cap) {
+                enabled.push(cap);
+            }
         }
         let mut ops_by_account: BTreeMap<String, Vec<&Op>> = BTreeMap::new();
         for &o in ordered {

@@ -579,6 +579,28 @@ pub fn ensure_release_needs(conn: &Connection) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// `ident4m` goes with the last remap that names a maintainer, when that one is deleted for good (D-262): its
+/// tombstone doesn't say that it had one, so a replay of the log finds no need, and a backup's check would call the
+/// account damaged. Every other need is read from what a tombstone keeps and stays (`sync::needs_for`).
+///
+/// It asks for the capability by name and not through the release's set: a build that has it switched off keeps what
+/// was recorded, and would keep it for good. `erased` is the op as it was; the log has its tombstone already.
+pub fn forget_erased_maintainer(conn: &Connection, account: &str, erased: &chorus_core::op::Op) -> anyhow::Result<()> {
+    use chorus_core::sync::{CAP_IDENT4M, needs_for};
+    if needs_for([erased], &[CAP_IDENT4M]).is_empty() {
+        return Ok(());
+    }
+    let left = crate::oplog::for_scope_kinds(conn, &format!("account:{account}"), &erased.kind)?;
+    if !needs_for(&left, &[CAP_IDENT4M]).is_empty() {
+        return Ok(());
+    }
+    let mut needs = needs(conn, account)?;
+    needs.retain(|n| n != CAP_IDENT4M);
+    conn.prepare_cached("UPDATE account SET needs = ?2 WHERE id = ?1")?
+        .execute(params![account, serde_json::to_string(&needs)?])?;
+    Ok(())
+}
+
 /// Before a rebuild replays the log (`project::rebuild_on`, which a rebuild, a purge's rebuild and a
 /// `rebuild_swap`'s fresh file all run): clears `sealed_at` and strips only the capabilities in
 /// `ENABLED_CAPS_FOR_RELEASE` from `account.needs` so replay re-derives them while preserving any

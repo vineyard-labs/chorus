@@ -219,6 +219,30 @@ fn restore_reapplies_held_erase_same_branch_only() {
     }
 }
 
+/// §4.5: the need of a maintainer (`ident4m`) goes with the last remap that names one, and a restore from before that
+/// takes it away again. Its tombstone says nothing of a maintainer, so a need that stayed would fail every backup.
+/// `sound` compares.
+#[test]
+fn a_restore_drops_the_need_of_an_erased_maintainer() {
+    use chorus_core::sync::CAP_IDENT4M;
+    let _next = crate::held::enable_next_caps_for_test(&[CAP_IDENT4M]);
+    let caps = [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, CAP_IDENT4M];
+    let needs = |a: &Account| crate::accounts::needs(&a.f.s.db.read(Class::Other), &id(1)).unwrap();
+    let a = on_disk();
+    let held = a.held_remap(json!({"maintainer": member(3)}));
+    assert_eq!(needs(&a), ["ident2", "ident3", "ident4m"]);
+    let snapshot = backup(&a);
+    assert_eq!(codes(&a.push_as(1, 2, &caps, vec![a.erase(&whole(&held))], false)), ["ok"]);
+    assert!(a.erased(&held.id));
+    assert_eq!(needs(&a), ["ident2", "ident3"]);
+    sound(&a, "erased");
+
+    let (b, replayed) = restore_over(&a, &snapshot);
+    assert_eq!(replayed.deleted, [held.id.clone()]);
+    assert_eq!(needs(&b), ["ident2", "ident3"], "the replay forgets it as well");
+    sound(&b, "replayed");
+}
+
 /// A line of `purge.log` about `o`, as the server that `change` describes would have written it.
 fn line_of(a: &Account, o: &Op, change: impl Fn(&mut HeldErase)) -> String {
     let conn = a.f.s.db.read(Class::Other);

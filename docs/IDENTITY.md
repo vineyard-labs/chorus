@@ -2657,7 +2657,11 @@ once for all erases since the last.
 Nothing applied is ever purged by this path; D-053's CLI purge is unchanged. It amends D-053 only for proven
 never-applied held ops, and reveals nothing (§10.1 invariant 5): those ops were never in a follower
 surface. A purged op is opaque everywhere (`op::is_purged`), with one exception: what an account needs of its
-devices (`sync::needs_for`) never shrinks in the app, so the kind and version of a marked op still count. The
+devices (`sync::needs_for`) never shrinks in the app, so the kind and version of a marked op still count. What was
+in the op is gone, so `ident4m`, which reads a remap's `maintainer`, does go with the last remap that names one: the
+erase, and its replay after a restore, asks what is left of the log for that capability by name, also in a build that
+has it off, and takes the need away (`accounts::forget_erased_maintainer`). A need that stayed would differ from what a
+rebuild finds, and fail every backup. The
 resolutions stay in the log as ordinary applied ops naming an op that is no longer there. `erase` takes
 precedence over every other resolution of O's items (§8.1's combination never sees O again).
 
