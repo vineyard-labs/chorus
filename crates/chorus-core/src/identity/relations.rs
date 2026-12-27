@@ -785,6 +785,7 @@ pub fn relation_from_fields(
     let mut data = f.clone();
     data["id"] = Value::from(id);
     data["effects"] = f.clone();
+    data["effects_for"] = Value::Null;
     if !f["created_seq"].is_null() {
         data["created_seq"] = f["created_seq"].clone();
     }
@@ -808,6 +809,15 @@ pub fn relation_from_fields(
     data["deleted"] =
         Value::Bool(prov.row_deleted(account, id, f["type_id"].as_str(), data.get("ends"), !f["deleted_at"].is_null()));
     let mut row = serde_json::from_value::<Relation>(data).ok()?;
+    // §3.6: a pref copy never moves an explicit link, but its effects do win the row's. `ends` as last written says
+    // which group they were written for.
+    if prov.explicit_ends.is_some() && is_stable_bridge(account, id, Some(&row.type_id), RowEnds::Decoded(&row.ends)) {
+        let group = |ends: &[End]| ends.iter().find(|e| e.role == EndRole::To).map(|e| e.id.clone());
+        let written = Vec::<End>::deserialize(&f["ends"]).ok().and_then(|ends| group(&ends));
+        if written != group(&row.ends) {
+            row.effects_for = Some(written.unwrap_or_default());
+        }
+    }
     if row.ends.is_empty() {
         let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {
             return None;

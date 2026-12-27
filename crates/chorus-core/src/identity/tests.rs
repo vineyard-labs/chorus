@@ -1386,6 +1386,13 @@ fn switches_count_only_for_the_group_they_were_set_for() {
     let moved = config(bridge("g", switches()), Some("g2"));
     assert_eq!(answer(&moved), answer(&config(bridge("g", serde_json::json!({})), Some("g2"))));
     assert_eq!(rows(&moved), [EffectOverrides::default()]);
+    // the row's own write won the link, and the effects are of a pref copy for another group, or of one unknown
+    for of in ["g", ""] {
+        let mut own = config(bridge("g2", switches()), None);
+        own.relations[0].effects_for = Some(of.into());
+        assert_eq!(answer(&own), answer(&config(bridge("g2", serde_json::json!({})), None)), "{of:?}");
+        assert_eq!(rows(&own), [EffectOverrides::default()], "{of:?}");
+    }
     for deleted in [false, true] {
         let mut back = config(bridge("g", switches()), Some("g"));
         back.relations[0].deleted = deleted;

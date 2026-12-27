@@ -914,6 +914,14 @@ competes with it, so it never takes the pref's group, an unlink never hides it a
 never restores it once deleted. The pref then acts as though no row were there and adds its own
 Contains link under the same id beside that row (R2a1 r5).
 
+**Whose switches count (S1a).** The link and the effects of the stable row are won by different writes: a pref copy
+never moves an explicit link, yet its effects win the row's by LWW-F. So the row's effects count only while the link
+is to the group they were written for, the `to` of the row's `ends` as last written by anyone, a pref copy included.
+For any other group the link is as its type ships it, whether the pref or an explicit write chose that group, and also
+when `ends` does not say. They count again once the link is back. Core has the one rule (`expand::link_group`, over
+`Relation.effects_for`); the server's loader and a device hand it the same stored fields: `ends` as last written
+beside `explicit_ends`.
+
 **Several members, one group (D-521).** Prefs are keyed by member, so two members may name the same
 group G (the halves of a dual sharing their subsystem, §5.4.1). Each migrates to its own stable row
 `contains:<m>`, and both rows act, because Contains is exclusive on the `from` side only (§5.3).
