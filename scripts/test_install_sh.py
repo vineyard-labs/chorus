@@ -111,6 +111,8 @@ class InAFolder(unittest.TestCase):
         path = self.dir / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
+        if name.startswith("opt/app"):  # as install.sh leaves its programs; the bundle's is the asking script's to do
+            os.chmod(path, 0o755)
 
     def bash(self, *args, **env):
         done = subprocess.run(
