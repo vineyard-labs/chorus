@@ -1654,6 +1654,16 @@ value, the words it comes from, and the step that makes it act (§13.1):
 | Everyone inside shows as fronting with M | `shown` back | off | D-102 superseded D-092's display list |
 | Everyone inside counts for M's speakers, `@front`, reads, alerts | `present` back, chosen purposes | off | D-092: as switched |
 
+- **Turning a switch** writes the whole stable row as one unit (`fixtures/subsystem_switches`): the pref's member and
+  group as `ends`, every effect, and always `migration_source`, the pref's winning op. So it never chooses a link: a
+  move or an unlink that another device wrote meanwhile stands, and the switches wait for their own group (§3.6).
+  What is turned is `"inherit"` when the type already reads as asked, else `true` for on and `null` for off (off gives
+  nothing and vetoes nothing). Everything else is written exactly as the row had it, `false` and `null` told apart,
+  or `"inherit"` when the row's effects do not count.
+- **When it cannot be turned.** Core's `subsystem_link` says what the switches would act on, and both apps ask it
+  first: `{"group": id}`, the pref's, and they can be turned; `{"unlinked": true}`, a newer unlink or a group that is
+  gone; `{"relationship": id}`, another relationship decides it (an explicit move, a second Contains row of this
+  member, a row that is over, or something else at the stable id). Blocked, nothing is written.
 - **Cycles**: closure is monotone, so a containment cycle always settles and is shown as "closed
   cycle" in Advanced. Basic flows keep refusing to put someone inside a member who is inside them
   (D-092, `Subsystems.wouldLoop` and the web equivalent).

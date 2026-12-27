@@ -364,13 +364,14 @@ fn the_held_grammar_scan_catches_each_way_the_rule_is_broken() {
 // item mid-file does not end the scan.
 
 /// (file under `crates/`, function) that may ask the question. The id's own definition, the
-/// predicate, the resolver's pref competition (which asks the predicate for the row at that id),
-/// and the client export writers use to name the row they write.
+/// predicate, the resolver's pref competition (which asks the predicate for the row at that id), what
+/// a switch would act on (likewise), and the client export writers use to name the row they write.
 const BRIDGE_SITES: &[(&str, &str)] = &[
     ("chorus-core/src/identity/mod.rs", "legacy_contains_id"),
     ("chorus-core/src/identity/relations.rs", "is_stable_bridge"),
     ("chorus-core/src/identity/relations.rs", "is_sourced"),
     ("chorus-core/src/identity/expand.rs", "containment_links"),
+    ("chorus-core/src/identity/expand.rs", "subsystem_link"),
     ("chorus-core/src/api.rs", "contains_row_id"),
 ];
 

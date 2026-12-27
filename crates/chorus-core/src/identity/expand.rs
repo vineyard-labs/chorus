@@ -1966,6 +1966,53 @@ struct Link {
     replaces: Option<String>,
 }
 
+/// §5.6: what the subsystem switches of `member` would act on at `at`, the one answer both apps ask before they
+/// offer one ([`crate::api::subsystem_link`]). `None` while the pref names no group.
+pub fn subsystem_link(cfg: &Config, member: &str, at: i64) -> Option<SubsystemLink> {
+    let wanted = cfg.prefs.member_subsystem.get(member)?.0.as_ref()?;
+    let over = |r: &Relation| r.until_at.is_some_and(|u| u <= at);
+    let stable = super::legacy_contains_id(&cfg.account_id, member);
+    // Any other Contains row of theirs wins over the link (D-521); the first by §5.3 step 2's visit order.
+    let other = cfg
+        .relations
+        .iter()
+        .filter(|r| r.id != stable && super::is_contains(&r.type_id, &cfg.account_id))
+        .filter(|r| !r.deleted && !over(r) && member_of(r) == Some(member))
+        .min_by(|a, b| row_order(a).cmp(&row_order(b)).then_with(|| a.id.cmp(&b.id)));
+    if let Some(r) = other {
+        return Some(SubsystemLink::Relationship(r.id.clone()));
+    }
+    let row = cfg.relations.iter().find(|r| r.id == stable);
+    let bridge = |r: &Relation| {
+        super::is_stable_bridge(&cfg.account_id, &r.id, Some(&r.type_id), super::RowEnds::Decoded(&r.ends))
+    };
+    if row.is_some_and(|r| !bridge(r)) {
+        return Some(SubsystemLink::Relationship(stable)); // something else sits where a switch would be written
+    }
+    let group = match (containment_links(cfg).into_iter().find(|l| l.member == member), row) {
+        (Some(link), _) => link.group,
+        (None, Some(r)) if !r.deleted => r.ends.iter().find(|e| e.role == EndRole::To).map(|e| e.id.clone()),
+        _ => None,
+    };
+    Some(match group {
+        None => SubsystemLink::Unlinked(true),
+        Some(g) if g == *wanted && !row.is_some_and(over) => SubsystemLink::Group(g),
+        Some(_) => SubsystemLink::Relationship(stable),
+    })
+}
+
+/// [`subsystem_link`]'s answer, on the wire `{"group": id}`, `{"unlinked": true}` or `{"relationship": id}`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubsystemLink {
+    /// The link in force is to the group the pref names: the switches act on it.
+    Group(String),
+    /// Nothing links them now: a newer unlink, or a group that is gone.
+    Unlinked(bool),
+    /// This relationship decides it instead.
+    Relationship(String),
+}
+
 /// §3.6: among the legacy row's own link controls (`ends`, delete, restore) and a pref write, the
 /// greatest clock wins; a pref-sourced row carries no link clock of its own, so the pref decides
 /// it. An equal clock is decided by the smaller op id ([`link_after`]).

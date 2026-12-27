@@ -554,6 +554,13 @@ pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
     crate::identity::legacy_contains_id(account_id, member_id)
 }
 
+/// What a member's subsystem switches would act on ([`crate::identity::expand::subsystem_link`]); `null` when the
+/// pref names no subsystem. `projection` needs `member_group` beside the three tables a switch reads.
+pub fn subsystem_link(projection: &str, account: &str, member: &str, at: i64) -> Result<String, String> {
+    let cfg = crate::identity::device_config(&parse_value("projection", projection)?, account);
+    Ok(js(&crate::identity::expand::subsystem_link(&cfg, member, at)))
+}
+
 /// The shipped Dual type (IDENTITY §5.4.1): `{id, patches}`, the stable type id and the
 /// `reltype.set` payloads to write, in order, when the account has no such type yet.
 pub fn dual_template(account_id: &str) -> String {
