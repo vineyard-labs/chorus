@@ -87,15 +87,40 @@ object ChatManage {
         return prev to null
     }
 
+    /** What a closed chat shows instead of its messages and composer; null while it is open for us, or kept open. */
     fun closedUi(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): ClosedChatState? {
-        val root = parentChannel(channel, model, parentHint, parentChannelHint) ?: return null
-        val space = model.spaces.firstOrNull { it.id == root.spaceId }
-        val dmSides = sides(root, space, own)
-        val kept = if (space?.kind == "internal") root.memberIds else dmSides?.mine.orEmpty()
-        val closed = Lineage.closedFor(model.lineage, kept) ?: return null
-        val isDm = dmSides?.mine?.isNotEmpty() == true
+        val closed = privateChatState(channel, model, own, parentHint, parentChannelHint).closed ?: return null
+        val isDm = parentChannel(channel, model, parentHint, parentChannelHint)
+            ?.let { root -> sides(root, model.spaces.firstOrNull { it.id == root.spaceId }, own) }?.mine?.isNotEmpty() == true
         val text = Lineage.closedLine(closed.memberIds, model::memberName)
         return ClosedChatState(text = text, composerLine = if (isDm) COMPOSER_CLOSED else null, remapId = closed.remapId, isDm = isDm)
+    }
+
+    /** A private chat that a maintainer keeps open: [by], who they read as now, and who of ours [ended]. */
+    data class KeptOpen(val by: List<String>, val ended: Lineage.ClosedChat)
+    /** [members]: whose chat it is now on our side: who the listed members read as, or whoever keeps it open. */
+    data class PrivateChatState(val closed: Lineage.ClosedChat?, val keptOpen: KeptOpen?, val members: List<String>)
+
+    /**
+     * THE answer to "did this private chat close for us, or does somebody keep it open?" (IDENTITY §4.5, D-443), for a
+     * thread too. Core's, wherever stored rows make core answer for chats at all ([Model.acting]: a live maintainer
+     * always does); without them lineage alone says the same.
+     */
+    fun privateChatState(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null,
+        parentChannelHint: ChatChannel? = null, now: Long = System.currentTimeMillis()): PrivateChatState {
+        val root = parentChannel(channel, model, parentHint, parentChannelHint)
+        val listed = root?.let { keptMembers(it, model, own) }.orEmpty()
+        val lineage = model.lineage
+        val open = PrivateChatState(null, null, lineage?.currentIds(listed) ?: listed)
+        if (root == null || lineage == null || listed.isEmpty()) return open
+        if (!model.acting) return lineage.closedFor(listed)?.let { PrivateChatState(it, null, emptyList()) } ?: open
+        val access = deviceIdentity(model, model.viewerAccountId.orEmpty())?.access(root.id, now) ?: return open
+        val ended = Lineage.ClosedChat(listed, listed.firstNotNullOfOrNull(lineage::endedBy))
+        if (access.optBoolean("closed_for_us")) return PrivateChatState(ended, null, emptyList())
+        // `kept` also holds everyone inside the maintainer's subsystem: only the maintainer is named
+        val kept = access.ids("kept")
+        val by = lineage.maintainersIn(access.rowsOf("why")).filter { it in kept }
+        return if (by.isEmpty()) open else PrivateChatState(null, KeptOpen(by, ended), by)
     }
 
     fun threadSendingReady(channel: ChatChannel, parentChannel: ChatChannel?): Boolean =
@@ -126,11 +151,13 @@ object ChatManage {
         return Sides(mine, theirs)
     }
 
-    /** Raw kept member ids for [channel] (resolving thread ancestry), used to detect `closed_for_us`. */
-    fun keptMembers(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): List<String> {
-        val root = parentChannel(channel, model, parentHint, parentChannelHint) ?: return emptyList()
+    /** Our members a private chat lists: ours of a private chat in a DM (D-098), everyone listed in our own space. */
+    internal fun keptMembers(root: ChatChannel, model: Model, own: Set<String>): List<String> {
         val space = model.spaces.firstOrNull { it.id == root.spaceId }
-        return if (space?.kind == "internal") root.memberIds else sides(root, space, own)?.mine.orEmpty()
+        return (if (space?.kind == "internal") root.memberIds else sides(root, space, own)?.mine.orEmpty().filter { id ->
+            // a card of theirs can be in the same table as our members
+            model.member(id).let { it == null || ownMember(it.createdByAccountId, model.viewerAccountId) }
+        }).distinct()
     }
 
     /** Threads inherit the parent channel's speaker restriction as well as visibility. Our side

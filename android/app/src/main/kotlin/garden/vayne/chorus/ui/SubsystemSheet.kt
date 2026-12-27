@@ -105,6 +105,7 @@ internal fun SubsystemSheet(chorus: Chorus, model: Model, member: Member, onDism
                     }
                 }
             }
+            SubsystemAdvanced(chorus, model, member)
             MenuRow("Stop being a subsystem", R.drawable.ic_close, danger = true, enabled = !busy) {
                 write("Could not change $name. Try again.") { chorus.create("pref.set", null, Subsystems.payload(member.id, null)) }
             }

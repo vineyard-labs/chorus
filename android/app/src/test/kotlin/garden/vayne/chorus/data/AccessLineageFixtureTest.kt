@@ -6,9 +6,10 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** Conformance against `fixtures/identity/access/lineage.json` on Android. */
+/** Conformance against `fixtures/identity/access/lineage.json` and `maintainer.json` on Android. */
 class AccessLineageFixtureTest {
-    private val raw = JSONObject(File(System.getProperty("chorus.fixtures"), "identity/access/lineage.json").readText())
+    private fun read(file: String) = JSONObject(File(System.getProperty("chorus.fixtures"), "identity/access/$file.json").readText())
+    private val raw = read("lineage")
 
     private fun row(fields: JSONObject) = JSONObject().put("exists", true).put("fields", fields)
 
@@ -49,6 +50,10 @@ class AccessLineageFixtureTest {
                         .put("account_id", acct).put("key", "member_subsystem:$mid").put("value", gid)))
                 }
             }
+            p.optJSONObject("chat_exclude")?.let { chats ->
+                for (chat in chats.keys()) prefs.put("$acct||chat_exclude:$chat", row(JSONObject()
+                    .put("account_id", acct).put("key", "chat_exclude:$chat").put("value", chats.getJSONArray(chat))))
+            }
             if (p.has("hide_private")) {
                 prefs.put("$acct||${ChatOrganize.HIDE_PRIVATE}", row(JSONObject()
                     .put("account_id", acct).put("key", ChatOrganize.HIDE_PRIVATE).put("value", p.getBoolean("hide_private"))))
@@ -68,6 +73,8 @@ class AccessLineageFixtureTest {
                 .put("scope", r.optString("scope", "partial"))
                 .put("root_id", r.opt("root") ?: JSONObject.NULL)
                 .put("maintainer_id", r.opt("maintainer") ?: JSONObject.NULL)
+                // core refuses a remap row without it
+                .put("companion_ids", JSONArray())
                 .put("reversed_at", if (r.optBoolean("reversed")) 1L else JSONObject.NULL)
                 .put("hlc", hlc)))
             val entries = r.getJSONArray("entries")
@@ -98,7 +105,7 @@ class AccessLineageFixtureTest {
             val ch = chats.getJSONObject(cid)
             val sid = ch.getString("space")
             if (!spaces.has(sid)) {
-                spaces.put(sid, row(JSONObject().put("id", sid).put("kind", sid).put("name", sid)))
+                spaces.put(sid, row(JSONObject().put("id", sid).put("kind", sid).put("name", sid).put("created_by_account_id", acct)))
             }
             channels.put(cid, row(JSONObject().put("id", cid).put("space_id", sid)
                 .put("kind", ch.getString("kind")).put("name", cid).put("member_ids", ch.getJSONArray("listed"))))
@@ -186,6 +193,49 @@ class AccessLineageFixtureTest {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /** §4.5 (I3m): what the app itself asks, with nothing of the maintainer worked out here. */
+    @Test fun everyMaintainerCaseMatchesCore() {
+        val cases = read("maintainer").rowsOf("cases")
+        assertEquals(5, cases.size)
+        for (c in cases) {
+            val acct = c.getJSONObject("config").getString("account_id")
+            val everyone = c.getJSONObject("config").getJSONObject("members").keys().asSequence().toList()
+            val now = c.getLong("at")
+            val model = Model.parse(buildProjection(c), acct, now = now)
+            assertEquals(c.getString("name"), true, model.acting)
+            val byChannel = model.channels.associateBy { it.id }
+            val guard = deviceChatGuard(model, acct, now = now)
+            for (q in c.getJSONObject("expect").rowsOf("queries")) {
+                if (q.getString("call") == "audience") {
+                    assertEquals(q.getJSONObject("expect").idsOf("only"), model.lineage!!.currentIds(q.idsOf("listed")))
+                    continue
+                }
+                val channel = byChannel.getValue(q.getString("channel"))
+                val name = "${c.getString("name")} / ${channel.id}"
+                if (q.getString("call") == "may_speak") {
+                    assertEquals("$name may_speak", q.getBoolean("expect"), guard.canSpeak(channel, q.getString("member")))
+                    continue
+                }
+                val exp = q.getJSONObject("expect")
+                val visible = exp.getBoolean("visible")
+                assertEquals("$name visible", visible, ChatOrganize.shown(model)(channel.id))
+                if (visible) assertEquals("$name kept", exp.idsOf("kept"), guard.readers(channel, everyone))
+                val speakers = deviceIdentity(model, acct)!!.privateSpeakers(channel.id)
+                assertEquals("$name speakers", exp.idsOf("speakers"), speakers)
+                if (channel.spaceId == "dm") assertEquals("$name who may send", if (visible) speakers else emptyList<String>(),
+                    everyone.filter { ChatManage.canSendNow(model, channel.id, acct, listOf(it), now = now).ok })
+                val state = ChatManage.privateChatState(channel, model, model.knownMemberIds, now = now)
+                val closed = exp.getBoolean("closed_for_us")
+                assertEquals("$name closed_for_us", closed, state.closed != null)
+                assertEquals("$name closed notice", closed, ChatManage.closedUi(channel, model, model.knownMemberIds) != null)
+                val stands = exp.rowsOf("why").any { it.has("maintainer") }
+                assertEquals("$name kept open", if (stands) exp.idsOf("kept") to channel.memberIds else null,
+                    state.keptOpen?.let { it.by to it.ended.memberIds })
+                assertEquals("$name members", exp.idsOf("kept"), state.members)
             }
         }
     }

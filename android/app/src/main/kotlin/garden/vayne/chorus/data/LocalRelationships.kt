@@ -14,6 +14,25 @@ data class RelationshipRow(val id: String, val otherId: String?, val name: Strin
 
 /** Account-local relationship rows and their profile labels. */
 object LocalRelationships {
+    private val containsIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun containsType(account: String?) = account?.let {
+        containsIds.getOrPut(it) { typeTemplates(it).getValue("contains").id }
+    }
+
+    internal fun pickerTypes(types: List<RelationshipType>, account: String?): List<RelationshipType> {
+        val dual = DualEdit.typeId(account)
+        val contains = containsType(account)
+        return types.filter { it.id != dual && it.id != contains }
+    }
+
+    private fun stableLink(account: String?, link: MemberRelationship, ends: JSONArray?): Boolean {
+        if (account == null || ends == null || link.typeId != containsType(account)) return false
+        return (0 until ends.length()).any {
+            val end = ends.optJSONObject(it)
+            end?.optString("kind") == "member" && link.id == uniffi.chorus_ffi.containsRowId(account, end.optString("id"))
+        }
+    }
+
     /** How many stored rows use type [typeId] (the type editor's Delete guard). Per type, never per member. */
     fun usesOfType(rows: List<MemberRelationship>, typeId: String): Int = rows.count { it.typeId == typeId }
 
@@ -62,7 +81,8 @@ object LocalRelationships {
 
     /** Every row [id] is an end of, as core reads it from there (D-443, `relationship_view`): who is on
      *  the other side, in which words, and whether changing it needs ident4. */
-    private fun described(model: Model, id: String, stored: Map<String, JSONObject?>, others: Map<String, String>): Map<String, JSONObject> {
+    private fun described(model: Model, id: String, stored: Map<String, JSONObject?>, others: Map<String, String>,
+                          links: List<MemberRelationship> = model.relationships): Map<String, JSONObject> {
         val rows = JSONObject()
         val types = JSONObject()
         val current = JSONObject()
@@ -73,7 +93,7 @@ object LocalRelationships {
             current.put(id, JSONArray(now))
             for (m in now + id) (model.member(m)?.shownName ?: others[m] ?: model.goneNames[m])?.let { names.put(m, it) }
         }
-        for (link in model.relationships) {
+        for (link in links) {
             val f = stored[link.id]
             // a group row says nothing until its ends are here
             if (f == null && link.toKind == "group") continue
@@ -100,6 +120,23 @@ object LocalRelationships {
         return (0 until out.length()).map(out::getJSONObject).associateBy { it.getString("id") }
     }
 
+    /** The relationship that decides [member]'s subsystem link, also when the lists leave it out: the link's own row, one
+     *  that is over, or one between others. Read from [member]'s side when they are in it. */
+    internal fun deciding(model: Model, link: SubsystemSwitches.Link.Relationship, member: String): RelationshipRow? {
+        val f = JSONObject((SubsystemSwitches.raw(model.identityProjection ?: return null, "relationship", link.id) ?: return null).toString())
+        link.ends?.let { f.put("ends", it) }
+        val type = f.string("type_id") ?: return null
+        val row = MemberRelationship(link.id, "", "group", null, null, type, f.string("note"))
+        val sides = listOf(member) + (link.ends?.let { a -> List(a.length()) { a.getJSONObject(it).getString("id") } }
+            ?: listOfNotNull(f.string("from_member_id"), f.string("to_id")))
+        val v = sides.firstNotNullOfOrNull { described(model, it, mapOf(link.id to f), emptyMap(), listOf(row))[link.id] } ?: return null
+        val inIt = v.getJSONArray("members").let { a -> (0 until a.length()).any { a.getString(it) == member } }
+        // somebody else's relationship is named by everyone in it
+        val name = link.group ?: v.getString(if (inIt) "name" else "everyone")
+        return RelationshipRow(link.id, v.string("other_id"), name, true, v.getString("label"), row.note,
+            v.getBoolean("outgoing"), v.getBoolean("groups"), needsIdent4(v))
+    }
+
     /** Resolve membership once for the profile, the ordinary editor and Advanced. Only direct ends appear here. */
     internal fun view(model: Model, memberId: String, now: Long, others: Map<String, String> = emptyMap()): View {
         val types = model.relationshipTypes.associateBy { it.id }
@@ -115,6 +152,7 @@ object LocalRelationships {
             val opposite = v.getJSONArray("others").let { a -> List(a.length(), a::getJSONObject) }
             val groups = v.getBoolean("groups")
             val written = f?.optJSONArray("ends")
+            if (stableLink(model.viewerAccountId, link, written)) continue
             // a dual has its own sheet; only one of two members is edited here too, under Advanced
             val dual = written != null &&
                 RelationMore.fields(model.identityProjection, link.typeId, "relationship_type")?.optString("template") == "dual"

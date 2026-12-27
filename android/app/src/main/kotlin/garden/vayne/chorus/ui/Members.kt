@@ -143,9 +143,9 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     // a group filter whose group has gone falls back to everyone
     if (filter != ALL && filter != FRONTING && filter != ARCHIVED && model.group(filter) == null) filter = ALL
     val archived = filter == ARCHIVED
-    val fronting = remember(model.current) { MemberDirectory.frontingIds(model) }
+    val fronting = remember(model.current, model.identityProjection) { MemberDirectory.frontingIds(model) }
     // the front layer's own name for the pill ("Steering"), for those in front only
-    val layers = remember(model.current, model.namedFronts, model.frontIntervals) {
+    val layers = remember(fronting, model.current, model.namedFronts, model.frontIntervals) {
         fronting.mapNotNull { id -> ProfilePresentation.frontStatus(model, id)?.let { id to it.layer } }.toMap()
     }
     val eligible = remember(model.members, account, archived) { MemberOrdering.eligible(model.members, account, archived) }
@@ -163,7 +163,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     // one of each dual shows, with "⇄" to the others (IDENTITY §5.4.1); a search and Select show and count everyone
     val everyone = selecting || searched != null
     val rows = MemberDirectory.shown(model, filtered, selecting)
-    val counts = remember(model.members, model.current, model.duals, account, everyone) { MemberDirectory.counts(model, account, everyone) }
+    val counts = remember(model.members, fronting, model.duals, account, everyone) { MemberDirectory.counts(model, account, everyone) }
     val sections = if (foldered) MemberListPrefs.sections(rows, settings.folders, settings.folderOf)
         .filter { s -> s.folder != null || s.members.isNotEmpty() || settings.folders.isEmpty() }
         else listOf(garden.vayne.chorus.data.MemberSection(null, searched ?: MemberOrdering.ordered(rows)))

@@ -6,6 +6,8 @@ import uniffi.chorus_ffi.identityPreviewRelation
 
 /** Editor wire adapter. Core owns the effect merge, warnings, and patch version selection. */
 internal object RelationMore {
+    fun reviewDevicesEnabled(enabled: List<String>) = enabled.any { it == "ident1" || it == "ident4" || it == "ident4m" }
+
     const val OFFLINE = "This can't be changed right now. Connect to your server and try again."
     const val MOVED = "This relationship started or ended while this was open. Open it again."
     const val CHANGED = "This relationship changed on another device. Open it again."
@@ -129,10 +131,10 @@ internal object RelationMore {
 
     fun replaces(ops: List<DualOp>) = ops.any { it.payload.has("supersedes") }
 
-    /** D-547. Replacement and any Journal companion share the same acceptance decision. */
-    fun write(live: uniffi.chorus_ffi.CoreReplica, ops: List<DualOp>, account: String, now: String): String {
+    /** D-547. Replacement and any Journal companion share the same acceptance decision, and so does a [unit]. */
+    fun write(live: uniffi.chorus_ffi.CoreReplica, ops: List<DualOp>, account: String, now: String, unit: Boolean = false): String {
         val json = JSONArray(ops.map { it.json(account) }).toString()
-        if (!replaces(ops)) return live.createBatch(json, now)
+        if (!unit && !replaces(ops)) return live.createBatch(json, now)
         return try {
             live.createUnit(json, now)
         } catch (e: uniffi.chorus_ffi.CoreException) {

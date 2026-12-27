@@ -121,6 +121,32 @@ class ChatExclusionsTest {
         return snapshot
     }
 
+    @Test fun layerOnlyAccessControlsSearchAndPrivateChats() {
+        for (configured in listOf(false, true)) for (layer in listOf("present", "cocon")) {
+            val p = projection(emptyMap())
+            val rows = p.getJSONObject("rows")
+            rows.getJSONObject("pref").put("$ACCOUNT||identity.fronting_layers", prefRow(array(layer)))
+            rows.getJSONObject("channel").getJSONObject("general").getJSONObject("fields").put("member_ids", array("a"))
+            p.getJSONObject("fronts").getJSONObject(ACCOUNT).getJSONArray("current").getJSONObject(0).put("level", "present")
+            if (configured) {
+                val system = devicePresence(p, ACCOUNT)
+                val body = system.getJSONObject("fronts").getJSONObject(ACCOUNT)
+                body.put("authorship_layers", array("present"))
+                val resolved = fields("name" to "Body", "state" to "own", "effective" to body.getJSONArray("own"))
+                val front = fields("system" to system, "resolved" to fields(ACCOUNT to resolved))
+                p.put("front_systems", fields(ACCOUNT to front))
+            }
+            val model = Model.parse(p, ACCOUNT)
+            val visible = layer == "present"
+            assertEquals(visible, SearchVisibility(model, ACCOUNT).message(message(model, "mgeneral")))
+            assertEquals(visible, ChatOrganize.shown(model)("general"))
+            if (configured) assertEquals(listOf("a"), ChatSpeaker.speakers(model, "general", setOf("a")))
+            assertEquals(if (visible) setOf("a") else emptySet<String>(), MemberDirectory.frontingIds(model))
+            assertEquals(visible, memberVisible(message(model, "mgeneral").copy(visibilityMode = "members",
+                visibleMemberIds = setOf("a")), "internal", model.current, null, model = model))
+        }
+    }
+
     private fun editPayload(messageId: String, vararg segments: List<String>): JSONObject {
         val out = JSONArray()
         var offset = 0
@@ -1225,6 +1251,9 @@ class ChatExclusionsTest {
                 "ui/RelationMoreSheet.kt" -> code.replace(Regex("""private fun Overrides\([\s\S]*?\n}"""), "")
                     // Only a condition node may use the presence operator outside the effect form.
                     .replace("node.optJSONObject(\"present\")", "node.optJSONObject(\"conditionNode\")")
+                // The switches write these fields back whole (fixtures/subsystem_switches): only their table may spell them.
+                "data/SubsystemSwitches.kt" -> code.replace(Regex("""\b(?:Slot|Switch)\("(?:see|act)", """"), "form(")
+                    .replace("private val PLAIN = listOf(\"inseparable\", \"one_shown\")", "")
                 "data/FriendsFeed.kt" -> code.replace("sources.flatMap { s -> s.posts.map", "")
                 "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
                 "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
@@ -1246,7 +1275,7 @@ class ChatExclusionsTest {
             assertTrue(violation(file, "row.see"))
             assertTrue(violation(file, "row.optString(\"see_messages\")"))
         }
-        for (path in listOf("data/RelationMore.kt", "ui/RelationMoreSheet.kt"))
+        for (path in listOf("data/RelationMore.kt", "ui/RelationMoreSheet.kt", "data/SubsystemSwitches.kt"))
             for (bad in listOf("row.optString(\"see\")", "f.optJSONObject(\"present\")"))
                 assertTrue(violation(path, bad))
         val offenders = sourceFiles().filter { (path, source) -> violation(path, source) }

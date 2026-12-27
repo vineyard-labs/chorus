@@ -46,7 +46,10 @@ import garden.vayne.chorus.data.Duals
 import garden.vayne.chorus.data.LocalRelationships
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.MemberDms
+import garden.vayne.chorus.data.MemberRelationship
 import garden.vayne.chorus.data.RelationMore
+import garden.vayne.chorus.data.RelationshipRow
+import garden.vayne.chorus.data.SubsystemSwitches
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.ProfileAudience
 import garden.vayne.chorus.designsystem.LocalChorusPalette
@@ -195,41 +198,90 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member?, 
         val raw = model.relationships.find { it.id == id }
         val row = rows.find { it.id == id }
         if (raw == null || row == null) { editing = null; return@let }
-        val stored = RelationMore.fields(model.identityProjection, id)
-        val v2 = stored?.optString("form") == "v2"
-        // only what needs ident4 waits for it (core says which): never Remove, never a plain edit
-        val locked = row.needs && !writable
-        fun patch(key: String, value: Any) = JSONObject().put(key, value).apply { if (v2) put("form", "v2") }
-        var note by remember(id) { mutableStateOf(raw.note.orEmpty()) }
-        var confirm by remember(id) { mutableStateOf(false) }
-        Drawer({ editing = null }, row.name, row.type, footer = {
-            DrawerButton("Save", { write("relationship.set", id, patch("note", note.trim().ifBlank { null } ?: JSONObject.NULL)) { editing = null } }, enabled = !locked, busy = busy)
-            DrawerButton("Remove relationship", { confirm = true }, ButtonKind.Quiet)
-        }) {
-            error?.let { Text(it, color = p.danger) }
-            if (locked) Text(RelationMore.OFFLINE)
-            if (row.groups) Text(GROUP_VISIBILITY)
-            ChorusField(note, { note = it.take(300) }, label = { Text("Note") }, modifier = Modifier.fillMaxWidth())
-            if (pairs.any { it.id == id && !it.ended }) DrawerButton("More", {
-                pendingNote = note.takeIf { it != raw.note.orEmpty() }
-                advancedRow = id
-            }, ButtonKind.Neutral)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Who can see it", color = p.ink2, modifier = Modifier.weight(1f))
-                AudienceChip("Relationship", ProfileAudience.of(ProfileAudience.parse(raw.visibility)), true, model.sharingBuckets,
-                    onChange = { a -> write("relationship.set", id, patch("visibility", (a ?: Audience.PRIVATE).toJson())) },
-                    enabled = !busy && !locked, looks = model.bucketLooks)
-            }
-        }
-        if (confirm) ConfirmDrawer("Remove this relationship?", null, "Remove", {
-            confirm = false; write("relationship.delete", id, JSONObject()) { editing = null }
-        }, { confirm = false }, danger = true)
+        RelationshipEditor(model, raw, row, pairs, busy, error, writable, onMore = { note -> pendingNote = note; advancedRow = id },
+            onWrite = ::write) { editing = null }
     }
     advancedRow?.let { id ->
         fun dismiss() { advancedRow = null; pendingNote = null }
         RelationMoreSheet(chorus, model, source, id, pendingNote, ::dismiss, { dismiss(); editing = null })
     }
     if (typesOpen) RelationshipTypesDrawer(chorus, model, advanced = false) { typesOpen = false }
+}
+
+/** One relationship: its note, who can see it, More, and Remove. */
+@Composable
+private fun RelationshipEditor(model: Model, raw: MemberRelationship, row: RelationshipRow, pairs: List<RelationMore.PairRow>, busy: Boolean,
+    error: String?, writable: Boolean, onMore: ((String?) -> Unit)?, onWrite: (String, String, JSONObject, () -> Unit) -> Unit, onClose: () -> Unit) {
+    val p = LocalChorusPalette.current
+    val id = raw.id
+    val stored = RelationMore.fields(model.identityProjection, id)
+    val v2 = stored?.optString("form") == "v2"
+    // only what needs ident4 waits for it (core says which): never Remove, never a plain edit
+    val locked = row.needs && !writable
+    fun patch(key: String, value: Any) = JSONObject().put(key, value).apply { if (v2) put("form", "v2") }
+    var note by remember(id) { mutableStateOf(raw.note.orEmpty()) }
+    var confirm by remember(id) { mutableStateOf(false) }
+    Drawer(onClose, row.name, row.type, footer = {
+        DrawerButton("Save", { onWrite("relationship.set", id, patch("note", note.trim().ifBlank { null } ?: JSONObject.NULL), onClose) }, enabled = !locked, busy = busy)
+        DrawerButton("Remove relationship", { confirm = true }, ButtonKind.Quiet)
+    }) {
+        error?.let { Text(it, color = p.danger) }
+        if (locked) Text(RelationMore.OFFLINE)
+        if (row.groups) Text(GROUP_VISIBILITY)
+        ChorusField(note, { note = it.take(300) }, label = { Text("Note") }, modifier = Modifier.fillMaxWidth())
+        if (onMore != null && pairs.any { it.id == id && !it.ended }) DrawerButton("More", {
+            onMore(note.takeIf { it != raw.note.orEmpty() })
+        }, ButtonKind.Neutral)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Who can see it", color = p.ink2, modifier = Modifier.weight(1f))
+            AudienceChip("Relationship", ProfileAudience.of(ProfileAudience.parse(raw.visibility)), true, model.sharingBuckets,
+                onChange = { a -> onWrite("relationship.set", id, patch("visibility", (a ?: Audience.PRIVATE).toJson())) {} },
+                enabled = !busy && !locked, looks = model.bucketLooks)
+        }
+    }
+    if (confirm) ConfirmDrawer("Remove this relationship?", null, "Remove", {
+        confirm = false; onWrite("relationship.delete", id, JSONObject(), onClose)
+    }, { confirm = false }, danger = true)
+}
+
+/**
+ * The relationship that decides [member]'s subsystem link, opened from the subsystem sheet. One the Relationships list
+ * shows opens as it does there. Any other (the link's own row, one that is over, one between others) can be removed.
+ */
+@Composable
+internal fun DecidingRelationship(chorus: Chorus, model: Model, member: String, link: SubsystemSwitches.Link.Relationship, onClose: () -> Unit) {
+    val caps by chorus.capabilities.collectAsState()
+    val actions = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun write(kind: String, id: String, payload: JSONObject, after: () -> Unit) {
+        if (busy) return
+        busy = true; error = null
+        actions.launch {
+            try { chorus.create(kind, id, payload); after() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { error = e.message ?: "Could not update relationships." }
+            finally { busy = false }
+        }
+    }
+    val (rows, pairs) = remember(model, member) { LocalRelationships.view(model, member, System.currentTimeMillis()) }
+    val listed = rows.find { it.id == link.id }
+    val raw = model.relationships.find { it.id == link.id }
+    if (listed != null && raw != null) {
+        RelationshipEditor(model, raw, listed, pairs, busy, error, caps.mayWrite("ident4"), null, ::write, onClose)
+        return
+    }
+    val row = remember(model, link, member) { LocalRelationships.deciding(model, link, member) }
+    var confirm by remember { mutableStateOf(false) }
+    Drawer(onClose, row?.name ?: "someone", row?.type, dismissible = !busy, footer = {
+        DrawerButton("Remove relationship", { confirm = true }, ButtonKind.Quiet, busy = busy)
+    }) {
+        error?.let { Text(it, color = LocalChorusPalette.current.danger) }
+        row?.note?.let { Text(it, color = LocalChorusPalette.current.ink2) }
+    }
+    if (confirm) ConfirmDrawer("Remove this relationship?", null, "Remove", {
+        confirm = false; write("relationship.delete", link.id, JSONObject(), onClose)
+    }, { confirm = false }, danger = true)
 }
 
 /** Type, person, note and audience: one drawer; new types are made from the type row. */
@@ -239,8 +291,8 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
     error: String?, writable: Boolean, onAdvanced: (List<DualOp>, Boolean) -> Unit,
     onDismiss: () -> Unit, onTypes: () -> Unit, onSave: (String, JSONObject) -> Unit) {
     val p = LocalChorusPalette.current
-    // a dual is made in its own sheet, never as a plain pair
-    val types = model.relationshipTypes.filter { it.id != DualEdit.typeId(chorus) }
+    // Dual and Contains have dedicated editors. Keep both out of ordinary pairs.
+    val types = LocalRelationships.pickerTypes(model.relationshipTypes, chorus.device?.accountId)
     var typeId by remember { mutableStateOf(types.firstOrNull()?.id.orEmpty()) }
     var target by remember { mutableStateOf("") }
     var external by remember { mutableStateOf(false) }
@@ -292,7 +344,7 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
             Row(Modifier.clip(CircleShape).border(1.dp, p.line, CircleShape).clickable(role = Role.Button, onClick = onTypes)
                 .padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Glyph(R.drawable.ic_plus_circle, p.accent, 16.dp)
-                Text(if (types.isEmpty()) "New type" else "Types", color = p.accent, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
+                Text(if (model.relationshipTypes.none { it.id != DualEdit.typeId(chorus) }) "New type" else "Types", color = p.accent, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

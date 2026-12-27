@@ -1,5 +1,6 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.MemberDirectory
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -326,9 +327,12 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         onShareConsumed()
     }
     LaunchedEffect(chorus.device?.accountId) { pendingPrivateReply = null; carriedReply = null }
-    val here = Lineage.resolveEntries(model.lineage, model.current).filter { it.subjectType == "member" }.map { it.subjectId }
-    val keptRaw = remember(model, channel, space) { channel?.let { ChatManage.keptMembers(it, model, model.knownMemberIds) }.orEmpty() }
-    val replyClosed = remember(model.lineage, keptRaw) { Lineage.closedFor(model.lineage, keptRaw) != null }
+    val reactionFront = remember(model, chatRefresh) { MemberDirectory.frontingIds(model) }
+    val here = if (model.acting && channel != null) ChatSpeaker.authors(model, channel.id)
+        else Lineage.resolveEntries(model.lineage, model.current).filter { it.subjectType == "member" }.map { it.subjectId }
+    val replyClosed = remember(model, channel, threadParent, threadParentChannel, chatRefresh) {
+        channel?.let { ChatManage.closedUi(it, model, model.knownMemberIds, threadParent, threadParentChannel) } != null
+    }
     val keptTo = remember(model, channel, viewingAs, threadParent, threadParentChannel, chatRefresh) {
         channel?.let { ChatManage.inheritedSides(it, model, model.knownMemberIds, threadParent, threadParentChannel,
             viewingAs, threadParent?.let { parent -> mapOf(parent.id to parent) }.orEmpty()) }?.mine
@@ -956,7 +960,10 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         viewingAs, exclusionAncestors) }
     val closedForUs = channel?.let { ChatManage.closedUi(it, model, ownIds, threadParent, threadParentChannel) }
     val view = LocalView.current
-    val closedKey = closedForUs?.let { it.remapId ?: channel?.let { c -> ChatManage.keptMembers(c, model, ownIds, threadParent, threadParentChannel).joinToString(",") } }
+    val chatState = remember(model, channel, ownIds, threadParent, threadParentChannel, chatRefresh) {
+        channel?.let { ChatManage.privateChatState(it, model, ownIds, threadParent, threadParentChannel) }
+    }
+    val closedKey = closedForUs?.let { it.remapId ?: chatState?.closed?.memberIds?.joinToString(",") }
     var closedAnnouncement by remember { mutableStateOf(ChatManage.ClosedAnnouncementState()) }
     LaunchedEffect(channel?.id, closedKey) {
         val (nextState, announce) = ChatManage.nextClosedAnnouncement(closedAnnouncement, channel?.id, closedKey, closedForUs?.text.orEmpty())
@@ -967,6 +974,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         val parentVisible = threadParentChannel?.let { shownNow(it.id) } ?: false
         !parentVisible || !shownNow(channel.id)
     } else !shownNow(channel.id)
+    // who keeps it open (IDENTITY §4.5), only for those who may look at it now
+    val keptOpen = chatState?.keptOpen?.takeUnless { paneLocked }
+    val privateTo = keptOpen?.by ?: paneSides?.mine.orEmpty()
     val senderAccount = chorus.device?.accountId.orEmpty()
     val sendAncestors = remember(model, loadedHistory?.ancestors, threadParent) {
         loadedHistory?.ancestors.orEmpty() + listOfNotNull(threadParent).associateBy { it.id }
@@ -1034,7 +1044,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     fun infoSubtitle(c: garden.vayne.chorus.data.ChatChannel, s: ChatSpace): String? = when {
         closedForUs != null -> closedForUs.text
         paneLocked -> "Opens while its member is here"
-        paneSides != null -> if (paneSides.mine.isNotEmpty()) "Private · ${paneSides.mine.joinToString(" & ", transform = ::nameOf)}"
+        paneSides != null -> if (privateTo.isNotEmpty()) "Private · ${privateTo.joinToString(" & ", transform = ::nameOf)}"
             else "Private chat · ${dmPartner?.shownName ?: "Direct message"}"
         else -> null
     }
@@ -1095,7 +1105,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 speakerId = actingId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id; infoOpen = false; conversationOpen = true },
                 onLeft = { selectedSpace = ""; selectedChannel = ""; infoOpen = false; conversationOpen = false; refresh++ },
                 onFolders = { saveFolders(it) }, onNewFolder = { infoOpen = false; conversationOpen = false; foldersAt = it },
-                closedForUs = closedForUs, lockedOut = paneLocked)
+                closedForUs = closedForUs, keptOpen = keptOpen, lockedOut = paneLocked)
         } else if (expanded || pane == "conversation") Column(Modifier.weight(1f).fillMaxHeight()) {
         Row(Modifier.fillMaxWidth().background(p.surface), verticalAlignment = Alignment.CenterVertically) {
             val inThread = channel?.kind == "thread"
@@ -1120,7 +1130,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         partnerFront ?: specialLine ?: space?.let { spaceLabel(it, directory[it.id], chorus.device?.accountId.orEmpty()) }.orEmpty())
                 Text(typingLabel ?: if (closedForUs != null) (if (paneSides != null && !inThread) "Private chat · ${dmPartner?.shownName ?: "Direct message"}" else normalSubtitle)
                     else if (paneLocked) "Opens while its member is here"
-                    else if (paneSides != null && !inThread) (if (paneSides.mine.isNotEmpty()) "Private · ${paneSides.mine.joinToString(" & ", transform = ::nameOf)}"
+                    else if (paneSides != null && !inThread) (if (privateTo.isNotEmpty()) "Private · ${privateTo.joinToString(" & ", transform = ::nameOf)}"
                         else "Private chat · ${dmPartner?.shownName ?: "Direct message"}")
                     else normalSubtitle,
                     color = if (typingLabel != null || syncStatus != Status.Live) p.accent else p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2)
@@ -1315,7 +1325,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     onDelete = if (chorus.device?.accountId?.let { it == message.accountId } == true &&
                         heldMessages[message.id] == null) ({ deleting = message }) else null,
                     onReact = { emoji, on -> react(message, emoji, on) },
-                    reactors = reactors, here = here.toSet(), onReactAs = { emoji, change -> reactAs(message, emoji, change) },
+                    reactors = reactors, here = reactionFront, onReactAs = { emoji, change -> reactAs(message, emoji, change) },
                     showSender = groupStart, showAvatar = groupEnd, onStage = { stageSelection = listOf(message.id); staging = true },
                     quote = message.replyTo?.let { id -> messages.find { it.id == id } ?: everywhere[id] },
                     quoteElsewhere = message.replyTo?.let { id -> everywhere[id]?.takeIf { it.channelId != message.channelId } }
@@ -1855,7 +1865,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 speakerId = actingId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id },
                 onLeft = { selectedSpace = ""; selectedChannel = ""; refresh++ },
                 onFolders = { saveFolders(it) }, onNewFolder = { foldersAt = it },
-                closedForUs = closedForUs, lockedOut = paneLocked)
+                closedForUs = closedForUs, keptOpen = keptOpen, lockedOut = paneLocked)
         }
     }
     }

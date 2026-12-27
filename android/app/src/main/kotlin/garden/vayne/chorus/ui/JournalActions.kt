@@ -1,5 +1,6 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.MemberDirectory
 import android.content.Context
 import android.content.Intent
 import androidx.compose.animation.AnimatedContent
@@ -324,7 +325,7 @@ internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus,
                 onReacted?.invoke(who)
             }
         } }, readersSeeName = foreign || post.visibility != "private", large = large,
-        members = ours, here = model.current.filter { it.subjectType == "member" }.mapTo(HashSet()) { it.subjectId },
+        members = ours, here = MemberDirectory.frontingIds(model),
         onReactAs = { change -> write("Could not save the reactions. Try again.") {
             for (id in change.add) chorus.create("post.react", post.id, PostReactions.payload(post.id, id))
             for (id in change.remove) chorus.create("post.unreact", post.id, PostReactions.payload(post.id, id))

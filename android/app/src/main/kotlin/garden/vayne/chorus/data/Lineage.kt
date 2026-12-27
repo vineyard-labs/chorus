@@ -27,10 +27,12 @@ data class Byline(val ids: List<String>, val seps: List<String>, val recorded: L
  * twice, for everyone a change names at every time an answer can change, so no screen calls core
  * for a row. An account with no remaps has none of this. Only our own records are read (§4.8).
  */
-class Lineage private constructor(private val rows: String, val me: String, val at: Long, changes: List<Change>,
+class Lineage private constructor(private val rows: String, val me: String, private val maintainers: Map<String, String>, val at: Long, changes: List<Change>,
     private val ask: (String, String, Long, String) -> String) {
     /** Serialized projected remap tables for core entry points that read lineage alongside another rule. */
     internal val rawRows: String get() = rows
+    /** Whether a remap in the way names a maintainer (§4.5): core then answers for the chats. */
+    internal val hasMaintainer: Boolean get() = maintainers.isNotEmpty()
     /** One change of a remap that is not reversed. */
     data class Change(val remap: String, val entry: String, val mode: String, val from: List<String>, val to: List<String>,
         val effectiveAt: Long, val untilAt: Long?)
@@ -176,7 +178,12 @@ class Lineage private constructor(private val rows: String, val me: String, val 
     /** Remap id that ended [id]'s lineage when no current heir remains (`closed_for_us` notice link). */
     fun endedBy(id: String): String? = today[id]?.takeIf { it.ids.isEmpty() }?.why?.lastOrNull()?.first
 
-    /** §4.5: when all of our kept members in a chat ended with no live heirs, return them and the ending remap id. */
+    /** §4.5: who keeps a chat open, from core's reasons ([why]): the maintainer each named remap has, as they read now. */
+    internal fun maintainersIn(why: List<JSONObject>): List<String> = why.mapNotNull { it.optJSONObject("maintainer") }
+        .flatMap { maintainers[it.getString("remap")]?.let(::current).orEmpty() }.distinct()
+
+    /** §4.5: when all of our kept members in a chat ended with no live heirs, return them and the ending remap id. It
+     * knows nothing of a maintainer: only [ChatManage.privateChatState] asks it, and answers everyone else. */
     fun closedFor(mine: List<String>): ClosedChat? {
         val uniq = mine.distinct()
         if (uniq.isEmpty() || uniq.any { current(it).isNotEmpty() }) return null
@@ -207,7 +214,9 @@ class Lineage private constructor(private val rows: String, val me: String, val 
         fun closedLine(memberIds: List<String>, name: (String) -> String): String =
             "${andNames(memberIds.map(name))} ${if (memberIds.size == 1) "is" else "are"} no longer present"
 
-        fun closedFor(lineage: Lineage?, mine: List<String>): ClosedChat? = lineage?.closedFor(mine)
+        /** §4.5, for Chat info: "Kept open by Moss after Kai's remap." [by] is who the maintainer reads as now. */
+        fun keptOpenLine(by: List<String>, ended: List<String>, name: (String) -> String): String =
+            "Kept open by ${andNames(by.map(name))} after ${andNames(ended.map(name))}'s remap."
 
         /** Expand member entries in a front/presence pool through `Current` lineage, OR-ing `isPrimary`. */
         fun resolveEntries(lineage: Lineage?, entries: List<Entry>): List<Entry> {
@@ -266,7 +275,10 @@ class Lineage private constructor(private val rows: String, val me: String, val 
                 Change(remap, entry, f.optString("mode"), side("from"), side("to"), r.optLong("effective_at"),
                     if (r.isNull("until_at")) null else r.getLong("until_at"))
             }
-            return if (changes.none { it.from.isNotEmpty() }) null else Lineage(text, me, now, changes, ask)
+            if (changes.none { it.from.isNotEmpty() }) return null
+            val maintainers = live.filterValues { !it.isNull("maintainer_id") && it.optString("maintainer_id").isNotEmpty() }
+                .mapValues { (_, f) -> f.getString("maintainer_id") }
+            return Lineage(text, me, maintainers, now, changes, ask)
         }
 
         private fun strings(a: JSONArray): List<String> = List(a.length()) { a.getString(it) }

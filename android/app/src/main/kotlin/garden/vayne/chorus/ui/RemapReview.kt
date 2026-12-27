@@ -11,6 +11,16 @@ private fun <T> Set<T>.tick(item: T, on: Boolean) = if (on) this + item else thi
 internal fun chatGains(rows: List<JSONObject>) = rows.groupBy { it.getString("heir") }
     .mapValues { (_, gains) -> gains.distinctBy { it.getString("id") } }
 
+/** Chats nobody they list is left in: closed for us, or kept open by the maintainer (§4.5). Who that is stands under
+ * "Chats they join". */
+internal fun nobodyLeft(rows: List<JSONObject>) = rows.filter { it.optString("fate") in listOf("no_longer_present", "maintainer") }
+
+internal fun nobodyLeftLine(row: JSONObject, chat: String, names: (List<String>) -> String): String {
+    val ids = row.idsOf("members")
+    return "“$chat”: ${names(ids)} ${if (ids.size == 1) "is" else "are"} no longer present. " +
+        if (row.optString("fate") == "maintainer") "The temporary maintainer keeps this chat open." else "Nobody here will see this chat."
+}
+
 private fun LazyListScope.heading(text: String) = item { SectionLabel(text) }
 
 internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPreview, shown: (String?) -> Boolean,
@@ -69,7 +79,7 @@ internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPrev
         }
         if (short) DrawerButton("Show all ${rows.size}", { all = true }, ButtonKind.Quiet)
     }
-    val dangling = chatRows("dangling").filter { it.optString("fate") == "no_longer_present" }
+    val dangling = nobodyLeft(chatRows("dangling"))
     val dormant = d.changes.filter { it.mode == ChangeMode.dormant }.flatMap { it.from }.toSet()
     val leave = losses.filterKeys { it !in dormant }.mapValues { (_, rows) ->
         rows.filterNot { loss -> dangling.any { it.getString("id") == loss.getString("id") } }
@@ -78,10 +88,7 @@ internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPrev
     remapRows(leave.entries.toList()) { (id, rows) ->
         RemapText("${name(id)} will stop seeing: " + rows.joinToString { "“${chat(it.getString("id"))}”" } + ".")
     }
-    remapRows(dangling) {
-        val ids = it.idsOf("members")
-        RemapText("“${chat(it.getString("id"))}”: ${names(ids)} ${if (ids.size == 1) "is" else "are"} no longer present. Nobody here will see this chat.")
-    }
+    remapRows(dangling) { RemapText(nobodyLeftLine(it, chat(it.getString("id")), ::names)) }
     if (p.archives.isNotEmpty()) heading("Archive")
     remapRows(p.archives) { tick ->
         val id = tick.getString("member")

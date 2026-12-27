@@ -1,5 +1,6 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.MemberDirectory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -147,7 +148,7 @@ fun PollCard(chorus: Chorus, model: Model, parentId: String, member: String?,
         val had = ours.filter { option.id in model.polls.choices(parentId, it.id) }.mapTo(HashSet()) { it.id }
         val text = { ids: List<String> -> ids.mapNotNull { id -> poll.options.find { it.id == id }?.text }.joinToString(", ") }
         ManyMembersDrawer("Who picks “${option.text}”?", if (poll.multiple) "Their other choices stay" else "Moves each vote here",
-            ours, had, model.current.filter { it.subjectType == "member" }.mapTo(HashSet()) { it.subjectId }, { holding = null },
+            ours, had, MemberDirectory.frontingIds(model), { holding = null },
             { change ->
                 holding = null
                 val votes = ManyMembers.votes(poll, model.polls, parentId, ours.map { it.id }, option.id, had + change.add - change.remove.toSet())

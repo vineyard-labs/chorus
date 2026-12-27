@@ -68,7 +68,7 @@ internal fun SettingsScreen(chorus: Chorus, model: Model, page: SettingsPage, on
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (page) {
-                    SettingsPage.Advanced -> AdvancedPage(model, saver)
+                    SettingsPage.Advanced -> AdvancedPage(chorus, model, saver)
                     SettingsPage.Notifications -> NotificationsPage(chorus, model, saver)
                     SettingsPage.Privacy -> PrivacyPage(model, saver, routes)
                     SettingsPage.Data -> DataPage(chorus, model, routes, onOpen)
@@ -103,7 +103,7 @@ private fun rememberPrefSaver(chorus: Chorus): PrefSaver {
 
 /** The Advanced settings (DESIGN.md §6), grouped as the Figma forms are. */
 @Composable
-private fun AdvancedPage(model: Model, saver: PrefSaver) {
+private fun AdvancedPage(chorus: Chorus, model: Model, saver: PrefSaver) {
     val prefs = model.accountPrefs
     val on = !saver.busy
     SectionLabel("Chat")
@@ -126,6 +126,7 @@ private fun AdvancedPage(model: Model, saver: PrefSaver) {
         }
     }
     if (!model.isPerson) {
+        FrontingLayersSetting(chorus, model)
         SectionLabel("Notifications")
         FormCard {
             ToggleRow("Reply as the mentioned member", prefs.chatEnabled("reply_as_mentioned"), enabled = on) {

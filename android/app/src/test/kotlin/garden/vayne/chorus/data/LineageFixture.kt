@@ -20,7 +20,8 @@ object LineageFixture {
     fun nameOf(id: String) = names[id] ?: "Someone"
 
     class Change(val from: List<String>, val to: List<String>, val mode: String, val past: String? = null)
-    class Remap(vararg val changes: Change, val at: Long = DEC1, val until: Long? = null, val reversed: Boolean = false)
+    class Remap(vararg val changes: Change, val at: Long = DEC1, val until: Long? = null, val reversed: Boolean = false,
+        val maintainer: String? = null)
     class Op(val at: Long, val kind: String, val entity: String, val payload: JSONObject)
 
     fun remap(mode: String, from: String, vararg to: String, past: String? = null, at: Long = DEC1, until: Long? = null) =
@@ -40,7 +41,7 @@ object LineageFixture {
                     .put("past", c.past ?: if (c.to.isEmpty()) "keep" else "heirs").put("counts", "merged").put("handles", "keep")
             })
             ops += Op(NOW - DAY + i, "remap.create", remapId(i), JSONObject().put("effective_at", r.at).put("until_at", r.until ?: JSONObject.NULL)
-                .put("scope", "partial").put("entries", entries))
+                .put("scope", "partial").put("entries", entries).apply { r.maintainer?.let { put("maintainer", it) } })
             if (r.reversed) ops += Op(NOW - DAY / 2, "remap.reverse", remapId(i), JSONObject().put("reversed", true))
         }
         val rows = JSONArray((ops + more).mapIndexed { i, o ->
