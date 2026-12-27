@@ -45,7 +45,9 @@ private fun malformedMembership(fields: JSONObject): Boolean {
 
 private val configTables = listOf("system", "member", "member_group", "pref", "relationship_type", "relationship")
 
-internal fun hasRelationRows(p: JSONObject?): Boolean {
+/** Existing data keeps acting even on releases that cannot write it. */
+internal fun useResolver(p: JSONObject?, account: String?, lineage: Lineage?): Boolean {
+    if (lineage?.hasMaintainer == true || FrontingLayers.stored(p, account) != null) return true
     val rows = p?.optJSONObject("rows") ?: return false
     return rows.optJSONObject("relationship") != null && rows.optJSONObject("relationship_type") != null
 }
@@ -635,6 +637,14 @@ internal fun Model.countedAnswer() = if (acting) identity()?.counted(System.curr
 
 private fun JSONArray?.objects() = (0 until (this?.length() ?: 0)).mapNotNull { this?.optJSONObject(it) }
 
+internal fun Model.countedFronting(): Set<String> = if (acting) {
+    countedAnswer()?.optJSONObject("counted")?.optJSONArray("fronting").objects()
+        .mapTo(linkedSetOf()) { it.getString("member") }
+} else current.filter { it.subjectType == "member" && it.level in FrontingLayers.defaults }
+    .mapTo(linkedSetOf()) { it.subjectId }
+
+internal fun Model.accessViewers() = pool(viewerAccountId.orEmpty(), "access").map { it.getString("member") }
+
 internal fun Model.shownEntries(front: String, recorded: List<Entry>): List<Entry> {
     val answer = countedAnswer() ?: return recorded
     val hidden = answer.optJSONObject("hiddenFronts")?.ids(front).orEmpty()
@@ -662,7 +672,7 @@ internal fun Model.listedBeside(id: String) = countedAnswer()?.optJSONArray("lis
 internal fun Model.messageReasons(listed: Set<String>, reader: String?): List<String> {
     if (!acting) return emptyList()
     val allowed = audience(listed)
-    val readers = activeViewers(current, lineage) + listOfNotNull(reader)
+    val readers = accessViewers() + listOfNotNull(reader)
     return countedAnswer()?.optJSONObject("counted")?.optJSONObject("edges")?.optJSONArray("see_messages").objects()
         .filter { it.optString("from") in readers && it.optString("from") !in listed &&
             it.optString("from") in allowed && it.optString("to") in allowed }

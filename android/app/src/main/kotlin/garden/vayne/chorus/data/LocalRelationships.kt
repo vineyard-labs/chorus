@@ -14,6 +14,25 @@ data class RelationshipRow(val id: String, val otherId: String?, val name: Strin
 
 /** Account-local relationship rows and their profile labels. */
 object LocalRelationships {
+    private val containsIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun containsType(account: String?) = account?.let {
+        containsIds.getOrPut(it) { typeTemplates(it).getValue("contains").id }
+    }
+
+    internal fun pickerTypes(types: List<RelationshipType>, account: String?): List<RelationshipType> {
+        val dual = DualEdit.typeId(account)
+        val contains = containsType(account)
+        return types.filter { it.id != dual && it.id != contains }
+    }
+
+    private fun stableLink(account: String?, link: MemberRelationship, ends: JSONArray?): Boolean {
+        if (account == null || ends == null || link.typeId != containsType(account)) return false
+        return (0 until ends.length()).any {
+            val end = ends.optJSONObject(it)
+            end?.optString("kind") == "member" && link.id == uniffi.chorus_ffi.containsRowId(account, end.optString("id"))
+        }
+    }
+
     /** How many stored rows use type [typeId] (the type editor's Delete guard). Per type, never per member. */
     fun usesOfType(rows: List<MemberRelationship>, typeId: String): Int = rows.count { it.typeId == typeId }
 
@@ -115,6 +134,7 @@ object LocalRelationships {
             val opposite = v.getJSONArray("others").let { a -> List(a.length(), a::getJSONObject) }
             val groups = v.getBoolean("groups")
             val written = f?.optJSONArray("ends")
+            if (stableLink(model.viewerAccountId, link, written)) continue
             // a dual has its own sheet; only one of two members is edited here too, under Advanced
             val dual = written != null &&
                 RelationMore.fields(model.identityProjection, link.typeId, "relationship_type")?.optString("template") == "dual"

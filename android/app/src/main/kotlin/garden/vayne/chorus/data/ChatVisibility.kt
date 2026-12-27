@@ -19,7 +19,7 @@ fun memberVisible(
     if (message.visibilityMode != "members" || spaceKind != "internal") return true
     if (model?.acting == true) {
         val allowed = model.audience(message.visibleMemberIds)
-        return viewingAs in allowed || activeViewers(front, lineage).any { it in allowed }
+        return viewingAs in allowed || model.accessViewers().any { it in allowed }
     }
     if (lineage == null) {
         val raw = message.visibleMemberIds

@@ -6,6 +6,8 @@ import uniffi.chorus_ffi.identityPreviewRelation
 
 /** Editor wire adapter. Core owns the effect merge, warnings, and patch version selection. */
 internal object RelationMore {
+    fun reviewDevicesEnabled(enabled: List<String>) = enabled.any { it == "ident1" || it == "ident4" || it == "ident4m" }
+
     const val OFFLINE = "This can't be changed right now. Connect to your server and try again."
     const val MOVED = "This relationship started or ended while this was open. Open it again."
     const val CHANGED = "This relationship changed on another device. Open it again."

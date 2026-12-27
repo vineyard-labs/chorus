@@ -121,6 +121,32 @@ class ChatExclusionsTest {
         return snapshot
     }
 
+    @Test fun layerOnlyAccessControlsSearchAndPrivateChats() {
+        for (configured in listOf(false, true)) for (layer in listOf("present", "cocon")) {
+            val p = projection(emptyMap())
+            val rows = p.getJSONObject("rows")
+            rows.getJSONObject("pref").put("$ACCOUNT||identity.fronting_layers", prefRow(array(layer)))
+            rows.getJSONObject("channel").getJSONObject("general").getJSONObject("fields").put("member_ids", array("a"))
+            p.getJSONObject("fronts").getJSONObject(ACCOUNT).getJSONArray("current").getJSONObject(0).put("level", "present")
+            if (configured) {
+                val system = devicePresence(p, ACCOUNT)
+                val body = system.getJSONObject("fronts").getJSONObject(ACCOUNT)
+                body.put("authorship_layers", array("present"))
+                val resolved = fields("name" to "Body", "state" to "own", "effective" to body.getJSONArray("own"))
+                val front = fields("system" to system, "resolved" to fields(ACCOUNT to resolved))
+                p.put("front_systems", fields(ACCOUNT to front))
+            }
+            val model = Model.parse(p, ACCOUNT)
+            val visible = layer == "present"
+            assertEquals(visible, SearchVisibility(model, ACCOUNT).message(message(model, "mgeneral")))
+            assertEquals(visible, ChatOrganize.shown(model)("general"))
+            if (configured) assertEquals(listOf("a"), ChatSpeaker.speakers(model, "general", setOf("a")))
+            assertEquals(if (visible) setOf("a") else emptySet<String>(), MemberDirectory.frontingIds(model))
+            assertEquals(visible, memberVisible(message(model, "mgeneral").copy(visibilityMode = "members",
+                visibleMemberIds = setOf("a")), "internal", model.current, null, model = model))
+        }
+    }
+
     private fun editPayload(messageId: String, vararg segments: List<String>): JSONObject {
         val out = JSONArray()
         var offset = 0

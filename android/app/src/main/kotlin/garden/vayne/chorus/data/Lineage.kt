@@ -27,7 +27,7 @@ data class Byline(val ids: List<String>, val seps: List<String>, val recorded: L
  * twice, for everyone a change names at every time an answer can change, so no screen calls core
  * for a row. An account with no remaps has none of this. Only our own records are read (§4.8).
  */
-class Lineage private constructor(private val rows: String, val me: String, val at: Long, changes: List<Change>,
+class Lineage private constructor(private val rows: String, val me: String, internal val hasMaintainer: Boolean, val at: Long, changes: List<Change>,
     private val ask: (String, String, Long, String) -> String) {
     /** Serialized projected remap tables for core entry points that read lineage alongside another rule. */
     internal val rawRows: String get() = rows
@@ -266,7 +266,9 @@ class Lineage private constructor(private val rows: String, val me: String, val 
                 Change(remap, entry, f.optString("mode"), side("from"), side("to"), r.optLong("effective_at"),
                     if (r.isNull("until_at")) null else r.getLong("until_at"))
             }
-            return if (changes.none { it.from.isNotEmpty() }) null else Lineage(text, me, now, changes, ask)
+            if (changes.none { it.from.isNotEmpty() }) return null
+            val hasMaintainer = live.values.any { !it.isNull("maintainer_id") && it.optString("maintainer_id").isNotEmpty() }
+            return Lineage(text, me, hasMaintainer, now, changes, ask)
         }
 
         private fun strings(a: JSONArray): List<String> = List(a.length()) { a.getString(it) }

@@ -14,8 +14,7 @@ object MemberDirectory {
     data class Candidate(val member: Member, val inside: Boolean, val loops: Boolean)
 
     /** Members in the front as switched (D-102): a fronting subsystem's parts aren't counted. */
-    fun frontingIds(model: Model): Set<String> =
-        model.current.filter { it.subjectType == "member" }.mapTo(LinkedHashSet()) { it.subjectId }
+    fun frontingIds(model: Model): Set<String> = model.countedFronting()
 
     fun counts(model: Model, accountId: String?, everyone: Boolean = false): Counts {
         val active = MemberOrdering.eligible(model.members, accountId, false)

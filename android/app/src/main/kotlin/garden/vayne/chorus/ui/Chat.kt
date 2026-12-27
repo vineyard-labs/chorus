@@ -1,5 +1,6 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.MemberDirectory
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -326,7 +327,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         onShareConsumed()
     }
     LaunchedEffect(chorus.device?.accountId) { pendingPrivateReply = null; carriedReply = null }
-    val here = Lineage.resolveEntries(model.lineage, model.current).filter { it.subjectType == "member" }.map { it.subjectId }
+    val reactionFront = remember(model, chatRefresh) { MemberDirectory.frontingIds(model) }
+    val here = if (model.acting && channel != null) ChatSpeaker.authors(model, channel.id)
+        else Lineage.resolveEntries(model.lineage, model.current).filter { it.subjectType == "member" }.map { it.subjectId }
     val keptRaw = remember(model, channel, space) { channel?.let { ChatManage.keptMembers(it, model, model.knownMemberIds) }.orEmpty() }
     val replyClosed = remember(model.lineage, keptRaw) { Lineage.closedFor(model.lineage, keptRaw) != null }
     val keptTo = remember(model, channel, viewingAs, threadParent, threadParentChannel, chatRefresh) {
@@ -1315,7 +1318,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     onDelete = if (chorus.device?.accountId?.let { it == message.accountId } == true &&
                         heldMessages[message.id] == null) ({ deleting = message }) else null,
                     onReact = { emoji, on -> react(message, emoji, on) },
-                    reactors = reactors, here = here.toSet(), onReactAs = { emoji, change -> reactAs(message, emoji, change) },
+                    reactors = reactors, here = reactionFront, onReactAs = { emoji, change -> reactAs(message, emoji, change) },
                     showSender = groupStart, showAvatar = groupEnd, onStage = { stageSelection = listOf(message.id); staging = true },
                     quote = message.replyTo?.let { id -> messages.find { it.id == id } ?: everywhere[id] },
                     quoteElsewhere = message.replyTo?.let { id -> everywhere[id]?.takeIf { it.channelId != message.channelId } }

@@ -61,11 +61,13 @@ internal fun SendAsSheet(model: Model, channelId: String, members: List<Member>,
     val p = LocalChorusPalette.current
     val presence = Lineage.resolveEntries(model.lineage, ChatPresentation.presence(model, channelId)).filter { it.subjectType == "member" }
     val frontId = ChatSpeaker.frontOf(model, channelId)
-    val presentIds = if (model.namedFronts == null) presence.filter { it.level == "front" || it.level == "cocon" }.map { it.subjectId }.toSet()
+    val presentIds = if (model.acting) ChatSpeaker.authors(model, channelId).toSet()
+        else if (model.namedFronts == null) presence.filter { it.level == "front" || it.level == "cocon" }.map { it.subjectId }.toSet()
         else Lineage.resolveEntries(model.lineage, model.namedFronts.resolved[frontId]?.authorship.orEmpty().map { it.displayEntry() })
             .filter { it.subjectType == "member" }.map { it.subjectId }.toSet()
     val frontName = model.namedFronts?.fronts?.get(frontId)?.name ?: "Body"
-    val present = presence.filter { it.subjectId in presentIds }.mapNotNull { entry -> members.find { it.id == entry.subjectId } }
+    val present = if (model.acting) presentIds.mapNotNull { id -> members.find { it.id == id } }
+        else presence.filter { it.subjectId in presentIds }.mapNotNull { entry -> members.find { it.id == entry.subjectId } }
     ChorusSheet(onDismissRequest = onDismiss, containerColor = p.surface) {
         Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             Text("Send message as…", color = p.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,

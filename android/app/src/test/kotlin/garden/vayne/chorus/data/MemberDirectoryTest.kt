@@ -18,6 +18,12 @@ class MemberDirectoryTest {
             mapOf("g" to setOf("kai", "wren", "old"), "w" to setOf("moss"), "t" to setOf("fox", "kai")),
             current, null, emptyList(), accountPrefs = AccountPrefs(memberSubsystems = mapOf("garden" to "g", "wren" to "w")))
 
+    @Test fun defaultCountsOnlyFrontAndCoConscious() {
+        val m = model(listOf(Entry("member", "kai", "front", true), Entry("member", "fox", "present", false),
+            Entry("member", "moss", "cocon", false)))
+        assertEquals(setOf("kai", "moss"), MemberDirectory.frontingIds(m))
+    }
+
     @Test fun countsOwnActiveFrontingAndArchivedMembers() {
         val m = model(listOf(Entry("member", "kai", "front", true), Entry("member", "old", "front", false), Entry("group", "t", "front", false)))
         // guest belongs to another account; old is archived, so it fronts but isn't counted as fronting

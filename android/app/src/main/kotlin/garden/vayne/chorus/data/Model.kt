@@ -248,7 +248,7 @@ class Model(
     internal var identityEpoch: Long
         get() = answers.epoch
         set(value) { answers.epoch = value }
-    internal val acting = hasRelationRows(identityProjection)
+    internal val acting = useResolver(identityProjection, viewerAccountId, lineage)
 
     /** Only threads need this index. Keep the same live-parent precedence for every chat reader. */
     internal val threadParents by lazy {
@@ -615,7 +615,7 @@ class Model(
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
             val accountPrefs = AccountPrefs.fromProjection(p, accountId)
-            val chats = hasRelationRows(p) || accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() }
+            val chats = useResolver(p, accountId, read) || accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() }
             val key = identityInputs(p, accountId, chats)
             val inputs = previous?.takeIf { it.identityKey == key }?.authorshipProjection
                 ?.takeIf { !chats || sameParents(p, it) } ?: identitySnapshot(p, accountId, chats)

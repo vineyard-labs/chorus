@@ -13,18 +13,43 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+private suspend fun fetchReviewDevices(chorus: Chorus): JSONObject? = try {
+    chorus.authedCall("GET", "/me")
+} catch (e: CancellationException) { throw e }
+catch (_: Exception) { null }
+
 internal class ReviewDevices(val me: JSONObject, val token: String)
+
+/** A new plan must get its own warning result before Save becomes available.
+ * A failed device lookup is advisory, as in the other editors. */
+@Composable
+internal fun reviewedPlan(chorus: Chorus, plan: List<DualOp>): Boolean {
+    val enabled by chorus.enabledCaps.collectAsState()
+    val device = chorus.device?.deviceId ?: return false
+    val snapshot by produceState<ReviewDevices?>(null, device, enabled) {
+        val me = if (RelationMore.reviewDevicesEnabled(enabled)) fetchReviewDevices(chorus) else null
+        value = ReviewDevices(me ?: JSONObject(), chorus.newId())
+    }
+    val review = snapshot ?: return false
+    var lines by remember(review, plan) { mutableStateOf<List<String>?>(null) }
+    LaunchedEffect(review, plan) {
+        lines = if (!review.me.has("account")) emptyList() else try {
+            chorus.relationshipWarnings(review.me, review.token, plan)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { emptyList() }
+    }
+    for (line in lines.orEmpty()) Text(line, color = LocalChorusPalette.current.warn)
+    return lines != null
+}
 
 /** Fetch once per open sheet. Offline and incomplete drafts never prevent saving. */
 @Composable
 internal fun rememberReviewDevices(chorus: Chorus): ReviewDevices? {
     val enabled by chorus.enabledCaps.collectAsState()
     val device = chorus.device?.deviceId ?: return null
-    if ("ident4" !in enabled) return null
+    if (!RelationMore.reviewDevicesEnabled(enabled)) return null
     val me by produceState<JSONObject?>(null, device) {
-        try { value = chorus.authedCall("GET", "/me") }
-        catch (e: CancellationException) { throw e }
-        catch (_: Exception) { value = null }
+        value = fetchReviewDevices(chorus)
     }
     return remember(me) { me?.let { ReviewDevices(it, chorus.newId()) } }
 }

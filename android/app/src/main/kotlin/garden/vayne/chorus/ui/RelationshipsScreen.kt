@@ -239,8 +239,8 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
     error: String?, writable: Boolean, onAdvanced: (List<DualOp>, Boolean) -> Unit,
     onDismiss: () -> Unit, onTypes: () -> Unit, onSave: (String, JSONObject) -> Unit) {
     val p = LocalChorusPalette.current
-    // a dual is made in its own sheet, never as a plain pair
-    val types = model.relationshipTypes.filter { it.id != DualEdit.typeId(chorus) }
+    // Dual and Contains have dedicated editors. Keep both out of ordinary pairs.
+    val types = LocalRelationships.pickerTypes(model.relationshipTypes, chorus.device?.accountId)
     var typeId by remember { mutableStateOf(types.firstOrNull()?.id.orEmpty()) }
     var target by remember { mutableStateOf("") }
     var external by remember { mutableStateOf(false) }
@@ -292,7 +292,7 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, source: String, 
             Row(Modifier.clip(CircleShape).border(1.dp, p.line, CircleShape).clickable(role = Role.Button, onClick = onTypes)
                 .padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Glyph(R.drawable.ic_plus_circle, p.accent, 16.dp)
-                Text(if (types.isEmpty()) "New type" else "Types", color = p.accent, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
+                Text(if (model.relationshipTypes.none { it.id != DualEdit.typeId(chorus) }) "New type" else "Types", color = p.accent, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

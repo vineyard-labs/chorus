@@ -192,6 +192,11 @@ object ChatSpeaker {
         return previous.copy(members = previous.members.filter { it.id !in namedHere }, exclusions = exclusions)
     }
 
+    /** Already current. A second lineage pass would undo a swap. */
+    internal fun authors(model: Model, channelId: String): List<String> =
+        model.pool(frontOf(model, channelId) ?: model.viewerAccountId.orEmpty(), "authorship")
+            .sortedByDescending { it.optBoolean("primary") }.map { it.getString("member") }
+
     private val MODES = setOf("off", "front", "latch", "member", "members")
 
     fun payload(channelId: String, mode: String, memberId: String? = null, members: List<String> = emptyList()): JSONObject {
@@ -211,9 +216,7 @@ object ChatSpeaker {
     fun speakers(model: Model, channelId: String, writable: Set<String>): List<String> {
         val s = model.speakerDefaults[channelId] ?: SpeakerDefault()
         if (model.acting && s.mode == "front") {
-            val front = frontOf(model, channelId) ?: model.viewerAccountId.orEmpty()
-            return model.pool(front, "authorship").sortedByDescending { it.optBoolean("primary") }
-                .map { it.optString("member") }.filter { it in writable }
+            return authors(model, channelId).filter { it in writable }
         }
         val ids = when (s.mode) {
             "front" -> ChatPresentation.recorded(model, channelId).filter { it.subjectType == "member" && (it.level == "front" || it.level == "cocon") }
