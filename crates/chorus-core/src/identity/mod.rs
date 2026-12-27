@@ -105,6 +105,11 @@ impl Config {
     pub fn enabled_caps(&self) -> &'static [&'static str] {
         self.release_caps.unwrap_or(crate::sync::ENABLED_CAPS_FOR_RELEASE)
     }
+
+    /// Whether `id` is a member of ours who exists and is not deleted. An archived one is.
+    pub fn has_member(&self, id: &str) -> bool {
+        self.members.get(id).is_some_and(|m| !m.deleted)
+    }
 }
 
 fn default_limit() -> u8 {

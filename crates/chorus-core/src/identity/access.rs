@@ -824,7 +824,7 @@ fn listed_seeds(cfg: &Config, c: &Counted, chat: &str, own: &[&String]) -> (Pool
         }
     }
     if seeds.is_empty() {
-        for (member, why) in lineage::stand_in(&cfg.lineage, own, c.at) {
+        for (member, why) in lineage::stand_in(&cfg.lineage, &|id| cfg.has_member(id), own, c.at) {
             for reason in &why {
                 if !listed_why.contains(reason) {
                     listed_why.push(reason.clone());

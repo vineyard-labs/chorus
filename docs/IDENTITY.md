@@ -1044,7 +1044,11 @@ A reference is **dangling** when its Current reading is nobody (an `ended` entry
 - **With a maintainer** (`maintainer`, a member the remap may also create, owner: "a temporary
   member"): chat lists, member lists, sticky speakers and notification rules read the maintainer
   instead (`Reason::Maintainer`). Relation ends and composition parts never do: a maintainer must
-  not become someone's duality.
+  not become someone's duality. Only a member of ours who exists and is not deleted can stand in; an archived one
+  does as an archived listed member would. That is asked of the member the chain ends at, not of those on the way: one
+  who is gone may still read as somebody, or have ended naming another. A candidate who falls away leaves it to the
+  next generation, and with none left the chat is closed. One function answers it (core's `lineage::stand_in`), for
+  the chat, the preview and, on the server, notifications (`access::identity::chat_heirs`).
 - **Without one:**
   - an internal members' chat (D-097) that nobody of ours can see any more, listed or inside a
     listed subsystem, stays hidden for us, and Chat info says "Kai is no longer present";
