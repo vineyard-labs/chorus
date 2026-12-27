@@ -238,6 +238,8 @@ Scope is always `account:<account id>`. `op_ids` are taken one per op in that or
   Every front of the account is read, Body and named ones, deleted fronts too.
 - An account with named fronts writes `front.change {action: retract}` on the switch's front; one without (no `front_systems`)
   writes the legacy `front.retract`, with the op's own id as its entity (undo today takes another fresh id; either is fine to the server, the fixture has the op's own; `front: null` there).
+- `maintainer` (IDENTITY §4.5) is in the payload only when one is chosen and an entry is `ended`; otherwise there is no
+  such key, because the key alone makes the account need `ident4m`. No screen chooses one yet (`maintainer.json`).
 - A new member is created with `name`, the app's default colour `#C0694E` and `visibility: {"mode":"private"}`.
 - Core's calls: `Replica.remaps(account)` → `{"remaps": [Remap + "companions": [{id, kind, entity_id}]]}`, which is also
   what goes in the preview's `config.lineage`; `Replica.createBatch(ops, now)` → every op checked first, then all written,

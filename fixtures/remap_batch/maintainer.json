@@ -1,0 +1,140 @@
+{
+  "description": "Who looks after the chats of a member who ended (IDENTITY §4.5): `draft.maintainer`, a member id or null, and when it is in the payload. The sheet offers active members the remap doesn't change; a draft that names another is still written as it is.",
+  "cases": [
+    {
+      "name": "a maintainer for someone who ended",
+      "why": "§4.5: the draft's maintainer goes into the remap itself; it is no companion and changes no entry",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": [], "maintainer": "moss"},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "maintainer": "moss", "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    },
+    {
+      "name": "ended, with nobody chosen",
+      "why": "§4.5: no maintainer is no key, never null: an account that names nobody needs nothing new",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": [], "maintainer": null},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    },
+    {
+      "name": "the change is no longer an ending",
+      "why": "§4.5: somebody was chosen, then the change became another: a maintainer without an ended entry is left out",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": [], "maintainer": "moss"},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    },
+    {
+      "name": "one of several changes ended",
+      "why": "§4.5: one maintainer for the whole remap, as long as one entry is an ending",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["kai"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": [], "maintainer": "ash"},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}, {"entry": "e2", "archive": [{"member": "kai", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "member.archive", "scope": "account:acct", "entity_id": "kai", "payload": {}},
+          {"id": "op-3", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["kai"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "maintainer": "ash", "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2"]}}
+        ]
+      }
+    },
+    {
+      "name": "the maintainer is replaced in the same remap",
+      "why": "§4.5: written as chosen, and not refused: core reads the maintainer through the remap, so Ember looks after the chats",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": [], "maintainer": "moss"},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}, {"entry": "e2", "archive": [{"member": "moss", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "member.archive", "scope": "account:acct", "entity_id": "moss", "payload": {}},
+          {"id": "op-3", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "maintainer": "moss", "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2"]}}
+        ]
+      }
+    },
+    {
+      "name": "the maintainer ends in the same remap",
+      "why": "§4.5: written as chosen, and not refused: nobody can stand in, so the chats close as they would without one",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": [], "maintainer": "moss"},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}, {"entry": "e2", "archive": [{"member": "moss", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "member.archive", "scope": "account:acct", "entity_id": "moss", "payload": {}},
+          {"id": "op-3", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "maintainer": "moss", "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2"]}}
+        ]
+      }
+    }
+  ]
+}

@@ -36,7 +36,8 @@ class RemapV2Test {
             archive.keys().asSequence().associateWith { archive.getBoolean(it) },
             trash = answers.idsOf("trash").toSet(),
             split = data.rowsOf("entries").filter { it.optString("counts") == "split" }.map { it.getString("id") }.toSet(),
-            groups = answers.rowsOf("groups").map { it.getString("group") to it.getString("member") }.toSet())
+            groups = answers.rowsOf("groups").map { it.getString("group") to it.getString("member") }.toSet(),
+            maintainer = data.optional("maintainer"))
         val rows = i.getJSONObject("switches")
         val switches = rows.keys().asSequence().associateWith { key ->
             rows.rowsOf(key).map { CountedSwitch(it.getString("id"), it.optional("front"), it.getLong("at")) }

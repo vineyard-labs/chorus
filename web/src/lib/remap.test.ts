@@ -12,7 +12,7 @@ const root = new URL('../../../fixtures/remap_batch/', import.meta.url);
 const files = readdirSync(root).filter((f) => f.endsWith('.json')).sort();
 
 describe('the remap batches both apps write', () => {
-  it('finds every file', () => expect(files).toEqual(['dates.json', 'handles.json', 'local.json', 'modes.json', 'problems.json', 'reverse.json', 'swap.json']));
+  it('finds every file', () => expect(files).toEqual(['dates.json', 'handles.json', 'local.json', 'maintainer.json', 'modes.json', 'problems.json', 'reverse.json', 'swap.json']));
   for (const file of files)
     for (const c of (JSON.parse(readFileSync(new URL(file, root), 'utf8')) as { cases: Case[] }).cases)
       it(`${file}: ${c.name}`, () => {

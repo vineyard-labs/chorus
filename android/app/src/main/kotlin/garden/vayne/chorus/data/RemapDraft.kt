@@ -66,6 +66,8 @@ internal data class RemapDraft(
     val trash: Set<String> = emptySet(),
     val split: Set<String> = emptySet(),
     val groups: Set<Pair<String, String>> = emptySet(),
+    /** Who looks after the private chats of a member who ended (IDENTITY §4.5). No screen sets it yet. */
+    val maintainer: String? = null,
 ) {
     fun withChanges(entries: List<RemapChange>): RemapDraft {
         val used = entries.flatMapTo(HashSet()) { it.to }
@@ -163,6 +165,8 @@ internal data class RemapDraft(
         return JSONObject().put("scope", scope).put("root", root).put("effective_at", start).put("until_at", until)
             .put("entries", JSONArray(entries)).put("visibility", JSONObject().put("mode", "private"))
             .put("companion_ids", JSONArray(companions))
+            // only beside an ended entry, and no key at all when there is none
+            .apply { maintainer?.takeIf { changes.any { it.mode == ChangeMode.ended } }?.let { put("maintainer", it) } }
     }
 
     companion object {

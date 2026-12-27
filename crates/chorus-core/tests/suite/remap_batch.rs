@@ -35,7 +35,9 @@ fn real_ids(v: &Value) -> Value {
             .iter()
             .map(|(k, v)| {
                 let v = match (k.as_str(), v) {
-                    ("id" | "entity_id" | "root" | "target_op_id" | "member_id" | "subject_id", v) => one(v),
+                    ("id" | "entity_id" | "root" | "maintainer" | "target_op_id" | "member_id" | "subject_id", v) => {
+                        one(v)
+                    }
                     ("from" | "to", v @ Value::String(_)) => one(v), // a plan's handle move
                     ("from" | "to" | "companion_ids" | "trash" | "by", Value::Array(a)) => a.iter().map(one).collect(),
                     ("review_id", v) => item(v),
@@ -99,6 +101,16 @@ fn every_batch_is_accepted_whole_and_reads_back() {
         for key in ["effective_at", "scope", "entries"] {
             assert_eq!(m[key], create["payload"][key], "{name}: {key}");
         }
+        assert_eq!(m["maintainer"], create["payload"]["maintainer"], "{name}: maintainer");
+        assert!(create["payload"].get("maintainer").is_none_or(Value::is_string), "{name}: nobody is no key");
+        // naming one is what needs `ident4m`; no key needs nothing
+        let op: chorus_core::op::Op = serde_json::from_value(json!({"id": create["id"], "kind": "remap.create",
+            "v": chorus_core::op::event_version("remap.create", &create["payload"]), "scope": create["scope"],
+            "entity_id": create["entity_id"], "payload": create["payload"], "hlc": "000000000001-0000-00000001",
+            "device_at": 1}))
+        .unwrap();
+        let needs = chorus_core::sync::needs_for([&op], &[chorus_core::sync::CAP_IDENT4M]);
+        assert_eq!(!needs.is_empty(), create["payload"].get("maintainer").is_some(), "{name}: ident4m");
         assert_eq!(m["id"], create["entity_id"], "{name}");
         assert_eq!(m["reversed"], false, "{name}");
         // the manifest is everything written before the remap, and each is found again
@@ -126,7 +138,7 @@ fn a_plan_is_all_a_v2_remap_writes_beside_its_new_members() {
             assert_eq!(kinds, ["remap.create"], "{name}");
         }
     }
-    assert_eq!(planned, 2);
+    assert_eq!(planned, 3);
 }
 
 /// The held-changes fixtures of both apps (`fixtures/identity/held/`): each view is shaped as core's answer is (that

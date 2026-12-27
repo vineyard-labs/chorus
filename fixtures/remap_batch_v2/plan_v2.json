@@ -1064,6 +1064,28 @@
         "switches": {"wren": [{"id": "s1", "front": null, "at": 1764547200000}]}
       },
       "expect": {"error": "STALE"}
+    },
+    {
+      "name": "a maintainer beside a plan",
+      "why": "§4.5, D-548: the remap's own field, beside its plan and not in it",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "plan_mode": true,
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": [], "maintainer": "moss"},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "maintainer": "moss", "visibility": {"mode": "private"}, "companion_ids": [], "plan": {"edits": [{"kind": "member.archive", "entity_id": "wren", "payload": {}}], "trash": []}}}
+        ]
+      }
     }
   ]
 }

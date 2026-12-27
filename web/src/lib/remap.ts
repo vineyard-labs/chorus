@@ -28,6 +28,8 @@ export interface Draft {
   until_at: number | null;
   entries: Entry[];
   new_members: { id: string; name: string }[];
+  /** Who looks after the private chats of a member who ended (§4.5). No screen sets it yet. */
+  maintainer?: string | null;
 }
 
 export interface Answers {
@@ -213,6 +215,10 @@ export function problem(i: ProblemInput): string | null {
 export const payloadEntries = (entries: Entry[]): Record<string, unknown>[] =>
   entries.map((e) => ({ id: e.id, from: e.from, to: e.to, mode: e.mode, past: e.past, counts: e.counts, handles: e.handles }));
 
+/** The payload's maintainer: only beside an ended entry, and no key at all when there is none (§4.5). */
+const maintainerOf = (d: Draft): Record<string, unknown> =>
+  d.maintainer && d.entries.some((e) => e.mode === 'ended') ? { maintainer: d.maintainer } : {};
+
 const PRIVATE = { mode: 'private' };
 
 /** The one batch a confirmation writes (§4.11): companions, the remap that names them, then the
@@ -267,7 +273,7 @@ export function recordBatch(i: BatchInput): { ops: BatchOp[] } | { error: string
       ...(draft.until_at === null ? {} : { until_at: draft.until_at }),
       scope: draft.scope,
       ...(draft.scope === 'local' ? { root: draft.root } : {}),
-      entries: payloadEntries(draft.entries),
+      entries: payloadEntries(draft.entries), ...maintainerOf(draft),
       visibility: PRIVATE,
       companion_ids,
       ...(edits.length || trash.length ? { plan: { edits, trash } } : {}),
@@ -290,7 +296,7 @@ export function recordBatch(i: BatchInput): { ops: BatchOp[] } | { error: string
     ...(draft.until_at === null ? {} : { until_at: draft.until_at }),
     scope: draft.scope,
     ...(draft.scope === 'local' ? { root: draft.root } : {}),
-    entries: payloadEntries(draft.entries),
+    entries: payloadEntries(draft.entries), ...maintainerOf(draft),
     visibility: PRIVATE,
     companion_ids,
   });
