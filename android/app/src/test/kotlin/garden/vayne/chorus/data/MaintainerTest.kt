@@ -73,6 +73,12 @@ class MaintainerTest {
         assertEquals(kept(listOf(moss, ash), listOf(kai, ember), 0),
             state(model(chat(listOf(kai, ember, "theirs"), ends(kai, moss), ends(ember, ash)))))
         assertEquals(listOf(moss), state(model(chat(listOf(kai, ember), ends(kai, moss), ends(ember, moss)))).keptOpen?.by)
+        // moss became ash and wren, and kit shares with wren: wren stands there through both
+        val overlap = LineageFixture.Remap(LineageFixture.Change(listOf(moss), listOf(ash, f.wren), "replaced"),
+            LineageFixture.Change(listOf(f.kit), listOf(f.wren), "shared"))
+        val by = state(model(chat(listOf(kai, ember), ends(kai, moss), ends(ember, f.kit), overlap, here = f.wren))).keptOpen!!.by
+        assertEquals(setOf(ash, f.wren, f.kit), by.toSet())
+        assertEquals("$by", 3, by.size)
     }
 
     /** Their card can be in the same table as our members: it never counts as one of ours still being there. */
