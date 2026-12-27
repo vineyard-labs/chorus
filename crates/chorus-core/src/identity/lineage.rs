@@ -246,7 +246,10 @@ pub fn resolve_current(l: &Lineage, ids: &[String], at: i64) -> Vec<String> {
 /// Each ended member gives the maintainer of the remap that ended them (their last step), read as `Current` like any
 /// reference. Whoever has ended there too gives their own maintainer in turn, never a member already asked: two who
 /// maintain each other keep nothing open. Exclusions, audiences, rules, speakers and relation ends never ask this.
-pub fn stand_in(l: &Lineage, listed: &[&String], at: i64) -> Vec<(String, Vec<Reason>)> {
+///
+/// `there` says whether an id is a member of ours who exists and is not deleted ([`super::Config::has_member`]): only
+/// such a one can stand in. Ids on the way through remaps may be anything.
+pub fn stand_in(l: &Lineage, there: &dyn Fn(&str) -> bool, listed: &[&String], at: i64) -> Vec<(String, Vec<Reason>)> {
     let read = |id: &str| paths_and_why(l, id, 0, at, Reading::Current);
     let mut found: Paths = Vec::new();
     let mut ended: Paths = listed.iter().map(|id| ((*id).clone(), Vec::new())).collect();
@@ -274,7 +277,7 @@ pub fn stand_in(l: &Lineage, listed: &[&String], at: i64) -> Vec<(String, Vec<Re
             for (heir, steps) in heirs {
                 let path = path.iter().cloned().chain(steps).collect();
                 if !read(&heir).0.is_empty() {
-                    if !found.iter().any(|(id, _)| *id == heir) {
+                    if there(&heir) && !found.iter().any(|(id, _)| *id == heir) {
                         found.push((heir, path));
                     }
                 } else if asked.insert(heir.clone()) {

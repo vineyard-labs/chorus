@@ -169,6 +169,58 @@ fn the_maintainer_follows_remaps_and_never_returns_to_an_ended_member() {
     assert_eq!(kept(&config(vec![bounded]), &["kai"], 250), s(&["kai"]));
 }
 
+/// Only a member of ours who exists and is not deleted can stand in; whoever cannot leaves it to the next one.
+#[test]
+fn an_unavailable_maintainer_keeps_nothing_open() {
+    let without = |mut cfg: Config, gone: &str, how: &str| {
+        match how {
+            "unknown" => drop(cfg.members.remove(gone)),
+            "deleted" => cfg.members.get_mut(gone).unwrap().deleted = true,
+            _ => cfg.members.get_mut(gone).unwrap().archived = true,
+        }
+        cfg
+    };
+    let end = || remap("r", 100, &["kai"], Some("mox"));
+    for how in ["unknown", "deleted"] {
+        // the only candidate: closed for us in both kinds of chat, whoever is here
+        let cfg = without(config(vec![end()]), "mox", how);
+        assert!(kept(&cfg, &["kai"], 200).is_empty(), "{how}");
+        for space in ["dm", "internal"] {
+            let a = chat(&cfg, &chats(space, &["kai"]), &["mox"], 200);
+            assert!(a.closed_for_us && !a.visible && a.speakers.is_empty(), "{how}, {space}");
+        }
+        // beside another ended member whose chain goes one deeper: that one decides, whichever is asked first
+        let deeper = [remap("r2", 100, &["june"], Some("ned")), remap("r3", 150, &["ned"], Some("ivy"))];
+        let cfg = without(config(vec![end(), deeper[0].clone(), deeper[1].clone()]), "mox", how);
+        assert_eq!(kept(&cfg, &["kai", "june"], 200), s(&["ivy"]), "{how}");
+        assert_eq!(kept(&cfg, &["june", "kai"], 200), s(&["ivy"]), "{how}");
+        // on the way to somebody they may be gone: who they read as now is asked
+        let cfg = without(config(vec![end(), remap("r2", 200, &["mox>ned"], None)]), "mox", how);
+        assert_eq!(kept(&cfg, &["kai"], 300), s(&["ned"]), "{how}");
+        let cfg = without(config(vec![end(), remap("r2", 200, &["mox"], Some("ned"))]), "mox", how);
+        assert_eq!(kept(&cfg, &["kai"], 300), s(&["ned"]), "{how}");
+        // one of two heirs
+        let cfg = without(config(vec![end(), remap("r2", 200, &["mox>ivy,ned"], None)]), "ivy", how);
+        assert_eq!(kept(&cfg, &["kai"], 300), s(&["ned"]), "{how}");
+        // the preview says what the chat will do, not what the remap hoped for
+        let (presence, inputs) = (front(&[]), Default::default());
+        let m = Moment { at: 300, presence: &presence, reader: None };
+        let r: Remap = serde_json::from_value(end()).unwrap();
+        let p = identity::remap::preview(&without(config(vec![]), "mox", how), &m, &dm(&["kai"]), &inputs, &r);
+        let p = serde_json::to_value(p).unwrap();
+        assert_eq!((&p["dangling"][0]["fate"], &p["gains"]), (&json!("no_longer_present"), &json!([])), "{how}");
+        // and nobody is replaced there by whoever they are to read as from now on: the chat was closed
+        let r: Remap = serde_json::from_value(remap("r2", 200, &["mox>ned"], None)).unwrap();
+        let p = identity::remap::preview(&without(config(vec![end()]), "mox", how), &m, &dm(&["kai"]), &inputs, &r);
+        let p = serde_json::to_value(p).unwrap();
+        assert_eq!((&p["dangling"], p["gains"].as_array().unwrap().len()), (&json!([]), 1), "{how}: {p}");
+    }
+    // archived is no reason, as for a member the chat lists
+    let cfg = without(config(vec![end()]), "mox", "archived");
+    assert_eq!(kept(&cfg, &["kai"], 200), s(&["mox"]));
+    assert_eq!(kept(&cfg, &["mox"], 200), s(&["mox"]));
+}
+
 #[test]
 fn a_maintainer_takes_no_exclusion_rule_or_latch() {
     let mut cfg = config(vec![remap("r", 100, &["kai"], Some("mox"))]);

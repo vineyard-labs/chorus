@@ -914,6 +914,14 @@ competes with it, so it never takes the pref's group, an unlink never hides it a
 never restores it once deleted. The pref then acts as though no row were there and adds its own
 Contains link under the same id beside that row (R2a1 r5).
 
+**Whose switches count (S1a).** The link and the effects of the stable row are won by different writes: a pref copy
+never moves an explicit link, yet its effects win the row's by LWW-F. So the row's effects count only while the link
+is to the group they were written for, the `to` of the row's `ends` as last written by anyone, a pref copy included.
+For any other group the link is as its type ships it, whether the pref or an explicit write chose that group, and also
+when `ends` does not say. They count again once the link is back. Core has the one rule (`expand::link_group`, over
+`Relation.effects_for`); the server's loader and a device hand it the same stored fields: `ends` as last written
+beside `explicit_ends`.
+
 **Several members, one group (D-521).** Prefs are keyed by member, so two members may name the same
 group G (the halves of a dual sharing their subsystem, §5.4.1). Each migrates to its own stable row
 `contains:<m>`, and both rows act, because Contains is exclusive on the `from` side only (§5.3).
@@ -1044,7 +1052,11 @@ A reference is **dangling** when its Current reading is nobody (an `ended` entry
 - **With a maintainer** (`maintainer`, a member the remap may also create, owner: "a temporary
   member"): chat lists, member lists, sticky speakers and notification rules read the maintainer
   instead (`Reason::Maintainer`). Relation ends and composition parts never do: a maintainer must
-  not become someone's duality.
+  not become someone's duality. Only a member of ours who exists and is not deleted can stand in; an archived one
+  does as an archived listed member would. That is asked of the member the chain ends at, not of those on the way: one
+  who is gone may still read as somebody, or have ended naming another. A candidate who falls away leaves it to the
+  next generation, and with none left the chat is closed. One function answers it (core's `lineage::stand_in`), for
+  the chat, the preview and, on the server, notifications (`access::identity::chat_heirs`).
 - **Without one:**
   - an internal members' chat (D-097) that nobody of ours can see any more, listed or inside a
     listed subsystem, stays hidden for us, and Chat info says "Kai is no longer present";
@@ -1642,6 +1654,16 @@ value, the words it comes from, and the step that makes it act (§13.1):
 | Everyone inside shows as fronting with M | `shown` back | off | D-102 superseded D-092's display list |
 | Everyone inside counts for M's speakers, `@front`, reads, alerts | `present` back, chosen purposes | off | D-092: as switched |
 
+- **Turning a switch** writes the whole stable row as one unit (`fixtures/subsystem_switches`): the pref's member and
+  group as `ends`, every effect, and always `migration_source`, the pref's winning op. So it never chooses a link: a
+  move or an unlink that another device wrote meanwhile stands, and the switches wait for their own group (§3.6).
+  What is turned is `"inherit"` when the type already reads as asked, else `true` for on and `null` for off (off gives
+  nothing and vetoes nothing). Everything else is written exactly as the row had it, `false` and `null` told apart,
+  or `"inherit"` when the row's effects do not count.
+- **When it cannot be turned.** Core's `subsystem_link` says what the switches would act on, and both apps ask it
+  first: `{"group": id}`, the pref's, and they can be turned; `{"unlinked": true}`, a newer unlink or a group that is
+  gone; `{"relationship": id}`, another relationship decides it (an explicit move, a second Contains row of this
+  member, a row that is over, or something else at the stable id). Blocked, nothing is written.
 - **Cycles**: closure is monotone, so a containment cycle always settles and is shown as "closed
   cycle" in Advanced. Basic flows keep refusing to put someone inside a member who is inside them
   (D-092, `Subsystems.wouldLoop` and the web equivalent).
@@ -2979,7 +3001,8 @@ Fronting-and-Co-conscious rule and still holds the chats' ops. That is a reader 
 like `chat_exclude:*` (the other setting that hides chats): the first such value sets `ident1`,
 so every device below it becomes read-only and shows "Update Chorus" (§11.2), and the settings
 screen, before saving, names the account's devices whose last `hello` lacked `ident1` ("Phone
-will keep showing these chats until it updates"). As §0.20 says, the gate withholds nothing an
+will be read-only and keep showing these chats until it updates Chorus."; such a device gets this
+one line, also when it lacks another capability the change needs). As §0.20 says, the gate withholds nothing an
 old device already holds: until it updates it can still show what its own core shows, as for
 `chat_exclude:*` and every soft in-account rule (D-010, D-098). A value that keeps both layers
 (a wider one, or null) sets no level: an old device then shows no more than the setting allows,

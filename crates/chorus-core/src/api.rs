@@ -554,6 +554,13 @@ pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
     crate::identity::legacy_contains_id(account_id, member_id)
 }
 
+/// What a member's subsystem switches would act on ([`crate::identity::expand::subsystem_link`]); `null` when the
+/// pref names no subsystem. `projection` needs `member_group` beside the three tables a switch reads.
+pub fn subsystem_link(projection: &str, account: &str, member: &str, at: i64) -> Result<String, String> {
+    let cfg = crate::identity::device_config(&parse_value("projection", projection)?, account);
+    Ok(js(&crate::identity::expand::subsystem_link(&cfg, member, at)))
+}
+
 /// The shipped Dual type (IDENTITY §5.4.1): `{id, patches}`, the stable type id and the
 /// `reltype.set` payloads to write, in order, when the account has no such type yet.
 pub fn dual_template(account_id: &str) -> String {
@@ -1115,8 +1122,9 @@ impl JsonReplica {
     /// enqueueing edits or copying the replica's history across the bindings.
     ///
     /// Each capability is asked on its own (IDENTITY §11.1): one the server has, the account
-    /// doesn't need yet and these ops bring names the devices that lack that one. `ident1` says
-    /// what such a device goes on showing; the others that it can't write.
+    /// doesn't need yet and these ops bring names the devices that lack that one, each with one
+    /// line in the order of the account's devices. Without `ident1` it can't write and goes on
+    /// showing the chats; without only the others it can't write.
     pub fn relationship_warnings(&self, input: &str) -> Result<String, String> {
         use crate::sync::{CAP_IDENT1, CAP_IDENT4, CAP_IDENT4M};
         let v: Value = parse("relationship review", input)?;
@@ -1128,18 +1136,18 @@ impl JsonReplica {
         if !me["needs"].is_array() {
             return Ok("[]".into());
         }
-        let mut lagging: Vec<(&str, &str)> = Vec::new();
-        for cap in [CAP_IDENT4, CAP_IDENT4M, CAP_IDENT1] {
-            if has(&v["enabled"], cap) && !has(&me["needs"], cap) {
-                for d in me["devices"].as_array().into_iter().flatten() {
-                    if d["id"] != device
-                        && d["seal_blocked"] != true
-                        && !has(&d["caps"], cap)
-                        && let Some(name) = d["name"].as_str()
-                    {
-                        lagging.push((cap, name));
-                    }
-                }
+        let caps = &[CAP_IDENT1, CAP_IDENT4, CAP_IDENT4M];
+        let mut lagging: Vec<(&str, Vec<&str>)> = Vec::new();
+        for d in me["devices"].as_array().into_iter().flatten() {
+            let lacks: Vec<&str> = (caps.iter().copied())
+                .filter(|cap| has(&v["enabled"], cap) && !has(&me["needs"], cap) && !has(&d["caps"], cap))
+                .collect();
+            if d["id"] != device
+                && d["seal_blocked"] != true
+                && !lacks.is_empty()
+                && let Some(name) = d["name"].as_str()
+            {
+                lagging.push((name, lacks));
             }
         }
         if lagging.is_empty() {
@@ -1160,7 +1168,6 @@ impl JsonReplica {
         if planned.is_empty() {
             return Ok("[]".into());
         }
-        let caps = &[CAP_IDENT1, CAP_IDENT4, CAP_IDENT4M];
         let snapshot = v["snapshot"].as_str();
         let mut cache = self.2.borrow_mut();
         let clock = self.0.clock.last;
@@ -1196,13 +1203,16 @@ impl JsonReplica {
         let mut brings = needs_for_ops_with_prefix(context, &planned, caps);
         brings.retain(|cap| !cached.already_needed.contains(cap));
         let mut lines: Vec<String> = Vec::new();
-        for (cap, name) in lagging {
-            let line = if cap == CAP_IDENT1 {
-                format!("{name} will keep showing these chats until it updates.")
-            } else {
-                format!("{name} will be read-only until it updates Chorus.")
+        for (name, mut lacks) in lagging {
+            lacks.retain(|cap| brings.iter().any(|b| b == cap));
+            let line = match lacks.first() {
+                None => continue,
+                Some(&CAP_IDENT1) => {
+                    format!("{name} will be read-only and keep showing these chats until it updates Chorus.")
+                }
+                Some(_) => format!("{name} will be read-only until it updates Chorus."),
             };
-            if brings.iter().any(|b| b == cap) && !lines.contains(&line) {
+            if !lines.contains(&line) {
                 lines.push(line);
             }
         }

@@ -50,7 +50,8 @@ pub const CONTAINS_RELTYPE: &str = "contains";
 /// - 1: D-521's three-valued `RelType.exclusive` (it was a bool).
 /// - 2: D-537's four-state `EffectOverrides` on `Relation.effects`.
 /// - 3: D-200's timezone-bound explicit offset schedules and row conditions (R2b).
-pub const CONFIG_VERSION: i64 = 3;
+/// - 4: `Relation.effects_for`, the group a stable Contains row's effects were written for (S1a).
+pub const CONFIG_VERSION: i64 = 4;
 
 // ─── §1.2 inputs ─────────────────────────────────────────────────────────────
 
@@ -104,6 +105,11 @@ impl Config {
     /// The capabilities this resolution runs under (see [`Config::release_caps`]).
     pub fn enabled_caps(&self) -> &'static [&'static str] {
         self.release_caps.unwrap_or(crate::sync::ENABLED_CAPS_FOR_RELEASE)
+    }
+
+    /// Whether `id` is a member of ours who exists and is not deleted. An archived one is.
+    pub fn has_member(&self, id: &str) -> bool {
+        self.members.get(id).is_some_and(|m| !m.deleted)
     }
 }
 
@@ -1228,6 +1234,11 @@ pub struct Relation {
     /// Effect overrides, kept independently by LWW-F (§3.2, D-537). The per-subsystem switches are these.
     #[serde(default)]
     pub effects: EffectOverrides,
+    /// The group the effects of a stable Contains row were written for, where that is not the group its `ends`
+    /// name (§3.6): the effects count only while the link is to this one. `""` when it is not known, null when it
+    /// is the row's own. [`relation_from_fields`] sets it and [`expand`] asks it.
+    #[serde(default)]
+    pub effects_for: Option<String>,
     /// §9.2's relationship subset, interpreted only by [`condition`].
     #[serde(default)]
     pub condition: Option<Value>,
@@ -1260,6 +1271,7 @@ impl Default for Relation {
             deleted: false,
             priority: None,
             effects: EffectOverrides::default(),
+            effects_for: None,
             condition: None,
             created_seq: None,
             created_hlc: None,
