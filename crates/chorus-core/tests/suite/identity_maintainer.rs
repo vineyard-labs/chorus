@@ -39,7 +39,11 @@ fn dm(listed: &[&str]) -> Chats {
 }
 
 fn chats(space: &str, listed: &[&str]) -> Chats {
-    serde_json::from_value(json!({"c": {"id": "c", "kind": "member_dm", "space": space, "listed": listed}})).unwrap()
+    serde_json::from_value(chats_json(space, listed)).unwrap()
+}
+
+fn chats_json(space: &str, listed: &[&str]) -> Value {
+    json!({"c": {"id": "c", "kind": "member_dm", "space": space, "listed": listed}})
 }
 
 fn front(ids: &[&str]) -> Current {
@@ -234,6 +238,24 @@ fn preview_names_the_maintainer() {
     );
     let p = preview(&kept, remap("r2", 200, &["ivy"], Some("kai")));
     assert_eq!(p["conflicts"], json!([{"kind": "overlap", "remap": "r", "members": ["kai"]}]));
+}
+
+/// D-545: the effect preview looks only at what hangs together with the edited row; a chat kept by the maintainer
+/// hangs together with them, though it lists only the ended member.
+#[test]
+fn the_effect_preview_finds_a_chat_through_its_maintainer() {
+    let preview = |maintainer: Option<&str>| -> Value {
+        let cfg = config(vec![remap("r", 100, &["kai"], maintainer)]);
+        let (ty, row) = relation("ivy", "mox", json!({"see": "forward"}));
+        let mut cfg = json!({"config": cfg});
+        cfg["config"]["types"] = json!({"bond": ty});
+        let moment = json!({"at": 200, "names": {"c": "Kept room"}, "chats": chats_json("dm", &["kai"])});
+        let out = chorus_core::api::identity_preview_relation(&cfg.to_string(), &moment.to_string(), &row.to_string());
+        serde_json::from_str(&out.unwrap()).unwrap()
+    };
+    let open = preview(Some("mox"));
+    assert!(open["gains"].to_string().contains("Kept room"), "{open}");
+    assert!(!preview(None).to_string().contains("Kept room"));
 }
 
 /// Remaps of the six members at random, each perhaps with a maintainer.

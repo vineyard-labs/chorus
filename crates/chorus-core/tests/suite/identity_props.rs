@@ -586,6 +586,91 @@ proptest! {
     }
 }
 
+/// What every private chat answers, and stage 3 behind it, for `cfg` with `fronting` in Front.
+fn answers(cfg: &Config, listed: &[String], fronting: &[String]) -> (Value, Vec<access::ChatAccess>) {
+    let now = current(legacy_body(fronting.iter().map(|m| entry(m, "front", false)).collect()));
+    let resolved = identity::resolve(cfg, &Moment { at: 100, presence: &now, reader: None });
+    let counted = resolved.counted.value();
+    let chats: BTreeMap<String, Chat> = [("dm", SpaceKind::Dm), ("room", SpaceKind::Internal)]
+        .into_iter()
+        .map(|(id, space)| {
+            let kind = ChannelKind::MemberDm;
+            (id.to_string(), Chat { id: id.into(), kind, space, listed: Ok(listed.to_vec()), ..Default::default() })
+        })
+        .collect();
+    let chat = |id: &str| access::chat(cfg, counted, &chats.clone().into_iter().collect(), id, None);
+    (serde_json::to_value(counted).unwrap(), vec![chat("dm"), chat("room")])
+}
+
+/// A row's switches as the sheet writes them: absent, `null`, on and off.
+fn switches() -> impl Strategy<Value = identity::EffectOverrides> {
+    proptest::collection::vec(0usize..4, 6).prop_map(|picks| {
+        let mut out = serde_json::Map::new();
+        for (key, pick) in ["see", "act", "side", "posts", "present", "inseparable"].into_iter().zip(picks) {
+            let on = if key == "inseparable" { Value::Bool(true) } else { "back".into() };
+            let on = if key == "present" { serde_json::json!({"access": "back"}) } else { on };
+            let off = if key == "inseparable" { Value::Bool(false) } else { "off".into() };
+            if let Some(v) = [None, Some(Value::Null), Some(on), Some(off)][pick].clone() {
+                out.insert(key.into(), v);
+            }
+        }
+        serde_json::from_value(out.into()).unwrap()
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// §3.6 (S1a): when only the pref moved a member to another group, the row's switches change nothing:
+    /// the link is the shipped one.
+    #[test]
+    fn a_pref_only_move_leaves_the_switches_behind(
+        (cfg, _, listed, fronting) in containment_account(), switches in switches(),
+    ) {
+        let mut switched = cfg.clone();
+        for row in &mut switched.relations {
+            let moved = cfg.prefs.member_subsystem.get(&row.ends[0].id).is_some_and(|(group, clock, _)| {
+                row.link_clock.is_some_and(|c| *clock > c) && group.as_ref() != Some(&row.ends[1].id)
+            });
+            if moved {
+                row.effects = switches.clone();
+            }
+        }
+        prop_assert_eq!(answers(&switched, &listed, &fronting), answers(&cfg, &listed, &fronting));
+    }
+
+    /// §4.5 (I3m): over random subsystems, switches and remaps, maintainers change no answer of a chat that is not
+    /// otherwise closed, and nothing of stage 3.
+    #[test]
+    fn a_maintainer_enters_only_a_chat_that_is_otherwise_closed(
+        (mut cfg, _, listed, fronting) in containment_account(),
+        switches in proptest::collection::vec(switches(), 5),
+        remaps in proptest::collection::vec(
+            (0usize..5, proptest::option::of(0usize..5), proptest::option::of(0usize..5)), 1..6),
+    ) {
+        for (row, effects) in cfg.relations.iter_mut().zip(switches) {
+            row.effects = effects;
+        }
+        let remap = |(i, (from, to, maintainer)): (usize, &(usize, Option<usize>, Option<usize>))| {
+            serde_json::from_value::<identity::lineage::Remap>(serde_json::json!({
+                "id": format!("r{i}"), "effective_at": i, "maintainer": maintainer.map(|m| MEMBERS[m]),
+                "entries": [{"id": "e", "from": [MEMBERS[*from]], "to": to.map(|m| MEMBERS[m]).into_iter().collect::<Vec<_>>(),
+                    "mode": if to.is_some() { "replaced" } else { "ended" }}]})).unwrap()
+        };
+        cfg.lineage.remaps = remaps.iter().enumerate().map(remap).collect();
+        let mut bare = cfg.clone();
+        bare.lineage.remaps.iter_mut().for_each(|r| r.maintainer = None);
+        let ((counted, with), (plain, without)) =
+            (answers(&cfg, &listed, &fronting), answers(&bare, &listed, &fronting));
+        prop_assert_eq!(counted, plain);
+        for (new, old) in with.iter().zip(&without) {
+            if !old.closed_for_us {
+                prop_assert_eq!(new, old);
+            }
+        }
+    }
+}
+
 // ─── 3. Deliberate changes, named with their section ─────────────────────────
 
 /// §0.14/§1.4: the `access` pool is a D-085 purpose now. A configured selection replaces today's
