@@ -382,6 +382,24 @@ fn switches_turned_for_one_group_never_act_for_another() {
     for ops in orders(&[moved.to_vec(), vec![pref(4, hill)]].concat()) {
         assert_eq!(ask(&ops, hill), shipped, "a pref for the other group changes nothing about it");
     }
+    // the first Contains row of theirs is the one named, before their own link: the later ones give nothing
+    let mut r = JsonReplica::new("here", 1);
+    let mut more = [row(5, hill, json!({})), row(6, garden, json!({}))];
+    for (op, id) in
+        more.iter_mut().zip(["0190a000-0000-7000-8000-00000000fbbb", "0190a000-0000-7000-8000-00000000faaa"])
+    {
+        op["entity_id"] = json!(id);
+    }
+    r.absorb(&json!([base.as_slice(), &[pref(1, garden), flip(3)], &more].concat()).to_string(), "[]").unwrap();
+    let link = api::subsystem_link(&projection(&mut r).to_string(), account, member, 2_000_000).unwrap();
+    assert_eq!(link, r#"{"relationship":"0190a000-0000-7000-8000-00000000fbbb"}"#);
+    // a group that is gone links nobody, whoever won the link
+    let mut r = JsonReplica::new("here", 1);
+    let gone = op(5, "group.delete", Some(garden), 1, json!({}));
+    r.absorb(&json!([base.as_slice(), &[pref(1, garden), row(2, garden, json!({})), gone]].concat()).to_string(), "[]")
+        .unwrap();
+    let link = api::subsystem_link(&projection(&mut r).to_string(), account, member, 2_000_000).unwrap();
+    assert_eq!(link, r#"{"unlinked":true}"#);
     // a stored row that doesn't say what its effects were written for: as shipped
     let mut r = JsonReplica::new("here", 1);
     r.absorb(&json!([base.as_slice(), &moved].concat()).to_string(), "[]").unwrap();
