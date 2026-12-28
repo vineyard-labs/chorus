@@ -282,11 +282,26 @@ fn read_target_reachable(conn: &Connection, author: &str, id: &str) -> anyhow::R
     if !crate::visibility::message_accessible(conn, author, id)? {
         return Ok(false);
     }
-    let Some(channel) = message_channel(conn, id)?.map(|(c, _)| c).filter(|c| !c.is_empty()) else {
-        return Ok(false);
-    };
-    let home = crate::access::chain::channel_space(conn, &channel)?.unwrap_or_default();
-    Ok(!channel_lacks_view(conn, author, &home, &channel)?)
+    let Some((channel, _)) = message_channel(conn, id)? else { return Ok(false) };
+    Ok(!stored_chat_hidden(conn, author, &channel)?)
+}
+
+/// Whether `author` may not view the chat a stored message is in, whichever space that is; a message in no chat is
+/// hidden.
+fn stored_chat_hidden(conn: &Connection, author: &str, channel: &str) -> rusqlite::Result<bool> {
+    if channel.is_empty() {
+        return Ok(true);
+    }
+    let home = crate::access::chain::channel_space(conn, channel)?.unwrap_or_default();
+    channel_lacks_view(conn, author, &home, channel)
+}
+
+/// Whether the message `id` is another account's, in a chat `author` may not view. An unknown id is not.
+pub(crate) fn foreign_chat_hidden(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
+    match message_channel(conn, id)? {
+        Some((channel, sender)) if sender.as_deref() != Some(author) => stored_chat_hidden(conn, author, &channel),
+        _ => Ok(false),
+    }
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

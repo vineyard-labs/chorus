@@ -767,6 +767,233 @@ fn a_poll_vote_reads_a_message_exactly_as_rest_does() {
     assert_eq!(damaged_answer, unknown_answer, "a poll vote tells a hidden damaged row apart from an unknown id");
 }
 
+/// A write that names a message: (caller file, caller fn, surface, the op, whether an id the server never saw takes
+/// the hidden answer too). The op: kind, scope, entity, payload, from (the space, a chat the writer may write in, one
+/// of the writer's members, the message, a fresh id).
+type NamingWrite = fn(&str, &str, &str, &str, &str) -> (&'static str, String, String, serde_json::Value);
+
+fn in_space(space: &str) -> String {
+    format!("space:{space}")
+}
+
+/// The two exceptions of `docs/ACCESS.md` say `false`: a send with a fresh id is a new message (§2.3, the accepted
+/// create-only oracle), and a member's reference to an id still on its way passes (§6.3; a guest's does not).
+const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
+    (
+        "visibility.rs",
+        "related_write_refusal",
+        "message.send of an id already used",
+        |s, ch, me, m, _| {
+            (
+                "message.send",
+                in_space(s),
+                m.into(),
+                json!({"channel_id": ch, "authors": [me], "text": "x", "entities": []}),
+            )
+        },
+        false,
+    ),
+    (
+        "visibility.rs",
+        "related_write_refusal",
+        "message.forward of an id already used",
+        |s, ch, me, m, _| ("message.forward", in_space(s), m.into(), json!({"channel_id": ch, "authors": [me]})),
+        false,
+    ),
+    (
+        "visibility.rs",
+        "referenced_message_accessible",
+        "message.send reply_to",
+        |s, ch, me, m, new| {
+            let p = json!({"channel_id": ch, "authors": [me], "text": "x", "entities": [], "reply_to": m});
+            ("message.send", in_space(s), new.into(), p)
+        },
+        false,
+    ),
+    (
+        "visibility.rs",
+        "referenced_message_accessible",
+        "message.forward forward_of_id",
+        |s, ch, me, m, new| {
+            ("message.forward", in_space(s), new.into(), json!({"channel_id": ch, "authors": [me], "forward_of_id": m}))
+        },
+        false,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "reaction.add",
+        |s, _, me, m, _| {
+            let p = json!({"target_type": "message", "target_id": m, "emoji": "heart", "member_id": me});
+            ("reaction.add", in_space(s), m.into(), p)
+        },
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "reaction.remove",
+        |s, _, me, m, _| {
+            let p = json!({"target_type": "message", "target_id": m, "emoji": "heart", "member_id": me});
+            ("reaction.remove", in_space(s), m.into(), p)
+        },
+        true,
+    ),
+    ("perms.rs", "target_hold", "message.pin", |s, _, _, m, _| ("message.pin", in_space(s), m.into(), json!({})), true),
+    (
+        "perms.rs",
+        "target_hold",
+        "message.unpin",
+        |s, _, _, m, _| ("message.unpin", in_space(s), m.into(), json!({})),
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "message.edit",
+        |s, _, _, m, _| ("message.edit", in_space(s), m.into(), json!({"text": "x", "entities": []})),
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "message.delete",
+        |s, _, _, m, _| ("message.delete", in_space(s), m.into(), json!({})),
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "message.poll_close",
+        |s, ch, _, m, _| ("message.poll_close", in_space(s), m.into(), json!({"channel_id": ch})),
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "handover.ack",
+        |s, _, me, m, _| ("handover.ack", in_space(s), m.into(), json!({"member_id": me})),
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "channel.create of a thread",
+        |s, _, _, m, new| {
+            let p = json!({"space_id": s, "kind": "thread", "name": "t", "parent_message_id": m});
+            ("channel.create", in_space(s), new.into(), p)
+        },
+        true,
+    ),
+    (
+        "perms.rs",
+        "read_target_reachable",
+        "read.mark",
+        |s, ch, _, m, _| ("read.mark", in_space(s), ch.into(), json!({"channel_id": ch, "message_id": m})),
+        true,
+    ),
+    (
+        "polls.rs",
+        "vote_denied",
+        "poll.vote",
+        |_, _, me, m, _| ("poll.vote", String::new(), m.into(), json!({"member_id": me, "choices": ["y"]})),
+        true,
+    ),
+    (
+        "polls.rs",
+        "nudge_denied",
+        "poll.nudge",
+        |_, _, me, m, _| ("poll.nudge", String::new(), m.into(), json!({"member_ids": [me]})),
+        true,
+    ),
+];
+
+/// A message the writer may not see never answers as anything but hidden: public, aside, in a thread, in another
+/// space or in a damaged chat are one answer, and (but for the two exceptions of [`WRITE_ROWS`]) so is an id the
+/// server never saw. For a guest and for a member kept out of the chat.
+#[test]
+fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
+    let mut f = world();
+    let (alice, bob, carol) = (f.viewers[0].clone(), f.viewers[1].clone(), f.viewers[2].clone());
+    let space = f.space.clone();
+    let id_of = |list: &[(&'static str, String, [bool; 4])], name: &str| {
+        list.iter().find(|(n, ..)| *n == name).unwrap_or_else(|| panic!("{name}")).1.clone()
+    };
+    let (open, closed) = (id_of(&f.channels, "#open"), id_of(&f.channels, "#closed"));
+    let a_member: String =
+        f.w.c.query_row("SELECT id FROM member WHERE account_id = ?1", [&alice], |r| r.get(0)).unwrap();
+    let b_member: String =
+        f.w.c.query_row("SELECT id FROM member WHERE account_id = ?1", [&bob], |r| r.get(0)).unwrap();
+    let c_member = f.w.member(&carol, "Cedar");
+    let only_ours = json!({"visibility": {"mode": "members", "member_ids": [a_member]}});
+    let aside = |f: &mut Fixture, space: &str, ch: &str| {
+        let at = f.w.at();
+        f.w.say_at(&alice, space, ch, &[&a_member], "ours", at, only_ours.clone())
+    };
+    let rule = |f: &mut Fixture, space: &str, ch: &str, who: &str, allow: &[&str], deny: &[&str]| {
+        let p = json!({"target_type": "account", "target_id": who, "allow": allow, "deny": deny});
+        f.w.op(&alice, "channel.set_permission", &in_space(space), ch, p);
+    };
+    rule(&mut f, &space, &open, &carol, &["view", "send", "react", "pin", "thread"], &[]);
+    let in_closed = id_of(&f.messages, "message in #closed");
+    let closed_thread = f.w.channel(&alice, &space, "thread", "t", json!({"parent_message_id": in_closed}));
+    let mut hidden = vec![
+        ("public", in_closed),
+        ("aside", aside(&mut f, &space, &closed)),
+        ("public, in a thread", f.w.say(&alice, &space, &closed_thread, &[&a_member], "deeper")),
+        ("aside, in a thread", aside(&mut f, &space, &closed_thread)),
+    ];
+    // Another space of Alice's: Bob is in it but kept out of its #back, Carol is a guest of its #front only.
+    let other = f.w.space(&alice, "shared", "Elsewhere");
+    f.w.join(&alice, &other, &bob);
+    let front = f.w.channel(&alice, &other, "text", "front", json!({}));
+    let back = f.w.channel(&alice, &other, "text", "back", json!({}));
+    rule(&mut f, &other, &front, &carol, &["view"], &[]);
+    rule(&mut f, &other, &back, &bob, &[], &["view"]);
+    hidden.push(("public, in another space", f.w.say(&alice, &other, &back, &[&a_member], "back")));
+    hidden.push(("aside, in another space", aside(&mut f, &other, &back)));
+    let fresh = f.w.id();
+
+    let mut wrong = Vec::new();
+    for (who, me) in [(&bob, &b_member), (&carol, &c_member)] {
+        let guest = who == &carol;
+        for (file, func, surface, write, unknown_too) in WRITE_ROWS {
+            let mut answers: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
+            let mut targets: Vec<(&str, &String)> = hidden.iter().map(|(n, m)| (*n, m)).collect();
+            if *unknown_too || (guest && *func == "referenced_message_accessible") {
+                targets.push(("unknown", &fresh));
+            }
+            for (name, m) in targets {
+                let new = f.w.id();
+                let (kind, scope, entity, payload) = write(&space, &open, me, m, &new);
+                let scope = if scope.is_empty() { format!("account:{who}") } else { scope };
+                answers.entry(f.w.refusal(who, kind, &scope, &entity, payload)).or_default().push(name);
+            }
+            if answers.len() != 1 {
+                let who = if guest { "guest" } else { "member" };
+                wrong.push(format!("{who}: {file}::{func} {surface}: {answers:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "a write tells hidden messages apart:\n{}", wrong.join("\n"));
+
+    // Whoever may view the chat is still told what is wrong.
+    let mine = id_of(&f.messages, "member's message");
+    let theirs = id_of(&f.messages, "public message");
+    let private = id_of(&f.messages, "aside");
+    let before = id_of(&f.messages, "message from before the guest");
+    let mut again = |who: &str, me: &str, m: &str| {
+        let p = json!({"channel_id": open, "authors": [me], "text": "x", "entities": []});
+        f.w.refused(who, "message.send", &in_space(&space), m, p)
+    };
+    assert_eq!(again(&bob, &b_member, &mine), "that message already exists");
+    for (who, me) in [(&bob, &b_member), (&carol, &c_member)] {
+        assert_eq!(again(who, me, &theirs), "that message belongs to another account");
+        assert_eq!(again(who, me, &private), "that item is private");
+    }
+    assert_eq!(again(&carol, &c_member, &before), "that item is private", "older than the let-in reads like an aside");
+}
+
 /// D-443 caller matrix for I3f (access through lineage): drives every server consumer surface over
 /// one world across three states — before remap (original `wren`), after `replaced` (heir `ember`),
 /// and after `ended` (closed for us) — asserting every surface gives the exact labelled answer.

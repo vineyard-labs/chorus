@@ -452,7 +452,9 @@ Run only on targets that passed G2–G4 (§2.3 answers the others):
 
 - **Create-only**: a `message.send`/`forward` (or `channel.create`) with a new op id on an
   existing entity is refused ("that message already exists", "a message's channel cannot be
-  changed", "that message belongs to another account"), after `view` on the stored channel (D3 r8).
+  changed", "that message belongs to another account"), after `view` on the stored channel (D3 r8),
+  in whichever space that is (ACCESS-1c: before, an id used in another space's hidden chat was answered
+  "in another space" when public and "that item is private" when not).
   Exact retries are answered by op id first. A channel's `space_id`, `kind`, `parent_message_id`,
   `special` and root never change.
 - **Same space**: a target in another space is refused (`perms::foreign_space`); a message or

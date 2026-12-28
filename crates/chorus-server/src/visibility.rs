@@ -266,6 +266,13 @@ pub fn related_write_refusal(
         {
             return Ok(Some(Channel));
         }
+        // an id already used in a chat the author may not view, of this space or another: the permission text,
+        // before anything about the message (§2.3), so public, aside and erased ones there read alike
+        if let Some(mid) = o.entity()
+            && crate::perms::foreign_chat_hidden(conn, author, mid)?
+        {
+            return Ok(Some(Channel));
+        }
         // the message this op (re)sends: an unknown id is a fresh send (left to the channel and
         // message rules), while another account's live or erased message fails here the same way
         // (round 6 finding 2) so a repeat send never learns that a private aside was purged.
