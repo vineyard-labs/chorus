@@ -1220,10 +1220,14 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
             }
             one_of("target_type", &["role", "account"], true)?;
             nonempty("target_id")?;
-            // invite and history are whole-space permissions (D-133)
-            let space = op.kind == "space.set_permission";
+            // invite and history are whole-space permissions (D-133), but for a guest's history (D-454)
+            let place = match (op.kind.as_str(), p.get("target_type").and_then(Value::as_str)) {
+                ("space.set_permission", _) => crate::perms::OverrideFor::Space,
+                (_, Some("account")) => crate::perms::OverrideFor::ChannelAccount,
+                _ => crate::perms::OverrideFor::ChannelRole,
+            };
             for key in ["allow", "deny"] {
-                if let Some(why) = crate::perms::list_problem(p.get(key), space) {
+                if let Some(why) = crate::perms::list_problem(p.get(key), place) {
                     return bad(&format!("{key} {why}"));
                 }
             }
@@ -1750,7 +1754,15 @@ mod tests {
         };
         assert!(perm("space.set_permission", json!(["history", "invite", "attach"])).is_ok());
         assert!(perm("channel.set_permission", json!(["attach", "poll", "aside"])).is_ok());
-        assert!(perm("channel.set_permission", json!(["history"])).is_err(), "history is space-wide");
+        assert!(perm("channel.set_permission", json!(["history"])).is_err(), "a role's history is space-wide");
+        // D-454: on one channel, only for one account (the guest floor)
+        let account = |allow: Value, deny: Value| {
+            let target = json!({"target_type": "account", "target_id": new_id(1, [8; 10]), "allow": allow, "deny": deny});
+            validate_new(&op("channel.set_permission", &space, target))
+        };
+        assert!(account(json!(["view", "history"]), json!([])).is_ok());
+        assert!(account(json!(["view"]), json!(["history"])).is_ok());
+        assert!(account(json!(["view", "invite"]), json!([])).is_err(), "invite stays space-wide");
         assert!(perm("space.set_permission", json!(["rename"])).is_err());
         let share = |p: Value| validate_new(&op("space.set_sharing", &space, p));
         assert!(share(json!({"member_names": false})).is_ok());

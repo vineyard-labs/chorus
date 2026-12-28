@@ -23,8 +23,14 @@ use serde_json::Value;
 pub const PERMISSIONS: &[&str] =
     &["view", "send", "react", "thread", "pin", "manage", "attach", "poll", "aside", "invite", "history"];
 
-/// Permissions that exist only for a whole space (never on a channel override).
+/// Permissions that exist only for a whole space. A channel override can carry neither, but for one:
+/// [`GUEST_HISTORY`].
 pub const SPACE_ONLY: &[&str] = &["invite", "history"];
+
+/// `history` on a channel override for one account (D-454): whether a **guest** reads messages from before they were
+/// let in there. It is the guest floor only: a present member's `history` is the space levels' ([`resolve`] never
+/// reads it from a channel).
+pub const GUEST_HISTORY: &str = "history";
 
 /// The permissions D-133 added that every role already had in practice before it (sending files,
 /// polls and asides, reading history): every role starts with them, so no existing space narrows.
@@ -141,9 +147,27 @@ pub fn allowed(l: &Levels) -> Vec<&'static str> {
     PERMISSIONS.iter().copied().filter(|p| can(l, p)).collect()
 }
 
+/// Whom and what a `channel.set_permission` / `space.set_permission` override is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverrideFor {
+    /// The whole space, for a role or an account.
+    Space,
+    /// One channel, for a role.
+    ChannelRole,
+    /// One channel, for one account: also [`GUEST_HISTORY`].
+    ChannelAccount,
+}
+
 /// Why a `channel.set_permission` / `space.set_permission` list is invalid, if it is.
-pub fn list_problem(v: Option<&Value>, space: bool) -> Option<String> {
-    let ok = |p: &str| PERMISSIONS.contains(&p) && (space || !SPACE_ONLY.contains(&p));
+pub fn list_problem(v: Option<&Value>, place: OverrideFor) -> Option<String> {
+    let ok = |p: &str| {
+        PERMISSIONS.contains(&p)
+            && match place {
+                OverrideFor::Space => true,
+                OverrideFor::ChannelRole => !SPACE_ONLY.contains(&p),
+                OverrideFor::ChannelAccount => !SPACE_ONLY.contains(&p) || p == GUEST_HISTORY,
+            }
+    };
     match v {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) if a.iter().all(|x| x.as_str().is_some_and(ok)) => None,
@@ -208,13 +232,18 @@ mod tests {
         assert!(allowed(&l).is_empty());
         l.channel.account = lv(&["view", "attach"], &[]);
         assert_eq!(allowed(&l), ["view", "attach"]);
+        l.channel.account = lv(&["view", "history"], &[]);
+        assert_eq!(allowed(&l), ["view"], "the guest floor is not the space's `history` (D-454)");
     }
 
     #[test]
     fn lists_are_checked_per_place() {
-        assert!(list_problem(Some(&json!(["view", "history"])), true).is_none());
-        assert!(list_problem(Some(&json!(["history"])), false).is_some(), "history is space-only");
-        assert!(list_problem(Some(&json!(["rename"])), true).is_some());
-        assert!(list_problem(None, false).is_none());
+        use OverrideFor::{ChannelAccount, ChannelRole, Space};
+        assert!(list_problem(Some(&json!(["view", "history"])), Space).is_none());
+        assert!(list_problem(Some(&json!(["history"])), ChannelRole).is_some(), "a role's history is space-only");
+        assert!(list_problem(Some(&json!(["view", "history"])), ChannelAccount).is_none(), "a guest's (D-454)");
+        assert!(list_problem(Some(&json!(["invite"])), ChannelAccount).is_some());
+        assert!(list_problem(Some(&json!(["rename"])), Space).is_some());
+        assert!(list_problem(None, ChannelRole).is_none());
     }
 }
