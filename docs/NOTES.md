@@ -437,6 +437,9 @@
   ours at opt 1) takes an edit to a test result in 24 s (server) or 27 s (core), against 119 s and 178 s on
   `gate`, all measured on a busy machine.
 - The first `iter` build of a checkout takes 20 minutes with 3 or more jobs, an hour with 2 (2026-12-28), and 7 GB of disk. `iter` is never for timing tests.
+- Never put a time limit around a build. One killed half-way (2026-12-29) left the next link of `chorus-server` with
+  unresolved `anon.*.llvm.*` symbols (LNK2019, LNK1120): half-written incremental state, not your code. The run after
+  it recompiled the crate.
 - Editing a file while its crate compiles can store the old code under the new text's key (below, R2a2).
   To rule the cache out, rebuild with `RUSTC_WRAPPER` empty.
 
