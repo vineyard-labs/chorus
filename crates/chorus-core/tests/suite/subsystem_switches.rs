@@ -170,12 +170,24 @@ fn every_flip_is_one_unit_core_takes_and_does_what_the_switch_says() {
             if row["type_id"] != contains && !row.is_null() {
                 continue; // no link of theirs at all: it only sits where the row would be
             }
-            // what a switch wrote on the link's own row would do nothing: another row answers, or none
-            assert!(!acts(&f, &before, member, group, &bridge, now).1.contains(&bridge), "{name}");
-            if let Some(id) = blocked["relationship"].as_str().filter(|_| row["until_at"].is_null()) {
-                let ends = if row["explicit_ends"].is_null() { &row["ends"] } else { &row["explicit_ends"] };
-                let to = list(ends).iter().find(|e| e["role"] == "to").unwrap()["id"].as_str().unwrap();
-                assert_eq!(acts(&f, &before, member, to, id, now).1, [id], "{name}: the row that wins");
+            // what a switch wrote on the link's own row would do nothing: another row answers, or none, or that row as
+            // its type ships it
+            let in_force = row["until_at"].is_null() && row["since_at"].is_null();
+            let Some(id) = blocked["relationship"].as_str().filter(|_| in_force) else {
+                // (another row that is yet to begin leaves the link as it is until then)
+                let later = blocked["relationship"].as_str().is_some_and(|id| id != bridge);
+                assert_eq!(acts(&f, &before, member, group, &bridge, now).1.contains(&bridge), later, "{name}");
+                continue;
+            };
+            let ends = if row["explicit_ends"].is_null() { &row["ends"] } else { &row["explicit_ends"] };
+            let end = |role: &str| list(ends).iter().find(|e| e["role"] == role).unwrap()["id"].as_str().unwrap();
+            let (state, rows) = acts(&f, &before, end("from"), end("to"), id, now);
+            assert_eq!(rows, [id], "{name}: the row that wins");
+            if id == bridge {
+                assert!(
+                    list(&f["switches"]).iter().all(|s| state[s["switch"].as_str().unwrap()] == s["default"]),
+                    "{name}: {state:?}"
+                );
             }
             continue;
         }
@@ -382,6 +394,38 @@ fn switches_turned_for_one_group_never_act_for_another() {
     for ops in orders(&[moved.to_vec(), vec![pref(4, hill)]].concat()) {
         assert_eq!(ask(&ops, hill), shipped, "a pref for the other group changes nothing about it");
     }
+    // Switches act only on a link the pref decides. A newer move that says something of its own, sparse, takes nothing
+    // of the switches along; neither does one to the same group, and the pref brings that one's back.
+    let grants = row(2, garden, json!({"migration_source": "0190a000-0000-7000-8000-00000000f001", "see": "forward"}));
+    for ops in orders(&[pref(1, garden), grants.clone(), row(3, hill, json!({"act": "forward"}))]) {
+        assert_eq!(ask(&ops, hill), shipped, "a sparse move is as its type ships it");
+    }
+    let same = [pref(1, garden), flip(2), row(3, garden, json!({}))];
+    for ops in orders(&same) {
+        assert_eq!(ask(&ops, garden), shipped, "the row's own write decides the link");
+    }
+    for ops in orders(&[same.to_vec(), vec![pref(4, garden)]].concat()) {
+        assert_eq!(ask(&ops, garden), turned, "chosen again");
+    }
+    // another member's link at the row's id, older and newer than the flip: it never gets what the flip grants, and
+    // the pref's own link beside it is as shipped
+    let kai = base.iter().find(|o| o["payload"]["name"] == "Kai").unwrap()["entity_id"].as_str().unwrap();
+    let foreign = |n| {
+        let mut op = row(n, hill, json!({}));
+        op["payload"]["ends"][0]["id"] = json!(kai);
+        op
+    };
+    let of = |ops: &[Value], member: &str, group: &str| {
+        let mut r = JsonReplica::new("here", 1);
+        r.absorb(&json!([base.as_slice(), ops].concat()).to_string(), "[]").unwrap();
+        acts(&f, &projection(&mut r), member, group, &bridge, 2_000_000).0
+    };
+    for n in [2, 4] {
+        for ops in orders(&[pref(1, garden), foreign(n), flip(3)]) {
+            assert_eq!(of(&ops, kai, hill), shipped, "the foreign pair, written at {n}");
+            assert_eq!(ask(&ops, garden), shipped, "the pref's link beside it");
+        }
+    }
     // the first Contains row of theirs is the one named, before their own link: the later ones give nothing
     let mut r = JsonReplica::new("here", 1);
     let mut more = [row(5, hill, json!({})), row(6, garden, json!({}))];
@@ -393,13 +437,21 @@ fn switches_turned_for_one_group_never_act_for_another() {
     r.absorb(&json!([base.as_slice(), &[pref(1, garden), flip(3)], &more].concat()).to_string(), "[]").unwrap();
     let link = api::subsystem_link(&projection(&mut r).to_string(), account, member, 2_000_000).unwrap();
     assert_eq!(link, r#"{"relationship":"0190a000-0000-7000-8000-00000000fbbb"}"#);
-    // a group that is gone links nobody, whoever won the link
-    let mut r = JsonReplica::new("here", 1);
+    // a group that is gone links nobody; the row's own write is named until it is removed
     let gone = op(5, "group.delete", Some(garden), 1, json!({}));
-    r.absorb(&json!([base.as_slice(), &[pref(1, garden), row(2, garden, json!({})), gone]].concat()).to_string(), "[]")
-        .unwrap();
-    let link = api::subsystem_link(&projection(&mut r).to_string(), account, member, 2_000_000).unwrap();
-    assert_eq!(link, r#"{"unlinked":true}"#);
+    let removed = op(6, "relationship.delete", Some(&bridge), 1, json!({}));
+    let blocks = json!({"relationship": bridge});
+    let decided = [pref(1, garden), row(2, garden, json!({})), gone.clone(), removed];
+    for (ops, says) in [
+        (&[pref(1, garden), flip(2), gone][..], json!({"unlinked": true})),
+        (&decided[..3], blocks),
+        (&decided[..], json!({"unlinked": true})),
+    ] {
+        let mut r = JsonReplica::new("here", 1);
+        r.absorb(&json!([base.as_slice(), ops].concat()).to_string(), "[]").unwrap();
+        let link = api::subsystem_link(&projection(&mut r).to_string(), account, member, 2_000_000).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&link).unwrap(), says);
+    }
     // a stored row that doesn't say what its effects were written for: as shipped
     let mut r = JsonReplica::new("here", 1);
     r.absorb(&json!([base.as_slice(), &moved].concat()).to_string(), "[]").unwrap();

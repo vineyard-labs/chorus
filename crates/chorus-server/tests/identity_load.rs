@@ -477,14 +477,16 @@ fn the_server_loads_relations_exactly_as_the_device_reads_them() {
     assert!(!op.is_empty(), "the pref's own op id (migration 0044), not the empty id");
 }
 
-/// Astra H1 (§3.6): switches turned for one group act for no other, whichever write won the link and in whichever
-/// order the ops came, live and after a rebuild; and they count again once the pref is back. The server reads the
+/// Switches act only on a link the pref decides (§3.6): with a write of the row's own that is older or newer than the
+/// flip, sparse, for the same group or for another member altogether, in whichever order the ops came, live and after a
+/// rebuild, nobody gets what they grant; and they count again once the subsystem is chosen again. The server reads the
 /// same rows as a device does at every step.
 #[test]
 fn switches_turned_for_one_group_act_for_no_other_on_the_server() {
     use chorus_core::hlc::Hlc;
     use chorus_core::identity;
-    for flip_first in [true, false] {
+    let runs = ["move", "sparse move", "same group", "foreign"].map(|own| [true, false].map(|first| (own, first)));
+    for (own, flip_first) in runs.concat() {
         let mut w = World::new();
         w.enable_release_caps();
         w.caps.push("ident1".into());
@@ -495,6 +497,7 @@ fn switches_turned_for_one_group_act_for_no_other_on_the_server() {
         w.group_member(&a, &group, &fern);
         let hill = w.group(&a, "Hill", "subsystem");
         w.group_member(&a, &hill, &fern);
+        let kai = w.member(&a, "Kai");
         let (ty, patches) = identity::template_patches(&a, "contains").unwrap();
         for patch in patches {
             w.push(&a, "reltype.set", &scope, &ty, patch).unwrap();
@@ -511,38 +514,49 @@ fn switches_turned_for_one_group_act_for_no_other_on_the_server() {
         let mut flip = row(&group);
         flip["migration_source"] = json!(source);
         flip["see"] = json!("both");
-        let check = |c: &rusqlite::Connection, what: &str, both: bool| {
+        let check = |c: &rusqlite::Connection, what: &str, both: bool, turns: bool| {
+            let what = format!("{own}, flip first: {flip_first}, {what}");
             let at = common::identity::NOW + 3_600_000;
             let server = chorus_server::access::identity::load(c, &a, at).unwrap().config;
             let ops = chorus_server::oplog::scope_after(c, &scope, 0, 100_000).unwrap();
             let device = identity::device_config(&chorus_core::model::project(ops.iter()).canonical(), &a);
-            assert_eq!(server.relations, device.relations, "{what}, flip first: {flip_first}");
+            assert_eq!(server.relations, device.relations, "{what}");
             let system: chorus_core::front_system::System =
                 serde_json::from_value(json!({"layers": {}, "fronts": {}})).unwrap();
             let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
             let answer = identity::resolve(&server, &identity::Moment { at, presence: &presence, reader: None });
             let sees = &answer.counted.value().edges[&identity::Effect::See];
             let has = |from: &str, to: &str| sees.iter().any(|e| e.from == from && e.to == to);
-            assert_eq!((has(&garden, &fern), has(&fern, &garden)), (both, true), "{what}, flip first: {flip_first}");
+            assert_eq!((has(&garden, &fern), has(&fern, &garden)), (both, true), "{what}");
+            assert!(!has(&kai, &fern), "{what}: somebody else's link gets nothing of it");
             let link = identity::expand::subsystem_link(&server, &garden, at);
-            assert_eq!(link == json!({"group": group}), both, "{what}: whether the switches can be turned");
+            assert_eq!(link == json!({"group": group}), turns, "{what}: whether the switches can be turned");
         };
-        // the flip is the newer write of the two, and one of them arrives late
-        let (moved_at, flip_at) = (w.at() as u64 + 50, w.at() as u64 + 60);
-        let mut ops = vec![(Hlc::new(moved_at, 0, 1), row(&hill)), (Hlc::new(flip_at, 0, 1), flip)];
+        // one of the two arrives late; a move and somebody else's link are the older write, the others the newer
+        let mut written = row(if own == "same group" { &group } else { &hill });
+        match own {
+            "sparse move" => written["act"] = json!("forward"),
+            "foreign" => written["ends"][0]["id"] = json!(kai),
+            _ => {}
+        }
+        let flipped = w.at() as u64 + 60;
+        let at = if matches!(own, "move" | "foreign") { flipped - 10 } else { flipped + 10 };
+        let mut ops = vec![(Hlc::new(at, 0, 1), written), (Hlc::new(flipped, 0, 1), flip)];
         if flip_first {
             ops.reverse();
         }
         for (hlc, payload) in ops {
             w.push_hlc(&a, "relationship.set", &scope, &bridge, payload, hlc).unwrap();
         }
-        check(&w.c, "the move wins the link", false);
+        check(&w.c, "its own write decides", false, false);
         chorus_server::project::rebuild(&mut w.c).unwrap();
-        check(&w.c, "rebuilt", false);
+        check(&w.c, "rebuilt", false, false);
         w.pref(&a, &format!("member_subsystem:{garden}"), json!(group));
-        check(&w.c, "the pref is back", true);
+        // after a newer move the row says its switches are for the other group; and a pref takes no foreign row back
+        let (back, turns) = (matches!(own, "move" | "same group"), own != "foreign");
+        check(&w.c, "chosen again", back, turns);
         chorus_server::project::rebuild(&mut w.c).unwrap();
-        check(&w.c, "and rebuilt", true);
+        check(&w.c, "and rebuilt", back, turns);
     }
 }
 

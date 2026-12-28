@@ -23,7 +23,7 @@
 //! | `Config.groups[].members` | `group_membership` rows with `is_present`, by member id |
 //! | `Config.states[]` | `custom_state`: `id`, `deleted_at` (I1 never reads states) |
 //! | `Config.types` | `relationship_type` (R2a2): the stored columns under the projection's field names, effects four-state (D-537), read by core's `type_from_fields` exactly as `device_config` reads the projection |
-//! | `Config.relations` | `relationship` with its provenance columns (`created_seq`, `created_hlc`, `link_hlc`, `link_op_id`, `explicit_ends`, `explicit_deleted`, migration 0044) and `ends` as last written, read by core's `relation_from_fields`: deletion through `RelationshipProvenance::row_deleted`, ends through `link_ends` (R2a2), and the group its effects were written for from `ends` itself (§3.6, S1a). Every reader that keeps a cheaper legacy answer asks [`uses_legacy_fast_path`] first |
+//! | `Config.relations` | `relationship` with its provenance columns (`created_seq`, `created_hlc`, `link_hlc`, `link_op_id`, `explicit_ends`, `explicit_deleted`, migration 0044), `ends` as last written and `migration_source`, read by core's `relation_from_fields`: deletion through `RelationshipProvenance::row_deleted`, ends through `link_ends` (R2a2), and whose switches its effects are from those two (§3.6, S1a). Every reader that keeps a cheaper legacy answer asks [`uses_legacy_fast_path`] first |
 //! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value, `pref.hlc` (the winning clock) and `pref.op_id` (§3.6's tie-break, migration 0044) |
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
@@ -1950,10 +1950,11 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
 /// `relationship_type` and `relationship` row of the account, deleted ones included (the resolver
 /// decides what is live), each read by core's one reading of a stored row
 /// (`relations::type_from_fields`, `relation_from_fields`) from the same field names a device's
-/// projection holds: `ends` as last written beside `explicit_ends`, so that core picks the ends of the
-/// winning link control and sees whose the effects are (§3.6). Its deletion is `RelationshipProvenance::row_deleted` exactly as `device_config` decides it: the stable
-/// bridge with a link clock follows its winning explicit link control both ways, and a deleted
-/// bridge keeps its ends, so an older pref cannot relink it.
+/// projection holds: `ends` as last written and `migration_source` beside `explicit_ends`, so that core
+/// picks the ends of the winning link control and sees whose switches the effects are (§3.6). Its deletion
+/// is `RelationshipProvenance::row_deleted` exactly as `device_config` decides it: the stable bridge with a
+/// link clock follows its winning explicit link control both ways, and a deleted bridge keeps its ends, so
+/// an older pref cannot relink it.
 fn relation_rows(
     conn: &Connection,
     account: &str,
@@ -2061,6 +2062,7 @@ fn relation_rows(
                 put(key, effect(key, row.get(17 + i)?));
             }
             put("ends", json(row.get(27)?));
+            put("migration_source", plain(row.get(28)?));
             chorus_core::identity::condition::insert_projected(&mut f, json(row.get(8)?));
             if let Some(rel) =
                 chorus_core::identity::relation_from_fields(account, &id, &Value::Object(f), &types, members)
@@ -2259,8 +2261,8 @@ const REL_TYPES: &str = "SELECT id, is_symmetric, is_directional, is_reciprocal,
 /// (four-state, D-537).
 const RELATIONS: &str = "SELECT id, type_id, from_member_id, to_kind, to_id, since_at, until_at, is_certain,
         condition, priority, deleted_at, created_seq, created_hlc, link_hlc, link_op_id, explicit_ends,
-        explicit_deleted, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present, ends
-        FROM relationship WHERE account_id = ?1 ORDER BY id";
+        explicit_deleted, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present, ends,
+        migration_source FROM relationship WHERE account_id = ?1 ORDER BY id";
 
 /// The channels of `PREFS`'s `chat_exclude:` keys (the key after its 13-character prefix): `':'` is
 /// followed by `';'` in byte order, so the range is exactly the prefix, served by the primary key

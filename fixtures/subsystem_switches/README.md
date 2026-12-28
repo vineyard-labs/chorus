@@ -38,20 +38,22 @@ apps run the same cases against their own table; they never edit this folder.
 2. **The type** is the account's own Contains type, or the shipped one while the account has none
    (`relationTemplates(account).contains`: its id and its two patches).
 3. **The row** is `containsRowId(account, member)`. Its effects count only when the group they were written for, the
-   `to` end of `ends`, is the pref's group. Otherwise it says nothing. (`explicit_ends` says who won the link, not
-   whose switches these are: leave it to core.)
+   `to` end of `ends`, is the pref's group. Otherwise it says nothing. (Switches act only on a link the pref decides.
+   While something else does, the sheet is blocked and what it shows is not what acts: `explicit_ends`, which says who
+   won the link, is core's to read.)
 4. **One direction of an effect** is what the row says, or what the type says when the row says `"inherit"` or
    nothing. It is on only when that is `true`; `null` and `false` are off. A stored word stands for a pair:
    `"both"` is true and true, `"forward"` true and null, `"back"` null and true, `"off"` false and false, `null` null and null.
    A direction or purpose missing from a stored object is `"inherit"` in a row and null in a type.
 5. **A switch is on** when all its effects are. `present` is a list: the purposes that are on.
 
-**Blocked:** the switches can be turned only while the link in force is this member in the pref's group. Don't work it out:
+**Blocked:** the switches can be turned only while the pref decides the link and that link is in force. Don't work it out:
 ask core `subsystemLink(projection, account, member, now)`, before the sheet shows them and again before a flip is written.
 
 - `{"group": id}`: turn away.
-- `{"relationship": id}`: another relationship decides it. It is another one of the Contains type for this member, or the
-  row itself when a newer write moved it to another group or it is over, or something else that sits at the row's id. The
+- `{"relationship": id}`: a relationship decides it. It is another one of the Contains type for this member that isn't
+  over, or the row itself when a newer write of its own decides it (for the same group too) or it is over or yet to begin,
+  or something else that sits at the row's id. The
   switches are disabled, with `<M>'s relationship with <Group> decides this. Remove it to use these switches.` and the
   button `Open relationship`.
 - `{"unlinked": true}`: a newer delete unlinked them, or the group is gone. The switches are disabled, with
@@ -59,6 +61,11 @@ ask core `subsystemLink(projection, account, member, now)`, before the sheet sho
 - `null`: the pref names no group, so there is no subsystem and no switch.
 
 Nothing is written while it is blocked.
+
+**A press that waits** for the device warning belongs to the account, the member and the group. It and its question go when
+one of them changes or the switches are blocked, and don't come back with the link. A round trip is judged by the states as
+shown (rule 5), not effect by effect: `chat` with one of its two effects on reads as off, and turned on and off again before
+anything was written it writes nothing. The answer to a device question that was cancelled does nothing.
 
 ## Writing a flip
 

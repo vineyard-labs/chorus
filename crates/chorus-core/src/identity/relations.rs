@@ -809,14 +809,12 @@ pub fn relation_from_fields(
     data["deleted"] =
         Value::Bool(prov.row_deleted(account, id, f["type_id"].as_str(), data.get("ends"), !f["deleted_at"].is_null()));
     let mut row = serde_json::from_value::<Relation>(data).ok()?;
-    // §3.6: a pref copy never moves an explicit link, but its effects do win the row's. `ends` as last written says
-    // which group they were written for.
-    if prov.explicit_ends.is_some() && is_stable_bridge(account, id, Some(&row.type_id), RowEnds::Decoded(&row.ends)) {
-        let written = f["ends"].as_array().and_then(|ends| ends.iter().find(|e| e["role"] == "to"));
-        let written = written.and_then(|e| e["id"].as_str()).unwrap_or_default();
-        if !row.ends.iter().any(|e| e.role == EndRole::To && e.id == written) {
-            row.effects_for = Some(written.into());
-        }
+    // §3.6: a row that names a `migration_source` is the pref's, and its effects are the switches written with it, for
+    // the group that `ends` as last written names. Whoever's member those ends name need not be asked: a write that
+    // names another one is the row's own, so it decides the link too, and then no switch counts.
+    if !f["migration_source"].is_null() {
+        let to = f["ends"].as_array().and_then(|ends| ends.iter().find(|e| e["role"] == "to"));
+        row.effects_for = Some(to.and_then(|e| e["id"].as_str()).unwrap_or_default().into());
     }
     if row.ends.is_empty() {
         let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {

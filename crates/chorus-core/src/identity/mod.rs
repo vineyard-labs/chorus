@@ -50,7 +50,7 @@ pub const CONTAINS_RELTYPE: &str = "contains";
 /// - 1: D-521's three-valued `RelType.exclusive` (it was a bool).
 /// - 2: D-537's four-state `EffectOverrides` on `Relation.effects`.
 /// - 3: D-200's timezone-bound explicit offset schedules and row conditions (R2b).
-/// - 4: `Relation.effects_for`, the group a stable Contains row's effects were written for (S1a).
+/// - 4: `Relation.effects_for`, the group a pref's row had its switches written for (S1a).
 pub const CONFIG_VERSION: i64 = 4;
 
 // ─── §1.2 inputs ─────────────────────────────────────────────────────────────
@@ -1234,9 +1234,9 @@ pub struct Relation {
     /// Effect overrides, kept independently by LWW-F (§3.2, D-537). The per-subsystem switches are these.
     #[serde(default)]
     pub effects: EffectOverrides,
-    /// The group the effects of a stable Contains row were written for, where that is not the group its `ends`
-    /// name (§3.6): the effects count only while the link is to this one. `""` when it is not known, null when it
-    /// is the row's own. [`relation_from_fields`] sets it and [`expand`] asks it.
+    /// On a row written with a `migration_source` (§3.6), the group its effects were written for: they count only
+    /// while the pref decides the link and names this one. `""` is for none; null on any other row, whose effects are
+    /// its own. [`relation_from_fields`] sets it and [`expand`] asks it.
     #[serde(default)]
     pub effects_for: Option<String>,
     /// §9.2's relationship subset, interpreted only by [`condition`].
