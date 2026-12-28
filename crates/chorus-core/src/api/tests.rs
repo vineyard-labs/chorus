@@ -1072,7 +1072,6 @@ fn raw_ops_legacy_saved_and_handoff_entry_points_refuse_receipts() {
         let mut replica = JsonReplica::begin("dev", 1, "", "").unwrap();
         refused(replica.add_ops(&rows).unwrap_err());
         refused(replica.absorb(&rows, "[]").unwrap_err());
-        refused(replica.adopt_local(&rows, 1000).unwrap_err());
         assert!(replica.0.store.ops.is_empty() && replica.0.store.local_order.is_empty());
     }
 }

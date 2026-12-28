@@ -39,7 +39,7 @@ fn parse_ops(s: &str) -> Result<Vec<Op>, String> {
     serde_json::from_str(s).map_err(|e| format!("bad ops JSON: {e}"))
 }
 
-/// The legacy facade's saved and handoff rows (`restore`, `add_ops`, `absorb`, `adopt_local`) are
+/// The legacy facade's saved and handoff rows (`restore`, `add_ops`, `absorb`) are
 /// unsigned ops. `Op` ignores unknown keys, so a row carrying a receipt would be stored without it
 /// and could later be sent again as unsigned history: refuse the whole list before any of it is
 /// applied (D-488). Only text that could name the key, even escaped, is scanned row by row.
@@ -1282,9 +1282,9 @@ impl JsonReplica {
         Ok(js(&serde_json::json!({"added": added, "frames": wire_list(&out)})))
     }
 
-    /// [`JsonReplica::adopt_local`] for a record-aware host: rows another tab of this browser wrote
-    /// (the `local_ids` rows of its packets, as saved rows) → frames as wire strings. A row with a
-    /// receipt or a server stamp is never a local write and is skipped, as is one already held.
+    /// Rows another tab of this browser wrote, SYNC §6.1 (the `local_ids` rows of its packets, as saved
+    /// rows) → frames as wire strings. A row with a receipt or a server stamp is never a local write
+    /// and is skipped, as is one already held.
     pub fn adopt_local_records(&mut self, rows_json: &str, now: i64) -> Result<String, String> {
         let ops = parse_saved_records(rows_json)?
             .into_iter()
@@ -1331,12 +1331,6 @@ impl JsonReplica {
         let d: crate::replica::DeviceNow = parse("device now", device_now_json)?;
         let (o, frames) = self.0.create(n, &d, rand10(random)?).map_err(|e| e.to_string())?;
         Ok(js(&serde_json::json!({"op": o, "frames": frames})))
-    }
-
-    /// Ops another tab of this browser made (JSON array) → frames to send (SYNC §6.1).
-    pub fn adopt_local(&mut self, ops_json: &str, now: i64) -> Result<String, String> {
-        let ops = parse_unsigned_rows(ops_json)?;
-        Ok(js(&self.0.adopt_local(ops, now)))
     }
 
     /// The syncing tab's saved op copies (JSON array) and evicted ids (JSON array), as it broadcast
