@@ -9,7 +9,10 @@ workspace, so two worktrees on one target take each other's chorus-core for thei
 """
 import hashlib
 import os
+import re
+import shutil
 import subprocess
+import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 ROOMY = r'F:\DunBuild'
@@ -55,6 +58,20 @@ def defaults(environ, root=ROOT, roomy=ROOMY):
     return added
 
 
+def sweep_test_data(target, now=None, hours=3):
+    """Remove the databases that earlier test runs left in [target]/tmp: 600 MB a run, which filled the disk
+    (2026-12-29). Only the tests' own folders (a name and 16 hex digits), and none that a run may still use."""
+    folder = os.path.join(target, 'tmp')
+    if not os.path.isdir(folder):
+        return 0
+    before = (now or time.time()) - hours * 3600
+    old = [e.path for e in os.scandir(folder)
+           if e.is_dir(follow_symlinks=False) and re.search(r'-[0-9a-f]{16}$', e.name) and e.stat().st_mtime < before]
+    for path in old:
+        shutil.rmtree(path, ignore_errors=True)
+    return len(old)
+
+
 def apply():
     """Fill in this process's environment. Whether a build is incremental is its Cargo profile's to say (`iter` is,
     `gate` is not), so a shell's CARGO_INCREMENTAL goes. The owner's compile cache (kache, the rustc wrapper) strips
@@ -62,3 +79,5 @@ def apply():
     os.environ.update(defaults(os.environ))
     os.environ.pop('CARGO_INCREMENTAL', None)
     os.environ['KACHE_PRESERVE_INCREMENTAL'] = '1'
+    if os.environ.get('CARGO_TARGET_DIR'):
+        sweep_test_data(os.environ['CARGO_TARGET_DIR'])

@@ -234,6 +234,8 @@
   nonsense type errors, and the run after that failed to link (`LNK1180 insufficient disk space`,
   `LNK1318 PDB`). Deleting `chorus-target-handles` artifacts older than a day freed 5.7 GB and the
   same tree then passed untouched. `(Get-PSDrive F).Free` first, then read the error.
+- Test runs leave their databases in the target's `tmp` folder, about 600 MB a run: 8 GB in two checkouts on
+  2026-12-29. `t.py` and `verify.py` now remove those older than 3 hours when they start (`buildenv.sweep_test_data`).
 - The ignored 1M-op perf tests need ~5 GB: set `CHORUS_PERF_DIR` to a roomy drive (a failed run
   leaves its copy in the temp folder otherwise).
 

@@ -123,6 +123,16 @@ class BuildEnvTests(unittest.TestCase):
     def test_nothing_is_set_on_another_machine(self):
         self.assertEqual(buildenv.defaults({}, roomy='/no/such/folder'), {})
 
+    def test_only_old_test_databases_are_swept(self):
+        with tempfile.TemporaryDirectory() as target:
+            for name in ('purge-stores-0123456789abcdef', 'notes', 'held-0123456789abcdef'):
+                os.makedirs(os.path.join(target, 'tmp', name, 'data'))
+                os.utime(os.path.join(target, 'tmp', name), (0, 0))
+            os.utime(os.path.join(target, 'tmp', 'held-0123456789abcdef'))  # a run may still use it
+            self.assertEqual(buildenv.sweep_test_data(target), 1)
+            self.assertEqual(sorted(os.listdir(os.path.join(target, 'tmp'))), ['held-0123456789abcdef', 'notes'])
+            self.assertEqual(buildenv.sweep_test_data(os.path.join(target, 'none')), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
