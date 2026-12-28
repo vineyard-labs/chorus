@@ -12,9 +12,9 @@
 It sets up its own build environment (scripts/buildenv.py) and builds Rust on the incremental `iter`
 profile. It prints failures and one line per step; the whole output is in the log it names.
 
-It is not the commit check. A file maps to its own module's tests and to integration tests of the same
-name, so a change that breaks something further away passes here: run `python scripts/verify.py --changed`
-before committing.
+It is the commit check (AGENTS.md, "When to run what"). A file maps to its own module's tests and to integration
+tests of the same name, so a change that breaks something further away passes here: `python scripts/verify.py
+--changed` at the end of a task finds that. The last line says when that run is due.
 """
 import argparse
 import os
@@ -23,6 +23,8 @@ import subprocess
 import sys
 
 import buildenv
+import machine
+import passes
 import steps
 
 ROOT = buildenv.ROOT
@@ -106,26 +108,32 @@ def android_classes(paths, tracked):
     return sorted(wanted)
 
 
-def rust_commands(rust):
-    """Cargo commands for [rust]: the targets of one crate with the same filters share one."""
-    grouped = {}
-    for (crate, target), filters in rust.items():
-        key = (crate, () if '' in filters else tuple(sorted(filters)))
-        grouped.setdefault(key, []).append(target)
-    commands = []
-    for (crate, filters), targets in sorted(grouped.items()):
-        flags = [f for t in sorted(targets) for f in ((t,) if t.startswith('--') else ('--test', t))]
-        commands.append(['cargo', 'test', '-p', crate, '--profile', PROFILE, '--no-fail-fast', *flags,
-                         *timing_skips(crate, filters)])
-    return commands
+def rust_build(rust):
+    """The Cargo command that compiles what [rust] names. It selects from the whole workspace, never `-p`: one crate
+    alone gets other features for the crates it shares, and with them a second copy of every dependency
+    (docs/NOTES.md, "Sharing the PC"). What `--lib` builds beside the crate asked for is there already."""
+    targets = sorted({target for _, target in rust})
+    flags = [f for t in targets for f in ((t,) if t.startswith('--') else ('--test', t))]
+    return ['cargo', 'test', '--workspace', '--profile', PROFILE, '--no-run', '--message-format=json', *flags]
 
 
-def timing_skips(crate, filters):
+def rust_runs(rust, binaries):
+    """`(binary, libtest arguments)` for each of [binaries] that [rust] names."""
+    runs = []
+    for binary in binaries:
+        crate, spec = binary['target']
+        filters = rust.get((crate, '--bins' if spec[0] == '--bin' else spec[-1]))
+        if filters is not None:
+            runs.append((binary, timing_skips(() if '' in filters else tuple(sorted(filters)))))
+    return runs
+
+
+def timing_skips(filters):
     """libtest arguments: the name filters, without the wall-clock tests unless one is asked for by name."""
     import verify
     skips = [t for t in (*verify.TIMING_TESTS, *verify.LOAD_SENSITIVE_TESTS)
              if not any(t in f or f.rstrip(':').endswith(t) for f in filters)]
-    return ['--', *filters, *(a for t in skips for a in ('--skip', t))]
+    return [*filters, *(a for t in skips for a in ('--skip', t))]
 
 
 TEST_FN = re.compile(
@@ -174,9 +182,9 @@ def by_name(names, tracked):
 
 # ─── running ─────────────────────────────────────────────────────────────────
 
-def run(cmd, cwd, log, verbose):
-    label = ' '.join(cmd).split(' --skip ')[0]
-    code, output, seconds = steps.execute(cmd, cwd, log=log, stream=verbose)
+def run(cmd, cwd, log, verbose, env=None, label=None):
+    label = label or ' '.join(cmd)
+    code, output, seconds = steps.execute(cmd, cwd, env, log=log, stream=verbose)
     passed = steps.passed_count(output)
     print(f"{'✓' if code == 0 else '✗'} {seconds:5.1f}s  {label}{'' if passed is None else f'  ({passed} passed)'}", flush=True)
     if code == 0 and passed == 0:
@@ -184,6 +192,20 @@ def run(cmd, cwd, log, verbose):
     if code and not verbose:
         print('\n'.join('    ' + line for line in steps.failure_lines(output)))
     return code
+
+
+def run_rust(rust, log, verbose):
+    """Compile and run the tests [rust] names: the exit codes."""
+    import verify
+    cmd = rust_build(rust)
+    seconds, binaries, errors = verify.compile_tests(cmd)
+    print(f"{'✗' if binaries is None else '✓'} {seconds:5.1f}s  {' '.join(cmd)}", flush=True)
+    if binaries is None:
+        print(errors)
+        return [1]
+    return [run([binary['exe'], *args], binary['manifest_dir'], log, verbose, verify.binary_exec_env(binary),
+                f"{binary['pkg']} ({binary['name']}) {' '.join(args).split('--skip ')[0]}".rstrip())
+            for binary, args in rust_runs(rust, binaries)]
 
 
 def git_lines(*args):
@@ -209,7 +231,7 @@ def main(argv=None):
     if any('/' in n for n in names):
         parser.error(f"no such file in this checkout: {', '.join(n for n in names if '/' in n)}")
 
-    commands = []
+    commands, tests = [], {}  # `tests` are the Rust ones: compiled together, then run
     if args.check:
         commands.append((['cargo', 'check', '--workspace', '--all-targets', '--profile', PROFILE], ROOT))
         # the web's core uses compact maps of its own (chorus-core's map.rs), so it can fail alone
@@ -218,13 +240,13 @@ def main(argv=None):
         if not named:
             import verify
             paths = [p for p in verify.changed_paths(args.since) if p in known]
-        rust, web, android, scripts, unmapped = select(paths, known)
-        commands += [(c, ROOT) for c in rust_commands(rust)]
+        tests, web, android, scripts, unmapped = select(paths, known)
         if web:
             commands.append((['npx', 'vitest', 'related', '--run', '--passWithNoTests', *web], os.path.join(ROOT, 'web')))
         if names:
             rust, web, more = by_name(names, tracked)
-            commands += [(c, ROOT) for c in rust_commands(rust)]
+            for target, filters in rust.items():
+                tests.setdefault(target, set()).update(filters)
             if web:
                 commands.append((['npx', 'vitest', 'run', *web], os.path.join(ROOT, 'web')))
             android = sorted({*(android or ()), *(more or ())}) if (android is not None or more) else None
@@ -233,7 +255,8 @@ def main(argv=None):
                 return 1
         if android is not None:
             gradle = os.path.join(ROOT, 'android', 'gradlew.bat' if os.name == 'nt' else 'gradlew')
-            commands.append((['cargo', 'build', '-p', 'chorus-ffi'], ROOT))
+            import verify
+            commands.append((verify.ffi_build(PROFILE), ROOT))
             tests = [a for name in android for a in ('--tests', f'*.{name}')]
             task = [':app:testDebugUnitTest', *tests] if tests else [':app:compileDebugKotlin']
             commands.append(([gradle, *task, '-Pchorus.devVersion=true', '--console=plain'], os.path.join(ROOT, 'android')))
@@ -241,19 +264,26 @@ def main(argv=None):
             commands.append(([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'], ROOT))
         if unmapped:
             print(f"not covered here, only by verify.py: {', '.join(unmapped[:8])}{' …' if len(unmapped) > 8 else ''}")
-        if not commands:
+        if not commands and not tests:
             print('nothing to test: no changed file has tests of its own')
             return 0
     if args.list:
+        for (crate, target), filters in sorted(tests.items()):
+            print(f"{crate} {target} {' '.join(sorted(filters))}".rstrip())
         for cmd, _ in commands:
-            print(' '.join(cmd).split(' --skip ')[0])
+            print(' '.join(cmd))
         return 0
 
-    buildenv.apply(incremental=True)
+    buildenv.apply()
+    os.environ['CHORUS_FFI_PROFILE'] = PROFILE
     log = steps.new_log('t.log')
-    codes = [run(cmd, cwd, log, args.verbose) for cmd, cwd in commands]
+    with machine.place():
+        codes = run_rust(tests, log, args.verbose) if tests else []
+        codes += [run(cmd + machine.gradle_args() if 'gradlew' in cmd[0] else cmd, cwd, log, args.verbose)
+                  for cmd, cwd in commands]
     if not args.verbose:
         print(f'log: {log}')
+    print(passes.reminder())
     return max(codes)
 
 

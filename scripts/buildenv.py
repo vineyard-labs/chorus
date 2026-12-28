@@ -39,6 +39,9 @@ def defaults(environ, root=ROOT, roomy=ROOMY):
         'CARGO_TARGET_DIR': os.path.join(roomy, 'targets', checkout_name(root)),
         'CHORUS_GRADLE_BUILD_DIR': os.path.join(roomy, 'gradle-builds', checkout_name(root)),
         'GRADLE_USER_HOME': os.path.join(roomy, 'gradle'),
+        # the compile cache's own place is C:, which has room for 5 GB: it had dropped half of what a build asked for
+        'KACHE_CACHE_DIR': os.path.join(roomy, 'kache'),
+        'KACHE_MAX_SIZE': '12GiB',
         # full debug info overflows the PDB (LNK1318) and fills the disk
         'CARGO_PROFILE_DEV_DEBUG': 'line-tables-only',
         'CARGO_PROFILE_TEST_DEBUG': 'line-tables-only',
@@ -52,11 +55,10 @@ def defaults(environ, root=ROOT, roomy=ROOMY):
     return added
 
 
-def apply(incremental=False):
-    """Fill in this process's environment. [incremental] is the edit loop's: a one-line edit recompiles what it
-    touches, not the crate. The owner's compile cache (kache, the rustc wrapper) strips `-C incremental` unless told
-    to keep it, which made each edit of chorus-core cost 90 s instead of 6 (docs/NOTES.md)."""
+def apply():
+    """Fill in this process's environment. Whether a build is incremental is its Cargo profile's to say (`iter` is,
+    `gate` is not), so a shell's CARGO_INCREMENTAL goes. The owner's compile cache (kache, the rustc wrapper) strips
+    `-C incremental` unless told to keep it, which made each edit of chorus-core cost 90 s instead of 6 (docs/NOTES.md)."""
     os.environ.update(defaults(os.environ))
-    if incremental:
-        os.environ['CARGO_INCREMENTAL'] = '1'
-        os.environ['KACHE_PRESERVE_INCREMENTAL'] = '1'
+    os.environ.pop('CARGO_INCREMENTAL', None)
+    os.environ['KACHE_PRESERVE_INCREMENTAL'] = '1'

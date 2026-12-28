@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 pub mod identity;
 pub mod source_scan;
+mod workers;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use p256::pkcs8::EncodePublicKey;
+pub use workers::workers;
 
 /// A fresh data directory for an HTTP test. Tests delete theirs with [`release`]; a run that
 /// panicked leaves one behind, so sweep this test's old, randomly named folders when it starts.
@@ -98,7 +100,7 @@ pub async fn release(state: chorus_server::app::AppState, dir: &std::path::Path)
 /// panics on its own thread, which prints its message and then fails the test.
 pub fn in_parallel<T: Send>(cases: impl IntoIterator<Item = T>, check: impl Fn(T) + Sync) {
     let cases = std::sync::Mutex::new(cases.into_iter().collect::<Vec<_>>().into_iter());
-    let workers = std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 6);
+    let workers = workers(6);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {

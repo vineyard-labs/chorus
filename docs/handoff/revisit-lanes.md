@@ -195,6 +195,8 @@ Learned so far:
   free on 2026-11-15 after the caches of finished worktrees were deleted; a lane's Cargo target
   grows to about 7 GB and a seeded load database is about 1.8 KB an op. C: has about 6 GB; build
   nothing there. Check `Get-PSDrive F` before a load run or a first build and stop under 5 GB.
+- **Since D-563 the scripts queue for the machine themselves (`scripts/machine.py`), and AGENTS.md, "When to run
+  what", says which run is due.** What follows is how it was done before.
 - **One gate at a time, on a quiet machine.** With three checkouts building, the gate's timing
   tests fail (sparse search, budget 150 ms, measured 157 and 264 ms beside another build).
   Every gate, in every checkout, runs through `F:\DunBuild\chorus-gate.ps1 -EnvScript <the

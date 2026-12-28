@@ -303,8 +303,7 @@
 
 ## Gate (`scripts/verify.py`)
 
-- `--changed` (stages a change can affect, D-118) is enough to commit; `--quick` while iterating;
-  a **full run with `--android` before any deploy**. The `gate` profile's first build takes ~8 min
+- Which run is due when: AGENTS.md, "When to run what" (D-563). The `gate` profile's first build takes ~8 min
   and 4 GB, then ~100 s after a server change.
 - After a `chorus-core` change run `scripts/build-web-core.ps1` before web tests (they otherwise
   run the old wasm and fail new fixtures). After changing `chorus-ffi` exports run
@@ -387,19 +386,55 @@
   `rest_fuzz` once reported another test's failed assert as a server panic: it now ignores panics raised
   under `tests/`.
 - **How `verify.py` runs (2026-12-23).** It compiles the test binaries once, runs the source scans first, then
-  the rest two at a time (`--test-threads=4`) beside Gradle; the web suite follows alone, because it has
+  the rest two at a time (half of the run's threads each) beside Gradle; the web suite follows alone, because it has
   timings of its own. A failure stops nothing that can still run. `--perf` overlaps nothing and repeats nothing the normal run covers (no lint, web suite or bundle). Core's
-  default-feature pass runs on `dev`: it proves that the feature set builds and passes, not speed.
+  default-feature pass and clippy run on `iter`: it proves that the feature set builds and passes, not speed.
+
+## Sharing the PC (D-563, 2026-12-28)
+
+- **Commit runs out, not CPU.** The PC has 6 cores (12 threads) and 48 GB, but browsers, WSL (8.6 GB while idle) and
+  the rest leave about 17 GB of commit. One cold `iter` build at Cargo's default of 12 jobs peaked at 9.3 GB and died:
+  `os error 1455` ("the paging file is too small"), shown as `E0786 invalid metadata files` and `memory allocation
+  failed`. Those errors mean memory, not code. Held to 3 jobs, the rest of the same build peaked at 5.0 GB and passed.
+- One `rustc` on `chorus-server` or its larger suites takes 2.0 to 2.5 GB, hence 2.5 GB a job in `scripts/machine.py`.
+- **Places** are byte locks on `F:\DunBuild\locks\*.lock`, which Windows drops with the process: never delete the files,
+  an unlocked one means nothing. They say who builds through `t.py` and `verify.py` only. `chorus-gate.ps1` and the
+  `chorus-env-*.ps1` files keep their own older lock around these; a new checkout needs neither.
+- A run that is killed (an agent's tool timing out) takes its `cargo` with it (a Windows job object). Before, the orphan
+  compiled on for minutes and the next run waited for its build folder. A run that ends normally leaves its daemons.
+  Start long runs in the background rather than under a two-minute timeout.
+- `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `CHORUS_TEST_WORKERS` (our own pools: `common::workers`) and
+  `VITEST_MAX_WORKERS` carry a run's share. A value set in the shell wins. A new test that starts threads of its own
+  asks `workers`, never `available_parallelism`.
+- A checkpoint over every stage, Android included, took 13 minutes and 8.0 GB at its peak with the build warm
+  (2,805 CPU seconds; the test suites are nearly all of it), on 4 threads, and 8 minutes on 5.
+- **The suites are as fast on `iter` as on `gate`** (dependencies, SQLite among them, are at opt 3 in both), so a
+  checkpoint does not build `gate`: that build alone took 578 s of a 1,197 s run.
+- `verify.py --changed` used to count from `main`. On a long-lived branch that chose every stage, every time.
+- **`cargo -p <crate>` makes a second copy of everything.** Selecting one crate gives the crates it shares other
+  features (`editor` off in chorus-core; `syn` without what uniffi asks), so Cargo compiles all the dependencies and
+  chorus-core again beside the workspace's. The scripts always build with `--workspace` and choose by target
+  (`--lib`, `--test api`), then run the binaries themselves. By hand, do the same. Cargo's own answer,
+  `resolver.feature-unification`, still needs nightly at 1.98.
+- **Silence is not an answer in a test.** Runs have below-normal priority, so a server under test can be slow. The held
+  end-to-end tests took 300 ms without a frame for "the server is done", and five of them failed at once on a busy
+  machine (2026-12-28). Their `Dev::step` now also waits for the answer to a ping. Wait for an event, not for a time.
+- **A run's share is taken again before each heavy stage** (`machine.take_share`). It used to be fixed at the start: a
+  cold checkpoint that began while memory was short kept 2 compilers and took over 80 minutes (clippy 1,240 s, build
+  2,616 s). Cargo cannot change its jobs midway, so one long stage still keeps what it began with.
+- The compile cache had 5 GB on C: and dropped entries before they were used again (half of a build's misses were
+  "built before with this exact key, but the entry was gone"). The scripts give it 12 GB on F: (`F:\DunBuild\kache`).
+  A bare `cargo` still uses the one on C:.
 
 ## The compile cache (kache) and incremental builds (2026-12-23)
 
 - `~/.cargo/config.toml` on the owner's PC makes `kache` the rustc wrapper. It serves dependencies and
   unchanged crates across worktrees, and it **strips `-C incremental`** unless `KACHE_PRESERVE_INCREMENTAL=1`:
   `CARGO_INCREMENTAL=1` or `incremental = true` alone silently does nothing. A one-line edit of `chorus-core`
-  then rebuilt the whole crate: 92 s, against 6 s. `t.py` sets both. Its `iter` profile (dependencies at opt 3,
+  then rebuilt the whole crate: 92 s, against 6 s. Both scripts set the latter and leave the rest to the Cargo profile. The `iter` profile (dependencies at opt 3,
   ours at opt 1) takes an edit to a test result in 24 s (server) or 27 s (core), against 119 s and 178 s on
   `gate`, all measured on a busy machine.
-- The first `iter` build of a checkout takes about 5 minutes and 7 GB. `iter` is never for timing tests.
+- The first `iter` build of a checkout takes 20 minutes with 3 or more jobs, an hour with 2 (2026-12-28), and 7 GB of disk. `iter` is never for timing tests.
 - Editing a file while its crate compiles can store the old code under the new text's key (below, R2a2).
   To rule the cache out, rebuild with `RUSTC_WRAPPER` empty.
 

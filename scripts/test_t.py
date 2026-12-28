@@ -51,14 +51,29 @@ class SelectTests(unittest.TestCase):
         _, web, android, scripts, _ = t.select(['web/src/lib/a.ts', 'android/app/src/main/kotlin/x/Chat.kt', 'scripts/t.py'], TRACKED)
         self.assertEqual((web, android, scripts), (['src/lib/a.ts'], ['ChatEditTest'], True))
 
+    LIB = {'target': ('chorus-core', ('--lib',)), 'exe': 'core.exe'}
+    SUITE = {'target': ('chorus-core', ('--test', 'suite')), 'exe': 'suite.exe'}
+    MAIN = {'target': ('chorus-server', ('--bin', 'chorus-server')), 'exe': 'main.exe'}
+
     def test_whole_target_beats_a_filter_and_timing_tests_stay_out(self):
-        cmd = t.rust_commands({('chorus-core', 'suite'): {'', 'identity::'}})[0]
-        self.assertEqual(cmd[cmd.index('--') + 1], '--skip')
-        self.assertIn('preview_conditional_budget', cmd)
+        (binary, args), = t.rust_runs({('chorus-core', 'suite'): {'', 'identity::'}}, [self.LIB, self.SUITE])
+        self.assertIs(binary, self.SUITE)
+        self.assertEqual(args[0], '--skip')
+        self.assertIn('preview_conditional_budget', args)
 
     def test_a_timing_test_runs_when_named(self):
-        cmd = t.rust_commands({('chorus-core', 'suite'): {'preview_conditional_budget'}})[0]
-        self.assertEqual(cmd.count('preview_conditional_budget'), 1)
+        (_, args), = t.rust_runs({('chorus-core', 'suite'): {'preview_conditional_budget'}}, [self.SUITE])
+        self.assertEqual(args.count('preview_conditional_budget'), 1)
+
+    def test_only_the_binaries_asked_for_run(self):
+        rust = {('chorus-core', '--lib'): {'op::'}, ('chorus-server', '--bins'): {''}}
+        self.assertEqual([b['exe'] for b, _ in t.rust_runs(rust, [self.LIB, self.SUITE, self.MAIN])], ['core.exe', 'main.exe'])
+
+    def test_a_build_never_names_one_crate(self):
+        # `-p` selects other features, and Cargo then compiles every dependency a second time for them
+        cmd = t.rust_build({('chorus-server', '--lib'): {'search::'}, ('chorus-server', 'api'): {''}})
+        self.assertNotIn('-p', cmd)
+        self.assertEqual(cmd[-3:], ['--lib', '--test', 'api'])
 
 
 class NameTests(unittest.TestCase):

@@ -14,7 +14,7 @@ Quick index of where code, specs, conformance fixtures, tests, and tooling live 
 
 ## Test Suites
 
-- **Run them with** `python scripts/t.py` (what you changed, or by name), and `scripts/verify.py` before a commit.
+- **Run them with** `python scripts/t.py` (what you changed, or by name), and `scripts/verify.py --changed` at the end of a task (AGENTS.md, "When to run what").
 - **Core unit tests**: `crates/chorus-core/src/**/tests.rs`
 - **Core integration** (`crates/chorus-core/tests/`):
   - `suite/` — purity, choke points, crypto/seal known answers, identity (conditions, held, preview, release), projector, text/front proptests, remap batch, `welcome_caps`, `perf`
@@ -43,6 +43,7 @@ Quick index of where code, specs, conformance fixtures, tests, and tooling live 
   - `t.py` — the edit-and-test loop: the tests of the changed files, of named files, or by name
   - `verify.py` — main gate (`--changed`, `--android`, `--perf`, `--quick`, `--offline`, `--fail-fast`; enforces `decisions-index.py --check`, `projection-check.py`, `api-check.py`, `unittest`)
   - `buildenv.py`, `steps.py` — shared by both: the build environment, and running a step quietly
+  - `machine.py`, `passes.py` — shared by both: a place on the PC and its limits, and what `verify.py` last passed here (D-563)
   - `decisions-index.py` — generates and verifies `docs/DECISIONS_INDEX.md` from `docs/DECISIONS.md`
   - `projection-check.py` / `api-check.py` — checks projector/op alignment and server/spec route parity
   - `board.py` — updates `Now`, `Board`, and `Log` in `PROGRESS.md` (`start`, `done`)

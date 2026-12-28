@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Everything that must pass before a commit (AGENTS.md).
+"""The whole check of a task or a batch, not of a commit (AGENTS.md, "When to run what").
 
     python scripts/verify.py            # rust + web (if web/node_modules exists)
     python scripts/verify.py --quick    # skip the long simulator/proptest runs (debug build)
     python scripts/verify.py --android  # also gradle lint + unit tests (needs JDK 17 + SDK)
-    python scripts/verify.py --changed  # only the stages what changed since main can affect (D-118)
+    python scripts/verify.py --changed  # the end of a task: only the stages that what changed since the last run
+                                        # that passed here can affect (D-118, D-563), on the edit loop's build
     python scripts/verify.py --changed=REF  # the same, since REF
     python scripts/verify.py --release  # the Rust tests on the shipping profile (10-15 min after a change)
     python scripts/verify.py --perf     # ONLY the budget and load-sensitive tests, each alone and in series, as a
@@ -28,6 +29,7 @@ suites. The screen shows one line a step and the failures; the log named at the 
 While iterating, `python scripts/t.py` runs only the tests of the files being changed.
 """
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -38,6 +40,8 @@ import threading
 import time
 
 import buildenv
+import machine
+import passes
 import steps
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -97,19 +101,19 @@ LOAD_SENSITIVE_TESTS = (
     'a_page_of_uploads_in_flight_does_not_reset_the_sweep',
 )
 
-# The source scans answer in seconds, so they go first; then the heaviest binaries, so the workers stay
-# balanced instead of tailing on `storage`.
+# The source scans answer in seconds, so they go first; then the binaries by how long they take (2026-12-28), so
+# that neither of the two workers is left with a long one at the end.
 RUST_PRIORITY = {
     'guards': 0,
     'access_choke_point': 1,
     'access_callers': 2,
-    'storage': 10,
-    'access_differential': 11,
-    'api': 12,
-    'suite': 13,
-    'chorus_server': 14,
-    'identity': 15,
-    'sync': 16,
+    'identity': 10,
+    'sync': 11,
+    'storage': 12,
+    'chorus_server': 13,
+    'api': 14,
+    'access_differential': 15,
+    'suite': 16,
 }
 
 
@@ -244,22 +248,41 @@ def parse_artifact_executables(output):
     return found
 
 
-def build_test_binaries(profile, env=None):
-    """Compile the workspace's test binaries once: their descriptors, or None when they do not build."""
-    cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--no-run', '--message-format=json']
-    label = ' '.join(cmd)
+def compile_tests(cmd, env=None):
+    """Run a Cargo [cmd] that builds test binaries with JSON messages: `(seconds, descriptors, errors)`, the
+    descriptors None when it failed."""
     started = time.monotonic()
     r = subprocess.run(cmd, cwd=ROOT, env={**os.environ, **(env or {})}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        text=True, encoding='utf-8', errors='replace')
-    TIMES.append((time.monotonic() - started, label))
-    print(f"{'✗' if r.returncode else '✓'} {TIMES[-1][0]:5.1f}s  {label}", flush=True)
-    if r.returncode:
-        messages = [json.loads(line) for line in r.stdout.splitlines() if line.startswith('{')]
-        rendered = [m['message']['rendered'] for m in messages if m.get('message', {}).get('level') == 'error']
-        print('\n'.join(rendered) or r.stderr[-4000:], flush=True)
+    seconds = time.monotonic() - started
+    if not r.returncode:
+        return seconds, parse_artifact_executables(r.stdout), ''
+    messages = [json.loads(line) for line in r.stdout.splitlines() if line.startswith('{')]
+    rendered = [m['message']['rendered'] for m in messages if m.get('message', {}).get('level') == 'error']
+    return seconds, None, '\n'.join(rendered) or r.stderr[-4000:]
+
+
+def build_test_binaries(profile, env=None):
+    """Compile the workspace's test binaries once: their descriptors, or None when they do not build.
+
+    `cargo build --tests` makes the same binaries as `cargo test --no-run`, and with `--lib` also the chorus-ffi
+    library that Android's JVM tests load: built on its own, that is another whole compile of chorus-core."""
+    cmd = ['cargo', 'build', '--workspace', '--lib', '--bins', '--tests', '--profile', profile, '--message-format=json']
+    label = ' '.join(cmd)
+    seconds, binaries, errors = compile_tests(cmd, env)
+    TIMES.append((seconds, label))
+    print(f"{'✗' if binaries is None else '✓'} {seconds:5.1f}s  {label}", flush=True)
+    if binaries is None:
+        print(errors, flush=True)
         fail(label)
-        return None
-    return parse_artifact_executables(r.stdout)
+    return binaries
+
+
+def ffi_build(profile):
+    """Builds the chorus-ffi library alone for Android's JVM tests. `-p chorus-ffi` would give the shared crates other
+    features than the workspace build has, and so a second copy of them all (NOTES, "Sharing the PC"); a test target,
+    here the smallest, brings in the features that tests add."""
+    return ['cargo', 'build', '--workspace', '--lib', '--test', 'access_fixtures', '--profile', profile]
 
 
 def binary_exec_env(binary, extra_env=None):
@@ -431,7 +454,9 @@ def binary_sort_key(binary):
     return (RUST_PRIORITY.get(binary['name'], 50), binary['pkg'], binary['name'])
 
 
-def run_rust_binaries(binaries, timing_matches, env, test_threads=4):
+def run_rust_binaries(binaries, timing_matches, env):
+    # two binaries at a time share what this run may use (machine.py); the largest one often ends up alone
+    test_threads = max(1, (int(os.environ.get('RUST_TEST_THREADS') or 8) + 1) // 2)
     skips_by_exe = {}
     for name, (_, binary) in timing_matches:
         skips_by_exe.setdefault(binary['exe'], []).append(name)
@@ -450,15 +475,18 @@ def run_rust_binaries(binaries, timing_matches, env, test_threads=4):
             f.result()
 
 
+LAST_PASS = 'the last pass'
+
+
 def option_changed(argv):
-    """The base of `--changed`, `--changed REF` or `--changed=REF`; None without it. The bare flag means main,
-    and an option after it belongs to the gate, not the revision."""
+    """The base of `--changed`, `--changed REF` or `--changed=REF`; None without it. The bare flag means the last run
+    that passed in this checkout, or main; an option after it belongs to the gate, not the revision."""
     for at, arg in enumerate(argv):
         if arg == '--changed':
             following = argv[at + 1] if at + 1 < len(argv) else '-'
-            return 'main' if following.startswith('-') else following
+            return LAST_PASS if following.startswith('-') else following
         if arg.startswith('--changed='):
-            return arg.partition('=')[2] or 'main'
+            return arg.partition('=')[2] or LAST_PASS
     return None
 
 
@@ -488,33 +516,44 @@ def quick_checks(editor):
     run([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'])
 
 
+ITER = 'iter'  # t.py's profile (Cargo.toml)
+
+
 def rust_profile(quick):
     """The Rust tests' cargo profile and environment."""
     if quick:
         return 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
     if '--release' in sys.argv:
         return 'release', None
+    if option_changed(sys.argv) and '--perf' not in sys.argv:
+        # the edit loop's build is already there, so a checkpoint compiles only what the last edit left (D-563)
+        return ITER, None
     # optimised: the convergence simulator and proptests are CPU-heavy, and speed budgets only hold
     # in optimised builds. Without release's link-time work (Cargo.toml, D-118).
     return 'gate', None
 
 
-def build_rust(profile, env, perf):
+def build_rust(profile, env, perf, checkpoint):
     """Lint and compile the Rust side: its test binaries and the timing tests among them."""
     if not perf:
         run(['cargo', 'fmt', '--all', '--check'])
-        run(['cargo', 'clippy', '--workspace', '--all-targets', '--keep-going', '--', '-D', 'warnings'])
+        machine.take_share()
+        run(['cargo', 'clippy', '--workspace', '--all-targets', '--profile', ITER, '--keep-going', '--', '-D', 'warnings'])
+    machine.take_share()
     binaries = build_test_binaries(profile, env=env)
     if binaries is None:
         return [], []
     timing = validate_timing_tests(list_test_binaries(binaries, env=env))
     if not perf:
-        # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
+        # core's default feature set must build (and, in a full run, pass) on its own: a workspace-wide `cargo test`
         # unifies features across members, so a module that only exists behind `seal` can be missing
         # from the default target and nothing notices (F3 A3). What it proves is the feature set, not
-        # speed, and the same tests run optimised above: so on `dev`, which compiles in a fraction.
-        skips = [a for name, (target, _) in timing if target == ('chorus-core', ('--lib',)) for a in ('--skip', name)]
-        run(['cargo', 'test', '-p', 'chorus-core', '--lib', '--', *skips], env=env)
+        # speed, and the same tests run optimised above: so on `iter`, whose dependencies are there.
+        if checkpoint:  # a type check finds the missing module; compiling core once more took 6 minutes (D-563)
+            run(['cargo', 'check', '-p', 'chorus-core', '--lib', '--tests', '--profile', ITER])
+        else:
+            skips = [a for name, (target, _) in timing if target == ('chorus-core', ('--lib',)) for a in ('--skip', name)]
+            run(['cargo', 'test', '-p', 'chorus-core', '--lib', '--profile', ITER, '--', *skips], env=env)
         run(['cargo', 'test', '--workspace', '--doc', '--profile', profile], env=env)
     return binaries, timing
 
@@ -543,16 +582,18 @@ def run_perf(timing, env):
             label=f"{binary['pkg']}::{binary['name']} --exact {name}", show=True)
 
 
+GRADLE_GB = 12  # free commit under which Gradle waits for the Rust tests to end
+
+
 def run_android(gradlew, perf):
-    args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '--continue', '-Pchorus.devVersion=true', '--console=plain']
+    args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '--continue', '-Pchorus.devVersion=true', '--console=plain',
+            *machine.gradle_args()]
     if '--offline' in sys.argv:
         args.append('--offline')
     run(args, cwd=os.path.join(ROOT, 'android'), env={'PERF': '1'} if perf else {})
 
 
 def main():
-    global LOG, FAIL_FAST
-    wall_start = time.monotonic()
     steps.utf8_output()
     if {'-h', '--help'} & set(sys.argv[1:]):
         print(__doc__)
@@ -561,20 +602,36 @@ def main():
     if unknown:
         sys.exit(f'verify.py does not know {unknown!r}; see python scripts/verify.py --help')
     buildenv.apply()
+    perf = '--perf' in sys.argv
+    tree = passes.snapshot()
+    base = option_changed(sys.argv)
+    paths = None
+    if base == LAST_PASS:
+        paths = passes.changed_since(tree)
+        if paths is None:
+            base = 'main'
+    if base and paths is None:
+        paths = changed_paths(base)
+    stages = set(EVERYTHING) if paths is None else stages_for(paths)
+    if paths is not None:
+        print(f'{len(paths)} files changed since {base}: {", ".join(sorted(stages)) or "quick checks only"}', flush=True)
+    # reading the sources and docs needs no place on the machine
+    with machine.place(gate=True, alone=perf) if stages else contextlib.nullcontext():
+        check(stages, tree, base, perf)
+
+
+def check(stages, tree, base, perf):
+    """Run what [stages] name, and note the pass for [tree] when nothing was left out."""
+    global LOG, FAIL_FAST
+    wall_start = time.monotonic()
     LOG = steps.new_log('verify.log')
     FAILED.clear()
     TIMES.clear()
     FAIL_FAST = '--fail-fast' in sys.argv
     android = '--android' in sys.argv
-    perf = '--perf' in sys.argv
-    stages = set(EVERYTHING)
-    base = option_changed(sys.argv)
     if base:
-        paths = changed_paths(base)
-        stages = stages_for(paths)
         # what changed decides: a change to the Android app is never passed without its tests
         android = 'android' in stages
-        print(f'{len(paths)} files changed since {base}: {", ".join(sorted(stages)) or "quick checks only"}', flush=True)
     rust = 'rust' in stages
     web = os.path.join(ROOT, 'web')
     run_web = 'web' in stages and has_node_modules(web)
@@ -584,17 +641,21 @@ def main():
     if android and not os.path.exists(gradlew):
         print('(android: no gradlew yet)')
         android = False
+    whole = not perf and '--quick' not in sys.argv and all(
+        ran for stage, ran in (('web', run_web), ('android', android)) if stage in stages)
 
     quick_checks('editor' in stages)
     # Cargo builds one after another: several at once only wait on each other's lock.
     profile, env = rust_profile('--quick' in sys.argv)
-    binaries, timing = build_rust(profile, env, perf) if rust else ([], [])
+    binaries, timing = build_rust(profile, env, perf, checkpoint=profile == ITER) if rust else ([], [])
     # a client tested against the core of an earlier build proves nothing, so a failed build skips it
     if (run_web or 'wasm' in stages) and build_wasm(run_web) is False and run_web:
         print('(web: skipped — its core did not build)')
         run_web = False
-    # JVM unit tests load the host debug build of chorus-ffi (core-bridge/build.gradle.kts)
-    if android and run(['cargo', 'build', '-p', 'chorus-ffi']) is False:
+    # JVM unit tests load the host build of chorus-ffi (core-bridge/build.gradle.kts)
+    ffi_profile = profile if rust else ITER
+    os.environ['CHORUS_FFI_PROFILE'] = 'debug' if ffi_profile == 'dev' else ffi_profile  # its folder's name
+    if android and (not binaries if rust else run(ffi_build(ffi_profile)) is False):
         print('(android: skipped — its core did not build)')
         android = False
 
@@ -607,18 +668,26 @@ def main():
         if android:
             run_android(gradlew, perf=True)
     else:
+        machine.take_share()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            # Gradle is mostly one long wait: it shares the machine with the Rust tests. The web suite goes
-            # after the Rust tests, because it has timings of its own (search.test.ts, 16 ms).
-            gradle = pool.submit(run_android, gradlew, False) if android else None
+            # Gradle is mostly one long wait: it shares the machine with the Rust tests, where there is memory for
+            # its daemon, Kotlin's and theirs at once (GRADLE_GB). The web suite goes after the Rust tests,
+            # because it has timings of its own (search.test.ts, 16 ms).
+            beside = android and machine.free_commit_gb() > GRADLE_GB
+            gradle = pool.submit(run_android, gradlew, False) if beside else None
             if binaries:
                 run_rust_binaries(binaries, timing, env)
+            if android and not beside:
+                run_android(gradlew, False)
             if run_web:
                 if gradle:
                     gradle.result()
                 run_web_stage(web)
             if gradle:
                 gradle.result()
+    # --changed=REF says nothing about what came before REF, unless it chose every stage
+    if whole and not FAILED and (base in (None, 'main', LAST_PASS) or stages == EVERYTHING):
+        passes.record(tree)
     finish(time.monotonic() - wall_start)
 
 

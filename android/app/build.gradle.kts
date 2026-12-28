@@ -106,7 +106,7 @@ tasks.withType<Test>().configureEach {
     inputs.property("perf", perf)
     outputs.upToDateWhen { perf.get() != "1" }
     val cargoTarget = providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let { File(it) } ?: rootProject.file("../target")
-    val profile = if (providers.environmentVariable("CHORUS_FFI_PROFILE").orNull == "release") "release" else "debug"
+    val profile = providers.environmentVariable("CHORUS_FFI_PROFILE").orNull ?: "debug"
     systemProperty("jna.library.path", cargoTarget.resolve(profile).absolutePath)
     val hostLibrary = when {
         System.getProperty("os.name").startsWith("Windows") -> "chorus_ffi.dll"

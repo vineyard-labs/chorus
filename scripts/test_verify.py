@@ -10,14 +10,23 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import machine
 import verify
 
 
+def setUpModule():
+    """These tests call main() with its steps patched away: it must neither wait for the machine nor note a pass."""
+    for patcher in (patch.dict(os.environ, {machine.HELD: "1"}), patch.object(verify.passes, "record"),
+                    patch.object(verify.passes, "snapshot", return_value="tree"), patch.object(verify.passes, "changed_since", return_value=None)):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 @contextlib.contextmanager
-def rust_stage_patches(timing=()):
+def rust_stage_patches(timing=(), built=True):
     """Stand-ins for the compiled-binaries step, so main() never runs cargo in these tests."""
     with (
-        patch.object(verify, "build_test_binaries", return_value=[]),
+        patch.object(verify, "build_test_binaries", return_value=[{}] if built else None),
         patch.object(verify, "list_test_binaries", return_value={}),
         patch.object(verify, "validate_timing_tests", return_value=list(timing)),
         patch.object(verify, "run_rust_binaries"),
@@ -120,8 +129,8 @@ class ChangedBaseTests(unittest.TestCase):
         with (
             patch.object(sys, "argv", ["verify.py", "--changed=HEAD"]),
             patch.object(verify, "changed_paths", return_value=["crates/chorus-core/src/lib.rs"]),
-            patch.object(verify, "run", side_effect=lambda cmd, *a, **k: "build-core" not in " ".join(cmd) and "chorus-ffi" not in cmd) as run,
-            rust_stage_patches(),
+            patch.object(verify, "run", side_effect=lambda cmd, *a, **k: "build-core" not in " ".join(cmd)) as run,
+            rust_stage_patches(built=False),
             patch.object(verify, "has_node_modules", return_value=True),
             patch.object(os.path, "exists", return_value=True),
             contextlib.redirect_stdout(io.StringIO()) as output,
@@ -184,6 +193,81 @@ class ChangedBaseTests(unittest.TestCase):
             verify.main()
         commands = [call.args[0] for call in run.call_args_list]
         self.assertIn([sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], commands)
+
+
+class PassTests(unittest.TestCase):
+    def outcome(self, argv, since_pass, step=lambda *a, **k: True):
+        """The bases main() asked `changed_paths` for, and whether it noted a pass."""
+        with (
+            patch.object(sys, "argv", ["verify.py", *argv]),
+            patch.object(verify.passes, "changed_since", return_value=since_pass),
+            patch.object(verify.passes, "record") as record,
+            patch.object(verify, "changed_paths", return_value=["docs/NOTES.md"]) as changed,
+            patch.object(verify, "run", side_effect=step),
+            rust_stage_patches(),
+            patch.object(verify, "bundle_budgets"),
+            patch.object(verify, "has_node_modules", return_value=True),
+            patch.object(os.path, "exists", return_value=True),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.main()
+        return [c.args[0] for c in changed.call_args_list], record.called
+
+    def test_changed_starts_from_the_last_pass(self):
+        self.assertEqual(self.outcome(["--changed"], ["web/src/app.ts"]), ([], True))
+        self.assertEqual(self.outcome(["--changed"], None), (["main"], True))
+
+    def test_a_run_of_every_stage_is_a_pass_whatever_it_was_asked_for(self):
+        with patch.object(verify, "stages_for", return_value=set(verify.EVERYTHING)):
+            self.assertTrue(self.outcome(["--changed=HEAD~1"], None)[1])
+
+    def test_a_run_that_left_something_out_is_no_pass(self):
+        self.assertTrue(self.outcome(["--android"], None)[1])
+        for argv in ([], ["--quick", "--android"], ["--perf", "--android"], ["--changed=HEAD~1"]):
+            with self.subTest(argv=argv):
+                self.assertFalse(self.outcome(argv, None)[1])
+
+    def test_a_checkpoint_builds_on_the_edit_loop_and_the_gate_optimised(self):
+        for argv, profile in ((["--changed"], "iter"), ([], "gate"), (["--changed", "--perf"], "gate"), (["--changed", "--release"], "release")):
+            with self.subTest(argv=argv), patch.object(sys, "argv", ["verify.py", *argv]):
+                self.assertEqual(verify.rust_profile(False)[0], profile)
+
+
+class SharedBuildTests(unittest.TestCase):
+    def commands(self, argv, path):
+        with (
+            patch.object(sys, "argv", ["verify.py", *argv]),
+            patch.object(verify, "changed_paths", return_value=[path]),
+            patch.object(verify, "run") as run,
+            patch.dict(os.environ),
+            rust_stage_patches(),
+            patch.object(verify, "bundle_budgets"),
+            patch.object(verify, "has_node_modules", return_value=False),
+            patch.object(os.path, "exists", return_value=True),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.main()
+            return [c.args[0] for c in run.call_args_list], os.environ["CHORUS_FFI_PROFILE"]
+
+    def test_android_tests_load_the_library_the_rust_stage_built(self):
+        core = "crates/chorus-core/src/lib.rs"
+        for argv, path, profile, own in (
+            (["--changed=HEAD"], core, "iter", False),
+            (["--changed=HEAD"], "android/app/src/A.kt", "iter", True),
+            (["--android"], core, "gate", False),
+            (["--android", "--quick"], core, "debug", False),
+        ):
+            with self.subTest(argv=argv, path=path):
+                commands, used = self.commands(argv, path)
+                self.assertEqual(used, profile)
+                self.assertEqual(verify.ffi_build("iter") in commands, own)
+                self.assertTrue([c for c in commands if "testDebugUnitTest" in c])
+
+    def test_a_full_run_tests_the_default_features_and_a_checkpoint_checks_them(self):
+        for argv, verb in ((["--changed=HEAD"], "check"), ([], "test")):
+            with self.subTest(argv=argv):
+                commands, _ = self.commands(argv, "crates/chorus-core/src/lib.rs")
+                self.assertEqual([c[1] for c in commands if "chorus-core" in c], [verb])
 
 
 class TestBinaryTests(unittest.TestCase):

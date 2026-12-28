@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 419 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 420 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -440,3 +440,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-560** *(Claude Opus 5.6 (design, build and review), GPT-6.3 Astra (review, web and Android))*: The maintainer keeps private chats open and does nothing else (2026-12-28; IDENTITY §4.5…
 - **D-561** *(Claude Opus 5.6 (design, build and review), GPT-6.3 Astra (review, web and Android))*: ident4m goes with the last remap that names a maintainer (2026-12-28; IDENTITY §8.7, §11.1…
 - **D-562** *(Claude Opus 5.6 (design, build and review), GPT-6.3 Astra (review, web and Android))*: ident1 and ident4m go out together in one release, and the way back is the same build with…
+- **D-563** *(Owner (the goal); Claude Opus 5.6 (the numbers))*: Tests are run by the commit, the task and the batch, and checkouts share the PC (owner…

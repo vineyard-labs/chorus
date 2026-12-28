@@ -545,7 +545,7 @@ fn random_visibility_changes_always_equal_full_refolds() {
         })
         .expect("generate incremental_digests cases");
     let collected = collected.into_inner();
-    let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 6);
+    let workers = crate::common::workers(6);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {

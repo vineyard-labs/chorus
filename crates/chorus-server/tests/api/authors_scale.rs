@@ -200,7 +200,7 @@ fn the_rewritten_author_queries_answer_exactly_as_the_old_one() {
 /// failure is reproducible; 100 worlds, each compared for every viewer, space and message.
 #[test]
 fn generated_worlds_answer_exactly_as_the_old_queries() {
-    let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 6);
+    let workers = crate::common::workers(6);
     let next_world = std::sync::atomic::AtomicU64::new(0);
     let seen = std::sync::Mutex::new([false; 6]);
     std::thread::scope(|s| {

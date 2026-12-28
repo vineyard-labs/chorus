@@ -454,7 +454,7 @@ old op-log entries nor user-authored history may be rewritten.
 - A follower cannot learn a new front's state, member identities, switch time or metadata earlier
   than its allowed reveal. Test REST, sync, SSE, history, statistics and notification delivery.
 - Check send/switch and initial-load budgets with representative history; use the same fixtures
-  through wasm and UniFFI. Run `scripts/verify.py` before each commit.
+  through wasm and UniFFI. What to run when: AGENTS.md (D-563).
 
 
 Own-switch notifications check canonical Body saved-history liveness once configured, including

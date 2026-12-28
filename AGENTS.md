@@ -19,12 +19,33 @@ of usage. Everything the next agent needs must therefore be **in the repo**, not
 python scripts/t.py                # the tests of the files you have changed
 python scripts/t.py search blobs:: # tests by name, in Rust, web and Android
 python scripts/t.py --check        # type-check the whole Rust workspace, tests and wasm included
-python scripts/verify.py --changed # before a commit: every stage your change can affect
+python scripts/verify.py --changed # the end of a task: every stage your work can affect
 ```
 
+### When to run what (D-563)
+
+| When | Run | Not |
+| --- | --- | --- |
+| While editing, and before each commit | `t.py`, green. `t.py --check` too when you changed a signature or type that other files use | `verify.py` in any form |
+| At the end of a task (before a hand-off, review or merge), or after 10 commits if the task is longer: `t.py` says when | `verify.py --changed`, once | a full run |
+| Before a merge into the integration branch or `main`, and before a deploy: once for the whole batch | `verify.py --android`, then `verify.py --perf` | once per lane, task or review round |
+
+- A commit that only touches docs or `PROGRESS.md` needs no run.
+- After a failure: fix, check that test with `t.py`, then repeat the run that failed, not a wider one. `--changed`
+  counts from the last run that passed in this checkout and leaves out the stages nothing since then can affect.
+- A review round's fixes are commits (first row). The run at the end covers them all.
+- What passed stays passed: do not repeat a run on the same files, or because only docs changed since.
+
+### How to run it
+
+- The scripts share the machine between checkouts (`scripts/machine.py`): three runs at a time, one gate at a time,
+  and as many compilers as free memory allows. "waiting for a place" is a queue, not a hang: do not kill it, start a
+  second one, or go round it with a bare `cargo`, which takes all 12 threads and has run the PC out of memory.
 - Both scripts set up the build environment and a target folder of this checkout's own: a plain shell is enough.
+- Run both in the background when your tool has a time limit: a killed run stops its compilers and has to start over.
 - Iterate with `t.py`, not with `verify.py` or `cargo test --profile gate`: an edit to a test result takes about
-  25 s there against 2 to 3 minutes. It prints only failures; the log it names has everything.
+  a minute there (rebuild: 38 s server, 62 s core) and far longer on `gate`. Never `cargo -p`: it compiles a second
+  copy of every dependency (`docs/NOTES.md`, "Sharing the PC"). It prints only failures; the log it names has everything.
 - `verify.py` runs to the end and reports every failure at once. Fix them all, check each with `t.py`, then
   run it again.
 - Do not edit a crate's sources while a build of it is running (`docs/NOTES.md`, "The compile cache").
@@ -76,7 +97,9 @@ same commit and note it in the log.
 
 - **Atomic commits**, conventional-ish prefixes (`feat(core):`, `fix(server):`, `docs:`, `test:`,
   `chore:`). One logical change per commit. Tests land with the code they test.
-- **`python scripts/verify.py` must pass before every commit.** `--changed` runs only the stages a change can affect (D-118), which is enough to commit. **Run it in full, with `--android`, before a deploy.** The wall-clock budget tests are skipped by default: merges and deploys must also run `python scripts/verify.py --perf` (the gate's `-Perf`), which runs only them, one at a time.
+- **Each commit's own tests pass; the wider runs come at the end of a task and of a batch** ("When to run what"
+  above, D-563). Merges and deploys need the full run with `--android` and the wall-clock budgets (`--perf`, which
+  runs only them, one at a time, with the machine to itself; the gate's `-Perf`).
 - **`chorus-core` is pure**: no IO, no clocks, no randomness except through passed-in parameters.
   Everything that must behave identically on server, Android and web lives there.
 - **Conformance fixtures** in `fixtures/` are the cross-language contract (see SYNC.md §9). If a

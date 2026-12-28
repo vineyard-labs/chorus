@@ -850,7 +850,9 @@ fn replicas_converge() {
         return;
     }
     let seeds: u64 = std::env::var("CHORUS_SIM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
-    let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 8);
+    // what scripts/machine.py left for this run, or the whole machine (D-563)
+    let given = std::env::var("CHORUS_TEST_WORKERS").ok().and_then(|n| n.parse().ok());
+    let workers = given.or_else(|| std::thread::available_parallelism().ok().map(usize::from)).unwrap_or(4).clamp(1, 8);
     let next_seed = std::sync::atomic::AtomicU64::new(1);
     let fail_count = std::sync::atomic::AtomicUsize::new(0);
     let failures = std::sync::Mutex::new(Vec::<(u64, String)>::new());

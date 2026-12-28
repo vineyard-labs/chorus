@@ -3,6 +3,8 @@
 
 #[path = "access_common/mod.rs"]
 mod access_common;
+#[path = "common/workers.rs"]
+mod workers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5637,7 +5639,7 @@ fn access_differential_matches_reference() {
         })
         .expect("generate access_differential specs");
     let collected = collected.into_inner();
-    let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 6);
+    let workers = workers::workers(6);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let first_err = std::sync::Mutex::new(None::<TestCaseError>);
     std::thread::scope(|s| {

@@ -26,10 +26,10 @@ dependencies {
     testImplementation(libs.orgjson)
 }
 
-// JVM unit tests load the host build of chorus-ffi (target/debug) through the same bindings.
+// JVM unit tests load the host build of chorus-ffi (target/<CHORUS_FFI_PROFILE>, `debug` without it) through the same bindings.
 tasks.withType<Test>().configureEach {
     val cargoTarget = providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let { File(it) } ?: rootProject.file("../target")
-    val profile = if (providers.environmentVariable("CHORUS_FFI_PROFILE").orNull == "release") "release" else "debug"
+    val profile = providers.environmentVariable("CHORUS_FFI_PROFILE").orNull ?: "debug"
     systemProperty("jna.library.path", cargoTarget.resolve(profile).absolutePath)
     val hostLibrary = when {
         System.getProperty("os.name").startsWith("Windows") -> "chorus_ffi.dll"
