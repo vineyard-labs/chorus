@@ -133,6 +133,14 @@ class BuildEnvTests(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(os.path.join(target, 'tmp'))), ['held-0123456789abcdef', 'notes'])
             self.assertEqual(buildenv.sweep_test_data(os.path.join(target, 'none')), 0)
 
+    def test_a_checkout_has_its_own_temp_folder_without_old_leftovers(self):
+        with tempfile.TemporaryDirectory() as target:
+            for name in ('old', 'new'):
+                os.makedirs(os.path.join(target, 'temp', name))
+            os.utime(os.path.join(target, 'temp', 'old'), (0, 0))
+            self.assertEqual(buildenv.own_temp(target), os.path.join(target, 'temp'))
+            self.assertEqual(os.listdir(os.path.join(target, 'temp')), ['new'])
+
 
 if __name__ == '__main__':
     unittest.main()

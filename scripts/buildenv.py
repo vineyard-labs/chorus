@@ -61,15 +61,28 @@ def defaults(environ, root=ROOT, roomy=ROOMY):
 def sweep_test_data(target, now=None, hours=3):
     """Remove the databases that earlier test runs left in [target]/tmp: 600 MB a run, which filled the disk
     (2026-12-29). Only the tests' own folders (a name and 16 hex digits), and none that a run may still use."""
-    folder = os.path.join(target, 'tmp')
+    return sweep(os.path.join(target, 'tmp'), r'-[0-9a-f]{16}$', now, hours)
+
+
+def sweep(folder, names, now=None, hours=3):
+    """Remove the folders directly in [folder] whose name matches [names] and that nothing changed for [hours]."""
     if not os.path.isdir(folder):
         return 0
     before = (now or time.time()) - hours * 3600
     old = [e.path for e in os.scandir(folder)
-           if e.is_dir(follow_symlinks=False) and re.search(r'-[0-9a-f]{16}$', e.name) and e.stat().st_mtime < before]
+           if e.is_dir(follow_symlinks=False) and re.search(names, e.name) and e.stat().st_mtime < before]
     for path in old:
         shutil.rmtree(path, ignore_errors=True)
     return len(old)
+
+
+def own_temp(target):
+    """A temporary folder of this checkout's own, on the roomy disk. Each web test run leaves 25 MB in it (Vitest's
+    transformed modules), which had filled C: to the last byte (2026-12-29); what earlier runs left goes."""
+    folder = os.path.join(target, 'temp')
+    os.makedirs(folder, exist_ok=True)
+    sweep(folder, '', hours=6)
+    return folder
 
 
 def apply():
@@ -81,3 +94,5 @@ def apply():
     os.environ['KACHE_PRESERVE_INCREMENTAL'] = '1'
     if os.environ.get('CARGO_TARGET_DIR'):
         sweep_test_data(os.environ['CARGO_TARGET_DIR'])
+        if os.name == 'nt' and os.path.isdir(ROOMY):
+            os.environ['TEMP'] = os.environ['TMP'] = own_temp(os.environ['CARGO_TARGET_DIR'])
