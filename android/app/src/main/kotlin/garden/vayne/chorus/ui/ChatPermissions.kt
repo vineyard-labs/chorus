@@ -80,12 +80,13 @@ private fun OverrideEditor(chorus: Chorus, model: Model, spaceId: String, entity
     var selected by remember(entity) { mutableStateOf("role|everyone") }
     val target = targets.firstOrNull { "${it.type}|${it.id}" == selected } ?: targets.first()
     // sharing one channel with somebody outside the space: whether they read its older messages too (D-454)
-    val guest = table == "channel_permission" && ChannelPermissions.outsider(target, info?.accounts.orEmpty())
-    val saved = ChannelPermissions.choices(ChannelPermissions.override(state, entity, target, table), labels.keys + ChannelPermissions.OLDER)
+    val guest = table == "channel_permission" && ChannelPermissions.guest(target, info)
+    val row = ChannelPermissions.override(state, entity, target, table)
     // Unrelated sync updates never erase unsaved edits. At save, rebase only edited permissions.
-    var baseline by remember(entity, selected) { mutableStateOf(saved) }
-    var draft by remember(entity, selected) { mutableStateOf(saved) }
-    LaunchedEffect(saved) { if (draft == baseline) { baseline = saved; draft = saved } }
+    var edit by remember(entity, selected) { mutableStateOf(ChannelPermissions.Draft.of(row, labels.keys, guest)) }
+    // what is drawn and saved is always the edit over the newest rule and member list; the effect keeps it so
+    val draft = edit.on(row, labels.keys, guest)
+    LaunchedEffect(draft) { edit = draft }
     var targetOpen by remember { mutableStateOf(false) }
     val latestModel by rememberUpdatedState(model)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -96,32 +97,32 @@ private fun OverrideEditor(chorus: Chorus, model: Model, spaceId: String, entity
             labels.entries.forEachIndexed { i, (permission, label) ->
                 var open by remember(selected, permission) { mutableStateOf(false) }
                 if (i > 0) FormDivider()
-                FormValueRow(label, draft[permission]?.name ?: "Inherit", enabled = !busy) { open = true }
-                ChoiceDrawer(open, label, ChannelPermissions.Choice.entries, draft[permission] ?: ChannelPermissions.Choice.Inherit, { it.name },
-                    { choice -> draft = ChannelPermissions.choose(draft, permission, choice, guest); open = false }, { open = false }, subtitle = "For ${target.label}")
+                FormValueRow(label, draft.choices[permission]?.name ?: "Inherit", enabled = !busy) { open = true }
+                ChoiceDrawer(open, label, ChannelPermissions.Choice.entries, draft.choices[permission] ?: ChannelPermissions.Choice.Inherit, { it.name },
+                    { choice -> edit = draft.choose(permission, choice); open = false }, { open = false }, subtitle = "For ${target.label}")
             }
-            if (guest && draft["view"] == ChannelPermissions.Choice.Allow) {
+            if (guest && draft.choices["view"] == ChannelPermissions.Choice.Allow) {
                 FormDivider()
-                ToggleRow(ChannelPermissions.OLDER_LABEL, draft[ChannelPermissions.OLDER] == ChannelPermissions.Choice.Allow, enabled = !busy,
+                ToggleRow(ChannelPermissions.OLDER_LABEL, draft.choices[ChannelPermissions.OLDER] == ChannelPermissions.Choice.Allow, enabled = !busy,
                     subtitle = ChannelPermissions.OLDER_HINT) { on ->
-                    draft = draft + (ChannelPermissions.OLDER to if (on) ChannelPermissions.Choice.Allow else ChannelPermissions.Choice.Inherit)
+                    edit = draft.choose(ChannelPermissions.OLDER, if (on) ChannelPermissions.Choice.Allow else ChannelPermissions.Choice.Inherit)
                 }
             }
         }
         DrawerButton("Use inherited settings", kind = ButtonKind.Quiet,
-            enabled = !busy && draft.values.any { it != ChannelPermissions.Choice.Inherit }, onClick = {
-                draft = (labels.keys + ChannelPermissions.OLDER).associateWith { ChannelPermissions.Choice.Inherit }
+            enabled = !busy && draft.anySet, onClick = {
+                edit = draft.inherited()
             })
-        DrawerButton("Save permissions", enabled = !busy && draft != baseline, onClick = {
+        DrawerButton("Save permissions", enabled = !busy && draft.changed, onClick = {
             val current = latestModel
             if (!canSave(current)) return@DrawerButton
-            val patch = ChannelPermissions.patch(ChannelPermissions.override(current.channelPermissionState, entity, target, table), target, baseline, draft)
+            val patch = ChannelPermissions.patch(ChannelPermissions.override(current.channelPermissionState, entity, target, table), target, draft.baseline, draft.choices)
                 ?: return@DrawerButton
             actions.launch {
                 busy = true; error = null
                 try {
                     chorus.create(op, entity, patch, "space:$spaceId")
-                    baseline = draft
+                    edit = draft.copy(baseline = draft.choices)
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { error = e.message ?: "Could not save permissions." }
                 finally { busy = false }
