@@ -33,14 +33,23 @@
   newer one is back, and an updated phone shows a kept chat whose sends that server refuses.
 - **Member counts changed for people who touched nothing.** Both apps counted every layer; D-260's rule is
   Fronting and Co-conscious. It is in What's new for that reason.
-- **Known limits, not fixed.** Only an API token can make the first two:
+- **Known limits, not fixed.** Only an API token can make the first four:
   - A stable link row (`contains:<m>`) whose `until_at` has passed can't be got out of. Removing it reads as unlinked,
-    choosing the subsystem again finds the row over once more, and the switches stay blocked.
+    choosing the subsystem again finds the row over once more, and the switches stay blocked. One whose `since_at` is
+    still to come blocks the same way until then.
   - Another relationship at the stable id blocks the switches even after it is removed, and "Remove it to use these
     switches" is then no help, so the apps show no button. If that row doesn't include the member, the line's names
     don't fit it either.
+  - An API write that sends `migration_source: null` itself takes the link row over with what is on it: the row is an
+    ordinary relationship then, and the switches stored there are its effects.
+  - An API write that moves the link row to another group without naming effects leaves the old switches on the row.
+    They do nothing until somebody chooses that very group as the subsystem; then the row's `ends` match, they count,
+    and the sheet shows them as on.
   - Of switches turned offline on two devices, only the later device's set stays (D-559).
   - There is no effect preview beside the switches: each is one sentence and can be turned back.
+- **Whose switches these are** (IDENTITY §3.6) is asked of two stored fields, `migration_source` and `ends` as last
+  written, never of who won the link: the first two rules compared groups only, and each let an API write that competes
+  with an offline flip receive what the flip granted.
 - **`<Group>` in "decides this"** is the row's explicit target first, then its ends: after an offline flip
   meets a move, `ends` names the flip's group and `explicit_ends` the one that wins.
 - **What a change needs:** every flip of the seven switches needs `ident1` and `ident4`, a layers

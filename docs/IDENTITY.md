@@ -916,12 +916,15 @@ competes with it, so it never takes the pref's group, an unlink never hides it a
 never restores it once deleted. The pref then acts as though no row were there and adds its own
 Contains link under the same id beside that row (R2a1 r5).
 
-**Whose switches count (S1a).** The link and the effects of the stable row are won by different writes: a pref copy
-never moves an explicit link, yet its effects win the row's by LWW-F. So the row's effects count only while the link
-is to the group they were written for, the `to` of the row's `ends` as last written by anyone, a pref copy included.
-For any other group the link is as its type ships it, whether the pref or an explicit write chose that group, and also
-when `ends` does not say. They count again once the link is back. Core has the one rule (`expand::link_group`, over
-`Relation.effects_for`); the server's loader and a device hand it the same stored fields: `ends` as last written
+**Whose switches count (S1a).** Switches act only on a link the pref decides. The link and the effects of the stable
+row are won by different writes: a pref copy never moves an explicit link, yet its effects win the row's by LWW-F. So
+the effects of a row that names a `migration_source` count only while the pref wins the link **and** the row's `ends`
+as last written, by anyone, are exactly this member and the pref's group. While a write of the row's own decides the
+link, whatever member or group it names, the same pair and one that is no bridge included, the row is as its type
+ships it. The switches count again once the subsystem is chosen again for that group. A row without a
+`migration_source` is an ordinary relationship: its effects are its own, and only a newer pref for another group sets
+them aside with the link. Core has the one rule (`relation_from_fields` sets `Relation.effects_for`, `expand` asks
+it); the server's loader and a device hand it the same stored fields: `ends` as last written and `migration_source`
 beside `explicit_ends`.
 
 **Several members, one group (D-521).** Prefs are keyed by member, so two members may name the same
@@ -1666,9 +1669,14 @@ value, the words it comes from, and the step that makes it act (§13.1):
   nothing and vetoes nothing). Everything else is written exactly as the row had it, `false` and `null` told apart,
   or `"inherit"` when the row's effects do not count.
 - **When it cannot be turned.** Core's `subsystem_link` says what the switches would act on, and both apps ask it
-  first: `{"group": id}`, the pref's, and they can be turned; `{"unlinked": true}`, a newer unlink or a group that is
-  gone; `{"relationship": id}`, another relationship decides it (an explicit move, a second Contains row of this
-  member, a row that is over, or something else at the stable id). Blocked, nothing is written.
+  first: `{"group": id}`, the pref's, when the pref decides the link and it is in force, and they can be turned;
+  `{"unlinked": true}`, a newer unlink or a group that is gone; `{"relationship": id}`, a relationship decides it: a
+  newer write of the row's own (to the same group too), a row that is over or yet to begin, something else at the
+  stable id, or a second Contains row of this member that isn't over. The last blocks also where exclusivity (§5.3)
+  would pass it over: too careful is right here, and removing it helps. Blocked, nothing is written.
+- **A tap that waits** for its device warning is for one account, member and group. It is forgotten when any of them
+  changes or the switches are blocked, also when the link comes back. Turned on and off again before Save, judged by
+  what the switches show, it writes nothing.
 - **Cycles**: closure is monotone, so a containment cycle always settles and is shown as "closed
   cycle" in Advanced. Basic flows keep refusing to put someone inside a member who is inside them
   (D-092, `Subsystems.wouldLoop` and the web equivalent).

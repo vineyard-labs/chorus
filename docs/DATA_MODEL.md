@@ -1088,8 +1088,8 @@ Migration `0044_rel_prov` adds replay-derived columns to `relationship` and `pre
   persisted separately from `migration_source` writes so a delayed stale migration can never
   overwrite an explicit target), and `explicit_deleted` (whether the winning explicit control was
   `relationship.delete`). `relation_end` indexes `explicit_ends` when present.
-  `relationship.ends` stays `ends` as last written, a `migration_source` write included: beside `explicit_ends` it
-  says which group the row's effects were written for (IDENTITY §3.6), so no column of its own is needed for that.
+  `relationship.ends` stays `ends` as last written, a `migration_source` write included: with `migration_source` it
+  says which group the row's switches were written for (IDENTITY §3.6), so no column of its own is needed for that.
 - `pref`: `op_id` beside `hlc`, projected with canonical `(hlc, op_id)` LWW so equal-HLC ties
   against `relationship.link_op_id` agree across live ingest, rebuilds, and core projections.
 
