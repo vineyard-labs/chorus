@@ -4,7 +4,7 @@ import { loadCore } from './core';
 import { project } from './core/pkg/chorus_wasm.js';
 import { roleIn } from './chat-manage';
 import type { Projection } from './sync/client';
-import { canSetPermissions, canShare, delayOptions, everyonePayload, gatesFrom, memberSwitches, NEW_SPACE_EVERYONE, OPEN, permsFor, sharingChanges, sharingOf, SHARING_DEFAULT } from './space-perms';
+import { canSetPermissions, canShare, delayOptions, everyonePayload, gatesFrom, memberSwitches, NEW_SPACE_EVERYONE, OPEN, overrideLists, permsFor, sharingChanges, sharingOf, SHARING_DEFAULT } from './space-perms';
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
@@ -28,6 +28,22 @@ function build(more: (op: (kind: string, entity: string, payload: object, by?: s
 }
 const info = { owner_account_id: owner, accounts: [{ id: owner }, { id: me }] };
 const who = (p: Projection, by: string, channelId?: string) => ({ spaceId: SPACE, me: by, channelId, role: roleIn(p.rows.space_member, SPACE, info, by) });
+
+describe('a guest of one channel (D-454)', () => {
+  const drawn = ['view', 'send'], shared = { view: 'allow', send: 'inherit' };
+  it('is let in without the older messages unless they are allowed', () => {
+    expect(overrideLists(null, drawn, shared, false)).toEqual({ allow: ['view'], deny: [] });
+    expect(overrideLists(null, drawn, shared, true)).toEqual({ allow: ['view', 'history'], deny: [] });
+    expect(overrideLists({ allow: ['view', 'history'], deny: ['x_future'] }, drawn, shared, false)).toEqual({ allow: ['view'], deny: ['x_future'] });
+  });
+  it('keeps what a form does not offer', () => {
+    expect(overrideLists({ allow: ['history'], deny: [] }, drawn, shared, null)).toEqual({ allow: ['history', 'view'], deny: [] });
+  });
+  it('writes a rule core takes, and projects', () => {
+    const p = build((op) => op('channel.set_permission', CHAN, { target_type: 'account', target_id: id(9), ...overrideLists(null, drawn, shared, true) }));
+    expect(p.rows.channel_permission[`${CHAN}|account|${id(9)}`]?.fields.allow).toEqual(['view', 'history']);
+  });
+});
 
 describe('space permissions through core', () => {
   it('keeps what a member could do before, and invite off', () => {
