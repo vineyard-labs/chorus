@@ -116,6 +116,8 @@ it('names the relationship that decides, by the group core has the link go to', 
   // the row's `ends` are the flip's here, The garden
   expect(said('a switch turned offline meets a move')).toEqual({ name: 'The hill', opens: true });
   expect(said('the row itself is over')).toEqual({ name: 'The garden', opens: true });
+  expect(said('the row itself is yet to begin')).toEqual({ name: 'The garden', opens: true });
+  expect(said('linked to the same group')).toEqual({ name: 'The garden', opens: true });
   expect(said('another relationship sits')).toEqual({ name: 'Kai and Moss', opens: true });
 });
 

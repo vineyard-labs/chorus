@@ -188,10 +188,10 @@ export function decidingRelationship(p: Projection, account: string, member: str
     const inIt = from()?.members.includes(member);
     return { name: (inIt ? from({ kind: 'member', id: member })?.name : from()?.everyone) || 'someone', opens: fields.deleted_at == null };
   }
-  // The row at the stable id: `ends` can be an older switch's. Without its end date core says whether the
-  // pref still links them, and then it is the pref's group.
-  const ongoing = { ...tables, relationship: { ...tables.relationship, [id]: { exists: true, fields: { ...fields, until_at: null } } } };
-  const link = typeof fields.until_at === 'number' && fields.until_at <= at ? core.subsystemLink({ rows: ongoing }, account, member, at) : null;
+  // The row at the stable id: `ends` can be an older switch's. Without its dates core says whether the pref
+  // links them, and then it is the pref's group.
+  const ongoing = { ...tables, relationship: { ...tables.relationship, [id]: { exists: true, fields: { ...fields, until_at: null, since_at: null } } } };
+  const link = (fields.until_at ?? fields.since_at) != null ? core.subsystemLink({ rows: ongoing }, account, member, at) : null;
   const group = link && 'group' in link ? link.group : to(fields.explicit_ends) ?? to(fields.ends)!;
   return { name: String(tables.member_group[group]?.fields.name ?? 'a removed group'), opens: true };
 }

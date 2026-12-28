@@ -25,7 +25,7 @@ const mocks: Record<string, string> = {
       write(ops) { window.replica.createUnit(JSON.stringify(ops), JSON.stringify({ now: Date.now(), tz_offset_min: 0 })); if (!window.still) s.projection = sync.projection(); },
       createUnit(ops) { if (window.unitError) throw new Error(window.unitError); sync.write(ops); sync.units.push(ops); },
       create(kind, scope, entity_id, payload) { sync.write([{ id: sync.newId(), kind, scope, entity_id, payload }]); sync.made.push([kind, entity_id]); },
-      asked: 0, relationshipDevices: () => { sync.asked++; return window.devices ? Promise.resolve(window.devices) : Promise.reject(new Error('offline')); },
+      asked: 0, held: [], relationshipDevices: () => { sync.asked++; if (window.hold) return new Promise((yes, no) => sync.held.push({ yes, no })); return window.devices ? Promise.resolve(window.devices) : Promise.reject(new Error('offline')); },
       relationshipWarnings: (me, ops, snapshot) => ops.length ? JSON.parse(window.replica.relationshipWarnings(JSON.stringify({ me, ops, snapshot, device: 'here', enabled: sync.caps, now: Date.now() }))) : [] };`,
   'state.svelte.js': 'let p = $state.raw(null); export const s = { get projection() { return p; }, set projection(v) { p = v; } };',
   lazy: `import SubsystemSwitches from '${WEB_ROOT}/src/lib/ui/SubsystemSwitches.svelte';
@@ -63,7 +63,7 @@ afterAll(async () => browser?.close(), 30_000);
 
 const LAGGING = { account: { id: ME }, needs: [], devices: [{ id: 'here', name: 'This one', caps: ['ident1', 'ident4'] }, { id: 'old', name: 'Old phone', caps: ['ident4'] }] };
 const LINE = 'Old phone will be read-only and keep showing these chats until it updates Chorus.';
-async function sheet(history: string, body: (page: Page) => Promise<void>, set: { caps?: string[]; devices?: object | null; unitError?: string; still?: boolean } = {}) {
+async function sheet(history: string, body: (page: Page) => Promise<void>, set: { caps?: string[]; devices?: object | null; unitError?: string; still?: boolean; hold?: boolean } = {}) {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   const errors: string[] = [];
@@ -163,7 +163,7 @@ it('writes without asking when no device is behind or none can be asked about, a
 
 it('disables them with the line, and opens the row that decides, hidden or not, to remove it', async () => {
   const line = (group: string) => `Garden's relationship with ${group} decides this. Remove it to use these switches.`;
-  await Promise.all([['another Contains row of theirs', 'The hill'], ['moved to another group', 'The hill'], ['a switch turned offline meets', 'The hill'], ['the row itself is over', 'The garden'], ['another relationship sits', 'Kai and Moss']].map(([history, group]) =>
+  await Promise.all([['another Contains row of theirs', 'The hill'], ['moved to another group', 'The hill'], ['a switch turned offline meets', 'The hill'], ['the row itself is over', 'The garden'], ['the row itself is yet to begin', 'The garden'], ['linked to the same group', 'The garden'], ["a switch turned offline meets another member's", 'The hill'], ['another relationship sits', 'Kai and Moss']].map(([history, group]) =>
     sheet(history, async (page) => {
       await advanced(page);
       await page.getByText(line(group)).waitFor();
@@ -200,3 +200,66 @@ it('writes nothing when the store has moved on since the sheet last looked', asy
     expect(await units(page)).toEqual([]);
   });
 });
+
+/** The subsystem link chosen elsewhere, and synced here. */
+const choose = (page: Page, group: string | null) => page.evaluate((payload) => {
+  const { sync } = window as any;
+  sync.write([{ id: sync.newId(), kind: 'pref.set', scope: sync.accountScope, entity_id: null, payload }]);
+}, { device: '', key: `member_subsystem:${garden}`, value: group && id(group) });
+
+it('forgets a press that waits when the link goes to another group and back, or is gone for a while', async () => {
+  for (const away of ['The hill', null]) {
+    // asked already, and still being asked
+    await Promise.all([{ devices: LAGGING }, { hold: true }].map((set) => sheet(NEW, async (page) => {
+      await advanced(page);
+      await flip(page, 'Read marks').click();
+      if (!set.hold) await page.getByText(LINE).waitFor();
+      await page.getByRole('button', { name: 'Save' }).waitFor();
+      await choose(page, away);
+      await expect.poll(() => page.getByRole('button', { name: 'Save' }).count()).toBe(0);
+      if (away) {
+        // one of its own, for the other group: gone with it
+        await flip(page, /^Chats of everyone/).click();
+        await page.getByRole('button', { name: 'Save' }).waitFor();
+      }
+      await choose(page, 'The garden');
+      await flip(page, 'Read marks').waitFor();
+      await expect.poll(() => page.getByRole('button', { name: 'Save' }).count()).toBe(0);
+      await page.evaluate((none) => { for (const x of (window as any).sync.held) x.yes(none); }, { ...LAGGING, devices: [] });
+      await page.waitForTimeout(300);
+      expect(await flip(page, 'Read marks').getAttribute('aria-checked')).toBe('false');
+      expect(await units(page)).toEqual([]);
+    }, set)));
+  }
+}, 60_000);
+
+it('a device request that was cancelled says nothing about the next press', async () => {
+  await Promise.all(['yes', 'no'].map((end) => sheet(NEW, async (page) => {
+    await advanced(page);
+    await flip(page, 'Read marks').click();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await flip(page, 'Chat alerts').click();
+    await page.waitForFunction(() => (window as any).sync.held.length === 2);
+    await page.evaluate((way) => (window as any).sync.held[0][way](null), end);
+    await page.waitForTimeout(300);
+    expect(await units(page), end).toEqual([]);
+    await page.evaluate((devices) => (window as any).sync.held[1].yes(devices), LAGGING);
+    await page.getByText(LINE).waitFor();
+    expect(await units(page), end).toEqual([]);
+  }, { hold: true })));
+}, 30_000);
+
+it('a switch that was half on, turned on and off again, writes nothing', async () => {
+  const chat = /^A chat with Garden/;
+  await Promise.all([{ devices: LAGGING }, { hold: true }].map((set) => sheet('edited type: a chat they see', async (page) => {
+    await advanced(page);
+    expect(await flip(page, chat).getAttribute('aria-checked')).toBe('false');
+    await flip(page, chat).click();
+    await page.getByRole('button', { name: 'Save' }).waitFor();
+    await flip(page, chat).click();
+    expect(await page.getByRole('button', { name: 'Save' }).count()).toBe(0);
+    await page.evaluate(() => { for (const x of (window as any).sync.held) x.yes(null); });
+    await page.waitForTimeout(300);
+    expect(await units(page)).toEqual([]);
+  }, set)));
+}, 30_000);

@@ -5,14 +5,18 @@
   let { plan, onready }: { plan: () => unknown[]; /** the device check is over, and what it said */ onready?: (lines: string[]) => void } = $props();
   let me = $state.raw<unknown>();
   onMount(() => {
+    let gone = false; // a late answer to a request nobody waits for any more says nothing
+    const settle = (result?: unknown) => {
+      if (gone) return;
+      if (result) me = result;
+      else onready?.([]);
+    };
     // Offline or an older server: this is advisory and never gates Save.
     if (sync.enabledCaps?.some(cap => ['ident1', 'ident4', 'ident4m'].includes(cap))) {
       snapshot = sync.newId();
-      void sync.relationshipDevices().then(result => {
-        if (result) me = result;
-        else onready?.([]);
-      }, () => onready?.([]));
-    } else onready?.([]);
+      void sync.relationshipDevices().then(settle, () => settle());
+    } else settle();
+    return () => { gone = true; };
   });
   let snapshot: string;
   let lines = $state<string[]>([]);

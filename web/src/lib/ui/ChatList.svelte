@@ -18,7 +18,7 @@ import { activeViewers, memberVisible } from '../hidden';
   import { defaultLevel, SPECIAL_LOOK, specialSubtitle } from '../special';
   import { privateSides } from '../chat-manage';
   import { shownBody } from '../identity-device';
-  import { deviceChatGuard } from '../chat-visible';
+  import { deviceChatGuard, privateChatState } from '../chat-visible';
   import { sync, type Projection } from '../sync/client';
   import AvatarImage from './AvatarImage.svelte';
   import Icon from './Icon.svelte';
@@ -140,7 +140,8 @@ import { activeViewers, memberVisible } from '../hidden';
         text: !latest && c.special ? specialSubtitle(c.special, person) ?? preview.text : preview.text, disc, id: c.id, pinned: organize.pins.includes(c.id),
         stowed: stillArchived(organize.archived.get(c.id), latest?.occurred_at),
         grouped,
-        whose: sides?.mine.map(nameOf).join(' & ') || null,
+        // whose it is on our side now: an heir's, or whoever keeps it open
+        whose: (sides?.mine.length && privateChatState(projection, sync.accountId, c).members.map(nameOf).join(' & ')) || null,
       };
     }
   }

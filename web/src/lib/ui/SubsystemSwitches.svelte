@@ -25,28 +25,35 @@
   const groupName = $derived(String(projection.rows.member_group?.[read?.group ?? '']?.fields.name ?? ''));
   const deciding = $derived(blocked && !('unlinked' in blocked) ? { id: blocked.relationship, ...decidingRelationship(projection, account, member.id, blocked.relationship, Date.now()) } : null);
 
-  /** Presses not written yet, in order, and the group they were made for. */
+  /** Presses not written yet, in order. They and their question are for `target`: another group, or none that can
+   *  be turned, and they are forgotten, also when the link comes back. */
   let waiting = $state<Turn[]>([]);
-  let waitingFor = '';
+  const target = $derived(read && !blocked ? read.group : null);
   let ready = $state(false);
   let agreed = $state(false);
   let error = $state('');
   let opened = $state<{ id: string; name: string } | null>(null);
   const states = $derived(read && turnedStates(read.states, waiting));
 
+  function forget() { waiting = []; ready = false; error = ''; }
+  $effect.pre(() => {
+    void target;
+    untrack(() => { forget(); agreed = false; });
+  });
+
   function press(turn: Turn) {
     if (!read || blocked || !enabled) return;
     error = '';
-    if (!waiting.length) { waitingFor = read.group; ready = false; }
+    if (!waiting.length) ready = false;
     const next = [...waiting, turn];
     // pressed back again before anything was written
     waiting = JSON.stringify(turnedStates(read.states, next)) === JSON.stringify(read.states) ? [] : next;
     if (agreed) write();
   }
   function write() {
-    while (waiting.length) {
+    while (waiting.length && target) {
       try {
-        if (!turnSwitch(sync, account, member.id, waitingFor, waiting[0])) { waiting = []; asOf = Date.now(); return; }
+        if (!turnSwitch(sync, account, member.id, target, waiting[0])) { waiting = []; asOf = Date.now(); return; }
       } catch (e) { error = e instanceof Error ? e.message : String(e); ready = true; return; }
       agreed = true;
       waiting = waiting.slice(1);
@@ -86,7 +93,7 @@
     {#if !agreed}<RelationshipWarnings {plan} onready={(lines) => { if (lines.length) ready = true; else write(); }} />{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <div class="ask">
-      <Button variant="quiet" type="button" onclick={() => { waiting = []; error = ''; }}>Cancel</Button>
+      <Button variant="quiet" type="button" onclick={forget}>Cancel</Button>
       <Button variant="primary" grow type="button" disabled={!ready} onclick={write}>Save</Button>
     </div>
   {/if}

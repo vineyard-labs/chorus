@@ -148,6 +148,14 @@ describe('closed_for_us chat notice, info line, and composer', () => {
     expect(inList(dm)).toBe('As Ash');
     expect(inList(draw(closedProjection(['gone'], { reversed: true })))).toBe('As Gone');
     expect(inList(draw(closedProjection(['gone'])))).toBeUndefined();
+    // and the list of all chats
+    const inChats = (body: string) => /<span class="whose[^"]*">• ([^<]*)<\/span>/.exec(body)?.[1];
+    expect(inChats(dm)).toBe('Ash');
+    expect(inChats(draw(closedProjection(['gone'], { reversed: true })))).toBe('Gone');
+    // the other side keeps its own name
+    const title = (body: string) => /<span class="title[^"]*">([^<]*)<\/span>/.exec(body)?.[1];
+    expect(title(dm)).toBeTruthy();
+    expect(title(dm)).toBe(title(draw(closedProjection(['gone'], { reversed: true }))));
     // nobody the chat is open for is here: not a word of whose it is
     const away = draw(closedProjection(['gone'], { maintainer: 'ash', here: 'other' }));
     expect(away).toContain('This chat is private');
