@@ -946,6 +946,11 @@ const RULES: &[Rule] = &[
                 reason: "wasm/UniFFI JSON API bridge",
             },
             FnAllow {
+                file: "crates/chorus-core/src/identity/counting.rs",
+                func: "groups",
+                reason: "core's one rule for which reactions count as one (§4.9, D-564)",
+            },
+            FnAllow {
                 file: "crates/chorus-core/src/replica/held.rs",
                 func: "answer",
                 reason: "core's one answer for the held screens (S0): who a change that waits may be about now",
