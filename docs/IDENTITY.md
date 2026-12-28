@@ -1140,6 +1140,9 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
 
 ### 4.8 What other accounts see, and when
 
+**The first version (D-565, owner, 2026-12-29)** shares simple names only: one member who became one other
+member, in effect, without an end. The rest of this section is the later design.
+
 - **A remap sends nothing.** No notification, no follower or space view change at the remap's real
   time (R08).
 - **Records**: after release, other accounts see the current reading (owner: Account Y sees Aa
@@ -1203,6 +1206,10 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
   Widening can wait indefinitely if the viewer has no permitted reveal (§15.25).
 
 ### 4.9 Poll tallies (D-086) and merged or split counting
+
+**What is built (D-564, owner, 2026-12-29):** reactions only, on our own devices, worked out by the device. Polls
+keep their recorded totals for everybody, and other accounts see recorded counts. The rest of this section is
+the later design; its poll part needs one absolute result per reader, held by the server.
 
 - `polls::after_op` also runs for `remap.create`, `remap.reverse` and their held resolutions:
   every **open** poll with a vote by a member of a converging group is recounted. A closed poll's

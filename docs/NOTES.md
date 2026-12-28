@@ -234,6 +234,10 @@
   nonsense type errors, and the run after that failed to link (`LNK1180 insufficient disk space`,
   `LNK1318 PDB`). Deleting `chorus-target-handles` artifacts older than a day freed 5.7 GB and the
   same tree then passed untouched. `(Get-PSDrive F).Free` first, then read the error.
+- Test runs leave their databases in the target's `tmp` folder, about 600 MB a run: 8 GB in two checkouts on
+  2026-12-29. `t.py` and `verify.py` now remove those older than 3 hours when they start (`buildenv.sweep_test_data`).
+- Each web test run left 25 MB in `%TEMP%` on C: (Vitest's `<21 characters>/ssr`), which filled it to 0 bytes on
+  2026-12-29. `t.py` and `verify.py` now use `temp` in the checkout's target folder and sweep it. A bare `npm test` still writes to C:.
 - The ignored 1M-op perf tests need ~5 GB: set `CHORUS_PERF_DIR` to a roomy drive (a failed run
   leaves its copy in the temp folder otherwise).
 
@@ -985,12 +989,22 @@ can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
   the split rewrites; the frontier stays small, but the stored rows are parsed, hashed and masked on
   each read and switch. A split of a member with 5,000 switches costs about 8 ms a switch (the bench's
   `bigitem`), against about 1 ms for one with a single switch.
-- **A legacy-only switch grows with its history, held review or not.** With only `front.switch` ops,
+- **A live legacy-only switch grows with its history, held review or not.** With only `front.switch` ops,
   `project::append_front` reloads the timeline's intervals and rewrites its daily rows
   (`load_intervals`, `write_daily`): about 3 ms a switch at 1,000 switches and 25 to 30 ms at 10,000,
   the same with held review off. The bench's `legacy` row therefore checks what held review adds, not
   the switch's own growth. A bench that inserts ops raw must project them (`project::account_front`)
   before it measures, or the first cap-off switch pays for the whole timeline.
+- **A rebuild needs the old review cards, not just the final switches.** Daily totals already
+  waited until the end. The expensive work was looking up close neighbours for each append and,
+  for every late switch or correction, reloading and rewriting the prefix. On the first legacy
+  op, `project::rebuild_front` reads that account from the writer (so purge rewrites are visible)
+  and writes one timeline. Without held review, a D-037 card survives a correction that removes
+  the conflict. `preserve_review_cards` asks core for the cards just before such changes, including
+  late arrivals that can change the outcome of an add, remove or update. Full switches replace
+  the whole front, so their arrival order alone never calls for a prefix fold. With a checkpoint
+  only the final ledger's cards survive, as before. A future version that still parses as a legacy
+  op keeps the old replay path: it can enter a refold without projecting on its own arrival.
 - **An unproven remap can keep the frontier from answering.** An unproven op is never pinned, so each
   frontier fold replays its step. A `remap.create` that is unproven but not held as restored (as when
   the turn-on itself came back from a restore) reaches the clash scan in every fold and stops with

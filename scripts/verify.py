@@ -71,6 +71,7 @@ TIMING_TESTS = (
     'sparse_current_view_50k_first_screen_with_remaps_stays_within_budget',
     'shared_space_catch_up_budget',
     'sync_budgets',
+    'switch_rebuild_budget',
     'a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order',
     'settle_waits_for_inbound_with_empty_outboxes',
     'a_client_that_disappears_during_drain_is_torn_down',

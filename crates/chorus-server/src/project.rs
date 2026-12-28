@@ -113,7 +113,7 @@ pub fn after_insert_shifted(conn: &Connection, o: &Op, shifted: bool) -> anyhow:
     if !rebuilding {
         crate::digests::before_project(conn, o)?;
     }
-    project_insert(conn, o)?;
+    project_insert(conn, o, None)?;
     if !rebuilding {
         if shifted {
             crate::held::refresh_shifted(conn, o)?;
@@ -186,7 +186,7 @@ fn needs_after(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     crate::accounts::sync_needs(conn, account, std::iter::once(o))
 }
 
-fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+fn project_insert(conn: &Connection, o: &Op, rebuilt_fronts: Option<&mut HashMap<String, bool>>) -> anyhow::Result<()> {
     needs_after(conn, o)?;
     let Ok(Known::Yes(spec)) = op::validate(o) else {
         if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
@@ -200,7 +200,20 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         return crate::remap::project(conn, o);
     }
     match spec.action {
-        Action::Front => front_op(conn, o),
+        Action::Front => {
+            if let Some(done) = rebuilt_fronts
+                && let Some(account) = account_of(&o.scope)
+            {
+                // One decision per account. Opaque legacy history may need the original prefix replay.
+                if !done.contains_key(account) {
+                    done.insert(account.to_owned(), rebuild_front(conn, account)?);
+                }
+                if done[account] {
+                    return Ok(());
+                }
+            }
+            front_op(conn, o)
+        }
         Action::NamedFront => Ok(()), // current state below; bulk rebuild backfills once at the end
         Action::SetAdd | Action::SetRemove => element_set(conn, spec.table, o),
         Action::Special => special(conn, o),
@@ -1242,17 +1255,80 @@ pub fn set_front_fast_path(on: bool) {
     FRONT_FAST_PATH.with(|c| c.set(on));
 }
 
+/// On the first legacy op of a rebuild the transaction already sees the entire (post-purge)
+/// log. Write the same final timeline as a refold. Choices of resolution still replay in seq
+/// order, including choices made before the first switch. Checkpoint accounts wait for the
+/// final held pass in rebuild_on, as before.
+fn rebuild_front(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    if crate::held::has_checkpoint(conn, account)? {
+        return Ok(true);
+    }
+    let mut ops = Vec::new();
+    for o in crate::fronts::account_ops(conn, account)? {
+        if let Ok(parsed) = FrontOp::from_op(&o) {
+            // A future version can parse as a legacy payload without projecting on arrival.
+            // Only an actual refold in its prefix would have included it.
+            if !matches!(op::validate(&o), Ok(Known::Yes(_))) {
+                return Ok(false);
+            }
+            ops.push(parsed);
+        }
+    }
+    preserve_review_cards(conn, account, &ops)?;
+    write_timeline(conn, account, &ops, false)?;
+    Ok(true)
+}
+
+/// A card made before a correction survives it (D-037). The final fold covers every
+/// pair whose time, retraction and outcome never changed. Only look back immediately
+/// before an op that could change an earlier row, and only for cards, never SQL timelines.
+/// A full switch supplies its whole outcome, even if older switches arrive later.
+fn preserve_review_cards(conn: &Connection, account: &str, ops: &[FrontOp]) -> anyhow::Result<()> {
+    use front::FrontAction::*;
+    if ops.windows(2).all(|pair| pair[0].device_id == pair[1].device_id) {
+        return Ok(());
+    }
+    let mut latest = i64::MIN;
+    let mut has_delta = false;
+    let mut moved = std::collections::HashSet::new();
+    let mut written = std::collections::HashSet::new();
+    let now = crate::now_ms();
+    for (i, op) in ops.iter().enumerate() {
+        let changes_prior = match &op.action {
+            Retract(_) | Unretract(_) => true,
+            Amend(a) => {
+                // An amendment may precede its target. Bound all possible times without
+                // deciding which amendment wins (the core fold does that).
+                if let Some(at) = a.occurred_at {
+                    moved.insert(a.target_op_id.as_str());
+                    latest = latest.max(at);
+                }
+                true
+            }
+            Switch(_) | Add(_) | Remove(_) | Update(_) => {
+                // A late arrival may change a later add/remove/update's resulting front.
+                let late = op.occurred_at <= latest || moved.contains(op.id.as_str());
+                latest = latest.max(op.occurred_at);
+                let check = has_delta && late;
+                has_delta |= !matches!(op.action, Switch(_));
+                check
+            }
+        };
+        if changes_prior {
+            let prefix = &ops[..i];
+            for card in front::reviews(prefix, &front::fold(prefix), front::DEFAULT_REVIEW_WINDOW_MS) {
+                if written.insert(card.id.clone()) {
+                    insert_review(conn, account, &card, now)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Re-project the account front after `o`: one fold step when it simply extends the timeline (a
 /// live switch, the common case), else a full refold.
 fn front_op(conn: &Connection, o: &Op) -> anyhow::Result<()> {
-    // A rebuild already has the final held ledger, and judging each op against it would fold the
-    // whole history once per op: such an account is folded once, at the end (`rebuild_on`).
-    if REBUILDING.with(std::cell::Cell::get)
-        && let Some(account) = account_of(&o.scope)
-        && crate::held::has_checkpoint(conn, account)?
-    {
-        return Ok(());
-    }
     if !FRONT_FAST_PATH.with(std::cell::Cell::get) || !append_front(conn, o)? {
         account_front(conn, &o.scope)?;
     }
@@ -1531,7 +1607,11 @@ pub(crate) fn account_front_of(conn: &Connection, account: &str, ops: &[Op]) -> 
         .filter(|o| o.seq.is_none_or(|seq| seq <= upto) && !mask.out.contains(&o.id))
         .filter_map(|o| FrontOp::from_op(o).ok())
         .collect();
-    let folded = front::fold(&ops);
+    write_timeline(conn, account, &ops, held)
+}
+
+fn write_timeline(conn: &Connection, account: &str, ops: &[FrontOp], held: bool) -> anyhow::Result<()> {
+    let folded = front::fold(ops);
     exec(conn, "DELETE FROM switch WHERE account_id = ?1", [account])?;
     exec(conn, "DELETE FROM front_interval WHERE account_id = ?1", [account])?;
     for s in &folded.switches {
@@ -1546,7 +1626,7 @@ pub(crate) fn account_front_of(conn: &Connection, account: &str, ops: &[Op]) -> 
         write_daily(conn, account, tz, None)?;
     }
     let now = crate::now_ms();
-    let reviews = front::reviews(&ops, &folded, front::DEFAULT_REVIEW_WINDOW_MS);
+    let reviews = front::reviews(ops, &folded, front::DEFAULT_REVIEW_WINDOW_MS);
     if held {
         // Which switches the fold takes changes with the ledger, so the cards are the fold's and no
         // others: one kept from an earlier ledger is a row no rebuild makes.
@@ -2167,9 +2247,8 @@ pub(crate) const DERIVED: &[&str] = &[
 const BULK_INDEXES: &[&str] = &["message_channel_time", "message_reply", "message_author_member", "msa_member"];
 
 thread_local! {
-    /// While a rebuild replays the log: the seq of the op being projected. The front is refolded
-    /// from the log as it was then, not from ops that came later, so review cards (never
-    /// withdrawn) come out as they did live.
+    /// The replay prefix for review choices and the opaque-history fallback.
+    /// Ordinary legacy timelines recover earlier cards in preserve_review_cards.
     static REPLAYED_UPTO: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MAX) };
     /// Set while [`rebuild_timed`] replays the log on this thread.
     static REBUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2786,6 +2865,7 @@ fn rebuild_on(
     // time the writer spends waiting for the reader thread
     let mut waited = std::time::Duration::ZERO;
     let replay_t = std::time::Instant::now();
+    let mut rebuilt_fronts = HashMap::new();
     let replayed = (|| -> anyhow::Result<()> {
         // an op, and its entity's row if the reader thread already prepared it
         let mut apply = |batch: &Batch| -> anyhow::Result<()> {
@@ -2819,7 +2899,7 @@ fn rebuild_on(
                 match ready {
                     Some(Some(p)) => write(tx, p)?,
                     Some(None) => {}
-                    None => after_insert(tx, o)?,
+                    None => project_insert(tx, o, Some(&mut rebuilt_fronts))?,
                 }
                 time(&o.kind, t.elapsed());
             }

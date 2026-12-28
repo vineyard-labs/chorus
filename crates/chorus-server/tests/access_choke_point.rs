@@ -2204,8 +2204,14 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         // the branch for an account without a ledger
         ("crates/chorus-server/src/fronts.rs", "index_from_ops"),
         // the legacy fold has no masked form: the held ops are taken out before it
-        ("crates/chorus-server/src/project.rs", "account_front_of"),
+        ("crates/chorus-server/src/project.rs", "write_timeline"),
+        // a rebuild of an account without a ledger
+        ("crates/chorus-server/src/project.rs", "preserve_review_cards"),
     ];
+    /// Who may call those two in `project.rs`, and what each must do first: the one takes the held ops out, the
+    /// other leaves an account with a ledger to the fold that has it.
+    const UNMASKED_CALLERS: &[(&str, &str)] =
+        &[("account_front_of", "mask.out.contains("), ("rebuild_front", "has_checkpoint(")];
 
     const HELD: &str = "crates/chorus-server/src/held.rs";
     const PUBLICATION: &str = "crates/chorus-server/src/held/publication.rs";
@@ -2263,6 +2269,22 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         );
 
         // Function-body contract checks for the choke points themselves:
+        if rel == "crates/chorus-server/src/project.rs" {
+            for word in ["write_timeline", "preserve_review_cards"] {
+                for at in keyword_at(&lexed.code, word).into_iter().filter(|at| !in_test(*at)) {
+                    let func = enclosing_fn(&fns, at).unwrap_or("<module>");
+                    let first = UNMASKED_CALLERS.iter().find(|(name, _)| *name == func).map(|(_, first)| *first);
+                    let checked = first.is_some_and(|first| {
+                        fn_body(src, func)
+                            .and_then(|body| Some(body.find(first)? < body.find(&format!("{word}("))?))
+                            .unwrap_or(false)
+                    });
+                    if func != word && !checked {
+                        out.push(format!("{rel}: `{word}` given front ops that may be held (fn `{func}`)"));
+                    }
+                }
+            }
+        }
         if rel == "crates/chorus-server/src/remap.rs" {
             match fn_body(src, "load") {
                 Some(body) if body.contains("filter_lineage") => {}
@@ -2352,9 +2374,10 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
         }
 
         let mut offset = 0usize;
-        for (idx, line) in src.lines().enumerate() {
+        // with its line ending, which is two characters in a file saved on Windows
+        for (idx, line) in src.split_inclusive('\n').enumerate() {
             let line_start = offset;
-            offset += line.chars().count() + 1;
+            offset += line.chars().count();
             if in_test(line_start) {
                 continue;
             }
@@ -2515,6 +2538,16 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             "crates/chorus-server/src/space_fronts.rs",
             "fn bad() { let _ = chorus_core::front_history::fold(a, &ops); }",
             "planted unmasked fold in space_fronts.rs",
+        ),
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn bad(c: &Connection) { write_timeline(c, a, &ops, false); }",
+            "planted timeline written from ops nobody masked",
+        ),
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn rebuild_front(c: &Connection) { preserve_review_cards(c, a, &ops); has_checkpoint(c, a); }",
+            "planted rebuild that asks for the ledger too late",
         ),
         (
             "crates/chorus-server/src/activity.rs",
