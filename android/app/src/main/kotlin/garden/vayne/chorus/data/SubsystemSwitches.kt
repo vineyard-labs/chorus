@@ -42,6 +42,12 @@ internal object SubsystemSwitches {
         fun apply(on: Set<Slot>): Set<Slot> = on - to.filterValues { !it }.keys + to.filterValues { it }.keys
     }
 
+    /** Whether [flips] end where [on] began, as the sheet shows it: a switch for two effects reads as off with one of
+     * them on, so on and off again is a round trip, and writing it would take that one away. */
+    fun roundTrip(on: Set<Slot>, flips: List<Flip>): Boolean = shown(on) == shown(flips.fold(on) { state, flip -> flip.apply(state) })
+
+    private fun shown(on: Set<Slot>) = all.flatMap { s -> if (s.list) s.slots.map(on::contains) else listOf(s.isOn(on)) }
+
     /** What the switches would act on. */
     sealed interface Link {
         data class Group(val id: String) : Link
@@ -94,15 +100,15 @@ internal object SubsystemSwitches {
     }
 
     /** The ends that row has now. On the link's own row `ends` may be a flip's, so the write that won says it; a row
-     * that is only over still has the pref's group when the pref would win without its end. */
+     * that is only over, or yet to begin, still has the pref's group when the pref would win without its dates. */
     private fun deciding(p: JSONObject, account: String, member: String, id: String, now: Long): JSONArray? {
         val f = raw(p, "relationship", id) ?: return null
         if (id != containsRowId(account, member)) return f.optJSONArray("ends")
-        if (!f.isNull("until_at")) {
+        if (!f.isNull("until_at") || !f.isNull("since_at")) {
             val rows = JSONObject()
             for (table in TABLES) p.optJSONObject("rows")?.optJSONObject(table)?.let { rows.put(table, it) }
             val relationships = JSONObject(rows.getJSONObject("relationship").toString())
-            relationships.getJSONObject(id).getJSONObject("fields").remove("until_at")
+            relationships.getJSONObject(id).getJSONObject("fields").run { remove("until_at"); remove("since_at") }
             ask(JSONObject().put("rows", rows.put("relationship", relationships)), account, member, now)
                 ?.optString("group")?.takeIf { it.isNotEmpty() }?.let { return ends(member, it) }
         }

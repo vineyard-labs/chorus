@@ -48,23 +48,26 @@ private fun SubsystemSwitchList(chorus: Chorus, model: Model, member: Member) {
     val palette = LocalChorusPalette.current
     val actions = rememberCoroutineScope()
     val group = (view.link as? Link.Group)?.id
-    // taps not in the model yet: on their way, or not agreed to; and the group they were made for
-    var waiting by remember(member.id) { mutableStateOf(emptyList<Flip>()) }
-    var waitingFor by remember(member.id) { mutableStateOf("") }
+    // Taps not in the model yet: on their way, or not agreed to. They and their question are for [group]: another one, or
+    // none that can be turned, and they are forgotten, also when the link comes back.
+    var waiting by remember(account, member.id, group) { mutableStateOf(emptyList<Flip>()) }
     // shown until Save or Cancel; [ask] also after a write that failed
-    var warnings by remember(member.id) { mutableStateOf(emptyList<String>()) }
-    var ask by remember(member.id) { mutableStateOf(false) }
-    var error by remember(member.id) { mutableStateOf<String?>(null) }
+    var warnings by remember(account, member.id, group) { mutableStateOf(emptyList<String>()) }
+    var ask by remember(account, member.id, group) { mutableStateOf(false) }
+    var error by remember(account, member.id, group) { mutableStateOf<String?>(null) }
     var opened by remember(member.id) { mutableStateOf<Link.Relationship?>(null) }
     val on = waiting.fold(view.on) { state, flip -> flip.apply(state) }
 
     fun clear() { waiting = emptyList(); warnings = emptyList(); ask = false; error = null }
     fun send(flips: List<Flip>, accepted: Boolean) {
         val review = devices ?: return
-        val result = chorus.turnSubsystemSwitches(account, member.id, waitingFor, flips, review.me, review.token, accepted)
+        val to = group ?: return
+        val result = chorus.turnSubsystemSwitches(account, member.id, to, flips, review.me, review.token, accepted)
         actions.launch {
             result.await().onSuccess { lines ->
-                if (lines.isEmpty()) waiting = waiting - flips.toSet() else { warnings = lines; ask = true }
+                if (lines.isEmpty()) waiting = waiting - flips.toSet()
+                else if (SubsystemSwitches.roundTrip(view.on, waiting)) clear()
+                else { warnings = lines; ask = true }
             }.onFailure {
                 // the link or the account is another one now: the sheet shows which, and nothing was written
                 if (it.message == SubsystemSwitches.CHANGED) { clear(); asOf = System.currentTimeMillis() }
@@ -73,14 +76,13 @@ private fun SubsystemSwitchList(chorus: Chorus, model: Model, member: Member) {
         }
     }
     fun tap(flip: Flip) {
-        val to = group ?: return
+        if (group == null) return
         error = null
-        if (waiting.isEmpty()) waitingFor = to
         val unsent = ask || devices == null
         waiting = waiting + flip
         if (!unsent) send(listOf(flip), false)
         // tapped back again before anything was written
-        else if (waiting.fold(view.on) { state, f -> f.apply(state) } == view.on) clear()
+        else if (SubsystemSwitches.roundTrip(view.on, waiting)) clear()
     }
     // taps made before the devices were known
     LaunchedEffect(devices) { if (devices != null && waiting.isNotEmpty() && !ask) send(waiting, false) }

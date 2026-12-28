@@ -71,7 +71,9 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
             muted = model.accountPrefs.channelNotify(candidate.id, home.kind, candidate.special) == "none" &&
                 !(candidate.special == Special.NOTES && candidate.id !in prefs.notifyChannels), pinned = candidate.id in prefs.chatPins,
             private = sides != null || (home.kind == "internal" && candidate.kind == "text" && candidate.memberIds.isNotEmpty()),
-            whose = sides?.mine?.mapNotNull { model.member(it)?.shownName }?.joinToString(" & ")?.ifEmpty { null },
+            // whose it is on our side now: an heir's, or whoever keeps it open
+            whose = sides?.mine?.takeIf { it.isNotEmpty() }?.let { ChatManage.privateChatState(candidate, model, ownIds).members }
+                ?.mapNotNull { model.member(it)?.shownName }?.joinToString(" & ")?.ifEmpty { null },
             archived = ChatOrganize.archived(prefs.archivedChats[candidate.id], latest?.occurredAt),
             icon = ChatPresentation.rowIcon(sides, home.kind, partnerAccount, privateCards.values) { privateCards[it] ?: foreignAuthors[it] },
             grouped = sides == null && ChatOrganize.groupsInto(home.kind, siblings))

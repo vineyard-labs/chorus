@@ -1,5 +1,6 @@
 package garden.vayne.chorus.data
 
+import garden.vayne.chorus.ui.chatListRows
 import garden.vayne.chorus.ui.nobodyLeft
 import garden.vayne.chorus.ui.nobodyLeftLine
 import java.io.File
@@ -124,6 +125,19 @@ class MaintainerTest {
         val them = Model.parse(p, "them", now = f.NOW)
         val c = them.channels.first { it.id == "c" }
         assertEquals(ChatManage.PrivateChatState(null, null, listOf("theirs")), ChatManage.privateChatState(c, them, setOf("theirs"), now = f.NOW))
+    }
+
+    /** The list of all chats names whoever has the chat on our side now, as the open chat does; the other side keeps its name. */
+    @Test fun theChatListSaysWhoseItIsNow() {
+        fun row(p: JSONObject) = chatListRows(model(p), null, f.ME, emptyMap(), emptyMap(), emptyMap()).single { it.channel.id == "c" }
+        val both = listOf(kai, "theirs")
+        val open = row(chat(both, here = kai))
+        assertEquals(f.nameOf(kai), open.whose)
+        val stood = row(chat(both, ends(kai, moss)))
+        assertEquals(f.nameOf(moss), stood.whose)
+        assertEquals(open.title, stood.title)
+        val became = LineageFixture.Remap(LineageFixture.Change(listOf(kai), listOf(ash), "replaced"))
+        assertEquals(f.nameOf(ash), row(chat(both, became, here = ash)).whose)
     }
 
     @Test fun chatInfoSaysWhoKeepsItOpenAfterWhom() {

@@ -123,6 +123,21 @@ class SubsystemSwitchesTest {
         }
     }
 
+    /** Tapped on and off again before anything was written: judged as the sheet shows it, not slot by slot. */
+    @Test fun aRoundTripIsWhatTheSheetShowsAsUnchanged() {
+        val input = case("edited type: a chat they see")
+        val on = SubsystemSwitches.view(input.getJSONObject("projection"), account, input.getString("member"), input.getLong("now"))!!.on
+        val chat = switch("chat")
+        assertTrue("half on, so off", Slot("see", "back") in on && !chat.isOn(on))
+        assertFalse(SubsystemSwitches.roundTrip(on, listOf(Flip(chat, true))))
+        assertTrue(SubsystemSwitches.roundTrip(on, listOf(Flip(chat, true), Flip(chat, false))))
+        assertTrue(SubsystemSwitches.roundTrip(on, emptyList()))
+        val access = Slot("present", "back", "access")
+        fun purpose(to: Boolean) = Flip(switch("present"), mapOf(access to to))
+        assertFalse(SubsystemSwitches.roundTrip(on, listOf(purpose(access !in on))))
+        assertTrue(SubsystemSwitches.roundTrip(on, listOf(purpose(access !in on), Flip(chat, true), purpose(access in on), Flip(chat, false))))
+    }
+
     @Test fun aFlipForAnotherGroupIsNotWritten() {
         val input = case("see: on, the first switch")
         val failed = runCatching {
@@ -145,6 +160,8 @@ class SubsystemSwitchesTest {
         // the row says The garden, for the flip wrote it; the move says The hill, and it won
         assertEquals(decides("The hill"), line("a switch turned offline meets a move"))
         assertEquals(decides("The garden"), line("the row itself is over"))
+        assertEquals(decides("The garden"), line("the row itself is yet to begin"))
+        assertEquals(decides("The garden"), line("linked to the same group"))
         assertEquals("Garden isn't linked to The garden right now. Choose the subsystem again to use these switches.", line("unlinked by"))
     }
 
@@ -164,7 +181,8 @@ class SubsystemSwitchesTest {
     /** `Open relationship` reaches the rows the lists hide, and Remove there frees or unlinks them. */
     @Test fun theDecidingRowOpensThoughTheListsHideIt() {
         for ((start, name) in listOf("moved to another group" to "The hill", "a switch turned offline meets a move" to "The hill",
-            "the row itself is over" to "The garden", "another Contains row of theirs wins" to "The hill", "another relationship sits" to "Kai and Moss")) {
+            "the row itself is over" to "The garden", "the row itself is yet to begin" to "The garden", "linked to the same group" to "The garden",
+            "another Contains row of theirs wins" to "The hill", "another relationship sits" to "Kai and Moss")) {
             val input = case(start)
             replica(input).use { r ->
                 val member = input.getString("member")
@@ -198,6 +216,10 @@ class SubsystemSwitchesTest {
         val sheet = main.walkTopDown().first { it.name == "SubsystemSwitchList.kt" }.readText()
         assertTrue(sheet.indexOf("""if (!caps.mayWrite("ident1") || !caps.mayWrite("ident4")) return""") in 1 until sheet.indexOf("DrawerButton("))
         assertFalse("ident1" in CapabilityAck.STATED_CAPS)
+        // what waits and what it asks are for one group: they go when the link does, and don't come back with it
+        for (state in listOf("waiting", "warnings", "ask", "error")) assertTrue(state, "var $state by remember(account, member.id, group) {" in sheet)
+        assertFalse("waitingFor" in sheet)
+        assertEquals("a round trip is judged in one place", 2, Regex("SubsystemSwitches\\.roundTrip\\(view\\.on, waiting\\)").findAll(sheet).count())
     }
 
     private fun replica(input: JSONObject): CoreReplica {
