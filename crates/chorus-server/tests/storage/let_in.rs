@@ -200,3 +200,30 @@ fn the_migration_fills_the_time_from_the_log_of_an_older_database() {
     project::rebuild(&mut s.w.c).unwrap();
     assert_eq!(every_let_in(&s.w.c), live, "and equal to a rebuild, so no projection version moves");
 }
+
+/// Migration 0052 runs again over a snapshot that already has the column (`docs/NOTES.md`): a time the log no longer
+/// supports goes, as it does in a rebuild.
+#[test]
+fn the_migration_run_again_leaves_no_time_the_log_does_not_give() {
+    let mut s = Shared::new();
+    s.set(&["view"], &[]);
+    let role = json!({"target_type": "role", "target_id": "member", "allow": ["view"], "deny": []});
+    s.w.op(&s.alice.clone(), "channel.set_permission", &s.scope, &s.open, role);
+    let live = every_let_in(&s.w.c);
+    // a role's row, and an account's whose grant is not in the log
+    s.w.c.execute("UPDATE channel_permission SET let_in_at = 7 WHERE target_type = 'role'", []).unwrap();
+    s.w.c
+        .execute(
+            "INSERT INTO channel_permission(channel_id, target_type, target_id, allow, deny, let_in_at, hlc)
+         VALUES (?1, 'account', 'nobody', '[\"view\"]', '[]', 7, '0')",
+            [&s.open],
+        )
+        .unwrap();
+    let at = db::MIGRATIONS.iter().position(|(n, _)| *n == "0052_let_in").unwrap();
+    db::set_meta(&s.w.c, "schema_version", &at.to_string()).unwrap();
+    db::set_meta(&s.w.c, "last_migration", db::MIGRATIONS[at - 1].0).unwrap();
+    db::migrate(&mut s.w.c).unwrap();
+    assert_eq!(let_in(&s.w.c, &s.open, "nobody"), None, "no grant in the log, no time");
+    s.w.c.execute("DELETE FROM channel_permission WHERE target_id = 'nobody'", []).unwrap();
+    assert_eq!(every_let_in(&s.w.c), live);
+}

@@ -68,7 +68,9 @@ pub(crate) fn migrate(conn: &Connection, sql: &str) -> anyhow::Result<()> {
 }
 
 /// Every guest's time from the log: what [`after`] gives op by op, for a database from before migration 0052.
+/// A row that already has a time (a snapshot filled before) keeps none the log does not give.
 fn fill(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute("UPDATE channel_permission SET let_in_at = NULL", [])?;
     let ids: Vec<String> = conn
         .prepare("SELECT id FROM op WHERE kind = 'channel.set_permission' AND status = 'applied' ORDER BY seq")?
         .query_map([], |r| r.get(0))?
