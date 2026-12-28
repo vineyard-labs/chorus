@@ -21,6 +21,7 @@ use crate::notify;
 
 pub mod access;
 pub mod condition;
+pub mod counting;
 pub mod expand;
 pub mod explain;
 pub mod held;

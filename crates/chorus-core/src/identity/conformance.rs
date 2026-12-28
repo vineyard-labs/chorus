@@ -385,6 +385,7 @@ fn run_call(c: &Call) -> Result<(), String> {
     let got = match c.call.as_str() {
         "lineage_resolve" => api::lineage_resolve(&s("rows"), &s("id"), int("written_at"), int("at"), &s("reading")),
         "lineage_resolve_many" => api::lineage_resolve_many(&s("rows"), &s("items"), int("at"), &s("reading")),
+        "count_groups" => api::count_groups(&s("rows"), &s("chips"), int("at")),
         "remap_preview" => api::remap_preview(&i.to_string()),
         other => return Err(format!("unknown call {other:?}")),
     }?;

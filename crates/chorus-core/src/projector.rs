@@ -53,7 +53,8 @@ use crate::sync::Digest;
 /// v15: system.set v2 time_rules, timezone-bound renewals and relationship conditions (R2b).
 /// v16: held evidence on the account's own devices (I2a2a step 4): ops a held ledger holds out are
 /// not projected, and the replacements it selects fold into the front system; the digest names them.
-pub const PROJECTION_VERSION: u32 = 16;
+/// v17: `reaction_at` rows, when each reaction was written (D-564, IDENTITY §4.9).
+pub const PROJECTION_VERSION: u32 = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

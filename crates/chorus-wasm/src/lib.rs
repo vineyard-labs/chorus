@@ -192,6 +192,13 @@ pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: f64, reading:
     wrap(api::lineage_resolve_many(rows_json, items_json, at as i64, reading))
 }
 
+/// IDENTITY §4.9: which reactions count as one, for a screen of chips in one call
+/// (see `chorus_core::api::count_groups`).
+#[wasm_bindgen(js_name = countGroups)]
+pub fn count_groups(rows_json: &str, chips_json: &str, at: f64) -> Result<String, JsError> {
+    wrap(api::count_groups(rows_json, chips_json, at as i64))
+}
+
 /// IDENTITY §4.6: what a remap would change, before anything is written
 /// (see `chorus_core::api::remap_preview`). It brings the identity resolver into the web core (D-524).
 #[wasm_bindgen(js_name = remapPreview)]

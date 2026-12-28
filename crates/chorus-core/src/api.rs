@@ -514,6 +514,21 @@ pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: i64, reading_
     Ok(js(&out))
 }
 
+/// §4.9: which votes count as one, for a screen of chips in one call. A chip is one emoji on one
+/// message or post, `[[member, written_at], …]`; each gives its groups `[{votes, heirs}, …]`
+/// (`identity::counting::groups`).
+pub fn count_groups(rows_json: &str, chips_json: &str, at: i64) -> Result<String, String> {
+    let l = lineage_rows(rows_json)?;
+    let chips = parse_value("chips", chips_json)?;
+    let vote = |v: &Value| Some((v[0].as_str()?.to_owned(), v[1].as_i64()?));
+    let groups = |chip: &Value| {
+        let votes = chip.as_array()?.iter().map(vote).collect::<Option<Vec<_>>>()?;
+        Some(crate::identity::counting::groups(&l, &votes, at))
+    };
+    let out: Option<Vec<_>> = chips.as_array().and_then(|all| all.iter().map(groups).collect());
+    out.map(|o| js(&o)).ok_or_else(|| "bad chips JSON".to_owned())
+}
+
 /// §4.6: `{config, at, presence?, chats?, inputs?, remap}` → the preview (`identity::remap::Preview`).
 /// `config` is `identity::Config` with the account's applied remaps in `lineage`, `presence` the
 /// folded front system, `chats` the account's channels, `inputs` what `Config` does not hold

@@ -229,6 +229,13 @@ pub fn lineage_resolve_many(
     wrap(api::lineage_resolve_many(&rows_json, &items_json, at, &reading))
 }
 
+/// IDENTITY §4.9: which reactions count as one, for a screen of chips in one call
+/// (see `chorus_core::api::count_groups`).
+#[uniffi::export]
+pub fn count_groups(rows_json: String, chips_json: String, at: i64) -> Result<String, CoreError> {
+    wrap(api::count_groups(&rows_json, &chips_json, at))
+}
+
 /// IDENTITY §4.6: what a remap would change, before anything is written
 /// (`chorus_core::api::remap_preview`).
 #[uniffi::export]
