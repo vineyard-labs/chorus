@@ -218,15 +218,28 @@ impl Dev {
         self.save();
     }
 
-    /// One frame from the server, handled; `None` once the socket is quiet for `quiet` or closed.
+    /// One frame from the server, handled; `None` once the socket is closed, or the server has nothing more: it was
+    /// quiet for `quiet` and then answered a ping before it sent anything else. Quiet alone also means a server that
+    /// has not got to our frames yet, on a machine busy with other builds.
     pub(crate) async fn step(&mut self, quiet: Duration) -> Option<Frame> {
         let ws = self.ws.as_mut()?;
-        let msg = match tokio::time::timeout(quiet, ws.next()).await {
-            Ok(Some(Ok(Message::Text(t)))) => t,
-            Ok(Some(Ok(_))) => return Some(Frame::Pong { server_time: 0 }),
+        let (next, asked) = match tokio::time::timeout(quiet, ws.next()).await {
+            Ok(next) => (next, false),
+            Err(_) => {
+                let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+                self.send(vec![Frame::Ping { clock }]).await;
+                (tokio::time::timeout(PATIENCE, self.ws.as_mut()?.next()).await.expect("no answer to a ping"), true)
+            }
+        };
+        let msg = match next {
+            Some(Ok(Message::Text(t))) => t,
+            Some(Ok(_)) => return Some(Frame::Pong { server_time: 0 }),
             _ => return None,
         };
         let f: Frame = serde_json::from_str(&msg).unwrap();
+        if asked && matches!(f, Frame::Pong { .. }) {
+            return None;
+        }
         if let Frame::Error { message, .. } = &f {
             panic!("{}: server error: {message}", self.name);
         }
