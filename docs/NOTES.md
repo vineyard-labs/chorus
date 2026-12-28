@@ -236,6 +236,8 @@
   same tree then passed untouched. `(Get-PSDrive F).Free` first, then read the error.
 - Test runs leave their databases in the target's `tmp` folder, about 600 MB a run: 8 GB in two checkouts on
   2026-12-29. `t.py` and `verify.py` now remove those older than 3 hours when they start (`buildenv.sweep_test_data`).
+- Each web test run left 25 MB in `%TEMP%` on C: (Vitest's `<21 characters>/ssr`), which filled it to 0 bytes on
+  2026-12-29. `t.py` and `verify.py` now use `temp` in the checkout's target folder and sweep it. A bare `npm test` still writes to C:.
 - The ignored 1M-op perf tests need ~5 GB: set `CHORUS_PERF_DIR` to a roomy drive (a failed run
   leaves its copy in the temp folder otherwise).
 
