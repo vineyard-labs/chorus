@@ -9,6 +9,9 @@ use chorus_core::op::{self, Known, Op};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+/// The time under one rule, when that rule lets its account view; the time itself may be unknown.
+type Since = Option<Option<i64>>;
+
 /// Whether the rule in an op's payload lets its account `view` (deny beats allow, as `rights::grants_sql` reads the row).
 fn lets_view(payload: &Value) -> bool {
     let names = |key: &str| {
@@ -19,7 +22,7 @@ fn lets_view(payload: &Value) -> bool {
 }
 
 /// One step: `before` is the time under the rule so far when that rule lets the account view.
-fn next(before: Option<Option<i64>>, view: bool, received_at: Option<i64>) -> Option<i64> {
+fn next(before: Since, view: bool, received_at: Option<i64>) -> Option<i64> {
     if view { before.unwrap_or(received_at) } else { None }
 }
 
@@ -71,7 +74,7 @@ fn fill(conn: &Connection) -> anyhow::Result<()> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     // (channel, account) -> the clock of the rule in force, and its time when it lets the account view
-    let mut rules: HashMap<(String, String), (String, Option<Option<i64>>)> = HashMap::new();
+    let mut rules: HashMap<(String, String), (String, Since)> = HashMap::new();
     for id in ids {
         let Some(o) = crate::oplog::by_id(conn, &id)? else { continue };
         if !matches!(op::validate(&o), Ok(Known::Yes(_)))

@@ -2846,7 +2846,7 @@ ref={ref_ans:#?}",
 
                     if srv_one != ref_fetch.is_allowed() {
                         handle_drift(
-                            classify_read_drift(&w, acct, mid, srv_one, ref_fetch.is_allowed(), false, self.now),
+                            classify_read_drift(&w, acct, mid, srv_one, ref_fetch.is_allowed(), false),
                             "differential",
                             &format!(
                                 "messages::one mismatch acct={acct} msg={mid} srv={srv_one} ref_fetch={}",
@@ -2874,7 +2874,7 @@ ref={ref_ans:#?}",
                     }
                     if srv_cv != ref_find.is_allowed() {
                         handle_drift(
-                            classify_read_drift(&w, acct, mid, srv_cv, ref_find.is_allowed(), true, self.now),
+                            classify_read_drift(&w, acct, mid, srv_cv, ref_find.is_allowed(), true),
                             "differential",
                             &format!(
                                 "CurrentView::message mismatch acct={acct} msg={mid} srv={srv_cv} ref_find={} fetch={} message={:?} channel={:?}",
@@ -4151,7 +4151,7 @@ ref={ref_ans:#?}",
                         for mid in &seen {
                             if !expected.contains(mid) {
                                 handle_drift(
-                                    classify_read_drift(&w, acct, mid, true, false, false, self.now),
+                                    classify_read_drift(&w, acct, mid, true, false, false),
                                     "differential",
                                     &format!(
                                         "messages::list returned {mid} of {cid} to {acct}, which it may not fetch"
@@ -4169,7 +4169,7 @@ ref={ref_ans:#?}",
                             for mid in &expected {
                                 if !seen.contains(mid) {
                                     handle_drift(
-                                        classify_read_drift(&w, acct, mid, false, true, false, self.now),
+                                        classify_read_drift(&w, acct, mid, false, true, false),
                                         "differential",
                                         &format!(
                                             "messages::list omitted {mid} of {cid} from {acct}, which may fetch it"
@@ -4197,7 +4197,7 @@ ref={ref_ans:#?}",
                                 && !can(&w, &subj, Action::Find, &Object::Message(mid.into()), self.now).is_allowed()
                             {
                                 handle_drift(
-                                    classify_read_drift(&w, acct, mid, true, false, true, self.now),
+                                    classify_read_drift(&w, acct, mid, true, false, true),
                                     "differential",
                                     &format!("search::messages returned unreadable/excluded {mid} to {acct}"),
                                     None,
@@ -4932,15 +4932,7 @@ fn history_floor_hides(w: &World, acct: &str, mid: &str) -> bool {
 /// unclassified so the build fails (`ACCESS.md` §6.3: a leak is never listed, it is fixed). Each
 /// entry re-asks the reference with only its legacy rule put back and requires the server's answer
 /// to equal that (1a review r3).
-fn classify_read_drift(
-    w: &World,
-    acct: &str,
-    mid: &str,
-    srv_ok: bool,
-    ref_ok: bool,
-    is_find: bool,
-    now: i64,
-) -> &'static str {
+fn classify_read_drift(w: &World, acct: &str, mid: &str, srv_ok: bool, ref_ok: bool, is_find: bool) -> &'static str {
     if srv_ok == ref_ok {
         return "unclassified_read_drift";
     }
@@ -5929,7 +5921,7 @@ impl WorldHarness {
                     let srv = CurrentView::new_at(conn, &p, self.now).unwrap().message(mid).unwrap();
                     if srv != ref_find.is_allowed() {
                         handle_drift(
-                            classify_read_drift(&w, acct, mid, srv, ref_find.is_allowed(), true, self.now),
+                            classify_read_drift(&w, acct, mid, srv, ref_find.is_allowed(), true),
                             "differential",
                             &format!("CurrentView::message at {} acct={acct} msg={mid} srv={srv}", self.now),
                             None,
