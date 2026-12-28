@@ -232,7 +232,7 @@ class MaintainerTest {
         val files = src.walkTopDown().filter { it.extension == "kt" }
             .associate { it.relativeTo(src).invariantSeparatorsPath to it.readText().replace(Regex("""/\*[\s\S]*?\*/|//.*"""), "") }
         assertEquals(setOf("data/ChatManage.kt", "data/Lineage.kt"), files.filterValues(asks::containsMatchIn).keys)
-        assertEquals("stated in one place, asked in the sheet", setOf("data/RelationMore.kt", "ui/RemapSheet.kt"),
+        assertEquals("stated in one place, asked in the sheet", setOf("data/CapabilityAck.kt", "data/RelationMore.kt", "ui/RemapSheet.kt"),
             files.filterValues { it.contains("\"ident4m\"") }.keys)
     }
 }

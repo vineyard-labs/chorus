@@ -215,7 +215,7 @@ class SubsystemSwitchesTest {
         // nothing shows without both capabilities, before anything is read
         val sheet = main.walkTopDown().first { it.name == "SubsystemSwitchList.kt" }.readText()
         assertTrue(sheet.indexOf("""if (!caps.mayWrite("ident1") || !caps.mayWrite("ident4")) return""") in 1 until sheet.indexOf("DrawerButton("))
-        assertFalse("ident1" in CapabilityAck.STATED_CAPS)
+        assertTrue("ident1" in CapabilityAck.STATED_CAPS)
         // what waits and what it asks are for one group: they go when the link does, and don't come back with it
         for (state in listOf("waiting", "warnings", "ask", "error")) assertTrue(state, "var $state by remember(account, member.id, group) {" in sheet)
         assertFalse("waitingFor" in sheet)

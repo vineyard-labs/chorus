@@ -42,7 +42,7 @@ const fixture = JSON.parse(
 describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.json)', () => {
   it('has the shared cases and states every capability this build has the screens for', () => {
     expect(fixture.cases.length).toBeGreaterThanOrEqual(5);
-    expect(STATED_CAPS).toEqual(['ident2', 'ident3', 'ident4']);
+    expect(STATED_CAPS).toEqual(['ident1', 'ident2', 'ident3', 'ident4', 'ident4m']);
   });
 
   for (const c of fixture.cases) {
@@ -152,12 +152,23 @@ describe('welcome capability acknowledgement (shared fixture welcome_caps/cases.
     expect(snap.acknowledges('ident4')).toBe(true);
     expect(snap.mayWrite('ident4')).toBe(true);
     expect(snap.mayWrite('ident2')).toBe(true);
-    expect(snap.statedCaps).toEqual(['ident2', 'ident3', 'ident4']);
+    expect(snap.statedCaps).toEqual(['ident1', 'ident2', 'ident3', 'ident4', 'ident4m']);
     const future = capabilitySnapshot(grant, fixture.server, fixture.device_account, false, ['ident2', 'ident4']);
     expect(future.mayWrite('ident4')).toBe(true);
     const signedOut = capabilitySnapshot(grant, fixture.server, fixture.device_account, true, ['ident2', 'ident4']);
     expect(signedOut.acknowledges('ident4')).toBe(true);
     expect(signedOut.writable).toBe(false);
     expect(signedOut.mayWrite('ident4')).toBe(false);
+  });
+
+  // D-562: a server without the two is the way back. The app states them all the same, so it stays writable there.
+  it('writes ident1 and ident4m only where the server names them', () => {
+    const may = (enabled_caps: string[]) => {
+      const grant = welcomeGrant({ account_id: fixture.device_account, enabled_caps }, fixture.server, fixture.device_account);
+      const snap = capabilitySnapshot(grant, fixture.server, fixture.device_account, false);
+      return [snap.writable, ...['ident1', 'ident4m', 'ident4'].map((c) => snap.mayWrite(c))];
+    };
+    expect(may(['ident1', 'ident2', 'ident3', 'ident4', 'ident4m', 'seal1'])).toEqual([true, true, true, true]);
+    expect(may(['ident2', 'ident3', 'ident4', 'seal1'])).toEqual([true, false, false, true]);
   });
 });

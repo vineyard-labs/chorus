@@ -152,11 +152,11 @@ class RemapTest {
                 assertEquals(reverse, record().getBoolean("reversed"))
                 assertTrue(JSONObject(r.projection()).getJSONObject("rows").getJSONObject("member").has(ember))
             }
-            assertEquals(listOf("ident2", "ident3", "ident4"), CapabilityAck.STATED_CAPS)
+            assertEquals(listOf("ident1", "ident2", "ident3", "ident4", "ident4m"), CapabilityAck.STATED_CAPS)
             r.setCaps(JSONArray(CapabilityAck.STATED_CAPS).toString())
             val hello = JSONObject(r.connect("""{"wall":1765000000000,"mono":null,"boot_id":null}""", "test"))
             val stated = hello.getJSONArray("caps")
-            assertEquals(setOf("ident2", "ident3", "ident4"), (0 until stated.length()).map { stated.getString(it) }.toSet())
+            assertEquals(setOf("ident1", "ident2", "ident3", "ident4", "ident4m"), (0 until stated.length()).map { stated.getString(it) }.toSet())
         }
     }
 

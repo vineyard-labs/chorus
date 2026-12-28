@@ -351,9 +351,9 @@ by `needs_for_ops`), whether the latest active welcome is writable (`read_only` 
 (`mayWriteCapability(cap)`) requires the acknowledged exact name, a writable current welcome, the
 client build stating that capability, and the active server/account: never infer support from
 `read_only` being absent, and never fall back to the release's enabled set. The R2c wire field and
-client plumbing record the acknowledgement. Web and Android state `ident2`, `ident3` and `ident4`
-(`STATED_CAPS`); they stated `ident3` one release before the server enabled it (D-556 (f)), which changed
-nothing until it did: core's `replica::held::wanted` and the writer gate each ask for both sides. A grant is
+client plumbing record the acknowledgement. Web and Android state `ident1`, `ident2`, `ident3`, `ident4`
+and `ident4m` (`STATED_CAPS`); they stated `ident3` one release before the server enabled it (D-556 (f)), which changed
+nothing until it did, and a server that leaves `ident1` and `ident4m` out is the way back from those (D-562): core's `replica::held::wanted` and the writer gate each ask for both sides. A grant is
 bound to the server and account whose welcome gave it: an account or server change, sign-out or
 erase clears it, and a later welcome replaces it (an absent acknowledgement is the empty set and
 the new `read_only` state). A welcome on the current socket invalidates the previous grant before

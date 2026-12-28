@@ -32,7 +32,7 @@ server and account whose welcome gave it; an account/server change, sign-out or 
 The server acknowledgement (`acknowledges`, `needsForOps`) is separate from the editor writer gate
 `mayWriteCapability`: the gate also requires the latest active welcome to be writable, the client
 build to state that capability in `hello.caps`, and no signed-out state. Web and Android state
-`ident2`, `ident3` and `ident4`; `ident3` before a server release enables it (D-556 (f)). Offline
+`ident1`, `ident2`, `ident3`, `ident4` and `ident4m`, whether or not the server enables them (D-556 (f), D-562). Offline
 with no acknowledgement for the current server/account stays disabled; after an acknowledgement,
 going offline for that same server/account keeps the acknowledgement and writable state and gated
 writes queue in the outbox as ordinary ops. A welcome on the current socket invalidates the

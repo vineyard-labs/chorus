@@ -70,7 +70,7 @@ async function meets(stated: readonly string[], enabled: string[]) {
 it('cap_off_outbox_unchanged', async () => {
   const before = await meets(['ident2', 'ident4'], RELEASE_A);
   const { caps, ...now } = await meets(STATED_CAPS, RELEASE_A);
-  expect([...caps].sort()).toEqual(['ident2', 'ident3', 'ident4']);
+  expect([...caps].sort()).toEqual(['ident1', 'ident2', 'ident3', 'ident4', 'ident4m']);
   expect({ ...now, caps: before.caps }).toEqual(before);
   const pushed = now.sent.map((f) => JSON.parse(f) as { t: string; ops: Op[] }).filter((f) => f.t === 'push');
   expect(pushed.flatMap((f) => f.ops.map((o) => o.id))).toEqual(queue().map((o) => o.id));

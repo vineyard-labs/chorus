@@ -82,7 +82,7 @@ class HeldReleaseTest {
 
     @Test fun android_held_waiting_trash_erase_and_holds_on_barrier() = begin().use { r ->
         r.write(listOf(switchTo(13, moss)), 4_000)
-        assertEquals(setOf("ident2", "ident3", "ident4"), r.hello(CapabilityAck.STATED_CAPS).toSet())
+        assertEquals(setOf("ident1", "ident2", "ident3", "ident4", "ident4m"), r.hello(CapabilityAck.STATED_CAPS).toSet())
         val out = ReplicaKit.strings(r.onFrameRecords(welcome(HELD_ON).toString(), 5_000)).toMutableList()
         assertTrue(mayPlan(r, HELD_ON))
         var seq = 0
