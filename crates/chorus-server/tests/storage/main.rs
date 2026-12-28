@@ -23,6 +23,7 @@ mod incremental_digests;
 mod ingest;
 mod ingest_fuzz;
 mod keys_ops;
+mod let_in;
 mod operator;
 mod projection;
 mod projector_scale;

@@ -49,6 +49,8 @@ struct Model {
     overrides: Overrides,
     /// `space_member.joined_at` of each member (D-133: history before it needs `history`)
     joined: BTreeMap<&'static str, i64>,
+    /// `channel_permission.let_in_at` of each account override that lets its account view (D-454), when known
+    let_in: BTreeMap<(String, String), i64>,
 }
 
 impl Model {
@@ -77,10 +79,16 @@ impl Model {
     fn can_space(&self, account: &str, perm: &str) -> bool {
         core_perms::can(&self.levels(account, None), perm)
     }
-    /// A message the server received at `at` by the history rule: a non-member's channel override
-    /// decides alone; a member needs `history` or to have joined by then.
-    fn history(&self, account: &str, at: i64) -> bool {
-        self.joined.get(account).is_none_or(|j| at >= *j) || self.can_space(account, "history")
+    /// A message the server received in `channel` at `at` by the history rule: the earliest of the floors that
+    /// apply (D-454, Q54). A member's is their join, or none with `history`; that of an account let into the
+    /// channel by its own override is the let-in, or none with `history` there.
+    fn history(&self, account: &str, channel: &str, at: i64) -> bool {
+        let guest = self.level(channel, "account", account).is_some_and(|l| {
+            let says = |p: &str| l.allow.iter().any(|x| x == p) && !l.deny.iter().any(|x| x == p);
+            let since = self.let_in.get(&(channel.to_string(), account.to_string()));
+            says("view") && (says("history") || since.is_some_and(|t| at >= *t))
+        });
+        self.can_space(account, "history") || self.joined.get(account).is_some_and(|j| at >= *j) || guest
     }
 }
 
@@ -118,6 +126,7 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
         custom: json!([{"id": "cus", "name": "Custom", "perms": ["view", "send", "pin"]}]),
         overrides: BTreeMap::new(),
         joined: BTreeMap::new(),
+        let_in: BTreeMap::new(),
     };
     for (account, role) in
         [("owner", "member"), ("adm", "admin"), ("mem", "member"), ("ro", "read_only"), ("cus", "cus")]
@@ -150,7 +159,12 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
             };
             let mut allow = BTreeSet::new();
             let mut deny = BTreeSet::new();
-            for p in PERMS.iter().chain(if space_level { SPACE_PERMS } else { &[] }) {
+            let extra: &[&str] = match (space_level, t) {
+                (true, _) => SPACE_PERMS,
+                (false, "account") => &["history"], // the guest floor (D-454)
+                _ => &[],
+            };
+            for p in PERMS.iter().chain(extra) {
                 match r.below(4) {
                     0 => {
                         allow.insert(p.to_string());
@@ -169,6 +183,19 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
                 params![place, t, target, json!(allow).to_string(), json!(deny).to_string()],
             )
             .unwrap();
+            if !space_level && t == "account" {
+                let since = (r.below(6) > 0).then(|| r.below(40) as i64); // sometimes unknown: fails closed
+                c.execute(
+                    "UPDATE channel_permission SET let_in_at=?3 WHERE channel_id=?1 AND target_type='account' AND target_id=?2",
+                    params![ch, target, since],
+                )
+                .unwrap();
+                let key = (ch.to_string(), target.to_string());
+                match since {
+                    Some(at) => model.let_in.insert(key, at),
+                    None => model.let_in.remove(&key),
+                };
+            }
             model.overrides.insert((ch.to_string(), t.into(), target.into()), (allow, deny));
         }
     }
@@ -266,6 +293,8 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
         n += 1;
         ops.push((put(&c, n, author, kind, Some("s"), json!({"account_id": "mem"})), author, None, None));
     }
+    // the rows above were written past the projector, which records each chat's root
+    chorus_server::access::chain::fill_roots(&c).unwrap();
     let log = oplog::scope_after(&c, "space:s", 0, 10_000).unwrap();
     for a in ACCOUNTS {
         let member = a == &"owner" || model.roles.contains_key(a);
@@ -285,7 +314,7 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
                 Some(ch) if visible => {
                     assert!(model.can(a, ch, "view"), "seed {seed}: {} leaked to {a}", o.kind);
                     assert!(
-                        about.is_none_or(|(at, by)| by == *a || model.history(a, at)),
+                        about.is_none_or(|(at, by)| by == *a || model.history(a, ch, at)),
                         "seed {seed}: {} from before {a} joined leaked",
                         o.kind
                     );
@@ -304,7 +333,7 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
             {
                 let ch = o.payload["channel_id"].as_str().unwrap();
                 let expected =
-                    model.can(a, ch, "view") && about.is_none_or(|(at, by)| by == *a || model.history(a, at));
+                    model.can(a, ch, "view") && about.is_none_or(|(at, by)| by == *a || model.history(a, ch, at));
                 assert_eq!(visible, expected, "seed {seed}: public send in {ch} for {a}");
             }
         }
@@ -323,7 +352,7 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .unwrap();
-            let readable = author == *a || (!aside && model.can(a, &ch, "view") && model.history(a, i));
+            let readable = author == *a || (!aside && model.can(a, &ch, "view") && model.history(a, &ch, i));
             assert_eq!(
                 messages::one(&c, &p, &format!("msg{i}")).unwrap().is_some(),
                 readable,
@@ -335,7 +364,7 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
             let ch = hit["channel_id"].as_str().unwrap();
             let at: i64 = hit["id"].as_str().unwrap().trim_start_matches("msg").parse().unwrap();
             assert!(
-                hit["account_id"] == *a || (model.can(a, ch, "view") && model.history(a, at)),
+                hit["account_id"] == *a || (model.can(a, ch, "view") && model.history(a, ch, at)),
                 "seed {seed}: search leaked {hit} to {a}"
             );
         }

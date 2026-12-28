@@ -54,7 +54,7 @@ pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_o
         account,
         channel,
         token_own_only,
-        &history_cutoff_sql(account, "vis_k.space_id"),
+        &history_cutoff_sql(account, "vis_k.space_id", "vis_k.root_channel_id"),
         &crate::access::rights::can_sql(account, channel, "view"),
         true,
     )
@@ -67,7 +67,7 @@ pub(crate) fn sync_visible_channel_expr_sql(account: &str, channel: &str, token_
         account,
         channel,
         token_own_only,
-        &history_cutoff_sql(account, "vis_k.space_id"),
+        &history_cutoff_sql(account, "vis_k.space_id", "vis_k.root_channel_id"),
         &crate::access::rights::can_sql(account, channel, "view"),
         false,
     )

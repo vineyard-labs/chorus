@@ -1,0 +1,202 @@
+//! When a guest was let into a channel (`channel_permission.let_in_at`, migration 0052, D-454, `docs/ACCESS.md`
+//! §4.4): the server time of the earliest `view` grant after the latest removal, kept in server order, the same
+//! after a rebuild and after the migration has filled an older database, and the floor every reader gives a guest.
+
+use chorus_core::hlc::Hlc;
+use chorus_core::op::Op;
+use chorus_server::access::read;
+use chorus_server::api_data::Principal;
+use chorus_server::{db, digests, messages, oplog, project};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
+
+use crate::common::identity::{NOW, World};
+
+/// Alice's shared space with #open; Bob is outside it until a test says otherwise.
+struct Shared {
+    w: World,
+    alice: String,
+    bob: String,
+    ash: String,
+    space: String,
+    scope: String,
+    open: String,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        let mut w = World::new();
+        let alice = w.account("system", "alice");
+        let bob = w.account("system", "bob");
+        let ash = w.member(&alice, "Ash");
+        let space = w.space(&alice, "shared", "Grove");
+        let open = w.channel(&alice, &space, "text", "open", json!({}));
+        let scope = format!("space:{space}");
+        Shared { w, alice, bob, ash, space, scope, open }
+    }
+
+    fn set(&mut self, allow: &[&str], deny: &[&str]) -> Op {
+        let payload = self.rule(allow, deny);
+        self.w.op(&self.alice.clone(), "channel.set_permission", &self.scope, &self.open, payload)
+    }
+
+    fn rule(&self, allow: &[&str], deny: &[&str]) -> Value {
+        json!({"target_type": "account", "target_id": self.bob, "allow": allow, "deny": deny})
+    }
+
+    fn say(&mut self, text: &str) -> String {
+        self.w.say(&self.alice, &self.space, &self.open, &[&self.ash], text)
+    }
+
+    /// Whether Bob reads `m` over REST; sync and its digest must say the same of its send.
+    fn reads(&self, m: &str) -> bool {
+        let rest = messages::one(&self.w.c, &Principal::owner(&self.bob), m).unwrap().is_some();
+        let send = oplog::for_entity(&self.w.c, m).unwrap().remove(0);
+        assert_eq!(read::op_visible_to(&self.w.c, &self.bob, &send).unwrap(), rest, "sync and REST agree");
+        rest
+    }
+
+    /// The stored digest is what a full refold gives (a row the last op left stale would differ).
+    fn digest_is_current(&self) {
+        let stored = digests::digest_in(&self.w.c, &self.bob, &self.scope, None).unwrap();
+        assert_eq!(stored, read::visible_digest(&self.w.c, &self.bob, &self.scope).unwrap());
+    }
+}
+
+fn let_in(c: &Connection, channel: &str, account: &str) -> Option<i64> {
+    c.query_row(
+        "SELECT let_in_at FROM channel_permission WHERE channel_id = ?1 AND target_type = 'account' AND target_id = ?2",
+        [channel, account],
+        |r| r.get(0),
+    )
+    .optional()
+    .unwrap()
+    .flatten()
+}
+
+fn every_let_in(c: &Connection) -> Vec<(String, String, Option<i64>)> {
+    let mut st = c
+        .prepare("SELECT channel_id, target_type || '|' || target_id, let_in_at FROM channel_permission ORDER BY 1, 2")
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn let_in_is_the_first_grant_after_the_last_removal_in_server_order() {
+    let mut s = Shared::new();
+    let at = |o: &Op| o.received_at;
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), None);
+    let first = s.set(&["view"], &[]);
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), at(&first));
+    s.set(&["view", "send"], &[]);
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), at(&first), "still let in: more rights move nothing");
+    // Joining and leaving the space grant and remove no override.
+    s.w.join(&s.alice.clone(), &s.space.clone(), &s.bob.clone());
+    s.w.op(&s.bob.clone(), "space.leave", &s.scope, &s.space, json!({"account_id": s.bob}));
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), at(&first), "membership moves nothing");
+    // A removal that reached the server late, but was written before the rule in force, wins nothing.
+    let stale = s.rule(&[], &["view"]);
+    s.w.push_hlc(
+        &s.alice.clone(),
+        "channel.set_permission",
+        &s.scope.clone(),
+        &s.open.clone(),
+        stale,
+        Hlc::new(NOW as u64, 0, 1),
+    )
+    .unwrap();
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), at(&first), "a rule that lost takes nothing away");
+    s.set(&["view"], &["view"]);
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), None, "deny beats allow: out again");
+    s.set(&[], &[]);
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), None);
+    let again = s.set(&["view", "history"], &[]);
+    assert_eq!(let_in(&s.w.c, &s.open, &s.bob), at(&again), "a re-grant counts from the re-grant");
+    // A role is nobody's guest.
+    let role = json!({"target_type": "role", "target_id": "member", "allow": ["view"], "deny": []});
+    s.w.op(&s.alice.clone(), "channel.set_permission", &s.scope, &s.open, role);
+    let live = every_let_in(&s.w.c);
+    assert!(live.iter().any(|(_, t, at)| t == "role|member" && at.is_none()), "{live:?}");
+    project::rebuild(&mut s.w.c).unwrap();
+    assert_eq!(every_let_in(&s.w.c), live, "a rebuild gives the same");
+}
+
+#[test]
+fn a_guest_reads_from_when_they_were_let_in_unless_allowed_its_history() {
+    let mut s = Shared::new();
+    let before = s.say("before");
+    s.set(&["view"], &[]);
+    let after = s.say("after");
+    s.digest_is_current();
+    assert!(!s.reads(&before) && s.reads(&after), "from the let-in on");
+    s.set(&["view", "history"], &[]);
+    s.digest_is_current();
+    assert!(s.reads(&before) && s.reads(&after), "older messages when an admin allows them");
+    s.set(&["view"], &["history"]);
+    s.digest_is_current();
+    assert!(!s.reads(&before) && s.reads(&after));
+    s.set(&[], &[]);
+    let gap = s.say("while they were out");
+    assert!(!s.reads(&after));
+    s.set(&["view"], &[]);
+    let back = s.say("back");
+    s.digest_is_current();
+    assert!(!s.reads(&after) && !s.reads(&gap) && s.reads(&back), "a re-grant starts over");
+    // Unknown fails closed.
+    s.w.c.execute("UPDATE channel_permission SET let_in_at = NULL", []).unwrap();
+    assert!(!s.reads(&back));
+}
+
+/// Q54: whichever floor is earlier; and `history` on the channel is the guest floor's alone, so it cannot take a
+/// present member's away.
+#[test]
+fn a_guest_who_joins_keeps_the_earlier_floor() {
+    let mut s = Shared::new();
+    let everyone = json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["history"]});
+    s.w.op(&s.alice.clone(), "space.set_permission", &s.scope, &s.space, everyone);
+    let before = s.say("before");
+    s.set(&["view"], &[]);
+    let between = s.say("let in, not joined");
+    s.w.join(&s.alice.clone(), &s.space.clone(), &s.bob.clone());
+    assert!(!s.reads(&before) && s.reads(&between), "joining hides nothing they already saw");
+    s.w.op(&s.bob.clone(), "space.leave", &s.scope, &s.space, json!({"account_id": s.bob}));
+    assert!(!s.reads(&before) && s.reads(&between), "nor does leaving");
+
+    let mut m = Shared::new();
+    let before = m.say("before");
+    m.w.join(&m.alice.clone(), &m.space.clone(), &m.bob.clone());
+    m.set(&["view"], &["history"]);
+    assert!(m.reads(&before), "a member's history is the space's to give");
+}
+
+/// The upgrade: a database from before 0052 gets each guest's let-in time from its log, without a rebuild, and the
+/// digests stored under the old rule are not served.
+#[test]
+fn the_migration_fills_the_time_from_the_log_of_an_older_database() {
+    let mut s = Shared::new();
+    let carol = s.w.account("system", "carol");
+    let before = s.say("before");
+    s.set(&["view"], &[]);
+    s.set(&["view", "send"], &[]);
+    let after = s.say("after");
+    let shut = json!({"target_type": "account", "target_id": carol, "allow": [], "deny": ["view"]});
+    s.w.op(&s.alice.clone(), "channel.set_permission", &s.scope, &s.open, shut);
+    let live = every_let_in(&s.w.c);
+    assert!(live.iter().any(|(_, _, at)| at.is_some()));
+    digests::digest_in(&s.w.c, &s.bob, &s.scope, None).unwrap();
+
+    let at = db::MIGRATIONS.iter().position(|(n, _)| *n == "0052_let_in").unwrap();
+    s.w.c.execute_batch("ALTER TABLE channel_permission DROP COLUMN let_in_at").unwrap();
+    // what the old rule stored for Bob, stamped with its version
+    s.w.c.execute("UPDATE scope_digest SET op_count = 99 WHERE account_id = ?1", [&s.bob]).unwrap();
+    db::set_meta(&s.w.c, "digest_rule_version", "4").unwrap();
+    db::set_meta(&s.w.c, "schema_version", &at.to_string()).unwrap();
+    db::set_meta(&s.w.c, "last_migration", db::MIGRATIONS[at - 1].0).unwrap();
+    assert_eq!(db::migrate(&mut s.w.c).unwrap(), db::MIGRATIONS.len() - at);
+
+    assert_eq!(every_let_in(&s.w.c), live, "filled from the log");
+    s.digest_is_current();
+    assert!(!s.reads(&before) && s.reads(&after));
+    project::rebuild(&mut s.w.c).unwrap();
+    assert_eq!(every_let_in(&s.w.c), live, "and equal to a rebuild, so no projection version moves");
+}

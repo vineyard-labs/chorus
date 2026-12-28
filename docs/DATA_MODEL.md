@@ -659,6 +659,7 @@ CREATE TABLE channel_permission (                -- Discord-style overrides (D-0
   allow       TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(allow)),   -- channel permissions: view send react thread pin manage attach poll aside
   deny        TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(deny)),
   hlc         TEXT NOT NULL,
+  let_in_at   INTEGER,                           -- D-454: server time an account was let in (NULL: not let in, or unknown)
   PRIMARY KEY (channel_id, target_type, target_id)
 );
 
@@ -1154,7 +1155,8 @@ Permissions: **channel** ones `view`, `send`, `react`, `thread`, `pin`, `manage`
 `attach` (a message or forward with non-empty `attachments`), `poll` (with a `poll`), `aside` (with a
 non-public `visibility`); **space-only** ones (`SPACE_ONLY`) `invite` (bring a connected account into a
 shared space) and `history` (read messages received before one's current join). Overrides come from
-`channel.set_permission` (per channel; channel permissions only) and `space.set_permission` (the whole
+`channel.set_permission` (per channel; channel permissions, and `history` for one account, which lifts a
+guest's floor below and nothing else) and `space.set_permission` (the whole
 space; any permission). `can(account, channel, perm)` holds when both `perm` and `view` resolve to
 allow; a space-only permission resolves from the space levels alone and needs no `view`:
 
@@ -1195,11 +1197,13 @@ account allowed to `invite` (the owner, an admin, or by override) grants the joi
 **History before joining** (`history`, D-133): `visibility::visible_message_sql` (and so sync
 fan-out, catch-up and the digest, REST message reads, polls, receipts and author cards) and the
 search view (`access::read::CurrentView`, formerly `search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
-message is the account's own, or the account isn't a present member (a guest's channel override
-decides alone), or the server received it (`message.received_at`) at or after the account's
-`space_member.joined_at` — the earliest join received after its latest leave, so a rejoin counts
-from the rejoin — or the account has `history`. An unknown `joined_at` hides everything before
-(fails closed). A message in a thread follows its parent too, and a thread under a hidden message
+message is the account's own, or the server received it (`message.received_at`) at or after a floor
+of the account's. A present member's floor is `space_member.joined_at` — the earliest join received
+after its latest leave, so a rejoin counts from the rejoin — and none with `history`. An account let
+into the channel by its own override (a **guest**, D-454) has `channel_permission.let_in_at` — the
+earliest `view` grant received after the latest removal, so a new grant counts from the new grant —
+and none when that override allows `history`. Someone who is both keeps the earlier floor (Q54). An
+unknown time gives no floor to pass (fails closed). A message in a thread follows its parent too, and a thread under a hidden message
 is hidden. Ingest refuses reactions, replies, forwards, threads and votes on a message the author
 can't read this way (`visibility::message_accessible`). A message sent offline before the join but
 received after it counts as after: the server's clock is the only one it trusts here.

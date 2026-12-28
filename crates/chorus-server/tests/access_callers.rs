@@ -52,6 +52,9 @@ fn world() -> Fixture {
     w.join(&alice, &space, &bob);
     let open = w.channel(&alice, &space, "text", "open", json!({}));
     let closed = w.channel(&alice, &space, "text", "closed", json!({}));
+    // D-454: from before Carol was let in, so every surface keeps it from her
+    let m_before = w.say(&alice, &space, &open, &[&a_member], "before you came");
+    let t_before = w.channel(&alice, &space, "thread", "t-before", json!({"parent_message_id": m_before}));
     w.op(
         &alice,
         "channel.set_permission",
@@ -81,10 +84,11 @@ fn world() -> Fixture {
     let t_aside = w.channel(&alice, &space, "thread", "t-aside", json!({"parent_message_id": aside}));
     let m_t_open = w.say(&alice, &space, &t_open, &[&a_member], "in the open thread");
     let m_t_aside = w.say(&alice, &space, &t_aside, &[&a_member], "under the aside");
+    let m_t_before = w.say(&alice, &space, &t_before, &[&a_member], "under an old message");
     let m_closed = w.say(&alice, &space, &closed, &[&a_member], "closed door");
     let m_bob = w.say(&bob, &space, &open, &[&b_member], "bob here");
     // Each message carries a file its author uploaded (`blob::can_read`).
-    for m in [&m_open, &aside, &m_t_open, &m_t_aside, &m_closed, &m_bob] {
+    for m in [&m_before, &m_t_before, &m_open, &aside, &m_t_open, &m_t_aside, &m_closed, &m_bob] {
         let author: String = w.c.query_row("SELECT account_id FROM message WHERE id = ?1", [m], |r| r.get(0)).unwrap();
         w.c.execute(
             "INSERT INTO attachment(id, account_id, blob_hash, created_at) VALUES ('att-' || ?1, ?2, 'hash-' || ?1, 0)",
@@ -101,7 +105,7 @@ fn world() -> Fixture {
     // own checks are what decide who a typing frame reaches; and every viewer asks to hear every
     // message of every channel, so the notification rule is what decides who is notified.
     for account in [&alice, &bob, &carol, &dave] {
-        for ch in [&open, &closed, &t_open, &t_aside] {
+        for ch in [&open, &closed, &t_open, &t_aside, &t_before] {
             w.pref(account, &format!("notify_channel:{ch}"), json!("all"));
         }
         w.pref(account, "share_typing", json!(true));
@@ -122,8 +126,11 @@ fn world() -> Fixture {
             ("#closed", closed, [true, false, false, false]),
             ("thread under a public message", t_open, [true, true, true, false]),
             ("thread under an aside", t_aside, [true, false, false, false]),
+            ("thread under a message from before the guest", t_before, [true, true, false, false]),
         ],
         messages: vec![
+            ("message from before the guest", m_before, [true, true, false, false]),
+            ("reply under a message from before the guest", m_t_before, [true, true, false, false]),
             ("public message", m_open, [true, true, true, false]),
             ("aside", aside, [true, false, false, false]),
             ("reply in the open thread", m_t_open, [true, true, true, false]),

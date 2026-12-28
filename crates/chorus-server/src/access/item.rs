@@ -1,6 +1,6 @@
 //! `access::item` (`docs/ACCESS.md` §2.7, §4.1): the item rule, shared by G3 (every ancestor
 //! message) and G4 (the object): the aside rule (public or the account's own), the history window
-//! (D-133: the join floor, or the `history` permission), read from a message's row or its D-463
+//! (D-133, D-454: the join floor or a guest's let-in, or the `history` permission), read from a message's row or its D-463
 //! tombstone. Formerly the item half of `visibility.rs` and `ancestry::stored_public`.
 //!
 //! The chain walk (`access::chain`) and the read compositions (`access::read`) ask these; nothing
@@ -26,8 +26,8 @@ pub fn message_public_sql(id: &str) -> String {
 }
 
 /// SQL boolean: may `account` (an SQL expression, e.g. `?2`) read the message `id` by the history
-/// rule (D-133) - its own, one received after the account's current join, or the `history`
-/// permission? The channel and the receive time come from the row or the tombstone, so a purged
+/// rule (D-133, D-454) - its own, one received after the account's current join or let-in, or the
+/// `history` permission? The channel and the receive time come from the row or the tombstone, so a purged
 /// public parent from before the account joined still hides its thread.
 pub fn message_history_sql(account: &str, id: &str) -> String {
     history_of_sql(account, &message_channel_sql(id), &message_meta_sql(id, "received_at"), &message_account_sql(id))
@@ -60,38 +60,45 @@ pub fn is_public(value: Option<&Value>) -> bool {
     value.is_none_or(|v| v.is_null() || v.get("mode").and_then(Value::as_str) == Some("all"))
 }
 
-/// SQL: the `received_at` floor for join-history filtering (D-133) in `space` for `account`.
-/// Returns `i64::MIN` when `account` has `history` or is not a present member (guest),
-/// `space_member.joined_at` when a present member without `history`, or `NULL` (fail closed)
-/// when a present member has an unknown join time.
-pub(crate) fn history_cutoff_sql(account: &str, space: &str) -> String {
+/// SQL: the `received_at` floor of the history rule for `account` in the chat whose root channel is `root`, in
+/// `space`: the earliest of the floors that apply (D-133, D-454, Q54). A present member's is `i64::MIN` with
+/// `history`, else `space_member.joined_at`. That of an account let in by its own override of the channel is
+/// `i64::MIN` with `history` there, else `let_in_at`. `NULL` (fail closed) when neither applies or is known.
+pub(crate) fn history_cutoff_sql(account: &str, space: &str, root: &str) -> String {
     format!(
-        "CASE WHEN {} THEN -9223372036854775808
-              WHEN EXISTS (SELECT 1 FROM space_member hsm
-                            WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present)
-                THEN (SELECT hsm.joined_at FROM space_member hsm
-                       WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present)
-              ELSE -9223372036854775808
+        "CASE WHEN {member_history} THEN -9223372036854775808 ELSE (SELECT min(hf.at) FROM (
+              SELECT hsm.joined_at AS at FROM space_member hsm
+               WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present
+              UNION ALL
+              SELECT CASE WHEN {guest_history} THEN -9223372036854775808 ELSE hcp.let_in_at END {let_in}) hf)
          END",
-        crate::access::rights::can_space_sql(account, space, "history"),
+        member_history = crate::access::rights::can_space_sql(account, space, "history"),
+        guest_history = crate::access::rights::grants_sql("hcp", chorus_core::perms::GUEST_HISTORY),
+        let_in = crate::access::let_in::from_sql(account, root),
     )
 }
 
-/// History before joining (D-133): may `account` (SQL) read a message by the `history` rule,
-/// given its channel, receive time and account (SQL expressions)? Its own, any message for an
-/// account that isn't a present member (a guest's channel override already decides), one the
-/// server received at or after the account's current join (`space_member.joined_at`; unknown =
-/// never, failing closed), or the `history` permission. Projected channels with NULL `space_id`
-/// fail closed; unprojected early channels pass.
+/// The history rule (D-133, D-454): may `account` (SQL) read a message by it, given its channel, receive time and
+/// account (SQL expressions)? Its own; or one at or after any floor of [`history_cutoff_sql`], asked one by one so
+/// that a member's page stops at the first. A projected channel with a NULL `space_id` fails closed; an
+/// unprojected early channel passes, and so does an account that is neither a member nor let in: it has no `view`
+/// there, which every reader asks too, and a write to a damaged chain keeps the chain's answer (D-480).
 fn history_of_sql(account: &str, channel: &str, received_at: &str, owner: &str) -> String {
     let space = crate::access::chain::channel_space_sql(channel);
     format!(
         "coalesce(({owner} = {account}
+          OR NOT EXISTS (SELECT 1 FROM channel hcn WHERE hcn.id = {channel})
           OR (NOT EXISTS (SELECT 1 FROM channel hcn WHERE hcn.id = {channel} AND hcn.space_id IS NULL)
-              AND (coalesce({received_at}, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
-                     FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
-                   OR {}))), 0)",
-        crate::access::rights::can_space_sql(account, &space, "history")
+              AND (coalesce({received_at}, 0) >= (SELECT hsm.joined_at FROM space_member hsm
+                     WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present)
+                   OR {member_history}
+                   OR EXISTS (SELECT 1 {let_in} AND ({guest_history} OR coalesce({received_at}, 0) >= hcp.let_in_at))
+                   OR (NOT EXISTS (SELECT 1 FROM space_member hsm
+                         WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present)
+                       AND NOT EXISTS (SELECT 1 {let_in}))))), 0)",
+        member_history = crate::access::rights::can_space_sql(account, &space, "history"),
+        let_in = crate::access::let_in::from_sql(account, &crate::access::chain::recorded_root_sql(channel)),
+        guest_history = crate::access::rights::grants_sql("hcp", chorus_core::perms::GUEST_HISTORY),
     )
 }
 
@@ -106,12 +113,15 @@ pub fn history_sql(account: &str, m: &str) -> String {
     )
 }
 
-/// The join-history floor (D-133) for `account` in `space`, as [`history_cutoff_sql`] computes it:
-/// `i64::MIN` with `history` or for a guest, the join time for a present member without it, and
-/// `None` (fail closed) for a present member whose join time is unknown.
-pub(crate) fn history_cutoff(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<Option<i64>> {
-    conn.prepare_cached(&format!("SELECT {}", history_cutoff_sql("?1", "?2")))?
-        .query_row(params![account, space], |r| r.get(0))
+/// [`history_cutoff_sql`] for one account and chat: `i64::MIN` for no floor, `None` to fail closed.
+pub(crate) fn history_cutoff(
+    conn: &Connection,
+    account: &str,
+    space: &str,
+    root: &str,
+) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(&format!("SELECT {}", history_cutoff_sql("?1", "?2", "?3")))?
+        .query_row(params![account, space, root], |r| r.get(0))
 }
 
 /// The ids among `ids` of messages `account` may not read by the history rule alone. Both known

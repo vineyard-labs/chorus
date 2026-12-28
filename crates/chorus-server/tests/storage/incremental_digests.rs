@@ -1156,6 +1156,38 @@ fn a_guest_override_reveals_earlier_channel_messages() {
     check(&conn, &[None]);
     let after = digests::digest_in(&conn, &id(GUEST), &scope(10), None).unwrap();
     assert!(after.count > before.count, "the guest sees more once it may view the channel");
+    // D-454: what was said before they were let in comes with `history` there, and only to them.
+    let rows = warm(&conn, &[None]);
+    apply(
+        &conn,
+        1,
+        10,
+        "channel.set_permission",
+        &id(20),
+        json!({"target_type":"account","target_id":id(GUEST),"allow":["view","history"],"deny":[]}),
+        23,
+    );
+    assert!(!stored(&conn, &id(GUEST), &scope(10), None), "the guest's row went");
+    assert_eq!(digests::verify(&conn).unwrap(), rows - 5, "every other row is still a full refold");
+    warm(&conn, &[None]);
+    check(&conn, &[None]);
+    let all = digests::digest_in(&conn, &id(GUEST), &scope(10), None).unwrap();
+    // the permission op itself is one of the ops a guest gets
+    assert!(all.count > after.count + 1, "the earlier message was hidden, and is not any more");
+    // taking `history` back hides it again
+    apply(
+        &conn,
+        1,
+        10,
+        "channel.set_permission",
+        &id(20),
+        json!({"target_type":"account","target_id":id(GUEST),"allow":["view"],"deny":[]}),
+        24,
+    );
+    warm(&conn, &[None]);
+    check(&conn, &[None]);
+    let less = digests::digest_in(&conn, &id(GUEST), &scope(10), None).unwrap();
+    assert!(less.count <= all.count, "hidden again");
 }
 
 #[test]

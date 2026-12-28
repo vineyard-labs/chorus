@@ -85,8 +85,10 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// `DERIVED`/`RETAINED` (0049, I2a2a, D-544; empty before held review). Re-pinned at 6 when
 /// `front_publication_cache` joined `DERIVED` (I2a2a S2): 0049 was not yet deployed and the table was empty
 /// before held review; hashed without it the digest is the old pin (`7d2e43b8`).
+/// Re-pinned at 6 again when `channel_permission` gained 0052's `let_in_at`: the migration fills it from the log as a
+/// rebuild does (`storage/let_in.rs` compares the two), so no server needs one.
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (6, "58a3882709cb71c83479dc81691caf491b26ba196e72de5a6e8edc5c6c10e473");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (6, "8b2a2be5ab345869e06c896cb3866a001673037f4152dde702f687bec98ee2c7");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -1748,8 +1750,9 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 let deny = o.payload.get("deny").cloned().unwrap_or(Value::Array(vec![]));
                 let mut names: Vec<String> = key.iter().map(|(c, _)| c.to_string()).collect();
                 let mut vals: Vec<Sql> = key.iter().map(|(_, v)| Sql::Text(v.clone())).collect();
-                names.extend(["allow".into(), "deny".into(), "hlc".into()]);
+                names.extend(["allow".into(), "deny".into(), "hlc".into(), "let_in_at".into()]);
                 vals.extend([Sql::Text(allow.to_string()), Sql::Text(deny.to_string()), Sql::Text(o.hlc.to_string())]);
+                vals.push(crate::access::let_in::after(conn, o)?.map_or(Sql::Null, Sql::Integer)); // D-454
                 upsert(conn, "channel_permission", &["channel_id", "target_type", "target_id"], &names, &vals)?;
                 // an account override can make an outside account a guest of the space (perms.rs)
                 if p("target_type") == "account"

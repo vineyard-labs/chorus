@@ -374,7 +374,7 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
 /// channel `outcome` was walked from? Only a chain that reached its root counts; the account needs
 /// `view` on the root channel (`access::rights::can`, which resolves every channel to its root), and every
 /// ancestor message the chain passes through must be its own or both public (not an aside) and
-/// not hidden from it by join history. The SQL twin is [`visible_channel_sql`] (the batched digest
+/// not hidden from it by the history rule. The SQL twin is [`visible_channel_sql`] (the batched digest
 /// path); `fanout_agreement` pins that the two agree.
 pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> rusqlite::Result<bool> {
     let WalkOutcome::Root { space_id, hops } = outcome else { return Ok(false) };
@@ -392,7 +392,7 @@ pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> 
         }
         let floor = match cutoff {
             Some(floor) => floor,
-            None => *cutoff.insert(crate::access::item::history_cutoff(conn, account, space_id)?),
+            None => *cutoff.insert(crate::access::item::history_cutoff(conn, account, space_id, &root.channel.id)?),
         };
         if !floor.is_some_and(|c| parent.received_at.unwrap_or(0) >= c) {
             return Ok(false);
@@ -821,6 +821,11 @@ pub fn live_channel_sql(channel: &str) -> String {
 /// SQL expression returning a channel's `space_id` (`NULL` fails closed in callers).
 pub fn channel_space_sql(channel: &str) -> String {
     format!("(SELECT hc.space_id FROM channel hc WHERE hc.id = {channel})")
+}
+
+/// SQL: the recorded root of `channel` (an SQL expression; [`placement_sql`]), `NULL` when it is unknown or unplaced.
+pub(crate) fn recorded_root_sql(channel: &str) -> String {
+    format!("(SELECT hr.root_channel_id FROM channel hr WHERE hr.id = {channel})")
 }
 
 /// The one answer to "which channel is this message in, and who sent it" for permission checks

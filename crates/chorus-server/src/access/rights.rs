@@ -45,6 +45,16 @@ fn override_sql(
     )
 }
 
+/// SQL boolean: the override row `o` (an alias) itself allows `perm` and doesn't deny it. For an account's override of
+/// a channel, `view` is what makes an outside account a guest there, and `history` what lifts its floor (D-454).
+pub(crate) fn grants_sql(o: &str, perm: &str) -> String {
+    assert!(PERMS.contains(&perm), "not a permission: {perm}");
+    format!(
+        "(EXISTS (SELECT 1 FROM json_each({o}.allow) WHERE value = '{perm}')
+          AND NOT EXISTS (SELECT 1 FROM json_each({o}.deny) WHERE value = '{perm}'))"
+    )
+}
+
 /// SQL boolean: the role's base set has `perm` (`chorus_core::perms::base`), for the role in the
 /// SQL expression `role` of the space whose `roles` column is `roles`.
 fn base_sql(role: &str, roles: &str, perm: &str) -> String {

@@ -941,6 +941,11 @@ grant after the latest removal**; a re-grant counts from the re-grant.
 - **Storage**: `channel_permission.let_in_at`, written by the projector in server order on
   `channel.set_permission` only (so `project::rebuild` reproduces it). The reference derives it from
   the log. Unknown → fail closed.
+- **As built (`ACCESS-1c`, 2026-12-29).** `access::let_in` keeps the time (one step per op, the same step
+  for the projector and for the fill), `access::item` alone compares a message with it. Migration `0052_let_in`
+  adds the column and fills it from the log in its own transaction, so the guests of an existing server get the
+  time a rebuild would give them; `PROJECTION_VERSION` stays. `digests::RULE_VERSION` 5 drops the stored digests
+  of the old rule, so a guest's devices repair once and let go of what is now hidden (the server keeps it).
 
 Round 2's leave-time rule for member-turned-guest stays withdrawn (D-454); the reverse guest-who-joins
 edge is settled as the earliest applicable floor (Q54, 2026-11-24).
@@ -1332,7 +1337,7 @@ reasons).
   passed (the new `Plant::SharedSplit` control plants exactly that and must fail). Only named slots
   may differ: the D-446 first-scope slots are listed by kind and field in `PROBE_SKIPPED`, the
   pre-1b `reply_to`/`forward_of_id` drift in `A4_ACCEPTED_SPLITS`, and a split is accepted only when
-  each half is explained by one of those entries (or by `d454_guest_or_history_drift`) on its exact
+  each half is explained by one of those entries on its exact
   condition. The derived pass records every `(kind, role, field)` it offers and fails at tier B if
   one never ran a pair.
 - **The probe asks the question the rule asks.** A pair's "may not see" half is chosen with `Fetch`
@@ -1462,7 +1467,7 @@ Slice 1a runs the test against today's server. Each difference:
 | Over-denial | the server denies what the reference allows | fixed, or listed in `fixtures/access/known_drift.json` with a reason and the slice that removes it |
 | Reference wrong | the reference misreads a decision | the reference is fixed in its own commit citing the D- row |
 | Undecided | no decision covers it | the narrower answer, an `OPEN_QUESTIONS.md` row (ledger number), a D- row for the default |
-| Product change | D-453 (Q48), D-454 (Q49) + Q54 | listed as drift in 1a, removed by their own commits in 1c |
+| Product change | D-453 (Q48), D-454 (Q49) + Q54 | listed as drift in 1a, removed by their own commits in 1c (D-454 removed 2026-12-29) |
 
 The list can only shrink: the test fails on any unlisted difference and on any listed one that no
 longer reproduces. Expected entries already known: guests see a space's member list
