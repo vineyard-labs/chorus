@@ -1757,7 +1757,8 @@ mod tests {
         assert!(perm("channel.set_permission", json!(["history"])).is_err(), "a role's history is space-wide");
         // D-454: on one channel, only for one account (the guest floor)
         let account = |allow: Value, deny: Value| {
-            let target = json!({"target_type": "account", "target_id": new_id(1, [8; 10]), "allow": allow, "deny": deny});
+            let target =
+                json!({"target_type": "account", "target_id": new_id(1, [8; 10]), "allow": allow, "deny": deny});
             validate_new(&op("channel.set_permission", &space, target))
         };
         assert!(account(json!(["view", "history"]), json!([])).is_ok());
