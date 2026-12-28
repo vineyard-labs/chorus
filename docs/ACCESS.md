@@ -409,7 +409,9 @@ One function, `item_ok(subject, action, message, role)` with `role` = `Leaf` or 
    - when both apply (a guest at `let_in_at = G` who joins the space without space `history` at
      `J > G`): **D-454 (Q54, confirmed)** — the **earliest** applicable floor
      (`min(member_floor, guest_floor)`), so joining never hides pre-join guest messages;
-   - unknown → fail closed.
+   - unknown → fail closed: also for a message with no channel and in a chat with no recorded root (§4.6),
+     for everybody but the author. One list of floors (`item::floors_sql`) gives the server's two forms, the
+     per-message test and the chain walk's cutoff, so live delivery and the digests cannot answer differently.
 4. **Liveness**: `Leaf` for `fetch`, `find`, `notify`: not soft-deleted (D-149); `receive` still
    carries delete and restore ops. `Ancestor`: soft-deleted is fine (D-273).
 5. **Front-aware parts, `find` only**: a `members`-audience message needs a listed member, read

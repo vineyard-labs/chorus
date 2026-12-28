@@ -195,6 +195,7 @@ mod tests {
                 .unwrap();
             conn.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','space','text',0)", [])
                 .unwrap();
+            crate::access::chain::fill_roots(&conn).unwrap();
             conn.execute("INSERT INTO channel_permission(channel_id,target_type,target_id,deny,hlc) VALUES ('ch','account','denied','[\"view\"]','a')", []).unwrap();
             conn.execute("INSERT INTO member(id,account_id,created_at) VALUES ('kai','own',0),('foreign','other',0),('gone','own',0)", []).unwrap();
             conn.execute("UPDATE member SET deleted_at=1 WHERE id='gone'", []).unwrap();
@@ -401,6 +402,7 @@ mod tests {
                 [],
             )
             .unwrap();
+        crate::access::chain::fill_roots(&f.conn).unwrap();
         // `own` typing in `t_aside` reaches own devices (`desk`) but NEVER `friend` (`other`).
         receive(
             &f.conn,
@@ -457,6 +459,7 @@ mod tests {
                 [],
             )
             .unwrap();
+        crate::access::chain::fill_roots(&f.conn).unwrap();
         receive(
             &f.conn,
             &mut f.peers,

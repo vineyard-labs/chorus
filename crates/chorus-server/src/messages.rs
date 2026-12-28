@@ -521,6 +521,7 @@ mod tests {
         conn.execute("INSERT INTO space_member(space_id,account_id,role,joined_hlc,joined_at) VALUES ('sp','reader','member','1:0:1',0)", []).unwrap();
         conn.execute("INSERT INTO channel(id,space_id,kind,name,created_at) VALUES ('ch','sp','text','c',0)", [])
             .unwrap();
+        crate::access::chain::fill_roots(&conn).unwrap();
         conn.execute(
             "INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,received_at,kind,text,visibility)
              VALUES ('m_ok','ch','author','d',10,10,'text','ok',NULL)",

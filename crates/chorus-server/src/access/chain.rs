@@ -144,6 +144,8 @@ pub struct ChannelHop {
     pub parent_message_id: Option<String>,
     pub archived: bool,
     pub deleted: bool,
+    /// Its recorded root (`channel.root_channel_id`), `None` when unplaced.
+    pub recorded_root: Option<String>,
 }
 
 /// The parent message linking a thread hop to its parent channel.
@@ -244,7 +246,8 @@ impl WalkOutcome {
 /// [`WalkOutcome::MissingParentMessage`].
 pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome> {
     let mut ch_st = conn.prepare_cached(
-        "SELECT space_id, kind, member_ids, parent_message_id, archived_at IS NOT NULL, deleted_at IS NOT NULL
+        "SELECT space_id, kind, member_ids, parent_message_id, archived_at IS NOT NULL, deleted_at IS NOT NULL,
+                root_channel_id
          FROM channel WHERE id = ?1",
     )?;
     let mut msg_st = conn.prepare_cached(
@@ -269,11 +272,11 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
     let mut hops: Vec<ChainStep> = Vec::new();
 
     loop {
-        type ChRow = (Option<String>, Option<String>, Option<String>, Option<String>, bool, bool);
+        type ChRow = (Option<String>, Option<String>, Option<String>, Option<String>, bool, bool, Option<String>);
         let row: Option<ChRow> = ch_st
-            .query_row([&cur], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .query_row([&cur], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
             .optional()?;
-        let Some((space_id, raw_kind, member_ids, parent_message_id, archived, deleted)) = row else {
+        let Some((space_id, raw_kind, member_ids, parent_message_id, archived, deleted, recorded_root)) = row else {
             return Ok(if hops.is_empty() {
                 WalkOutcome::MissingChannel
             } else {
@@ -289,6 +292,7 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
             parent_message_id: parent_message_id.clone(),
             archived,
             deleted,
+            recorded_root,
         };
         let Some(space) = space_id.filter(|s| !s.is_empty()) else {
             hops.push(ChainStep { channel: hop_channel, via_parent: None });
@@ -371,14 +375,18 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
 }
 
 /// THE per-account rule over a walked chain for sync (D-133, D-442, D-443): may `account` see the
-/// channel `outcome` was walked from? Only a chain that reached its root counts; the account needs
+/// channel `outcome` was walked from? Only a chain that reached its root, from a channel whose root
+/// is recorded, counts; the account needs
 /// `view` on the root channel (`access::rights::can`, which resolves every channel to its root), and every
 /// ancestor message the chain passes through must be its own or both public (not an aside) and
 /// not hidden from it by the history rule. The SQL twin is [`visible_channel_sql`] (the batched digest
 /// path); `fanout_agreement` pins that the two agree.
 pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> rusqlite::Result<bool> {
     let WalkOutcome::Root { space_id, hops } = outcome else { return Ok(false) };
-    let Some(root) = hops.last() else { return Ok(false) };
+    let (Some(root), Some(recorded)) = (hops.last(), hops.first().and_then(|h| h.channel.recorded_root.as_deref()))
+    else {
+        return Ok(false);
+    };
     if !crate::access::rights::can(conn, account, &root.channel.id, "view")? {
         return Ok(false);
     }
@@ -392,7 +400,7 @@ pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> 
         }
         let floor = match cutoff {
             Some(floor) => floor,
-            None => *cutoff.insert(crate::access::item::history_cutoff(conn, account, space_id, &root.channel.id)?),
+            None => *cutoff.insert(crate::access::item::history_cutoff(conn, account, space_id, recorded)?),
         };
         if !floor.is_some_and(|c| parent.received_at.unwrap_or(0) >= c) {
             return Ok(false);
@@ -732,7 +740,8 @@ pub fn root_channel_sql(channel: &str) -> String {
 /// channel AND (when it is a thread) every ancestor hop up to the root within [`MAX_THREAD_DEPTH`]
 /// stays in the same non-null space, has no cycle, has an existing parent message row (soft-deleted
 /// allowed per D-273), and satisfies both message audience and join history (`cutoff_expr`,
-/// evaluated against `vis_k.space_id`).
+/// evaluated against `vis_k.space_id` and `vis_k.root_channel_id`). A channel with no recorded root is
+/// visible to nobody, as in [`chain_admits`] and the history rule.
 ///
 /// When `require_live` is `true` (`Fetch` / `Live` / `Notify` / `refer`), the starting channel, its
 /// space (when projected), and every ancestor channel hop up to its root must also be live
@@ -789,7 +798,7 @@ pub fn visible_channel_sql(
     };
     format!(
         "({view_expr} AND coalesce((SELECT CASE
-            WHEN vis_k.space_id IS NULL THEN 0
+            WHEN vis_k.space_id IS NULL OR vis_k.root_channel_id IS NULL THEN 0
             {live_start}
             WHEN coalesce(vis_k.kind, 'text') <> 'thread' THEN 1
             ELSE ({cte} SELECT EXISTS (SELECT 1 FROM vis_up WHERE vis_up.kind <> 'thread'))

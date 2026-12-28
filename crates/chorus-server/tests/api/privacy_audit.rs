@@ -733,6 +733,7 @@ fn a25_a_stranger_who_opts_in_still_gets_no_read_receipts_from_a_space_they_are_
     w.c.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('sp','shared',?1,0)", [&w.alice])
         .unwrap();
     w.c.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','sp','text',0)", []).unwrap();
+    chorus_server::access::chain::fill_roots(&w.c).unwrap();
     chorus_server::access::scope::grant(&w.c, &w.alice, "space:sp").unwrap();
     for who in [&w.alice, &w.mallory] {
         let id = w.id();

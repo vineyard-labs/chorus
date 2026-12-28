@@ -310,6 +310,7 @@ fn history_rule_budget() {
          INSERT INTO scope_access(account_id,scope) VALUES ('a','space:s'),('b','space:s');",
     )
     .unwrap();
+    chorus_server::access::chain::fill_roots(&tx).unwrap();
     tx.execute(
         "INSERT INTO space_member(space_id,account_id,role,joined_hlc,joined_at) VALUES ('s','a','member','1',0),('s','b','member','1',?1)",
         [total / 2],
@@ -392,6 +393,7 @@ fn chain_world_shaped(depth: usize, msgs: i64, shape: Shape) -> (rusqlite::Conne
     tx.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('s',?1,'a0',0)", [kind]).unwrap();
     tx.execute("INSERT INTO channel(id,space_id,kind,name,created_at) VALUES ('root','s','text','root',0)", [])
         .unwrap();
+    chorus_server::access::chain::fill_roots(&tx).unwrap();
     for i in 0..accounts {
         let acct = format!("a{i}");
         tx.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [&acct]).unwrap();
@@ -421,6 +423,7 @@ fn chain_world_shaped(depth: usize, msgs: i64, shape: Shape) -> (rusqlite::Conne
             rusqlite::params![th, pm, level as i64],
         )
         .unwrap();
+        chorus_server::access::chain::fill_roots(&tx).unwrap();
         leaf = th;
     }
     for i in 0..accounts {

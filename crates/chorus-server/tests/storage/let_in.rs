@@ -4,6 +4,7 @@
 
 use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
+use chorus_core::sync::Digest;
 use chorus_server::access::read;
 use chorus_server::api_data::Principal;
 use chorus_server::{db, digests, messages, oplog, project};
@@ -199,6 +200,68 @@ fn the_migration_fills_the_time_from_the_log_of_an_older_database() {
     assert!(!s.reads(&before) && s.reads(&after));
     project::rebuild(&mut s.w.c).unwrap();
     assert_eq!(every_let_in(&s.w.c), live, "and equal to a rebuild, so no projection version moves");
+}
+
+/// The history rule has one answer for a damaged chat, on every path. A chat with no recorded root and a message
+/// with no channel are hidden from everybody but the author, and live delivery (`op_visible_to`), the digests, REST
+/// and the channel list say so alike.
+#[test]
+fn a_chat_with_no_recorded_root_is_hidden_the_same_way_everywhere() {
+    let mut s = Shared::new();
+    let (alice, bob, space, open) = (s.alice.clone(), s.bob.clone(), s.space.clone(), s.open.clone());
+    let carol = s.w.account("system", "carol");
+    s.w.join(&alice, &space, &carol);
+    s.set(&["view"], &[]);
+    let said = s.say("in the chat");
+    let thread = s.w.channel(&alice, &space, "thread", "t", json!({"parent_message_id": said}));
+    let reply = s.w.say(&alice, &space, &thread, &[&s.ash.clone()], "in the thread");
+    let ids = [said.as_str(), reply.as_str()];
+    let shows = |s: &Shared, account: &str| -> [bool; 2] {
+        let ops = oplog::scope_after(&s.w.c, &s.scope, 0, 100_000).unwrap();
+        let mut live = Digest::default();
+        for o in ops.iter().filter(|o| read::op_visible_to(&s.w.c, account, o).unwrap()) {
+            live.add(&o.id);
+        }
+        assert_eq!(read::visible_digest(&s.w.c, account, &s.scope).unwrap(), live, "digest and live, {account}");
+        ids.map(|m| {
+            let rest = messages::one(&s.w.c, &Principal::owner(account), m).unwrap().is_some();
+            let send = ops.iter().find(|o| o.kind == "message.send" && o.entity() == Some(m)).unwrap();
+            assert_eq!(read::op_visible_to(&s.w.c, account, send).unwrap(), rest, "sync and REST, {account}");
+            rest
+        })
+    };
+    let listed = |s: &Shared, account: &str| -> Vec<String> {
+        let list = messages::channels(&s.w.c, &Principal::owner(account), &space).unwrap().unwrap();
+        list["items"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_owned()).collect()
+    };
+    for (damage, others) in [
+        ("SELECT 1", [true, true]),
+        ("UPDATE channel SET root_channel_id = NULL WHERE kind = 'thread'", [true, false]),
+        ("UPDATE channel SET root_channel_id = NULL WHERE kind <> 'thread'", [false, true]),
+        ("UPDATE channel SET root_channel_id = NULL", [false, false]),
+        // the thread hangs under a message that is in no chat
+        ("UPDATE message SET channel_id = NULL WHERE text = 'in the chat'", [false, false]),
+    ] {
+        s.w.c.execute_batch("SAVEPOINT damage").unwrap();
+        s.w.c.execute_batch(damage).unwrap();
+        for account in [&bob, &carol] {
+            assert_eq!(shows(&s, account), others, "{damage}: {account}");
+            let chats = listed(&s, account);
+            if !damage.contains("message") {
+                let rooted = |id: &str| -> bool {
+                    s.w.count("SELECT root_channel_id IS NOT NULL FROM channel WHERE id = ?1", &[&id]) == 1
+                };
+                assert_eq!(chats.contains(&open), rooted(&open), "{damage}: {account}'s chats");
+                assert_eq!(chats.contains(&thread), rooted(&thread), "{damage}: {account}'s threads");
+            }
+        }
+        // nobody loses sight of their own words in sync
+        for m in ids {
+            let send = oplog::for_entity(&s.w.c, m).unwrap().remove(0);
+            assert!(read::op_visible_to(&s.w.c, &alice, &send).unwrap(), "{damage}: the author's own");
+        }
+        s.w.c.execute_batch("ROLLBACK TO damage; RELEASE damage").unwrap();
+    }
 }
 
 /// Migration 0052 runs again over a snapshot that already has the column (`docs/NOTES.md`): a time the log no longer

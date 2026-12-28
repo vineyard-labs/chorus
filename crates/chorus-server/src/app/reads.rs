@@ -92,6 +92,7 @@ mod tests {
             conn.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('sp','shared','a',0)", [])
                 .unwrap();
             conn.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','sp','text',0)", []).unwrap();
+            crate::access::chain::fill_roots(&conn).unwrap();
             for account in ["a", "b", "c"] {
                 conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [account]).unwrap();
                 crate::access::scope::grant(&conn, account, "space:sp").unwrap();
@@ -269,6 +270,7 @@ mod tests {
                 [],
             )
             .unwrap();
+        crate::access::chain::fill_roots(&f.conn).unwrap();
         f.conn
             .execute(
                 "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)

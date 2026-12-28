@@ -21,6 +21,7 @@ fn batched_digest_matches_individual_visibility_across_pages() {
     db::migrate(&mut conn).unwrap();
     conn.execute("INSERT INTO space(id,owner_account_id,kind,created_at) VALUES ('s','alice','shared',0)", []).unwrap();
     conn.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('public','s','text',0)", []).unwrap();
+    chorus_server::access::chain::fill_roots(&conn).unwrap();
     for who in ["alice", "bob"] {
         conn.execute("INSERT INTO space_member(space_id,account_id,joined_hlc) VALUES ('s',?1,'1:0:1')", [who])
             .unwrap();
@@ -38,6 +39,7 @@ fn batched_digest_matches_individual_visibility_across_pages() {
         [],
     )
     .unwrap();
+    chorus_server::access::chain::fill_roots(&conn).unwrap();
     for (attachment, message) in [("open-file", "open"), ("aside-file", "aside")] {
         conn.execute(
             "INSERT INTO item_attachment(owner_type,owner_id,attachment_id,position) VALUES ('message',?1,?2,0)",
@@ -102,6 +104,7 @@ fn own_authored_scope_digest_50k() {
 
     conn.execute("INSERT INTO space(id,owner_account_id,kind,created_at) VALUES ('s','alice','shared',0)", []).unwrap();
     conn.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','s','text',0)", []).unwrap();
+    chorus_server::access::chain::fill_roots(&conn).unwrap();
     conn.execute(
         "INSERT INTO message(id,channel_id,account_id,text,occurred_at) VALUES ('open','ch','alice','hello',0)",
         [],

@@ -150,6 +150,7 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
         let space_level = *ch == "space";
         if !space_level {
             c.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES (?1,'s','text',0)", [ch]).unwrap();
+            chorus_server::access::chain::fill_roots(&c).unwrap();
         }
         for _ in 0..r.below(4) {
             let (t, target) = match r.below(3) {
@@ -258,6 +259,7 @@ fn a_world_shows_only_what_the_rule_allows(seed: u64) {
                 [&th, &msg],
             )
             .unwrap();
+            chorus_server::access::chain::fill_roots(&c).unwrap();
             n += 1;
             ops.push((
                 put(&c, n, author, "channel.create", Some(&th), json!({"parent_message_id": msg, "kind": "thread"})),

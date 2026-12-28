@@ -1597,6 +1597,7 @@ async fn a_suspended_account_reads_and_exports_but_writes_nothing() {
             params![channel, space],
         )
         .unwrap();
+        chorus_server::access::chain::fill_roots(&conn).unwrap();
         conn.execute("INSERT INTO member(id,account_id,name,created_at) VALUES ('alice-member','alice','Alice',0)", [])
             .unwrap();
         chorus_server::access::scope::grant(&conn, ALICE, &format!("space:{space}")).unwrap();

@@ -214,6 +214,7 @@ async fn shared_attachment_requires_public_structured_visibility() {
         c.execute("INSERT INTO space(id,owner_account_id,kind,created_at) VALUES ('s','alice','shared',0)", [])
             .unwrap();
         c.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','s','text',0)", []).unwrap();
+        chorus_server::access::chain::fill_roots(&c).unwrap();
         c.execute("INSERT INTO scope_access(account_id,scope) VALUES ('bob','space:s')", []).unwrap();
         c.execute("INSERT INTO space_member(space_id,account_id,joined_hlc) VALUES ('s','bob','1:0:1')", []).unwrap();
         c.execute(
@@ -477,6 +478,7 @@ async fn channel_images_follow_current_view_permission_and_thread_parent_privacy
             [&digest],
         )
         .unwrap();
+        chorus_server::access::chain::fill_roots(&c).unwrap();
         c.execute("INSERT INTO scope_access(account_id,scope) VALUES ('bob','space:s')", []).unwrap();
     }
     let status = || client.get(&url).bearer_auth("bob-token").send();
@@ -497,6 +499,7 @@ async fn channel_images_follow_current_view_permission_and_thread_parent_privacy
         c.execute(r#"INSERT INTO message(id,channel_id,account_id,text,occurred_at,received_at,visibility) VALUES ('private','c','alice','private',0,0,'{"mode":"system_only"}')"#, []).unwrap();
         c.execute("UPDATE channel SET avatar_blob=NULL WHERE id='c'", []).unwrap();
         c.execute("INSERT INTO channel(id,space_id,kind,name,parent_message_id,avatar_blob,created_at) VALUES ('t','s','thread','Thread','private',?1,0)", [&digest]).unwrap();
+        chorus_server::access::chain::fill_roots(&c).unwrap();
     }
     assert_eq!(status().await.unwrap().status(), 404, "a private thread parent keeps its image private");
 }
@@ -569,8 +572,10 @@ async fn private_chat_attachment_rechecks_recipient_front_even_with_a_retained_h
             conn.execute("INSERT INTO space_member(space_id,account_id,role,joined_hlc) VALUES ('private-space',?1,'member','1')",[account]).unwrap();
         }
         conn.execute("INSERT INTO channel(id,space_id,kind,name,member_ids,created_at) VALUES ('private-channel','private-space','member_dm','Private','[\"bob-garden\"]',0)",[]).unwrap();
+        chorus_server::access::chain::fill_roots(&conn).unwrap();
         conn.execute("INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,text) VALUES ('private-message','private-channel','alice','alice-device',1,'photo')",[]).unwrap();
         conn.execute("INSERT INTO channel(id,space_id,kind,name,parent_message_id,created_at) VALUES ('private-thread','private-space','thread','Thread','private-message',0)",[]).unwrap();
+        chorus_server::access::chain::fill_roots(&conn).unwrap();
         conn.execute("INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,text) VALUES ('private-thread-message','private-thread','alice','alice-device',2,'thread photo')",[]).unwrap();
         conn.execute("INSERT INTO attachment(id,account_id,blob_hash,mime,created_at) VALUES ('private-photo','alice',?1,'image/png',0)",[&blob]).unwrap();
         conn.execute("INSERT INTO item_attachment(owner_type,owner_id,attachment_id,position) VALUES ('message','private-thread-message','private-photo',0)",[]).unwrap();
