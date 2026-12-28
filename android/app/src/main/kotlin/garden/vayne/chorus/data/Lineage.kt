@@ -6,6 +6,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.chorus_ffi.countGroups
 import uniffi.chorus_ffi.lineageResolveMany
 
 /** An author line that differs from what was recorded. [seps]: what goes before each name.
@@ -28,7 +29,7 @@ data class Byline(val ids: List<String>, val seps: List<String>, val recorded: L
  * for a row. An account with no remaps has none of this. Only our own records are read (§4.8).
  */
 class Lineage private constructor(private val rows: String, val me: String, private val maintainers: Map<String, String>, val at: Long, changes: List<Change>,
-    private val ask: (String, String, Long, String) -> String) {
+    private val ask: (String, String, Long, String) -> String, private val count: (String, String, Long) -> String) {
     /** Serialized projected remap tables for core entry points that read lineage alongside another rule. */
     internal val rawRows: String get() = rows
     /** Whether a remap in the way names a maintainer (§4.5): core then answers for the chats. */
@@ -42,6 +43,8 @@ class Lineage private constructor(private val rows: String, val me: String, priv
     data class ClosedChat(val memberIds: List<String>, val remapId: String?)
     /** A member's stretch of time; [group] tells apart fronts and layers that run side by side. */
     data class Stretch(val type: String, val id: String, val start: Long, val end: Long?, val group: String)
+    /** Votes that count once: their places in the chip, and who they count as (§4.9). */
+    data class Group(val votes: List<Int>, val heirs: List<String>)
     private class Heirs(val ids: List<String>, val moved: Boolean, val why: List<Pair<String, String>>)
 
     private val changes = changes.sortedBy { it.effectiveAt }
@@ -53,6 +56,7 @@ class Lineage private constructor(private val rows: String, val me: String, priv
     /** The next moment an answer changes on its own: a remap dated later starts, or one ends. */
     val until: Long = edges.firstOrNull { it > at } ?: Long.MAX_VALUE
 
+    private val counted = HashMap<String, List<Group>>()
     private val records: List<Map<String, Read>>
     private val today: Map<String, Heirs>
 
@@ -87,6 +91,31 @@ class Lineage private constructor(private val rows: String, val me: String, priv
     /** §4.2 `Record`: who a record of [id] written at [writtenAt] belongs to. */
     fun record(id: String, writtenAt: Long): Read =
         records[edges.count { it <= writtenAt }][id] ?: Read(listOf(id), changed = false, late = false)
+
+    /** Whether a change starts from [id]: anyone else reads as themselves. */
+    fun moved(id: String): Boolean = id in today
+
+    /** §4.9: which votes (member and time) of each chip count as one; only [ReactionCounts] asks, on
+     * the store thread. One call to core for all it has not answered yet: the same members at the
+     * same stretch of time have one answer. */
+    internal fun counts(chips: List<List<Pair<String, Long>>>): List<List<Group>> {
+        val keys = chips.map { chip -> chip.joinToString(",") { (id, at) -> "$id@${edges.count { it <= at }}" } }
+        val open = LinkedHashMap<String, List<Pair<String, Long>>>()
+        keys.forEachIndexed { i, key -> if (key !in counted) open[key] = chips[i] }
+        if (open.isNotEmpty()) {
+            val input = JSONArray(open.values.map { chip -> JSONArray(chip.map { (id, at) -> JSONArray().put(id).put(at) }) })
+            val out = JSONArray(count(rows, input.toString(), at))
+            open.keys.forEachIndexed { i, key ->
+                val groups = out.getJSONArray(i)
+                counted[key] = List(groups.length()) { n ->
+                    val g = groups.getJSONObject(n)
+                    val votes = g.getJSONArray("votes")
+                    Group(List(votes.length()) { votes.getInt(it) }, strings(g.getJSONArray("heirs")))
+                }
+            }
+        }
+        return keys.map { counted.getValue(it) }
+    }
 
     /** Ours, or still waiting to sync. */
     fun ours(account: String?) = account.isNullOrEmpty() || account == me
@@ -248,6 +277,7 @@ class Lineage private constructor(private val rows: String, val me: String, priv
         /** The account's lineage over this projection, or null when no remap is in the way. [previous]
          * still stands while the rows are the same and no remap has started or ended since. */
         fun of(p: JSONObject, me: String, now: Long, previous: Lineage? = null,
+            count: (String, String, Long) -> String = ::countGroups,
             ask: (String, String, Long, String) -> String = ::lineageResolveMany): Lineage? {
             val tables = p.optJSONObject("rows") ?: return null
             val all = tables.optJSONObject("remap") ?: return null
@@ -278,7 +308,7 @@ class Lineage private constructor(private val rows: String, val me: String, priv
             if (changes.none { it.from.isNotEmpty() }) return null
             val maintainers = live.filterValues { !it.isNull("maintainer_id") && it.optString("maintainer_id").isNotEmpty() }
                 .mapValues { (_, f) -> f.getString("maintainer_id") }
-            return Lineage(text, me, maintainers, now, changes, ask)
+            return Lineage(text, me, maintainers, now, changes, ask, count)
         }
 
         private fun strings(a: JSONArray): List<String> = List(a.length()) { a.getString(it) }

@@ -11,6 +11,7 @@ import uniffi.chorus_ffi.identityResolve
 import uniffi.chorus_ffi.identityPreviewType
 import uniffi.chorus_ffi.identityPreviewRelation
 import uniffi.chorus_ffi.lineageResolve
+import uniffi.chorus_ffi.countGroups
 import uniffi.chorus_ffi.lineageResolveMany
 import uniffi.chorus_ffi.remapPreview
 
@@ -109,6 +110,7 @@ class IdentityConformanceTest {
                     "lineage_resolve_many" -> lineageResolveMany(
                         text("rows"), text("items"), input.getLong("at"), input.getString("reading"),
                     )
+                    "count_groups" -> countGroups(text("rows"), text("chips"), input.getLong("at"))
                     "remap_preview" -> remapPreview(input.toString())
                     else -> error("Unsupported identity call: $call")
                 }
@@ -119,7 +121,7 @@ class IdentityConformanceTest {
                 )
             }
         }
-        for (call in listOf("lineage_resolve", "lineage_resolve_many", "remap_preview")) {
+        for (call in listOf("lineage_resolve", "lineage_resolve_many", "count_groups", "remap_preview")) {
             assertTrue("No $call cases found under $root", (calls[call] ?: 0) > 0)
         }
     }

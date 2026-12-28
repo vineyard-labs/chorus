@@ -142,7 +142,8 @@ internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPrev
         ToggleRow("Count as one in polls and reactions?", it.getString("counts") == "merged") { on ->
             update(d.withCounting(heir, on))
         }
-        FormNote("Counts change when Chorus learns to count by lineage.")
+        if (it.getString("counts") == "merged")
+            FormNote("Reactions count as one on your devices. Polls still count each vote, and friends see separate counts.")
     }
     r.optJSONObject("bounded")?.let { b ->
         if (b.rowsOf("expires").isNotEmpty()) heading("When it ends")

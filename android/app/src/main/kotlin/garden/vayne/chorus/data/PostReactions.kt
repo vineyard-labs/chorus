@@ -9,11 +9,10 @@ object PostReactions {
     fun payload(postId: String, memberId: String, emoji: String = HEART): JSONObject = JSONObject()
         .put("target_type", "post").put("target_id", postId).put("emoji", emoji).put("member_id", memberId)
 
-    fun toggle(reactions: List<PostReaction>, memberId: String, memberName: String,
+    /** [reactions] with one member's own put there or taken away. */
+    fun put(reactions: List<PostReaction>, memberId: String, memberName: String, on: Boolean,
         emoji: String = HEART): List<PostReaction> =
-        if (reactions.any { it.emoji == emoji && it.memberId == memberId })
-            reactions.filterNot { it.emoji == emoji && it.memberId == memberId }
-        else reactions + PostReaction(emoji, memberId, memberName)
+        reactions.filterNot { it.emoji == emoji && it.memberId == memberId } + if (on) listOf(PostReaction(emoji, memberId, memberName)) else emptyList()
 
     /** A post's reactions as the server lists them; one by a member this account may not see comes
      * with no member and no name (D-154) and still counts, as "Someone". */

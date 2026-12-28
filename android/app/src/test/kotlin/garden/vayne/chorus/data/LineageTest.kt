@@ -44,9 +44,9 @@ class LineageTest {
     @Test fun anAccountWithNoRemapsOrOnlyReversedOnesNeverAsksCore() {
         val never = { _: String, _: String, _: Long, _: String -> error("core was asked") }
         for (p in listOf(projected(emptyList()), JSONObject("{}"), projected(listOf(Remap(Change(listOf(wren), listOf(ember), "recreated"), reversed = true)))))
-            assertNull(Lineage.of(p, ME, NOW, null, never))
+            assertNull(Lineage.of(p, ME, NOW, null, ask = never))
         // and another account's remaps are none of ours
-        assertNull(Lineage.of(projected(listOf(remap("replaced", wren, ember))), "someone-else", NOW, null, never))
+        assertNull(Lineage.of(projected(listOf(remap("replaced", wren, ember))), "someone-else", NOW, null, ask = never))
         assertNull(model().lineage)
         assertEquals("Wren & Moss" to null, line(null, listOf(wren, moss), BEFORE))
     }
@@ -223,7 +223,7 @@ class LineageTest {
     }
 
     // D-443: "whose is this record" and "who is this now" are answered in Lineage.kt; nothing else reads remap rows.
-    private val reads = Regex("""["']remap(_entry|_member)?["']|\blineageResolve(Many)?\b|\.remaps\(""")
+    private val reads = Regex("""["']remap(_entry|_member)?["']|\blineageResolve(Many)?\b|\bcountGroups\b|\.remaps\(""")
     @Test fun onlyTheListedFilesReadRemapRows() {
         val root = listOf("src/main/kotlin", "app/src/main/kotlin").map(::File).first { it.isDirectory }
         val readers = root.walkTopDown().filter { it.extension == "kt" && reads.containsMatchIn(it.readText()) }
@@ -234,6 +234,6 @@ class LineageTest {
             "data/Remap.kt", // the draft it hands to core's preview
             "ui/RemapReview.kt", // the remap a conflict in that preview names
         ), readers)
-        for (bad in listOf("""rows("remap")""", """table("remap_entry")""", "lineageResolveMany(x)", "chorus.remaps()")) assertTrue(bad, reads.containsMatchIn(bad))
+        for (bad in listOf("""rows("remap")""", """table("remap_entry")""", "lineageResolveMany(x)", "countGroups(x)", "chorus.remaps()")) assertTrue(bad, reads.containsMatchIn(bad))
     }
 }

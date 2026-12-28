@@ -63,7 +63,9 @@ internal fun JournalActions(reactions: List<PostReaction>, member: Member?, enab
     onUndoRepost: (() -> Unit)? = null, onQuote: (() -> Unit)? = null,
     saved: Boolean = false, onBookmark: (() -> Unit)? = null, onShare: (() -> Unit)? = null,
     readersSeeName: Boolean = true, large: Boolean = false, onCopyLink: (() -> Unit)? = null,
-    members: List<Member> = emptyList(), here: Set<String> = emptySet(), onReactAs: ((ManyMembers.Change) -> Unit)? = null) {
+    members: List<Member> = emptyList(), here: Set<String> = emptySet(), onReactAs: ((ManyMembers.Change) -> Unit)? = null,
+    /** [reactions] as they count (D-564), and the member's own count among their hearts. */
+    counts: List<PostCount>, selected: Boolean) {
     val p = LocalChorusPalette.current
     val notice = LocalContext.current.getSharedPreferences("chorus.journal", 0)
     var who by remember { mutableStateOf(false) }
@@ -72,8 +74,7 @@ internal fun JournalActions(reactions: List<PostReaction>, member: Member?, enab
     var many by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<ManyMembers.Change?>(null) }
     val canMany = onReactAs != null && members.size > 1
-    val hearts = reactions.count { it.emoji == PostReactions.HEART }
-    val selected = member != null && reactions.any { it.emoji == PostReactions.HEART && it.memberId == member.id }
+    val hearts = counts.count { it.emoji == PostReactions.HEART }
     val canReact = member != null && onReact != null
     fun heart() {
         if (!selected && readersSeeName && !notice.getBoolean(NAME_NOTICE, false)) disclose = true else onReact?.invoke()
@@ -165,7 +166,7 @@ internal fun JournalActions(reactions: List<PostReaction>, member: Member?, enab
                 else onReactAs?.invoke(change)
             }) {
             if (reactions.isNotEmpty()) MenuRow("Who reacted", R.drawable.ic_heart,
-                "${reactions.size} ${if (reactions.size == 1) "reaction" else "reactions"}") { many = false; who = true }
+                "${counts.size} ${if (counts.size == 1) "reaction" else "reactions"}") { many = false; who = true }
         }
     }
     pending?.let { change -> ConfirmDrawer("React as ${change.add.size} ${if (change.add.size == 1) "member" else "members"}?",
@@ -173,11 +174,11 @@ internal fun JournalActions(reactions: List<PostReaction>, member: Member?, enab
             notice.edit().putBoolean(NAME_NOTICE, true).apply()
             pending = null; onReactAs?.invoke(change)
         }, { pending = null }, enabled = enabled, icon = R.drawable.ic_heart) }
-    MenuDrawer(who, { who = false }, "Reactions", "${reactions.size} ${if (reactions.size == 1) "reaction" else "reactions"}") {
-        for (r in reactions) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
+    MenuDrawer(who, { who = false }, "Reactions", "${counts.size} ${if (counts.size == 1) "reaction" else "reactions"}") {
+        for (r in counts) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(r.emoji, fontSize = 20.sp)
-            Text(r.memberName, color = p.ink, fontSize = 16.sp)
+            Text(r.name, color = p.ink, fontSize = 16.sp)
         }
     }
 }
@@ -270,7 +271,7 @@ private fun PopIcon(icon: Int, active: Boolean, tint: Color, size: Dp, burst: Bo
 @Composable
 internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus, onReply: () -> Unit,
     onQuote: ((JournalPost) -> Unit)? = null, large: Boolean = false, reactions: List<PostReaction> = post.reactions,
-    foreign: Boolean = false, onReacted: ((Member) -> Unit)? = null, replies: Int? = null) {
+    foreign: Boolean = false, onReacted: ((Member, Boolean) -> Unit)? = null, replies: Int? = null) {
     val p = LocalChorusPalette.current
     val actions = rememberCoroutineScope()
     val ctx = LocalContext.current
@@ -295,7 +296,15 @@ internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus,
     val activity by JournalActivityApi.state.collectAsState()
     val theirs = activity?.takeIf { !foreign && it.first == account }?.second
     val shownReactions = theirs?.reactions?.get(post.id)?.let { PostReactions.merge(reactions, it) } ?: reactions
-    JournalActions(shownReactions, member, !busy, onReply = onReply,
+    val counts = model.reactionCounts.post(post.id, shownReactions, model::memberName)
+    val hearts = counts.filter { it.emoji == PostReactions.HEART }.map { it.counted }
+    // one op for each recorded member, as if each had tapped
+    fun react(change: ManyMembers.Change, failure: String) = write(failure) {
+        for (id in change.add) chorus.create("post.react", post.id, PostReactions.payload(post.id, id))
+        for (id in change.remove) chorus.create("post.unreact", post.id, PostReactions.payload(post.id, id))
+        for (id in change.add + change.remove) model.member(id)?.let { onReacted?.invoke(it, id in change.add) }
+    }
+    JournalActions(shownReactions, member, !busy, counts = counts, selected = model.reactionCounts.mine(hearts, member?.id) != null, onReply = onReply,
         replies = replies ?: (JournalSocial.replyCount(model.posts, post.id) + (theirs?.replyCounts?.get(post.id) ?: 0)),
         reposts = JournalSocial.reposts(model.posts, post.id).size, reposted = own != null,
         onRepost = member?.takeIf { !foreign }?.let { who -> {
@@ -318,19 +327,9 @@ internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus,
         onBookmark = if (foreign) null else ({ write("Could not update your saved posts. Try again.") {
             chorus.create("pref.set", null, AccountPrefs.bookmarkPayload(post.id, !model.accountPrefs.isSaved(post.id)))
         } }),
-        onReact = member?.let { who -> {
-            val selected = reactions.any { it.emoji == PostReactions.HEART && it.memberId == who.id }
-            write("Could not save the reaction. Try again.") {
-                chorus.create(if (selected) "post.unreact" else "post.react", post.id, PostReactions.payload(post.id, who.id))
-                onReacted?.invoke(who)
-            }
-        } }, readersSeeName = foreign || post.visibility != "private", large = large,
+        onReact = member?.let { who -> { react(model.reactionCounts.tap(hearts, who.id), "Could not save the reaction. Try again.") } }, readersSeeName = foreign || post.visibility != "private", large = large,
         members = ours, here = MemberDirectory.frontingIds(model),
-        onReactAs = { change -> write("Could not save the reactions. Try again.") {
-            for (id in change.add) chorus.create("post.react", post.id, PostReactions.payload(post.id, id))
-            for (id in change.remove) chorus.create("post.unreact", post.id, PostReactions.payload(post.id, id))
-            for (id in change.add + change.remove) model.member(id)?.let { onReacted?.invoke(it) }
-        } })
+        onReactAs = { react(it, "Could not save the reactions. Try again.") })
     if (error != null) Text(error.orEmpty(), color = p.danger, style = MaterialTheme.typography.bodySmall)
 }
 

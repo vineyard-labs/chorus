@@ -10,9 +10,12 @@ class PostReactionsTest {
         assertEquals("post", payload.getString("target_id"))
         assertEquals("post", payload.getString("target_type"))
         assertEquals("member", payload.getString("member_id"))
-        val added = PostReactions.toggle(emptyList(), "member", "Kai")
+        val added = PostReactions.put(emptyList(), "member", "Kai", true)
         assertEquals(listOf(PostReaction("💜", "member", "Kai")), added)
-        assertEquals(emptyList<PostReaction>(), PostReactions.toggle(added, "member", "Kai"))
+        // whatever the server's copy had: taking away never adds, adding never doubles
+        assertEquals(emptyList<PostReaction>(), PostReactions.put(emptyList(), "member", "Kai", false))
+        assertEquals(added, PostReactions.put(added, "member", "Kai", true))
+        assertEquals(emptyList<PostReaction>(), PostReactions.put(added, "member", "Kai", false))
     }
 
     @Test fun localProjectionIncludesOnlyPresentMatchingPostReactions() {
@@ -33,7 +36,7 @@ class PostReactionsTest {
         assertEquals(2, reactions.count { it.emoji == PostReactions.HEART })
         // never matched as one of ours: toggling our heart touches only ours
         assertEquals(listOf(PostReaction("💜", null, "Someone"), PostReaction("🎉", null, "Someone")),
-            PostReactions.toggle(reactions, "mine", "Kai"))
+            PostReactions.put(reactions, "mine", "Kai", false))
         // and our own local heart isn't taken for the hidden one
         val local = listOf(PostReaction("💜", "june", "June"))
         assertEquals(reactions + local, PostReactions.merge(local, reactions))

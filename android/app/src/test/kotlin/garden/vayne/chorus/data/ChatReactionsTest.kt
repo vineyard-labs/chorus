@@ -2,8 +2,6 @@ package garden.vayne.chorus.data
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatReactionsTest {
@@ -21,9 +19,6 @@ class ChatReactionsTest {
         val all = ChatReactions.fromProjection(sets)
         assertEquals(setOf("m1"), all.keys)
         assertEquals(listOf(ChatReaction("❤️", listOf("kai", "rin")), ChatReaction("👍", listOf("kai"))), all["m1"])
-        assertTrue(ChatReactions.chosen(all["m1"]!!, "❤️", "rin"))
-        assertFalse(ChatReactions.chosen(all["m1"]!!, "👍", "rin"))
-        assertFalse(ChatReactions.chosen(all["m1"]!!, "❤️", null))
     }
 
     @Test fun addAndRemoveShareOneElement() {

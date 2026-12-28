@@ -75,6 +75,6 @@ internal fun SharedPostPreview(post: SharedPost, accountName: String, chorus: Ch
             model, chorus, onReply = { (onThread ?: onReply)?.invoke(post) }, foreign = true, replies = post.replyCount,
             onQuote = onQuote?.let { quote -> { quote(post) } },
             reactions = PostReactions.merge(model.postReactions[post.id].orEmpty(), reactions),
-            onReacted = { who -> reactions = PostReactions.toggle(reactions, who.id, who.shownName) })
+            onReacted = { who, on -> reactions = PostReactions.put(reactions, who.id, who.shownName, on) })
     }
 }

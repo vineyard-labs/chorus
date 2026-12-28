@@ -180,6 +180,8 @@ class Model(
     val pinnedMessages: Map<String, List<ChatMessage>> = emptyMap(),
     /** message id → reactions (DATA_MODEL `reaction` set). */
     val messageReactions: Map<String, List<ChatReaction>> = emptyMap(),
+    /** Which reactions count as one after a remap (D-564). */
+    val reactionCounts: ReactionCounts = ReactionCounts.EACH,
     val profileDetails: ProfileDetails = ProfileDetails(),
     /** "space id|account id" → that account's role in a shared space (`space.set_role`; D-099). */
     val spaceRoles: Map<String, String> = emptyMap(),
@@ -622,13 +624,15 @@ class Model(
             val currentDuals = previous?.duals?.takeIf {
                 previous.authorshipProjection === inputs && now >= it.at && now < it.until
             } ?: Duals.of(p, accountId, now, read, duals)
+            val reactionCounts = ReactionCounts.of(p, read)
             return Model(members, groups, membership, current, since.takeIf { namedFronts == null }, switches, spaces, channels, chatMessages,
                 followCeilings, posts, postReactions, memberLists, savedFeeds, highlights, frontSpans, systemZone,
                 messageCounts, LocalProfileFields.fromProjection(p), LocalRelationships.types(p),
                 LocalRelationships.links(p), accountPrefs, searchMessages, savedStages,
                 ChatSpeaker.preferences(p, accountId, channels), lastAuthorsByChannel,
                 ReadTracking.marks(p, accountId), frontIntervals, fold != null, namedFronts, Polls.fromProjection(p), typingNames,
-                messageReactions = ChatReactions.fromProjection(p.optJSONObject("sets")), pinnedMessages = pinnedMessages,
+                messageReactions = ChatReactions.fromProjection(p.optJSONObject("sets")).mapValues { (id, r) -> reactionCounts.sorted(id, r) },
+                reactionCounts = reactionCounts, pinnedMessages = pinnedMessages,
                 profileDetails = ProfileDetails.parse(p),
                 spaceRoles = rows(p, "space_member").mapNotNull { (key, f) -> f.str("role")?.let { key to it } }.toMap(),
                 channelPermissionState = ChannelPermissions.snapshot(p), memberList = MemberListPrefs.parse(p, accountId),

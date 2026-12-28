@@ -44,8 +44,4 @@ object ChatReactions {
                 .sortedWith(compareByDescending<ChatReaction> { it.memberIds.size }.thenBy { it.emoji })
         }
     }
-
-    /** Whether [memberId] already chose [emoji], so the next tap removes it. */
-    fun chosen(reactions: List<ChatReaction>, emoji: String, memberId: String?): Boolean =
-        memberId != null && reactions.any { it.emoji == emoji && memberId in it.memberIds }
 }

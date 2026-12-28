@@ -911,8 +911,8 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
     val open: (String) -> Unit = { id -> if (id != postId) onOpenPost?.invoke(id) }
     val sticky = rootPost?.kind == "entry"
     @Composable fun actionRow(post: JournalPost) = JournalPostActions(post, model, chorus, onReply = { startReply() }, onQuote = onQuote, large = true,
-        reactions = reactions, foreign = rootPost == null, onReacted = { member ->
-            remote = remote?.copy(reactions = PostReactions.toggle(remote?.reactions.orEmpty(), member.id, member.shownName))
+        reactions = reactions, foreign = rootPost == null, onReacted = { member, on ->
+            remote = remote?.copy(reactions = PostReactions.put(remote?.reactions.orEmpty(), member.id, member.shownName, on))
         })
     // opens on the focused post, its context above; parents arriving later keep it in place (keyed)
     val scroll = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = localAncestors.size)
@@ -953,7 +953,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                     onOpenPost = open, onProfile = onProfile)
             }
             if (focused != null) item(key = "detail:$postId") {
-                val hearts = reactions.count { it.emoji == PostReactions.HEART }
+                val hearts = model.reactionCounts.post(postId, reactions, model::memberName).count { it.emoji == PostReactions.HEART }
                 val reposts = JournalSocial.reposts(model.posts, postId).size
                 val at = Date(focused.occurredAt)
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
@@ -1160,7 +1160,7 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
         if (!full) JournalPostActions(PostThreads.foreignPost(reply.id, "note", reply.title, reply.text, reply.occurredAt, reply.cw),
             model, chorus, onReply = { onOpen?.invoke() }, onQuote = onQuote, foreign = true, replies = reply.replyCount,
             reactions = PostReactions.merge(model.postReactions[reply.id].orEmpty(), reactions),
-            onReacted = { who -> reactions = PostReactions.toggle(reactions, who.id, who.shownName) })
+            onReacted = { who, on -> reactions = PostReactions.put(reactions, who.id, who.shownName, on) })
     }
     if (historyOpen) PostHistoryDialog(reply.id, chorus) { historyOpen = false }
     if (divider) HorizontalDivider(color = p.line, thickness = .5.dp)
