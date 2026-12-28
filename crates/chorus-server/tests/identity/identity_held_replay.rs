@@ -371,7 +371,7 @@ impl Run {
 
     /// The review cards without the server's clock.
     fn cards(&self) -> String {
-        let sql = "SELECT id || '|' || switch_a || '|' || switch_b || '|' || coalesce(resolution, '-')
+        let sql = "SELECT id || '|' || account_id || '|' || clocks || '|' || switch_a || '|' || switch_b || '|' || coalesce(resolution, '-')
                           || '|' || coalesce(resolved_at, '-')
                    FROM front_review ORDER BY id";
         let mut st = self.conn.prepare(sql).unwrap();
@@ -1140,4 +1140,44 @@ fn a_stale_publication_row_is_caught() {
     let text = caught.expect_err("a stale row passed the check");
     let text = text.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(text.contains(": publication"), "caught for another reason: {text}");
+}
+
+/// Without a checkpoint a correction leaves earlier review cards in place, even when
+/// neither switch is visible together in the final fold.
+#[test]
+fn legacy_cards_survive_correction_and_rebuild() {
+    let _g = held::enable_ident3_for_test();
+    for seed in 1..=12 {
+        let mut run = Run::new(seed, false);
+        let mut rng = Rng(seed);
+        run.legacy_only = true;
+        for (n, session, member) in [(100, &run.s1, uid(10)), (101, &run.s2, uid(11))] {
+            let p = json!({"entries":[{"subject_type":"member","subject_id":member,"level":"front"}]});
+            let op = mk_op(session, n, "front.switch", 1, Some(&run.acct), 0, p);
+            run.store(session, op.clone(), op.device_at, false).unwrap();
+        }
+        let card: String = run.conn.query_row("SELECT id FROM front_review", [], |r| r.get(0)).unwrap();
+        let choice = mk_op(
+            &run.s1,
+            102,
+            "front.review_resolve",
+            1,
+            None,
+            0,
+            json!({"review_id":card, "resolution":"keep_both"}),
+        );
+        run.store(&run.s1, choice.clone(), choice.device_at, false).unwrap();
+        let undo = mk_op(&run.s1, 103, "front.retract", 1, None, 0, json!({"target_op_id":uid(100)}));
+        run.store(&run.s1, undo.clone(), undo.device_at, false).unwrap();
+        assert!(run.cards().contains("keep_both"));
+        run.check_rebuild("resolved then retracted");
+        for n in 104..130 {
+            let session = if rng.one_in(2) { &run.s1 } else { &run.s2 };
+            let now = 1_795_000_000_000 + n as i64 * 1000;
+            let op = run.draw(&mut rng, session, n, now);
+            let stored = run.store(session, op, now, false).unwrap();
+            run.remember(&stored, false);
+        }
+        run.check_rebuild("late legacy switches and corrections");
+    }
 }
