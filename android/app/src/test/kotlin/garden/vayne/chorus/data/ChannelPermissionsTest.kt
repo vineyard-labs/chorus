@@ -76,4 +76,23 @@ class ChannelPermissionsTest {
         assertTrue(ChannelPermissions.manages(s, "s", "o", owner = "o"))
         assertFalse(ChannelPermissions.manages(s, "s", ""))
     }
+
+    @Test fun aGuestSeesOlderMessagesOnlyWhenAllowed() {
+        val allow = ChannelPermissions.Choice.Allow
+        val inherit = ChannelPermissions.Choice.Inherit
+        val bo = ChannelPermissions.Target("account", "b", "Bo")
+        assertTrue(ChannelPermissions.outsider(bo, listOf(SpaceAccount("m", null, "Mo"))))
+        assertFalse(ChannelPermissions.outsider(bo, listOf(SpaceAccount("b", null, "Bo"))))
+        assertFalse(ChannelPermissions.outsider(ChannelPermissions.Target("role", "member", "Members"), emptyList()))
+        val keys = ChannelPermissions.labels.keys + ChannelPermissions.OLDER
+        val none = ChannelPermissions.choices(JSONObject(), keys)
+        val letIn = ChannelPermissions.choose(none, "view", allow, guest = true)
+        assertEquals("""["view"]""", ChannelPermissions.patch(JSONObject(), bo, none, letIn)!!.getJSONArray("allow").toString())
+        val older = letIn + (ChannelPermissions.OLDER to allow)
+        val saved = ChannelPermissions.patch(JSONObject(), bo, none, older)!!
+        assertEquals("""["view","history"]""", saved.getJSONArray("allow").toString())
+        // out again: the next time they are let in starts without them
+        val out = ChannelPermissions.choose(older, "view", inherit, guest = true)
+        assertEquals("[]", ChannelPermissions.patch(saved, bo, older, out)!!.getJSONArray("allow").toString())
+    }
 }

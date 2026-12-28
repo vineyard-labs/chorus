@@ -10,6 +10,10 @@ object ChannelPermissions {
         "attach" to "Photos and files", "poll" to "Polls", "aside" to "System asides")
     /** What the space's own overrides can carry: the channel names plus the two that only mean the whole space (D-133). */
     val spaceLabels = labels + linkedMapOf("invite" to "Invite other systems", "history" to "History before they joined")
+    /** One channel shared with somebody outside the space (D-454): `history` in their own override of it. */
+    const val OLDER = "history"
+    const val OLDER_LABEL = "Can see older messages"
+    const val OLDER_HINT = "When this is off, they see only what is written after you let them in."
     enum class Choice { Inherit, Allow, Deny }
     data class Target(val type: String, val id: String, val label: String)
 
@@ -42,6 +46,11 @@ object ChannelPermissions {
     fun choices(row: JSONObject, keys: Collection<String> = labels.keys): Map<String, Choice> = keys.associateWith {
         when (it) { in list(row, "deny") -> Choice.Deny; in list(row, "allow") -> Choice.Allow; else -> Choice.Inherit }
     }
+    /** Whether [target] would be a guest of a channel: one account that [members] of the space doesn't list. */
+    fun outsider(target: Target, members: List<SpaceAccount>): Boolean = target.type == "account" && members.none { it.id == target.id }
+    /** [draft] with [permission] set; a guest who may no longer see the chat loses its older messages with it. */
+    fun choose(draft: Map<String, Choice>, permission: String, choice: Choice, guest: Boolean): Map<String, Choice> =
+        (draft + (permission to choice)).let { if (guest && permission == "view" && choice != Choice.Allow) it + (OLDER to Choice.Inherit) else it }
     /** Change only edited permissions, rebasing on the newest lists. Unknown grants survive. */
     fun patch(latest: JSONObject, target: Target, baseline: Map<String, Choice>, draft: Map<String, Choice>): JSONObject? {
         val changed = draft.keys.filter { baseline[it] != draft[it] }
