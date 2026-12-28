@@ -89,6 +89,13 @@ export const HISTORY_ROW = { perm: 'history', label: 'History before they joined
 export const OLDER_ROW = { perm: 'history', label: 'Can see older messages', hint: 'When this is off, they see only what is written after you let them in.' };
 
 /**
+ * Whether an override form's `target` (`account:<id>`) is a guest of the chat: an account the space's member list
+ * doesn't have. Nobody is before the list is known, and a space we are only a guest of ourselves lists nobody.
+ */
+export const isGuest = (target: string, info: { guest?: boolean; accounts: { id: string }[] } | undefined): boolean =>
+  target.startsWith('account:') && !!info && !info.guest && !info.accounts.some((a) => a.id === target.slice(8));
+
+/**
  * One target's whole lists as an override form saves them (LWW is per target): what it draws as chosen, what it
  * doesn't draw as it was. `older` is a guest's `history` on this channel, or null where the form doesn't offer it.
  */

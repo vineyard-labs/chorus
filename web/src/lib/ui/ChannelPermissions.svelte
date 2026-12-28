@@ -8,7 +8,7 @@
   import { apiFetch } from '../http';
   import { sync, type Projection } from '../sync/client';
   import type { SpaceInfo } from '../spaces';
-  import { OLDER_ROW, overrideLists } from '../space-perms';
+  import { isGuest, OLDER_ROW, overrideLists } from '../space-perms';
 
   let { projection, channelId, spaceId, info, open = false }: {
     projection: Projection; channelId?: string; spaceId: string; info: SpaceInfo | undefined;
@@ -81,9 +81,10 @@
   // a guest reads this channel from when they were let in, unless allowed its history (D-454)
   const savedOlder = $derived(!wholeSpace && overrides.some((o) => `${o.type}:${o.target}` === target && o.allow.includes(OLDER_ROW.perm) && !o.deny.includes(OLDER_ROW.perm)));
   let older = $state(false);
-  $effect(() => { void savedChoices; older = savedOlder; });
+  const outsider = $derived(isGuest(target, info));
+  // also when a list arrives: a switch set for a guest means nothing for a member
+  $effect(() => { void savedChoices; void outsider; older = savedOlder; });
   const permName = (p: string) => (!wholeSpace && p === OLDER_ROW.perm ? 'see older messages' : p);
-  const outsider = $derived(target.startsWith('account:') && !(info?.accounts ?? []).some((a) => a.id === target.slice(8)));
 
   function save(type: string, id: string, allow: string[], deny: string[]) {
     sync.create(wholeSpace ? 'space.set_permission' : 'channel.set_permission', `space:${spaceId}`, entity, { target_type: type, target_id: id, allow, deny });
@@ -92,8 +93,10 @@
     e.preventDefault();
     const [type, id] = target.split(':');
     // what this form doesn't draw stays as it was (another client may have set it)
-    const { allow, deny } = overrideLists(overrides.find((o) => o.type === type && o.target === id), PERMS.map((p) => p.id), choices,
-      !wholeSpace && outsider ? choices.view === 'allow' && older : null);
+    const found = overrides.find((o) => o.type === type && o.target === id);
+    // a guest's switch as it shows; taking the chat away takes it along, any other save leaves a hidden one alone
+    const shown = !wholeSpace && outsider && (choices.view === 'allow' || JSON.parse(savedChoices)[2].view === 'allow');
+    const { allow, deny } = overrideLists(found, PERMS.map((p) => p.id), choices, shown ? choices.view === 'allow' && older : null);
     save(type, id, allow, deny);
   }
 </script>
