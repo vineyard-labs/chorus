@@ -154,6 +154,14 @@ export function turnedStates(states: SwitchStates, turns: Turn[]): SwitchStates 
   return turns.reduce((s, t) => { const f = flipOf(s, t); return { ...s, [f.switch]: f.to }; }, states);
 }
 
+const sameSwitch = (a: Turn, b: Turn) => a.switch === b.switch && (a.switch !== 'present' || b.switch !== 'present' || a.purpose === b.purpose);
+/** The `turns` still worth writing: of each switch the last, unless it shows that already. A switch for two effects
+ *  reads as off with one of them on, so on and off again would take that one away if both were written. */
+export function settled(states: SwitchStates, turns: Turn[]): Turn[] {
+  return turns.filter((t, i) => !turns.slice(i + 1).some((later) => sameSwitch(later, t))
+    && JSON.stringify(turnedStates(states, [t])) !== JSON.stringify(states));
+}
+
 /** What a turn needs of the sync client. */
 export interface SwitchStore {
   readonly accountId: string;

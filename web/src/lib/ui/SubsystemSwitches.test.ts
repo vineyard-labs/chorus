@@ -263,3 +263,20 @@ it('a switch that was half on, turned on and off again, writes nothing', async (
     expect(await units(page)).toEqual([]);
   }, set)));
 }, 30_000);
+
+it('and writes nothing of it when another switch waits for the same Save', async () => {
+  const chat = /^A chat with Garden/;
+  await Promise.all([{ devices: LAGGING }, { hold: true }].map((set) => sheet('edited type: a chat they see', async (page) => {
+    await advanced(page);
+    await flip(page, /profile lists posts/).click();
+    if (!set.hold) await page.getByText(LINE).waitFor();
+    await flip(page, chat).click();
+    await flip(page, chat).click();
+    await page.evaluate((devices) => { for (const x of (window as any).sync.held) x.yes(devices); }, LAGGING);
+    await page.getByText(LINE).waitFor();
+    await page.getByRole('button', { name: 'Save' }).click();
+    const written = await units(page);
+    expect(written).toHaveLength(1);
+    expect(written[0].at(-1)!.payload).toMatchObject({ see: 'inherit', act: 'inherit' });
+  }, set)));
+}, 30_000);

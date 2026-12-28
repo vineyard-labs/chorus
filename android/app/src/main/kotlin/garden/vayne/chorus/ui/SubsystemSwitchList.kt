@@ -51,23 +51,29 @@ private fun SubsystemSwitchList(chorus: Chorus, model: Model, member: Member) {
     // Taps not in the model yet: on their way, or not agreed to. They and their question are for [group]: another one, or
     // none that can be turned, and they are forgotten, also when the link comes back.
     var waiting by remember(account, member.id, group) { mutableStateOf(emptyList<Flip>()) }
+    // those of them that are on their way: they can't be taken back
+    var sent by remember(account, member.id, group) { mutableStateOf(emptySet<Flip>()) }
     // shown until Save or Cancel; [ask] also after a write that failed
     var warnings by remember(account, member.id, group) { mutableStateOf(emptyList<String>()) }
     var ask by remember(account, member.id, group) { mutableStateOf(false) }
     var error by remember(account, member.id, group) { mutableStateOf<String?>(null) }
     var opened by remember(member.id) { mutableStateOf<Link.Relationship?>(null) }
+    val latest by rememberUpdatedState(view.on)
     val on = waiting.fold(view.on) { state, flip -> flip.apply(state) }
 
     fun clear() { waiting = emptyList(); warnings = emptyList(); ask = false; error = null }
+    fun settle() { waiting = SubsystemSwitches.settled(latest, waiting, sent) }
     fun send(flips: List<Flip>, accepted: Boolean) {
         val review = devices ?: return
         val to = group ?: return
+        sent = sent + flips
         val result = chorus.turnSubsystemSwitches(account, member.id, to, flips, review.me, review.token, accepted)
         actions.launch {
-            result.await().onSuccess { lines ->
-                if (lines.isEmpty()) waiting = waiting - flips.toSet()
-                else if (SubsystemSwitches.roundTrip(view.on, waiting)) clear()
-                else { warnings = lines; ask = true }
+            val answer = result.await()
+            sent = sent - flips.toSet()
+            answer.onSuccess { lines ->
+                if (lines.isEmpty()) waiting = SubsystemSwitches.after(waiting, flips.toSet()) else settle()
+                if (waiting.isEmpty()) clear() else if (lines.isNotEmpty()) { warnings = lines; ask = true }
             }.onFailure {
                 // the link or the account is another one now: the sheet shows which, and nothing was written
                 if (it.message == SubsystemSwitches.CHANGED) { clear(); asOf = System.currentTimeMillis() }
@@ -82,7 +88,7 @@ private fun SubsystemSwitchList(chorus: Chorus, model: Model, member: Member) {
         waiting = waiting + flip
         if (!unsent) send(listOf(flip), false)
         // tapped back again before anything was written
-        else if (SubsystemSwitches.roundTrip(view.on, waiting)) clear()
+        else { settle(); if (waiting.isEmpty()) clear() }
     }
     // taps made before the devices were known
     LaunchedEffect(devices) { if (devices != null && waiting.isNotEmpty() && !ask) send(waiting, false) }
@@ -106,7 +112,7 @@ private fun SubsystemSwitchList(chorus: Chorus, model: Model, member: Member) {
     if (ask || (devices == null && waiting.isNotEmpty())) {
         for (line in warnings) Text(line, color = palette.warn)
         error?.let { FormNote(it, warning = true) }
-        DrawerButton("Save", { warnings = emptyList(); ask = false; error = null; send(waiting, true) }, enabled = ask && group != null)
+        DrawerButton("Save", { settle(); warnings = emptyList(); ask = false; error = null; send(waiting, true) }, enabled = ask && group != null)
         DrawerButton("Cancel", { clear() }, ButtonKind.Quiet)
     }
     opened?.let { link -> DecidingRelationship(chorus, model, member.id, link) { opened = null } }

@@ -39,12 +39,23 @@ internal object SubsystemSwitches {
     class Flip(val switch: Switch, val to: Map<Slot, Boolean>) {
         constructor(switch: Switch, on: Boolean) : this(switch, switch.slots.associateWith { on })
 
+        fun turnsSame(other: Flip) = to.keys == other.to.keys
         fun apply(on: Set<Slot>): Set<Slot> = on - to.filterValues { !it }.keys + to.filterValues { it }.keys
     }
 
-    /** Whether [flips] end where [on] began, as the sheet shows it: a switch for two effects reads as off with one of
-     * them on, so on and off again is a round trip, and writing it would take that one away. */
-    fun roundTrip(on: Set<Slot>, flips: List<Flip>): Boolean = shown(on) == shown(flips.fold(on) { state, flip -> flip.apply(state) })
+    /** The [flips] still worth writing: of each switch the last, unless the sheet shows that already. A switch for two
+     * effects reads as off with one of them on, so on and off again would take that one away if both were written.
+     * Those already [sent] stay, and so does the last after one of them. */
+    fun settled(on: Set<Slot>, flips: List<Flip>, sent: Set<Flip> = emptySet()): List<Flip> = flips.filterIndexed { i, flip ->
+        flip in sent || (flips.drop(i + 1).none { it !in sent && it.turnsSame(flip) } &&
+            (flips.any { it in sent && it.turnsSame(flip) } || shown(flip.apply(on)) != shown(on)))
+    }
+
+    /** What still waits of [flips] once [done] are as asked: an earlier tap on the same switch is over with them, also
+     * one that was held back, or Save would turn on what was turned off again since. */
+    fun after(flips: List<Flip>, done: Set<Flip>): List<Flip> = flips.filterIndexed { i, flip ->
+        flip !in done && flips.drop(i + 1).none { it in done && it.turnsSame(flip) }
+    }
 
     private fun shown(on: Set<Slot>) = all.flatMap { s -> if (s.list) s.slots.map(on::contains) else listOf(s.isOn(on)) }
 
@@ -160,7 +171,8 @@ internal object SubsystemSwitches {
         check(link(p, account, member, now) == Link.Group(group)) { CHANGED }
         val sides = Sides(p, account, member, group)
         val changed = flip.to.filter { (slot, on) -> sides.on(slot) != on }
-        if (changed.isEmpty()) return emptyList()
+        // a switch for two effects reads as off with one of them on: turning it off then changes nothing
+        if (changed.isEmpty() || (!flip.switch.list && flip.to.keys.all(sides::on) == flip.to.values.all { it })) return emptyList()
         val turned = if (flip.switch.list) changed else flip.to
         fun written(effect: String, purpose: String? = null): Any {
             val pair = listOf("forward", "back").map { way ->

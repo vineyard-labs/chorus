@@ -1675,8 +1675,8 @@ value, the words it comes from, and the step that makes it act (§13.1):
   stable id, or a second Contains row of this member that isn't over. The last blocks also where exclusivity (§5.3)
   would pass it over: too careful is right here, and removing it helps. Blocked, nothing is written.
 - **A tap that waits** for its device warning is for one account, member and group. It is forgotten when any of them
-  changes or the switches are blocked, also when the link comes back. Turned on and off again before Save, judged by
-  what the switches show, it writes nothing.
+  changes or the switches are blocked, also when the link comes back. A switch turned on and off again before Save,
+  judged by what it shows, writes nothing, also when other switches wait beside it.
 - **Cycles**: closure is monotone, so a containment cycle always settles and is shown as "closed
   cycle" in Advanced. Basic flows keep refusing to put someone inside a member who is inside them
   (D-092, `Subsystems.wouldLoop` and the web equivalent).

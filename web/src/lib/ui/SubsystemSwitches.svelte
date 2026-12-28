@@ -4,7 +4,7 @@
   import { untrack } from 'svelte';
   import type { MemberRow } from '../data';
   import { PURPOSES } from '../relation-edit';
-  import { decidingRelationship, flipOf, mayTurnSwitches, planFlip, purposeOn, SWITCHES, switchesOf, turnedStates, turnSwitch, type Turn } from '../subsystem-switches';
+  import { decidingRelationship, flipOf, mayTurnSwitches, planFlip, purposeOn, settled, SWITCHES, switchesOf, turnedStates, turnSwitch, type Turn } from '../subsystem-switches';
   import { sync, type Projection } from '../sync/client';
   import RelationshipSheet from './RelationshipSheet.svelte';
   import RelationshipWarnings from './RelationshipWarnings.svelte';
@@ -45,9 +45,7 @@
     if (!read || blocked || !enabled) return;
     error = '';
     if (!waiting.length) ready = false;
-    const next = [...waiting, turn];
-    // pressed back again before anything was written
-    waiting = JSON.stringify(turnedStates(read.states, next)) === JSON.stringify(read.states) ? [] : next;
+    waiting = settled(read.states, [...waiting, turn]); // pressed back again before it was written: nothing of it
     if (agreed) write();
   }
   function write() {

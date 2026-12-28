@@ -124,18 +124,30 @@ class SubsystemSwitchesTest {
     }
 
     /** Tapped on and off again before anything was written: judged as the sheet shows it, not slot by slot. */
-    @Test fun aRoundTripIsWhatTheSheetShowsAsUnchanged() {
+    @Test fun aSwitchTurnedBackLeavesNothingToWrite() {
         val input = case("edited type: a chat they see")
         val on = SubsystemSwitches.view(input.getJSONObject("projection"), account, input.getString("member"), input.getLong("now"))!!.on
         val chat = switch("chat")
         assertTrue("half on, so off", Slot("see", "back") in on && !chat.isOn(on))
-        assertFalse(SubsystemSwitches.roundTrip(on, listOf(Flip(chat, true))))
-        assertTrue(SubsystemSwitches.roundTrip(on, listOf(Flip(chat, true), Flip(chat, false))))
-        assertTrue(SubsystemSwitches.roundTrip(on, emptyList()))
+        val (yes, no) = Flip(chat, true) to Flip(chat, false)
+        assertEquals(listOf(yes), SubsystemSwitches.settled(on, listOf(yes)))
+        assertEquals(emptyList<Flip>(), SubsystemSwitches.settled(on, listOf(yes, no)))
+        // another switch that waits keeps none of it alive
+        val posts = Flip(switch("posts"), !switch("posts").isOn(on))
+        assertEquals(listOf(posts), SubsystemSwitches.settled(on, listOf(posts, yes, no)))
+        // both sent before the first was answered: on is held back, off finds it off already, and neither is left for Save
+        assertEquals(listOf(posts), SubsystemSwitches.after(SubsystemSwitches.settled(on, listOf(posts, yes, no), setOf(no)), setOf(no)))
+        assertEquals("a later tap stays", listOf(no), SubsystemSwitches.after(listOf(yes, no), setOf(yes)))
+        // one on its way can't be taken back, so the tap after it counts
+        assertEquals(listOf(posts, yes, no), SubsystemSwitches.settled(on, listOf(posts, yes, no), setOf(yes)))
+        val p = input.getJSONObject("projection")
+        val group = (SubsystemSwitches.link(p, account, input.getString("member"), input.getLong("now")) as Link.Group).id
+        assertEquals("off as it is shown", emptyList<DualOp>(),
+            SubsystemSwitches.plan(p, account, input.getString("member"), group, no, input.getLong("now"), ids(input)::next))
         val access = Slot("present", "back", "access")
         fun purpose(to: Boolean) = Flip(switch("present"), mapOf(access to to))
-        assertFalse(SubsystemSwitches.roundTrip(on, listOf(purpose(access !in on))))
-        assertTrue(SubsystemSwitches.roundTrip(on, listOf(purpose(access !in on), Flip(chat, true), purpose(access in on), Flip(chat, false))))
+        assertEquals(1, SubsystemSwitches.settled(on, listOf(purpose(access !in on))).size)
+        assertEquals(emptyList<Flip>(), SubsystemSwitches.settled(on, listOf(purpose(access !in on), yes, purpose(access in on), no)))
     }
 
     @Test fun aFlipForAnotherGroupIsNotWritten() {
@@ -217,9 +229,9 @@ class SubsystemSwitchesTest {
         assertTrue(sheet.indexOf("""if (!caps.mayWrite("ident1") || !caps.mayWrite("ident4")) return""") in 1 until sheet.indexOf("DrawerButton("))
         assertTrue("ident1" in CapabilityAck.STATED_CAPS)
         // what waits and what it asks are for one group: they go when the link does, and don't come back with it
-        for (state in listOf("waiting", "warnings", "ask", "error")) assertTrue(state, "var $state by remember(account, member.id, group) {" in sheet)
+        for (state in listOf("waiting", "sent", "warnings", "ask", "error")) assertTrue(state, "var $state by remember(account, member.id, group) {" in sheet)
         assertFalse("waitingFor" in sheet)
-        assertEquals("a round trip is judged in one place", 2, Regex("SubsystemSwitches\\.roundTrip\\(view\\.on, waiting\\)").findAll(sheet).count())
+        assertEquals("what is turned back is judged in one place", 1, Regex("SubsystemSwitches\\.settled\\(latest, waiting, sent\\)").findAll(sheet).count())
     }
 
     private fun replica(input: JSONObject): CoreReplica {
