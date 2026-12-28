@@ -4628,15 +4628,15 @@ fn needs_for_out_of_order_patches_with_prefix() {
         assert_eq!(needs_for([&tombstone], ALL_CAPS), want, "{key}");
     }
 
-    // enabled_caps filter: under R2a1's release only seal1 + ident2 activated; R2a2 adds ident4
-    // (the Dual template), and ident1 (`identity.limit`) and ident4m (a maintainer) stay off.
+    // enabled_caps filter: under R2a1's release only seal1 + ident2 activated; R2a2 added ident4 (the Dual
+    // template), and S1a and I3m added ident1 (`identity.limit`) and ident4m (a maintainer), D-562.
     assert_eq!(
         needs_for([&dual_op1, &dual_op2, &remap_maint, &root, &lim], &[CAP_SEAL1, CAP_IDENT2]),
         vec![CAP_IDENT2, CAP_SEAL1]
     );
     assert_eq!(
         needs_for([&dual_op1, &dual_op2, &remap_maint, &root, &lim], ENABLED_CAPS_FOR_RELEASE),
-        vec![CAP_IDENT2, CAP_IDENT4, CAP_SEAL1]
+        vec![CAP_IDENT1, CAP_IDENT2, CAP_IDENT4, CAP_IDENT4M, CAP_SEAL1]
     );
 }
 

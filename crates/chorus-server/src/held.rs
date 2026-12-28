@@ -53,7 +53,7 @@ thread_local! {
     #[cfg(any(test, feature = "test-hooks"))]
     static IDENT3_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     #[cfg(any(test, feature = "test-hooks"))]
-    static NEXT_CAPS: Cell<&'static [&'static str]> = const { Cell::new(&[]) };
+    static RELEASE_CAPS: Cell<&'static [&'static str]> = const { Cell::new(chorus_core::sync::ENABLED_CAPS_FOR_RELEASE) };
     static SUPPRESS_IMPORTING: Cell<bool> = const { Cell::new(false) };
     static OFF_HERE: Cell<bool> = const { Cell::new(false) };
 }
@@ -110,37 +110,36 @@ pub fn is_enabled() -> bool {
 /// Welcome names them, so the two never differ. In a build without test hooks this is the release's own set.
 pub fn enabled_caps() -> Vec<&'static str> {
     let ident3 = chorus_core::sync::CAP_IDENT3;
-    let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().copied();
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE;
     #[cfg(any(test, feature = "test-hooks"))]
-    let release = {
-        let next = NEXT_CAPS.with(Cell::get).iter().copied();
-        release.chain(next.filter(|c| !chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(c)))
-    };
-    if is_enabled() == chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&ident3) {
-        return release.collect();
+    let release = RELEASE_CAPS.with(Cell::get);
+    if is_enabled() == release.contains(&ident3) {
+        return release.to_vec();
     }
-    release.filter(|c| *c != ident3).chain(is_enabled().then_some(ident3)).collect()
+    release.iter().copied().filter(|c| *c != ident3).chain(is_enabled().then_some(ident3)).collect()
 }
 
-/// [`enable_next_caps_for_test`] until it is dropped.
+/// [`release_caps_for_test`] until it is dropped.
 #[cfg(any(test, feature = "test-hooks"))]
-pub struct NextCapsGuard {
+pub struct ReleaseCapsGuard {
     prev: &'static [&'static str],
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-impl Drop for NextCapsGuard {
+impl Drop for ReleaseCapsGuard {
     fn drop(&mut self) {
-        NEXT_CAPS.with(|c| c.set(self.prev));
+        RELEASE_CAPS.with(|c| c.set(self.prev));
     }
 }
 
-/// The release with `caps` on as well, on the current thread until the guard is dropped: a capability is on for
-/// tests before the release that turns it on, and off again to rehearse the way back.
+/// `caps` as what the release enables, on the current thread until the guard is dropped: the release before one that
+/// turned a capability on, or the way back from it (the same build without it, D-562). `ident3` follows its own switch
+/// ([`set_ident3_for_test`]).
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn enable_next_caps_for_test(caps: &'static [&'static str]) -> NextCapsGuard {
-    NextCapsGuard { prev: NEXT_CAPS.with(|c| c.replace(caps)), _not_send: std::marker::PhantomData }
+pub fn release_caps_for_test(caps: &'static [&'static str]) -> ReleaseCapsGuard {
+    ReleaseCapsGuard { prev: RELEASE_CAPS.with(|c| c.replace(caps)), _not_send: std::marker::PhantomData }
 }
 
 /// The capability names a Welcome acknowledges (D-536, SYNC §6.2), sorted: a device folds held evidence only under

@@ -423,8 +423,6 @@ pub struct World {
 #[derive(Clone, Debug, Default)]
 pub struct HeldInputs {
     pub ident3_enabled: bool,
-    /// Capabilities that are on beside the release's own, for a server that rehearses the release that turns them on.
-    pub next_caps: &'static [&'static str],
     pub evidence: BTreeMap<String, identity::held::Evidence>,
     pub unproven: BTreeSet<String>,
     pub erase_fence_seq: i64,
@@ -748,14 +746,11 @@ impl World {
     }
 
     /// What each account needs of its devices (IDENTITY §11.1), under the release's capabilities, `ident3` where
-    /// held review runs, and those that are rehearsed.
+    /// held review runs.
     fn load_needs(&mut self, ordered: &[&Op], held: &HeldInputs) {
         let mut enabled = crate::sync::ENABLED_CAPS_FOR_RELEASE.to_vec();
-        let ident3 = held.ident3_enabled.then_some(crate::sync::CAP_IDENT3);
-        for cap in ident3.into_iter().chain(held.next_caps.iter().copied()) {
-            if !enabled.contains(&cap) {
-                enabled.push(cap);
-            }
+        if held.ident3_enabled && !enabled.contains(&crate::sync::CAP_IDENT3) {
+            enabled.push(crate::sync::CAP_IDENT3);
         }
         let mut ops_by_account: BTreeMap<String, Vec<&Op>> = BTreeMap::new();
         for &o in ordered {

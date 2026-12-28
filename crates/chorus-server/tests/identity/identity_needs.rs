@@ -6,7 +6,7 @@ use chorus_core::access::reference::{Facts, HeldInputs, World};
 use chorus_core::identity;
 use chorus_core::identity::held::{HOLDS_ON, Part, item_id};
 use chorus_core::op::{Op, held_erased_payload};
-use chorus_core::sync::{CAP_IDENT1, CAP_IDENT4M};
+use chorus_core::sync::{CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, CAP_SEAL1, ENABLED_CAPS_FOR_RELEASE};
 use chorus_server::{accounts, backup, held, oplog, project, purge, reconcile};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -17,8 +17,8 @@ use super::identity_held::{
 
 const NOW: i64 = 1_795_000_100_000;
 
-/// What the next release turns on (S1a, I3m).
-const NEXT: &[&str] = &[CAP_IDENT1, CAP_IDENT4M];
+/// The way back from `ident1` and `ident4m`: this build with the two off (D-562).
+const FALLBACK: &[&str] = &[CAP_SEAL1, CAP_IDENT2, CAP_IDENT3, CAP_IDENT4];
 
 /// How a row's ops get in.
 enum In {
@@ -222,7 +222,7 @@ const CALLERS: &[Caller] = &[
         accounts::needs(&conn, a.acct).unwrap()
     }),
     ("the reference evaluator", |a| {
-        let held = HeldInputs { ident3_enabled: true, next_caps: NEXT, ..Default::default() };
+        let held = HeldInputs { ident3_enabled: true, ..Default::default() };
         let world = World::from_log_with_evidence(&a.log(), &Facts::default(), &held);
         world.accounts.get(a.acct).map(|r| r.needs.clone()).unwrap_or_default()
     }),
@@ -257,7 +257,6 @@ fn put(env: &Env, conn: &mut Connection, s: &chorus_server::ingest::Session, row
 #[test]
 fn what_an_account_needs_has_one_answer_everywhere() {
     let _on = held::enable_ident3_for_test();
-    let _next = held::enable_next_caps_for_test(NEXT);
     let mut wrong = Vec::new();
     for i in 0.. {
         let env = Env::new("needs");
@@ -314,7 +313,7 @@ fn waiting(tag: &str, another: bool) -> Waiting {
     let acct = uid(1);
     let (mut s, mut late) = make_account(&conn, &acct, "alice");
     for s in [&mut s, &mut late] {
-        s.caps.extend(NEXT.iter().map(|c| c.to_string()));
+        s.caps = ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect();
     }
     let (kit, rin, moss) = (uid(10), uid(11), uid(12));
     seed_members(&conn, &s, &[(&kit, "Kit"), (&rin, "Rin"), (&moss, "Moss"), (&uid(13), "Fern")], 20);
@@ -352,7 +351,6 @@ impl Waiting {
 #[test]
 fn erasing_a_maintainer_remap_drops_its_need() {
     let _on = held::enable_ident3_for_test();
-    let _next = held::enable_next_caps_for_test(NEXT);
     for another in [false, true] {
         let mut w = waiting("needs-maintainer", another);
         assert_eq!(w.needs(), ["ident2", "ident3", "ident4m"]);
@@ -380,17 +378,16 @@ fn erasing_a_maintainer_remap_drops_its_need() {
 #[test]
 fn erasing_it_in_the_fallback_leaves_nothing_behind() {
     let _on = held::enable_ident3_for_test();
-    let next = held::enable_next_caps_for_test(NEXT);
     let w = waiting("needs-fallback", false);
     accounts::ensure_release_needs(&w.conn).unwrap();
-    drop(next);
+    let fallback = held::release_caps_for_test(FALLBACK);
     assert!(accounts::ensure_release_needs(&w.conn).unwrap(), "another release");
     assert_eq!(w.needs(), ["ident2", "ident3", "ident4m"], "the way back keeps what is recorded");
     w.erase();
     assert_eq!(w.needs(), ["ident2", "ident3"]);
     backup::create(&w.env.cfg, None).unwrap();
 
-    let _next = held::enable_next_caps_for_test(NEXT);
+    drop(fallback);
     assert!(accounts::ensure_release_needs(&w.conn).unwrap());
     assert_eq!(w.needs(), ["ident2", "ident3"]);
     backup::create(&w.env.cfg, None).unwrap();

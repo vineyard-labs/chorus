@@ -225,7 +225,6 @@ fn restore_reapplies_held_erase_same_branch_only() {
 #[test]
 fn a_restore_drops_the_need_of_an_erased_maintainer() {
     use chorus_core::sync::CAP_IDENT4M;
-    let _next = crate::held::enable_next_caps_for_test(&[CAP_IDENT4M]);
     let caps = [CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, CAP_IDENT4M];
     let needs = |a: &Account| crate::accounts::needs(&a.f.s.db.read(Class::Other), &id(1)).unwrap();
     let a = on_disk();

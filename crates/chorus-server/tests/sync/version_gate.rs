@@ -1419,7 +1419,7 @@ fn the_release_backfill_catch_up_closes_relation_prefixes_per_account() {
     conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = ?1", [&acct]).unwrap();
 
     assert!(accounts::ensure_release_needs(&conn).unwrap(), "the roll-forward catches up");
-    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident5"], "no false ident4 from the sparse patch");
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident1", "ident5"], "ident1, and no false ident4");
     assert!(!accounts::ensure_release_needs(&conn).unwrap(), "and is a no-op once caught up");
 }
 
@@ -1428,14 +1428,12 @@ fn the_release_backfill_catch_up_closes_relation_prefixes_per_account() {
 /// `chorus_core::sync::needs_for` choke point.
 #[test]
 fn needs_for_caller_matrix() {
-    caller_matrix(&[]);
-    // I3m, as the release that turns `ident4m` on will have it: a remap that names a maintainer
-    let next: &'static [&'static str] = &[chorus_core::sync::CAP_IDENT4M];
-    let _on = chorus_server::held::enable_next_caps_for_test(next);
-    caller_matrix(next);
+    caller_matrix(false);
+    // I3m: a remap that names a maintainer, which is read from a field and not from the kind
+    caller_matrix(true);
 }
 
-fn caller_matrix(next: &'static [&'static str]) {
+fn caller_matrix(maintainer: bool) {
     use chorus_core::access::reference::{AccountRecord, Facts, Mode, Principal, Subject, World, judge_write};
 
     let mut conn = db::open_memory().unwrap();
@@ -1455,17 +1453,17 @@ fn caller_matrix(next: &'static [&'static str]) {
     let remap_id = new_id(now as u64 + 2, [13; 10]);
     let entry = |mode: &str, to: &[&String], past: &str, counts: &str| json!([{"id": "e1", "from": [m1], "to": to, "mode": mode, "past": past, "counts": counts, "handles": "keep"}]);
     let mut remap = json!({"effective_at": now + 2, "scope": "partial"});
-    if next.is_empty() {
-        remap["entries"] = entry("replaced", &[&m2], "heirs", "merged");
-    } else {
+    let mut expected = vec![chorus_core::sync::CAP_IDENT2.to_string()];
+    if maintainer {
         remap["entries"] = entry("ended", &[], "keep", "split");
         remap["maintainer"] = json!(m2);
+        expected.push(chorus_core::sync::CAP_IDENT4M.to_string());
+    } else {
+        remap["entries"] = entry("replaced", &[&m2], "heirs", "merged");
     }
     chorus_server::ingest::server_op(&conn, &acct, "remap.create", &scope, Some(&remap_id), remap, now + 2).unwrap();
 
     let all_ops = oplog::for_scope_kinds(&conn, &scope, "").unwrap();
-    let mut expected = vec![chorus_core::sync::CAP_IDENT2.to_string()];
-    expected.extend(next.iter().map(|c| c.to_string()));
 
     // 1. Live projection (`remap::project` -> `accounts::sync_needs`).
     assert_eq!(accounts::needs(&conn, &acct).unwrap(), expected, "caller 1: live projection");
@@ -1492,8 +1490,7 @@ fn caller_matrix(next: &'static [&'static str]) {
         acct.clone(),
         AccountRecord { id: acct.clone(), kind: "system".into(), exists: true, ..AccountRecord::default() },
     );
-    let held = chorus_core::access::reference::HeldInputs { next_caps: next, ..Default::default() };
-    let w = World::from_log_with_evidence(&all_ops, &facts, &held);
+    let w = World::from_log(&all_ops, &facts);
     assert_eq!(w.accounts[&acct].needs, expected, "caller 5: reference world needs");
     let candidate = Op {
         id: new_id(now as u64 + 10, [19; 10]),
@@ -1599,13 +1596,15 @@ mod relationship_warning_ownership {
     }
 }
 
-/// S1a and I3m (IDENTITY §11.1): what a release does that turns one of the two on, before one does. `write` makes the
-/// data of the capability `cap`, all of it by this release, which records no need for it.
+/// S1a and I3m (IDENTITY §11.1, D-562): what the release does that turned one of the two on, and what its way back does.
+/// `write` makes the data of the capability `cap`, all of it with that one off, which records no need for it.
 fn activation_of(cap: &'static str, write: impl Fn(&rusqlite::Connection, &str, &[String; 3])) {
     use chorus_core::sync::{ALL_CAPS, ENABLED_CAPS_FOR_RELEASE};
-    use chorus_server::held::enable_next_caps_for_test;
-    assert!(!ENABLED_CAPS_FOR_RELEASE.contains(&cap), "{cap} is on: this rehearsal is over, and its caps are not next");
-    let on: &'static [&'static str] = Box::leak(vec![cap].into_boxed_slice());
+    use chorus_server::held::release_caps_for_test;
+    assert!(ENABLED_CAPS_FOR_RELEASE.contains(&cap), "this release has {cap} on");
+    let without = ENABLED_CAPS_FOR_RELEASE.iter().copied().filter(|c| *c != cap).collect::<Vec<_>>();
+    let without: &'static [&'static str] = Box::leak(without.into_boxed_slice());
+    let release_before = release_caps_for_test(without);
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     let now = 1_790_000_300_000i64;
@@ -1647,7 +1646,7 @@ fn activation_of(cap: &'static str, write: impl Fn(&rusqlite::Connection, &str, 
     // a start that breaks off after the backfill, at the mark it leaves last, leaves nothing of either behind
     let marks = meta(&conn);
     {
-        let _next = enable_next_caps_for_test(on);
+        drop(release_before);
         conn.execute_batch(
             "CREATE TEMP TRIGGER broken BEFORE UPDATE ON server_meta WHEN NEW.key LIKE '%release%'
              BEGIN SELECT raise(ABORT, 'broken off'); END;
@@ -1673,12 +1672,13 @@ fn activation_of(cap: &'static str, write: impl Fn(&rusqlite::Connection, &str, 
         assert!(met(&old, 1), "nobody else is stopped");
     }
 
-    // §3.3's way back: the build with it off again keeps the need, through a rebuild too, and on again it is right
+    // the way back: the build with it off again keeps the need, through a rebuild too, and on again it is right
+    let fallback = release_caps_for_test(without);
     assert!(accounts::ensure_release_needs(&conn).unwrap(), "another release");
     assert_eq!(needs(&conn), with, "the fallback takes nothing away");
     chorus_server::project::rebuild(&mut conn).unwrap();
     assert_eq!(needs(&conn), with, "nor by a rebuild");
-    let _next = enable_next_caps_for_test(on);
+    drop(fallback);
     accounts::ensure_release_needs(&conn).unwrap();
     assert_eq!(needs(&conn), with);
     conn.execute("UPDATE account SET needs = '[]'", []).unwrap();

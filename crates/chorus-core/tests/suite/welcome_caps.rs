@@ -4,7 +4,8 @@
 //! the server's sorted acknowledgement from the canonical release constants in
 //! `sync::ENABLED_CAPS_FOR_RELEASE`.
 use chorus_core::sync::{
-    CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, ClientEngine, ENABLED_CAPS_FOR_RELEASE, Frame, MemStore, release_enabled_caps,
+    CAP_IDENT1, CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, CAP_IDENT4M, ClientEngine, ENABLED_CAPS_FOR_RELEASE, Frame,
+    MemStore, release_enabled_caps,
 };
 use serde_json::{Value, json};
 
@@ -70,6 +71,7 @@ fn release_enabled_caps_is_sorted_from_the_canonical_release_constant() {
     assert!(sorted.contains(&CAP_IDENT4.to_string()), "R2c ships ident4 enabled on the server");
     assert!(sorted.contains(&CAP_IDENT2.to_string()), "ident2 remains enabled");
     assert!(sorted.contains(&CAP_IDENT3.to_string()), "I2a2c ships held review");
+    assert!([CAP_IDENT1, CAP_IDENT4M].iter().all(|c| sorted.contains(&c.to_string())), "S1a and I3m ship together");
     assert!(
         release_enabled_caps().iter().all(|c| ENABLED_CAPS_FOR_RELEASE.contains(&c.as_str())),
         "never a name outside the release constant"

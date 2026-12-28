@@ -7,7 +7,7 @@ use crate::common;
 
 use chorus_core::identity;
 use chorus_core::identity::access::{Kept, Speakers};
-use chorus_core::sync::{CAP_IDENT1, CAP_IDENT4M};
+use chorus_core::sync::{CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, CAP_SEAL1};
 use chorus_server::access::identity as resolver;
 use chorus_server::access::read::CurrentView;
 use chorus_server::api_data::Principal;
@@ -19,7 +19,6 @@ use chorus_server::{
 use common::identity::{NOW, World, dm, internal};
 use serde_json::{Value, json};
 
-const NEXT: &[&str] = &[CAP_IDENT1, CAP_IDENT4M];
 /// The entity of the preference writes here: always the same, so that the two worlds keep the same ids.
 const PREF: &str = "01a0c450-6c02-7202-8202-0202020202ff";
 const PURPOSES: [&str; 5] = ["access", "authorship", "chat_alerts", "mentions", "reading"];
@@ -44,7 +43,6 @@ struct Fix {
 
 fn fix() -> Fix {
     let mut w = World::new();
-    w.caps.extend(NEXT.iter().map(|c| c.to_string()));
     let (a, b) = (w.account("system", "lanterns"), w.account("person", "robin"));
     let (garden, group) = w.subsystem_named(&a, "Garden");
     let (moss, sage) = (w.member(&a, "Moss"), w.member(&a, "Sage"));
@@ -525,10 +523,11 @@ fn activation_changes_no_answer_for_untouched_accounts() {
         }
         out
     };
-    accounts::ensure_release_needs(&f.w.c).unwrap();
+    let release_before = held::release_caps_for_test(&[CAP_SEAL1, CAP_IDENT2, CAP_IDENT3, CAP_IDENT4]);
+    assert!(accounts::ensure_release_needs(&f.w.c).unwrap());
     let before = answers(&f);
     assert!(before.contains(&"ident2".to_string()), "{before:?}");
-    let _next = held::enable_next_caps_for_test(NEXT);
+    drop(release_before);
     assert!(accounts::ensure_release_needs(&f.w.c).unwrap(), "it is another release");
     assert_eq!(answers(&f), before);
     assert!(!accounts::ensure_release_needs(&f.w.c).unwrap());

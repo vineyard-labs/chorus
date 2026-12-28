@@ -489,7 +489,6 @@ fn switches_turned_for_one_group_act_for_no_other_on_the_server() {
     for (own, flip_first) in runs.concat() {
         let mut w = World::new();
         w.enable_release_caps();
-        w.caps.push("ident1".into());
         let a = w.account("system", "a");
         let scope = format!("account:{a}");
         let (garden, group) = w.subsystem_named(&a, "Garden");

@@ -76,7 +76,6 @@ impl Fix {
     }
     /// Kai's own subsystem, with June inside.
     fn subsystem_of_kai(&mut self) -> String {
-        self.w.caps.extend(["ident1", "ident4m"].map(String::from));
         let (a, kai, june) = (self.a.clone(), self.kai.clone(), self.june.clone());
         let group = self.w.group(&a, "Attic", "subsystem");
         self.w.group_member(&a, &group, &june);

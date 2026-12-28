@@ -31,6 +31,8 @@
   **It does not undo a fault in the new code**: for that, fix forward. The release before (held review on, both unknown)
   is the last resort. It loses nothing, but on accounts that used a feature the web app is read-only until the
   newer one is back, and an updated phone shows a kept chat whose sends that server refuses.
+- **A test of the release before, or of the way back,** says what is on with `held::release_caps_for_test` (one thread).
+  A test session of `World::new` states what the release enables, so an old app has to be made: narrow its `caps`.
 - **Member counts changed for people who touched nothing.** Both apps counted every layer; D-260's rule is
   Fronting and Co-conscious. It is in What's new for that reason.
 - **Known limits, not fixed.** Only an API token can make the first four:
