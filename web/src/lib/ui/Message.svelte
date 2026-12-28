@@ -32,6 +32,7 @@
   import type { MemberChange } from '../many-members';
   import { layout as menuLayout, type Action } from '../chat-actions';
   import { tag as asideTag } from '../chat-aside';
+  import { countedName, countOf, EACH, tapChange, type Counted, type CountReactions } from '../reaction-count';
   import { authorIds, authorText, mentionReads, type Lineage, type Written } from '../lineage';
   import RecordedAs from './RecordedAs.svelte';
 
@@ -84,9 +85,12 @@
     fresh = false,
     systemName,
     lineage = null,
+    counted = EACH,
   }: {
     /** Our remaps, when there are any: who each author reads as (lineage.ts). */
     lineage?: Lineage | null;
+    /** How its reactions count (reaction-count.ts). */
+    counted?: CountReactions;
     /** Names whose system an aside stays with (F5.4). */
     systemName?: string;
     m: MessageRow;
@@ -233,6 +237,13 @@
   // media keep the browser's own, and Shift + right click always does
   const OWN_MENU = 'a, img, video, audio, input, textarea';
   // D-142: a held (or right-clicked) reaction chooses which of our members react with it
+  /** A tap on a chip: our count there goes whoever it was recorded with, or the speaker's is added. */
+  function tapReaction(emoji: string, counts: Counted[]) {
+    if (!speaker) return;
+    const change = tapChange(lineage, counts, speaker);
+    if (change.remove.some((id) => id !== speaker)) onreactas?.(emoji, change);
+    else onreact(emoji, !change.remove.length);
+  }
   const canMany = $derived(!readOnly && !heldUntil && !!onreactas && reactors.length > 1);
   let manyEmoji = $state<string | null>(null);
   function holdReaction(emoji: string, e?: Event) {
@@ -406,13 +417,14 @@
       {#if reacts?.size}
         <div class="reacts">
           {#each [...reacts] as [emoji, who] (emoji)}
-            {@const mine = !!speaker && who.includes(speaker)}
-            <button class="react" class:mine disabled={readOnly || !speaker} onclick={() => onreact(emoji, !mine)} title={who.map(nameOf).join(', ')}
+            {@const counts = counted(m.id, emoji, who)}
+            {@const mine = !!countOf(lineage, counts, speaker)}
+            <button class="react" class:mine disabled={readOnly || !speaker} onclick={() => tapReaction(emoji, counts)} title={counts.map((c) => countedName(c, nameOf)).join(', ')}
               oncontextmenu={(e) => holdReaction(emoji, e)} use:longPress={{ enabled: canMany, onpress: () => holdReaction(emoji) }}>
               {#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}
                 {@const custom = emojiById.get(emoji.slice(7))!}
                 <EmojiImage hash={custom.blob_hash} name={custom.name} />
-              {:else}{emoji}{/if} <span>{who.length}</span>
+              {:else}{emoji}{/if} <span>{counts.length}</span>
             </button>
           {/each}
         </div>

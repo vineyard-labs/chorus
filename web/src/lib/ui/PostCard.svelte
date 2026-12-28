@@ -35,6 +35,7 @@
   import { authorIds, authorText, lineageOf, mentionReads } from '../lineage';
   import { quoteRead } from '../post-threads';
   import RecordedAs from './RecordedAs.svelte';
+  import { countedName, countOf, countReactions, EACH, tapChange } from '../reaction-count';
 
   let { post, people, dark, reactions, speaker, compactEntry = false, onreply, onreact, projection, replyCount = 0, replyToNames, inThread = false, quote = null, social, saved, repostedBy, full = false, quoteCount = 0, onquotes, reactorNames }: {
     post: PostRow; people: Map<string, MemberRow>; dark: boolean;
@@ -97,8 +98,12 @@
   const handle = $derived(authors.length === 1 ? shownHandle(lead, projection ? memberHandles(projection, sync.accountId) : new Map()) : undefined);
   const color = $derived(core.adaptColor(lead?.color ?? '#A09184', dark));
   const hearts = $derived(reactions.get(HEART) ?? []);
-  const hearted = $derived(!!speaker && hearts.includes(speaker));
-  const reactedBy = $derived([...reactions].flatMap(([emoji, ids]) => ids.map((id) => `${emoji} ${name(id)}`)).join(' · '));
+  // who counts as one after a remap (D-564); `hearts` stays the members as recorded
+  const counted = $derived(projection ? countReactions(projection, lineage) : EACH);
+  const heartCounts = $derived(counted(post.id, HEART, hearts));
+  const heartCount = $derived(heartCounts.length);
+  const hearted = $derived(!!countOf(lineage, heartCounts, speaker));
+  const reactedBy = $derived([...reactions].flatMap(([emoji, ids]) => counted(post.id, emoji, ids).map((c) => `${emoji} ${countedName(c, name)}`)).join(' · '));
   const reposts = $derived(social?.reposts.get(post.id)?.length ?? 0);
   const ownRepost = $derived(social && speaker ? repostBy(social, post.id, speaker) : undefined);
   const isSaved = $derived(saved?.has(post.id) ?? false);
@@ -129,7 +134,9 @@
     if (!speaker) return;
     // readers of a shared post see the member's name with the reaction: say so once per device
     if (!hearted && post.visibility.mode !== 'private' && !localStorage.getItem(NAME_NOTICE)) { disclose?.showModal(); return; }
-    onreact(HEART, !hearted);
+    const change = tapChange(lineage, heartCounts, speaker);
+    if (change.add.length) onreact(HEART, true);
+    else for (const id of change.remove) onreact(HEART, false, id);
   }
   function confirmHeart() {
     const change = pendingMany;
@@ -218,12 +225,12 @@
         {#if quoted}<QuoteEmbed quote={quoted} />{/if}
         {#if full}
           <p class="detail-time">{detailTime}</p>
-          {#if replyCount || reposts || quoteCount || hearts.length}
+          {#if replyCount || reposts || quoteCount || heartCount}
             <p class="stats">
               {#if replyCount}<span><strong>{replyCount}</strong> {replyCount === 1 ? 'reply' : 'replies'}</span>{/if}
               {#if reposts}<span><strong>{reposts}</strong> {reposts === 1 ? 'repost' : 'reposts'}</span>{/if}
               {#if quoteCount}<button class="stat" onclick={onquotes}><strong>{quoteCount}</strong> {quoteCount === 1 ? 'quote' : 'quotes'}</button>{/if}
-              {#if hearts.length}<span title={reactedBy || undefined}><strong>{hearts.length}</strong> {hearts.length === 1 ? 'like' : 'likes'}</span>{/if}
+              {#if heartCount}<span title={reactedBy || undefined}><strong>{heartCount}</strong> {heartCount === 1 ? 'like' : 'likes'}</span>{/if}
             </p>
           {/if}
         {/if}
@@ -237,8 +244,8 @@
           </span>
           <button class="act heart" class:on={hearted} disabled={!speaker} title={reactedBy || undefined}
             oncontextmenu={holdHeart} use:longPress={{ enabled: writers.length > 1, onpress: () => holdHeart() }}
-            aria-label={speaker ? `${hearted ? 'Remove heart' : 'Heart'} as ${name(speaker)}${hearts.length ? ` (${hearts.length})` : ''}` : `${hearts.length} hearts`}
-            onclick={heart}><Icon name={hearted ? 'heart-filled' : 'heart'} size={iconSize} />{#if hearts.length && !full}<span>{hearts.length}</span>{/if}</button>
+            aria-label={speaker ? `${hearted ? 'Remove heart' : 'Heart'} as ${name(speaker)}${heartCount ? ` (${heartCount})` : ''}` : `${heartCount} hearts`}
+            onclick={heart}><Icon name={hearted ? 'heart-filled' : 'heart'} size={iconSize} />{#if heartCount && !full}<span>{heartCount}</span>{/if}</button>
           <button class="act" class:on={isSaved} aria-pressed={isSaved} disabled={!saved} aria-label={!saved ? 'Save (not available here)' : isSaved ? 'Remove from saved' : 'Save'} onclick={toggleSave}><Icon name={isSaved ? 'bookmark-filled' : 'bookmark'} size={iconSize} /></button>
           <button class="act last" aria-label={share ? 'Share' : 'Share (nothing to share)'} disabled={!share} onclick={shareOut}><Icon name="share" size={iconSize} /></button>
           {#if notice}<span class="notice" role="status">{notice}</span>{/if}

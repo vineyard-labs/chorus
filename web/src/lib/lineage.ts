@@ -54,6 +54,7 @@ export class Lineage {
   private readonly records = new Map<number, Map<string, Heirs>>();
   private now: Map<string, Heirs> | undefined;
   private readonly lines = new Map<string, Byline | null>();
+  private readonly counted = new Map<string, { votes: number[]; heirs: string[] }[]>();
 
   constructor(p: Projection, readonly me: string, readonly at: number) {
     const table = (name: string) => Object.entries((p.rows[name] ?? {}) as Rows).filter(([, r]) => r.exists);
@@ -115,6 +116,21 @@ export class Lineage {
       return s.from === id && !!e && (e.mode === 'recreated' || e.mode === 'replaced') && writtenAt >= e.effective_at;
     });
     return { ids: h.ids, changed: true, late };
+  }
+
+  /** Whether a change starts from `id`: anyone else reads as themselves. */
+  moved(id: string): boolean { return this.named.has(id); }
+
+  /** §4.9: which votes of each chip count as one (only reaction-count.ts asks). One call to core for
+   *  all it has not answered yet; the same members at the same stretch of time have one answer. */
+  counts(chips: [string, number][][]): { votes: number[]; heirs: string[] }[][] {
+    const keys = chips.map((chip) => chip.map(([id, at]) => `${id}@${this.epoch(at)}`).join());
+    const open = new Map(keys.flatMap((key, i) => (this.counted.has(key) ? [] : [[key, chips[i]] as const])));
+    if (open.size) {
+      const answers = core.countGroups(this.rows, [...open.values()], this.at);
+      [...open.keys()].forEach((key, i) => this.counted.set(key, answers[i]));
+    }
+    return keys.map((key) => this.counted.get(key)!);
   }
 
   /** The author line of one of our records, or null when it reads as recorded (or isn't ours). The

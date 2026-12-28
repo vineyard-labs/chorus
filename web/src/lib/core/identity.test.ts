@@ -116,6 +116,8 @@ describe('identity call cases through the actual wasm bridge', () => {
         case 'lineage_resolve_many':
           return core.lineageResolveMany(input.rows, input.items as { id: string; written_at?: number }[],
             input.at as number, input.reading as LineageReading);
+        case 'count_groups':
+          return core.countGroups(input.rows, input.chips as [string, number][][], input.at as number);
         case 'remap_preview':
           return core.remapPreview(input);
         default:
@@ -140,6 +142,9 @@ describe('identity calls with malformed input throw', () => {
   });
   it('lineageResolveMany: items that are not a list', () => {
     expect(() => core.lineageResolveMany(rows, { id: 'a' } as unknown as { id: string }[], 0, 'record')).toThrow();
+  });
+  it('countGroups: chips that are not votes', () => {
+    expect(() => core.countGroups(rows, [['a']] as unknown as [string, number][][], 0)).toThrow();
   });
   it('remapPreview: input without a config or a remap', () => {
     expect(() => core.remapPreview({ at: 0 })).toThrow();

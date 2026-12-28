@@ -15,6 +15,7 @@
   import { sync, type Projection } from '../sync/client';
   import { bodyPresence } from '../front-view';
   import { lineageOf } from '../lineage';
+  import { countReactions } from '../reaction-count';
   import RichText from './RichText.svelte';
   import AttachmentView from './AttachmentView.svelte';
   import AvatarImage from './AvatarImage.svelte';
@@ -64,6 +65,7 @@
   const people = $derived(new Map(members(projection).map((m) => [m.id, m])));
   const authors = $derived([...new Set(list.flatMap((m) => m.authors))].map((id) => stageAuthor(id, people.get(id))));
   const reacts = $derived(reactions(projection));
+  const counted = $derived(countReactions(projection, lineageOf(projection)));
   const threads = $derived(threadSummaries(projection));
   const emojiById = $derived(new Map(customEmojis(projection).map((e) => [e.id, e])));
   const saved = $derived(
@@ -261,7 +263,7 @@
                 {#if reacts.get(m.id)?.size && !def.render.hide_reactions}
                   <div class="reacts">
                     {#each [...reacts.get(m.id)!] as [emoji, who] (emoji)}
-                      <span class="react">{#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}{@const custom = emojiById.get(emoji.slice(7))!}<EmojiImage hash={custom.blob_hash} name={custom.name} />{:else}{emoji}{/if} {who.length}</span>
+                      <span class="react">{#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}{@const custom = emojiById.get(emoji.slice(7))!}<EmojiImage hash={custom.blob_hash} name={custom.name} />{:else}{emoji}{/if} {counted(m.id, emoji, who).length}</span>
                     {/each}
                   </div>
                 {/if}

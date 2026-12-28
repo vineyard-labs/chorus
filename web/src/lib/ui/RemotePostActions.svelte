@@ -13,7 +13,10 @@
   import { withHeart } from '../friends-feed';
   import { openComposer } from '../journal-compose.svelte';
   import { keepRemote } from '../remote-posts.svelte';
-  import type { ThreadPost } from '../post-threads';
+  import { reactorId, type ThreadPost } from '../post-threads';
+  import { members } from '../data';
+  import { lineageOf } from '../lineage';
+  import { countedName, countOf, countReactions, EACH, tapChange } from '../reaction-count';
   import Icon from './Icon.svelte';
 
   let { post, speaker, speakerName, onreply, projection }: {
@@ -45,14 +48,23 @@
   $effect(() => { void post; answered = null; });
   const shown = $derived(answered ?? post);
   const hearts = $derived((shown.reactions ?? []).filter((r) => r.emoji === '💜'));
-  const hearted = $derived(!!speaker && hearts.some((r) => r.member_id === speaker));
+  // who counts as one after a remap (D-564); the server lists them as recorded
+  const names = $derived(new Map(hearts.map((r, i) => [reactorId(r, `${i}`), r.member_name ?? 'Someone'])));
+  const lineage = $derived(projection ? lineageOf(projection) : null);
+  const counts = $derived((projection ? countReactions(projection, lineage) : EACH)(post.id, '💜', [...names.keys()]));
+  const hearted = $derived(!!countOf(lineage, counts, speaker));
+  const nameOf = (id: string) => { const m = names.has(id) ? undefined : people.get(id); return names.get(id) ?? m?.display_name ?? m?.name ?? 'Someone'; };
+  const people = $derived(new Map(projection && lineage ? members(projection).map((m) => [m.id, m]) : []));
+  const reactedBy = $derived(counts.map((c) => countedName(c, nameOf)).join(' · '));
   const share = $derived(shareText(post.title ?? undefined, post.cw ?? undefined, post.text));
 
   function heart() {
     if (!speaker) return;
     // another account's readers see who reacted: say so once per device, as for shared own posts
     if (!hearted && !localStorage.getItem(NAME_NOTICE)) { disclose?.showModal(); return; }
-    react(!hearted);
+    const change = tapChange(lineage, counts, speaker);
+    if (change.add.length) react(true);
+    else for (const id of change.remove) react(false, id, nameOf(id));
   }
   function react(on: boolean, as = speaker, asName = speakerName) {
     if (!as) return;
@@ -99,10 +111,10 @@
     <button class="act" aria-haspopup="menu" aria-expanded={repostMenu} aria-label="Repost or quote" onclick={() => (repostMenu = !repostMenu)}><Icon name="repost" size={18} /></button>
     {#if repostMenu}<div class="menu" role="menu" use:outside><button role="menuitem" disabled title="Only your own system’s posts can be reposted"><Icon name="repost" size={18} />Repost</button><button role="menuitem" onclick={quote}><Icon name="edit" size={18} />Quote</button></div>{/if}
   </span>
-  <button class="act heart" class:on={hearted} disabled={!speaker} title={hearts.map((r) => r.member_name ?? 'Someone').join(' · ') || undefined}
+  <button class="act heart" class:on={hearted} disabled={!speaker} title={reactedBy || undefined}
     oncontextmenu={holdHeart} use:longPress={{ enabled: writers.length > 1, onpress: () => holdHeart() }}
-    aria-label={speaker ? `${hearted ? 'Remove heart' : 'Heart'} as ${speakerName}${hearts.length ? ` (${hearts.length})` : ''}` : `${hearts.length} hearts`}
-    onclick={heart}><Icon name={hearted ? 'heart-filled' : 'heart'} size={18} />{#if hearts.length}<span>{hearts.length}</span>{/if}</button>
+    aria-label={speaker ? `${hearted ? 'Remove heart' : 'Heart'} as ${speakerName}${counts.length ? ` (${counts.length})` : ''}` : `${counts.length} hearts`}
+    onclick={heart}><Icon name={hearted ? 'heart-filled' : 'heart'} size={18} />{#if counts.length}<span>{counts.length}</span>{/if}</button>
   <button class="act" aria-label="Save (only your system’s posts)" disabled><Icon name="bookmark" size={18} /></button>
   <button class="act last" aria-label={share ? 'Share' : 'Share (nothing to share)'} disabled={!share} onclick={shareOut}><Icon name="share" size={18} /></button>
   {#if notice}<span class="notice" role="status">{notice}</span>{/if}
@@ -112,7 +124,7 @@
   <ManyMembersSheet title="Heart as…" subtitle="Post readers see each name" members={writers}
     had={new Set(hearts.map((r) => r.member_id).filter((id): id is string => !!id && writers.some((m) => m.id === id)))} fronting={frontingIds(projection, sync.accountId)}
     onclose={() => (many = false)} onapply={applyMany}>
-    {#snippet extra()}{#if hearts.length}<p class="also">{hearts.map((r) => r.member_name ?? 'Someone').join(' · ')}</p>{/if}{/snippet}
+    {#snippet extra()}{#if reactedBy}<p class="also">{reactedBy}</p>{/if}{/snippet}
   </ManyMembersSheet>
 {/if}
 

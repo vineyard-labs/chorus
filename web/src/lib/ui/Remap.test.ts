@@ -44,8 +44,15 @@ describe('the preview step', () => {
     at('Friends who can see Wren will see Wren archived as soon as you confirm.');
     at('Read them as Ember');
     at('Move them to Trash');
-    at('Counts change when Chorus learns to count by lineage.');
+    at('Reactions count as one on your devices. Polls still count each vote, and friends see separate counts.');
     at('Friends keep seeing the names as they were recorded.');
+  });
+
+  it('with "count as one" off it does not say that reactions do', () => {
+    const p = preview('replaced');
+    const text = plain(draw({ ...p, converging: p.converging.map((c) => ({ ...c, counts: 'split' as const })) }));
+    expect(text).toContain('Count as one in polls and reactions?');
+    expect(text).not.toContain('Reactions count as one');
   });
 
   it('says who is new, and that a later date still archives now', () => {

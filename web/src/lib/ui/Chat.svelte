@@ -66,6 +66,7 @@
   import { profileHref } from '../profile-link';
   import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatSpeakerCheck, privateChatState, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
   import { executeStagedSend, type SendSnapshot } from '../chat-send';
+  import { countReactions } from '../reaction-count';
   import { andNames, asRead, authorIds, authorText, closedLine, COMPOSER_CLOSED, keptOpenLine, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
@@ -1254,6 +1255,7 @@
     current && !lockedOut ? pinnedMessages(projection, current.id).filter((m) => canSeeMsg(m, space?.kind)) : [],
   );
   const reacts = $derived(reactions(projection));
+  const counted = $derived(countReactions(projection, lineage));
 
   function react(m: MessageRow, emoji: string, on: boolean) {
     if (!current || !speaker) return;
@@ -1722,7 +1724,7 @@
           selected={selectedIds.has(m.id)}
           thread={threads.get(m.id)}
           onthread={() => openThread(m)}
-          reacts={reacts.get(m.id)}
+          reacts={reacts.get(m.id)} {counted}
           {speaker}
           {systemName}
           {emojiById}

@@ -222,6 +222,10 @@ export const core = {
   /** The same for a screen of records in one call, one answer per item. */
   lineageResolveMany: (rows: Json, items: { id: string; written_at?: number }[], at: number, reading: LineageReading): Heirs[] =>
     JSON.parse(wasm.lineageResolveMany(JSON.stringify(rows), JSON.stringify(items), at, reading)),
+  /** Which votes count as one (IDENTITY §4.9): each chip is `[member, written at]` per vote, and
+   *  gives its groups, by their places in it. */
+  countGroups: (rows: Json, chips: [string, number][][], at: number): { votes: number[]; heirs: string[] }[][] =>
+    JSON.parse(wasm.countGroups(JSON.stringify(rows), JSON.stringify(chips), at)),
   /** What a remap would change, before anything is written (IDENTITY §4.6; core `remap::preview`). */
   remapPreview: (input: Json): Json => JSON.parse(wasm.remapPreview(JSON.stringify(input))),
   /** The id a preview's `contains` lines give a member's own subsystem link (IDENTITY §3.6). */
