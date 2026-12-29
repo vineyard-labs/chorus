@@ -4,7 +4,7 @@
 //! one chat alert, one space's view. Each runs in its own savepoint ([`Holds::run`]) and is all there or
 //! not at all, so what a pass did before a unit failed stays done, and its pushes are sent. A unit that
 //! fails is held back with whatever may not overtake it, named by its `keys`; it is tried again after a
-//! pause that doubles from a minute to an hour. The queries leave out what is held back, so a row that
+//! pause that doubles from a minute to a quarter of an hour. The queries leave out what is held back, so a row that
 //! fails again and again takes no place in the next pass.
 //!
 //! A failure that says nothing about the unit (a full disk, a lock: `ingest::is_transient`) holds nothing
@@ -19,7 +19,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use rusqlite::Connection;
 
 const FIRST_PAUSE_MS: i64 = 60_000;
-const LONGEST_PAUSE_MS: i64 = 3_600_000;
+/// It is also how late a reveal can be once a fault that passed is gone. A try costs one row's work, so what never
+/// heals is cheap to try four times an hour.
+const LONGEST_PAUSE_MS: i64 = 15 * 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part {
@@ -49,8 +51,19 @@ pub struct Unit<'a> {
 }
 
 struct Hold {
+    /// how often it has failed in a row
     tries: u32,
     until: i64,
+    /// Something under this key was done since it failed. The hold ends with the pass if nothing fails again in it:
+    /// a line's first row, or a summary's reading, says nothing yet about what comes after.
+    done: bool,
+}
+
+impl Hold {
+    /// (A time further off than any pause means the clock was set back.)
+    fn waits(&self, now: i64) -> bool {
+        self.until > now && self.until - now <= LONGEST_PAUSE_MS
+    }
 }
 
 /// The failures of one account in one part, for one line in the log.
@@ -79,12 +92,10 @@ pub fn of_account(error: anyhow::Error) -> anyhow::Error {
 }
 
 impl Holds {
-    /// Is any of `keys` held back at `now`? (A time further off than any pause means the clock was set back.)
+    /// Is any of `keys` held back at `now`?
     pub fn holds(&self, part: Part, keys: &[String], now: i64) -> bool {
         !self.held.is_empty()
-            && keys.iter().any(|key| {
-                self.held.get(&(part, key.clone())).is_some_and(|h| h.until > now && h.until - now <= LONGEST_PAUSE_MS)
-            })
+            && keys.iter().any(|key| self.held.get(&(part, key.clone())).is_some_and(|h| h.waits(now)))
     }
 
     /// Everything held back at `now`.
@@ -107,8 +118,12 @@ impl Holds {
         match crate::db::savepoint(conn, "notifier_unit", caught) {
             Ok(done) => {
                 if !self.held.is_empty() {
-                    for key in unit.keys {
-                        self.held.remove(&(unit.part, key.clone()));
+                    // (the account's own key too: what its units share could be loaded, see [`of_account`])
+                    for key in unit.keys.iter().map(String::as_str).chain([unit.account]) {
+                        if let Some(hold) = self.held.get_mut(&(unit.part, key.to_string())) {
+                            // (one that waits failed in this same pass)
+                            hold.done = !hold.waits(now);
+                        }
                     }
                 }
                 Ok(Some(done))
@@ -132,8 +147,9 @@ impl Holds {
         });
         failed.units += 1;
         for key in keys {
-            let hold = self.held.entry((unit.part, key.clone())).or_insert(Hold { tries: 0, until: now });
+            let hold = self.held.entry((unit.part, key.clone())).or_insert(Hold { tries: 0, until: now, done: false });
             hold.tries += 1;
+            hold.done = false;
             let doubled = FIRST_PAUSE_MS << (hold.tries - 1).min(6);
             hold.until = now + doubled.min(LONGEST_PAUSE_MS);
             failed.tries = failed.tries.max(hold.tries);
@@ -157,7 +173,7 @@ impl Holds {
     }
 
     /// The end of a pass: one line in the log per account and part that failed in it, with no text of an
-    /// error (it can quote what somebody wrote). What was held back and never came up again is forgotten.
+    /// error (it can quote what somebody wrote). What was done since, or never came up again, is forgotten.
     pub fn end_pass(&mut self, now: i64) -> Option<anyhow::Error> {
         for ((part, account), f) in std::mem::take(&mut self.failed) {
             tracing::error!(
@@ -170,7 +186,7 @@ impl Holds {
                 "notifier: held back after a failure"
             );
         }
-        self.held.retain(|_, h| h.until + LONGEST_PAUSE_MS > now);
+        self.held.retain(|_, h| !h.done && h.until + LONGEST_PAUSE_MS > now);
         self.first.take()
     }
 }

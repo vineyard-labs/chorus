@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 use super::{FIRST, HOUR, MINUTE, NOW};
 
+mod rereads;
+
 const AUTH: [u8; 16] = [8; 16];
 const TICK: i64 = 5_000;
 
@@ -248,7 +250,7 @@ fn only_the_account_whose_repair_fails_waits_and_it_comes_back_once() {
     assert_eq!((s.reveals(&a), s.reveals(&b)), (1, 1));
 }
 
-/// The pause doubles from a minute to an hour, whatever the ticks in between, and nothing of A is told while
+/// The pause doubles from a minute to a quarter of an hour, whatever the ticks in between, and nothing of A is told while
 /// it lasts, however long ago it was due.
 #[test]
 fn a_failing_repair_is_tried_after_a_growing_pause() {
@@ -260,7 +262,7 @@ fn a_failing_repair_is_tried_after_a_growing_pause() {
     let mut at = NOW + 10 * MINUTE;
     s.fail("broken", "UPDATE OF due_at ON notification", &a);
     worker.pass(&s.c, at);
-    for pause in [1, 2, 4, 8, 16, 32, 60, 60] {
+    for pause in [1, 2, 4, 8, 15, 15, 15, 15, 15] {
         // healed only while no try is due: the ticks in between must not try
         s.heal("broken");
         for early in [TICK, pause * MINUTE / 2, pause * MINUTE - 1] {

@@ -21,13 +21,13 @@ fn attempt(holds: &mut Holds, conn: &Connection, key: &str, now: i64, ok: bool) 
     })
 }
 
-/// The pause doubles from a minute to an hour; success ends it, and the next failure starts over.
+/// The pause doubles from a minute to a quarter of an hour; success ends it, and the next failure starts over.
 #[test]
-fn the_pause_doubles_to_an_hour_and_success_ends_it() {
+fn the_pause_doubles_to_a_quarter_of_an_hour_and_success_ends_it() {
     let (conn, mut holds) = (conn(), Holds::default());
     let key = ["k".to_string()];
     let mut now = 1_000;
-    for minutes in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
+    for minutes in [1, 2, 4, 8, 15, 15, 15] {
         assert!(attempt(&mut holds, &conn, "k", now, false).unwrap().is_none());
         assert!(holds.end_pass(now).is_some());
         assert!(holds.holds(Part::Switches, &key, now + minutes * MINUTE - 1), "{minutes}");
@@ -38,9 +38,27 @@ fn the_pause_doubles_to_an_hour_and_success_ends_it() {
     }
     assert_eq!(count(&conn), 0, "a failed unit leaves nothing");
     assert!(attempt(&mut holds, &conn, "k", now, true).unwrap().is_some());
-    assert!(holds.held.is_empty() && holds.end_pass(now).is_none() && count(&conn) == 1);
+    assert!(holds.end_pass(now).is_none() && holds.held.is_empty() && count(&conn) == 1);
     attempt(&mut holds, &conn, "k", now, false).unwrap();
     assert!(!holds.holds(Part::Switches, &key, now + MINUTE));
+}
+
+/// Only a whole pass without a failure ends a pause: what is done before the failure, or after it by another unit with
+/// the same key, does not.
+#[test]
+fn a_success_in_the_same_pass_as_the_failure_ends_no_pause() {
+    let (conn, mut holds) = (conn(), Holds::default());
+    let key = ["k".to_string()];
+    let mut now = 1_000;
+    for minutes in [1, 2, 4] {
+        attempt(&mut holds, &conn, "k", now, true).unwrap();
+        attempt(&mut holds, &conn, "k", now, false).unwrap();
+        attempt(&mut holds, &conn, "k", now, true).unwrap();
+        holds.end_pass(now);
+        assert!(holds.holds(Part::Switches, &key, now + minutes * MINUTE - 1), "{minutes}");
+        now += minutes * MINUTE;
+        assert!(!holds.holds(Part::Switches, &key, now), "{minutes}");
+    }
 }
 
 /// What never comes up again is forgotten, and a clock set back holds nothing for longer than a pause.
