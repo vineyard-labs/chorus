@@ -26,7 +26,7 @@ pub const NOW: i64 = 1_790_000_000_000;
 /// shape that no device can push any more is still in old history, and they must judge it. A write is judged whole by
 /// `ingest::accept`.
 pub fn chat_rules(c: &Connection, account: &str, op: &Op) -> Option<String> {
-    let denial = chorus_server::access::write::rules::write_decision(c, account, op, chorus_server::now_ms());
+    let denial = chorus_server::access::write::for_tests::write_decision(c, account, op, chorus_server::now_ms());
     denial.unwrap().map(|d| d.message)
 }
 

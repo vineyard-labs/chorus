@@ -636,7 +636,7 @@ pub fn relationship_write_allowed(conn: &Connection, author: &str, o: &chorus_co
     }
     // Audience-only edits and tombstones don't need a target that is still shared.
     let existing = match o.entity() {
-        Some(id) => crate::access::write::owner::stored_target(conn, id, author)?,
+        Some(id) => crate::access::write::stored_target(conn, id, author)?,
         None => None,
     };
     let kind =

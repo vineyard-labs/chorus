@@ -63,7 +63,7 @@ enum MatchKind {
     /// `identity::access`) in non-test code, however it is reached: `…::module::name`, through a
     /// local alias of the module (`use …::identity::access as id`, then `id::name`), or bare after
     /// importing the name (`use …::module::{name as n}`, then `n(…)`), a glob import of the module
-    /// included (I3f r2 F7). The `use` items themselves are not hits; their uses are.
+    /// included (I3f r2 F7). The `use` items themselves are not hits; their uses are, and so is a `pub use`.
     Imported { module: &'static str, names: &'static [&'static str] },
     /// Numeric capability parsing (e.g. `strip_prefix("ident")...parse()`), banned by D-536.
     NumericCapLevel,
@@ -732,8 +732,9 @@ const RULES: &[Rule] = &[
             reason: "the type definition; a literal is sealed to its constructors",
         }],
     },
-    // ACCESS.md §4.1 (D-443): one function says whether a write is accepted, and two places ask it. Its parts are asked
-    // by it alone; `import` asks `owner`'s of ops it brings in unjudged, and none of the others.
+    // ACCESS.md §4.1 (D-443): one function says whether a write is accepted, and two places ask it. Its parts are private
+    // modules of `access::write`, so only the compiler is needed to keep them from being asked elsewhere; what is left
+    // are its two side doors. `judge` is matched as a word: an alias or a bare import has to name it too.
     Rule {
         name: "may this write be accepted: only `access::write::judge`, asked by ingest and the remap unpacker",
         fn_allow: &[
@@ -743,25 +744,108 @@ const RULES: &[Rule] = &[
                 func: "judged",
                 reason: "the server's own ops of a remap's plan (D-548)",
             },
+            FnAllow {
+                file: "crates/chorus-server/src/import.rs",
+                func: "import_account",
+                reason: "`imports_anothers`: an import's ops are not judged, but may not touch another account's",
+            },
         ],
         patterns: &[
-            MatchKind::CodePath("write::judge"),
-            MatchKind::CodeWord("write_decision"),
-            MatchKind::CodeWord("slow_mode"),
-            MatchKind::CodeWord("target_hold"),
-            MatchKind::CodeWord("pre_related_channel_denial"),
-            MatchKind::CodeWord("related_write_refusal"),
-            MatchKind::CodeWord("replay_refusal"),
-            MatchKind::CodeWord("unproven_blob"),
-            MatchKind::CodeWord("foreign_front"),
-            MatchKind::CodePath("poll::denied"),
+            MatchKind::CodeWord("judge"),
+            MatchKind::CodeWord("imports_anothers"),
+            MatchKind::CodeWord("for_tests"),
         ],
+        allow: &[AllowEntry { file: "crates/chorus-server/src/access/write.rs", reason: "defines them" }],
+    },
+    // A second judge would have to answer something: a `WriteDenial`. Who doesn't name the type can't build one.
+    Rule {
+        name: "a write refusal is built by the judge, its key and erase checks alone (`WriteDenial`)",
+        fn_allow: &[
+            FnAllow { file: "crates/chorus-server/src/ingest.rs", func: "denial_ack", reason: "makes the ack of one" },
+            FnAllow { file: "crates/chorus-server/src/ingest.rs", func: "refused", reason: "answers with one" },
+            FnAllow {
+                file: "crates/chorus-server/src/import.rs",
+                func: "key_refusal",
+                reason: "hands on what `keys` says of an imported key record",
+            },
+        ],
+        patterns: &[MatchKind::CodeWord("WriteDenial")],
         allow: &[
             AllowEntry { file: "crates/chorus-server/src/access/write.rs", reason: "the judge" },
-            AllowEntry { file: "crates/chorus-server/src/access/write/owner.rs", reason: "a part of it" },
-            AllowEntry { file: "crates/chorus-server/src/access/write/rules.rs", reason: "a part of it" },
-            AllowEntry { file: "crates/chorus-server/src/access/write/target.rs", reason: "a part of it" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/denial.rs", reason: "defines it" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/owner.rs", reason: "a part of the judge" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/poll.rs", reason: "a part of the judge" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/rules.rs", reason: "a part of the judge" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/target.rs", reason: "a part of the judge" },
+            AllowEntry { file: "crates/chorus-server/src/keys.rs", reason: "a key record, asked by the judge (E2a)" },
+            AllowEntry {
+                file: "crates/chorus-server/src/ingest/erase.rs",
+                reason: "\"Delete forever\", asked by the judge and for the unit it comes in (IDENTITY §8.7)",
+            },
         ],
+    },
+    // Who stores an op without the judge accepts it: each place that does is named, with why it may.
+    Rule {
+        name: "an op is stored after `access::write::judge`, or by the server's own named writers",
+        fn_allow: &[
+            FnAllow { file: "crates/chorus-server/src/oplog.rs", func: "insert", reason: "defines it" },
+            FnAllow {
+                file: "crates/chorus-server/src/oplog.rs",
+                func: "insert_with_unproven",
+                reason: "the one `INSERT INTO op`",
+            },
+            FnAllow { file: "crates/chorus-server/src/ingest.rs", func: "store", reason: "what the judge let in" },
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
+                func: "store_unpacked",
+                reason: "an entry of a remap's plan, judged by `remap::plan::judged` (D-548)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
+                func: "close_unpacked",
+                reason: "the server's own record of what it unpacked (D-548)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
+                func: "emoji_renamed",
+                reason: "the server's rename of a restored emoji (D-485)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
+                func: "poll_tally",
+                reason: "the server's totals of a poll (D-086)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap/plan.rs",
+                func: "write",
+                reason: "stores what `judged` let in",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap/plan.rs",
+                func: "unpack",
+                reason: "stores the record that closes a part",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/polls.rs",
+                func: "recount",
+                reason: "the one that asks for a poll's totals",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/import.rs",
+                func: "import_account",
+                reason: "an account's log from another server, checked as a whole",
+            },
+        ],
+        patterns: &[
+            MatchKind::Imported { module: "oplog", names: &["insert", "insert_with_unproven"] },
+            MatchKind::CodeWord("insert_with_unproven"),
+            MatchKind::StringSqlPhrase(&["INTO", "op"]),
+            MatchKind::StringSqlPhrase(&["INTO", "main", "op"]),
+            MatchKind::CodeWord("store_unpacked"),
+            MatchKind::CodeWord("close_unpacked"),
+            MatchKind::CodeWord("poll_tally"),
+        ],
+        allow: &[],
     },
     // A refusal ack on the write path is built from a classified denial, in one place: a bare
     // `AckResult::err` in `ingest` would be a refusal with no gate class (review r9 medium 3).
@@ -1538,6 +1622,11 @@ fn imported_hits(code: &[char], module: &str, wanted: &[&str]) -> Vec<usize> {
             || path == format!("super::{local}")
             || path == format!("self::{local}")
     };
+    let exported = |at: usize| {
+        let before: String = code[at.saturating_sub(40)..at].iter().collect();
+        let item = before.rsplit([';', '{', '}']).next().unwrap_or_default();
+        contains_word_ci(item, "pub", false)
+    };
     let mut modules: BTreeSet<String> = BTreeSet::from([last.to_string()]);
     let mut items: BTreeSet<String> = BTreeSet::new();
     let mut uses: Vec<(usize, usize)> = Vec::new();
@@ -1551,6 +1640,10 @@ fn imported_hits(code: &[char], module: &str, wanted: &[&str]) -> Vec<usize> {
                 out.push(at); // a glob import hides every use of the names
             } else if wanted.iter().any(|n| names(&path, n)) {
                 items.insert(alias);
+                // handed on under this module's name, where its uses are no longer found
+                if exported(at) {
+                    out.push(at);
+                }
             }
         }
     }
@@ -1952,11 +2045,45 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
              fn fallback_member() -> &'static str { \"SELECT EXISTS(SELECT 1 FROM space WHERE owner_account_id = ?1)
                  OR EXISTS(SELECT 1 FROM space_member WHERE account_id = ?1 AND is_present)\" }",
         ),
-        // a second place that asks whether a write is accepted, and one that asks a part of the judge
+        // a second place that asks whether a write is accepted: by its path, an alias of the module, or bare
         (
             "crates/chorus-server/src/api_rogue_judge.rs",
             "fn ask(c: &C, s: &S, o: &Op) -> bool { write::judge(c, s, o, m, 0).unwrap().is_none() }
-             fn part(c: &C, o: &Op) -> bool { rules::write_decision(c, \"a\", o, 0).unwrap().is_none() }",
+             fn part(c: &C, o: &Op) -> bool { write::for_tests::write_decision(c, \"a\", o, 0).unwrap().is_none() }
+             fn side(c: &C, o: &Op) -> bool { write::imports_anothers(c, \"a\", o).unwrap() }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_judge_alias.rs",
+            "use crate::access::write as w;
+             fn ask(c: &C, s: &S, o: &Op) -> bool { w::judge(c, s, o, m, 0).unwrap().is_none() }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_judge_bare.rs",
+            "use crate::access::write::judge as may;
+             fn ask(c: &C, s: &S, o: &Op) -> bool { may(c, s, o, m, 0).unwrap().is_none() }",
+        ),
+        // ... a judge of its own, with refusals of its own
+        (
+            "crates/chorus-server/src/api_rogue_second.rs",
+            "use crate::access::write::{StandingSite, WriteDenial as No};
+             fn judged(o: &Op) -> Option<No> { Some(No::standing(StandingSite::ForeignScope, \"no\")) }",
+        ),
+        // ... and an op stored without one: called, imported bare, handed on, in SQL, through ingest's own doors
+        (
+            "crates/chorus-server/src/api_rogue_store.rs",
+            "fn call(c: &C, o: &Op) { crate::oplog::insert(c, o, false, false).unwrap(); }
+             fn sql(c: &C) { c.execute(\"INSERT OR IGNORE INTO op (id) VALUES (?1)\", []).unwrap(); }
+             fn door(c: &C, o: &mut Op) { crate::ingest::store_unpacked(c, o, 0).unwrap(); }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_store_bare.rs",
+            "use crate::oplog::insert as put;
+             fn call(c: &C, o: &Op) { put(c, o, false, false).unwrap(); }",
+        ),
+        ("crates/chorus-server/src/api_rogue_store_export.rs", "pub(crate) use crate::oplog::insert as put;"),
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn beside(c: &C, o: &Op) { oplog::insert(c, o, false, false).unwrap(); }",
         ),
         // r3 medium 2: membership rebuilt from the role row, and a second roster release
         (
@@ -2098,6 +2225,16 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
     for expected_file in [
         "only `access::write::judge`, asked by ingest and the remap unpacker] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_judge.rs` (fn `ask`)",
         "only `access::write::judge`, asked by ingest and the remap unpacker] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_judge.rs` (fn `part`)",
+        "only `access::write::judge`, asked by ingest and the remap unpacker] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_judge.rs` (fn `side`)",
+        "only `access::write::judge`, asked by ingest and the remap unpacker] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_judge_alias.rs` (fn `ask`)",
+        "only `access::write::judge`, asked by ingest and the remap unpacker] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_judge_bare.rs`",
+        "its key and erase checks alone (`WriteDenial`)] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_second.rs`",
+        "or by the server's own named writers] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_store.rs` (fn `call`)",
+        "or by the server's own named writers] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_store.rs` (fn `sql`)",
+        "or by the server's own named writers] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_store.rs` (fn `door`)",
+        "or by the server's own named writers] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_store_bare.rs` (fn `call`)",
+        "or by the server's own named writers] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_store_export.rs`",
+        "or by the server's own named writers] pattern leaked outside allow-list in `crates/chorus-server/src/ingest.rs` (fn `beside`)",
         "api_rogue_perm.rs",
         "api_rogue_member.rs",
         "api_rogue_vis.rs",

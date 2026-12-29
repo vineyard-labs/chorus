@@ -25,7 +25,7 @@ use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
 use chorus_server::{
-    access::{read::CurrentView, write::poll},
+    access::{read::CurrentView, write::for_tests::poll_denied},
     app, digests, ingest, messages, receipts,
 };
 use common::identity::World;
@@ -857,7 +857,7 @@ fn per_site_ancestry_matrix() {
             json!({"member_id": pat, "choices": ["a"]}),
         );
         assert_eq!(
-            poll::denied(&w.c, &bob, &vote, vote_t).unwrap().is_none(),
+            poll_denied(&w.c, &bob, &vote, vote_t).unwrap().is_none(),
             expect_bob_visible,
             "{case}: access::write::poll::denied"
         );
@@ -1232,7 +1232,7 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
         93,
         json!({"member_id": pat, "choices": ["y"]}),
     );
-    assert!(poll::denied(&w.c, &bob, &vote, vt).unwrap().is_some(), "poll vote under deleted root must fail");
+    assert!(poll_denied(&w.c, &bob, &vote, vt).unwrap().is_some(), "poll vote under deleted root must fail");
 
     // Queued notification for `@bob` must cancel rather than deliver.
     let _ = w.due();

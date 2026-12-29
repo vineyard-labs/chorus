@@ -8,7 +8,7 @@ use chorus_core::time::{self, ClockSample, TimeSource};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::access::scope::can_access;
-use crate::access::write::{self, Mode, WriteDenial};
+use crate::access::write::{self, Mode};
 use crate::space_fronts::Cause;
 use crate::{db, oplog, project};
 
@@ -128,7 +128,7 @@ impl Outcome {
 
 /// `ACCESS.md` §2.2's one place: a typed refusal or hold becomes the ack ingest returns. The hold
 /// was already decided by `WriteDenial::hold` (live only), so this only carries the wait.
-fn denial_ack(o: &Op, denial: WriteDenial) -> AckResult {
+fn denial_ack(o: &Op, denial: write::WriteDenial) -> AckResult {
     match denial.retry_after_ms {
         Some(wait) => AckResult::later(o.id.clone(), denial.code, denial.message, wait),
         None => AckResult::err(o.id.clone(), denial.code, denial.message, false),
@@ -136,9 +136,9 @@ fn denial_ack(o: &Op, denial: WriteDenial) -> AckResult {
 }
 
 /// A refusal: the ack [`denial_ack`] builds, with nothing stored. Every refusal `accept` returns is
-/// built here from a [`WriteDenial`] whose construction named its gate class, so the
+/// built here from a [`write::WriteDenial`] whose construction named its gate class, so the
 /// §6.5 scan can fail on a bare `AckResult::err` on the write path (`ACCESS.md` §2.2).
-fn refused(o: &Op, denial: WriteDenial) -> (AckResult, Option<Accepted>) {
+fn refused(o: &Op, denial: write::WriteDenial) -> (AckResult, Option<Accepted>) {
     (denial_ack(o, denial), None)
 }
 
@@ -721,7 +721,7 @@ pub(crate) fn poll_tally(
 #[cfg(test)]
 mod relation_tests {
     use super::*;
-    use crate::access::write::owner::foreign_reference;
+    use crate::access::write::for_tests::foreign_reference;
     use serde_json::json;
 
     #[test]

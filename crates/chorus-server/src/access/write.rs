@@ -21,13 +21,25 @@ use crate::accounts;
 use crate::ingest::{SERVER_DEVICE, Session};
 use crate::oplog;
 
+// The parts are private: nothing outside this module can put a second judgement together from them.
 mod denial;
-pub(crate) mod owner;
-pub mod poll;
-pub mod rules;
-pub mod target;
+mod owner;
+mod poll;
+mod rules;
+mod target;
 
 pub use denial::{Gate, LiveSite, RefusalClass, RefusalSite, StandingSite, WriteDenial};
+pub(crate) use owner::stored_target;
+
+/// A part asked on its own, by tests: what validation or an earlier gate refuses now is still in old history, and the
+/// later rules must judge it. `access_choke_point` fails when anything else names this module.
+pub mod for_tests {
+    #[cfg(test)]
+    pub(crate) use super::owner::foreign_reference;
+    pub use super::poll::denied as poll_denied;
+    pub use super::rules::write_decision;
+    pub use super::target::related_write_refusal;
+}
 
 /// How a push is taken (`ACCESS.md` §2.2): live, or put back by a restore.
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +128,15 @@ pub fn judge(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> an
 pub(crate) fn below_level(conn: &Connection, s: &Session, mode: Mode) -> anyhow::Result<Option<WriteDenial>> {
     let gate = gate_of(conn, s)?;
     Ok((gate == accounts::Gate::Level && !mode.preserved).then(|| update_first(gate)))
+}
+
+/// Whether an op that an import brings into `account` is about what another account has here: its entity, a payload id or
+/// its speaker. An import is not judged: its ops were accepted on the server they come from.
+pub(crate) fn imports_anothers(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<bool> {
+    Ok(owner::foreign_scope(conn, account, o, false)?.is_some()
+        || owner::foreign_item(conn, account, o)?.is_some()
+        || owner::foreign_reference(conn, account, o, true)?.is_some()
+        || owner::foreign_speaker(conn, account, o)?.is_some())
 }
 
 fn gate_of(conn: &Connection, s: &Session) -> anyhow::Result<accounts::Gate> {

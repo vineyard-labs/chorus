@@ -187,7 +187,7 @@ fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairRe
     let mut still_quarantined = None;
 
     if let Some(first_on) = candidates.first() {
-        let judge = |unproven: &BTreeSet<String>| {
+        let ledger_of = |unproven: &BTreeSet<String>| {
             core_held::fold_with_unproven(account, &ops, &empty_evidence(&ops, unproven, fence), unproven)
         };
         let restore = |ev: Evidence| core_held::restore_evidence(account, &ops, &ev, &unproven).ok();
@@ -203,7 +203,7 @@ fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairRe
         let unknowable = live.is_none()
             && (account_has_purged_held_op(conn, account, None)?
                 || (candidates.len() > 1 && core_held::is_purged_holds_on_pref(first_on)));
-        let mut hidden = kept_back(&judge(&unproven), &ops);
+        let mut hidden = kept_back(&ledger_of(&unproven), &ops);
         hidden.extend(match &live {
             Some(live) => kept_back(live, &ops),
             None => {
@@ -232,7 +232,7 @@ fn refold(conn: &Connection, account: &str, old: Old) -> anyhow::Result<RepairRe
                 void.insert(decision);
                 hidden.insert(op);
             }
-            let ledger = judge(&unproven);
+            let ledger = ledger_of(&unproven);
             let back = kept_back(&ledger, &ops);
             let out: BTreeSet<String> = hidden.difference(&back).cloned().collect();
             let fresh: BTreeSet<String> = out.difference(&unproven).cloned().collect();

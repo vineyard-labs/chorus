@@ -799,8 +799,10 @@ The right column is where the answer used to be (names of D3 merge `d859c6f6`; `
 `write::owner` (whose the entity, the scope and the named ids are), `write::target` (what the author may
 see, act on and refer to; §2.3's holds), `write::rules` (what it may do in a chat it sees) and
 `write::poll`; `write::denial` is the refusal type and its site registry (§2.2). Its `now` reaches
-`identity::policy`. A scan (§6.5) fails when anything but ingest and the remap unpacker asks `judge`, or
-anything but `judge` asks one of its parts.
+`identity::policy`. The parts are private modules, so nothing outside `access::write` can ask one; tests do through
+`write::for_tests`. A scan (§6.5) fails when anything but ingest and the remap unpacker asks `judge`, when anything else
+builds a refusal, and when an op is stored by a function that is not on its list. An import asks only whether its ops
+touch what is another account's here (`write::imports_anothers`).
 
 The version gate (ENCRYPTION §9.1, E2a) is **not an access rule**: it is a filter on the reading
 *device*, applied beside the access answer. Since the ACCESS-1b merge (2026-12-08) it lives in
@@ -1545,8 +1547,10 @@ shape, which an alias or a wrapper would get past:
 | `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs` (formerly `identity_load.rs`), `access/notify.rs` (a closed chat cancels, a kept chat names its members), `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
 | `scope_access` writes | `access/scope.rs` |
 | `restore::allowed`, `subject_mismatch`, `message_subject` | `access/write.rs`, `access/subject.rs`, core |
-| `write::judge` | `ingest::accept_op`, `remap::plan::judged` |
-| `write_decision`, `slow_mode`, `target_hold`, `pre_related_channel_denial`, `related_write_refusal`, `replay_refusal`, `unproven_blob`, `foreign_front`, `poll::denied` | `access/write.rs` and its parts |
+| `judge` (the word, so an alias or a bare import too) | `ingest::accept_op`, `remap::plan::judged` |
+| `write::for_tests` (the judge's parts are private) | nowhere |
+| `WriteDenial`: who can build a refusal | `access/write/`, `keys.rs`, `ingest/erase.rs`; named functions that hand one on |
+| `oplog::insert*`, `INSERT INTO op`, `ingest::store_unpacked`, `close_unpacked`, `poll_tally`: storing an op | named functions only: `ingest`'s store and the server's own records, the remap unpacker, `import_account` |
 | `audience_sql`, `bucket_assignment` in a read | `posts.rs`, `profiles.rs` until slice 4, then `access/journal.rs` |
 | clients: `member_ids`, `system_only`, `"mode"`, `chat_exclude` in access decisions | the client's access adapter only |
 
@@ -1557,7 +1561,7 @@ exemption. A rule about one predicate (space membership, the guest roster) allow
 the same file still fails (1a review r3); membership rebuilt in Rust from the role row
 (`role(..).is_some()`) is its own rule. The **caller matrix** (`tests/access_callers.rs`) has one row per surface in Appendix B
 with a closure that drives it, and one per kind of write that names a message (hidden, aside, foreign and
-unknown ones answer alike, damaged chats included); the scan also lists every HTTP route, socket frame handler and job
+unknown ones answer alike, damaged chats included, to a member, a guest, the owner of another space and a former member); the scan also lists every HTTP route, socket frame handler and job
 loop, and fails if one has no row.
 
 ### 6.6 Named regression cases

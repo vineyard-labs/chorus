@@ -14,7 +14,7 @@ use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::{
     access::{
         read::CurrentView,
-        write::{rules, target},
+        write::for_tests::{related_write_refusal, write_decision},
     },
     api_data::Principal,
     digests, ingest, messages, oplog, push, receipts, reconcile,
@@ -177,7 +177,7 @@ fn group_a_op_subject_matrix() {
             json!({"target_id": pub_msg, "text": "mod hijack", "entities": []}),
         );
         assert!(
-            !target::related_write_refusal(&w.c, &bob, &aside_attack, false).unwrap().is_none(),
+            !related_write_refusal(&w.c, &bob, &aside_attack, false).unwrap().is_none(),
             "{kind} with target_id=pub_msg on Alice's aside must be refused by related_write_refusal"
         );
         let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), aside_attack, t, false).unwrap();
@@ -470,17 +470,17 @@ fn group_b_ancestor_walk_matrix() {
             // cycles, and cross-space broken chains are refused by `rules::write_decision`
             // (preserving D-271 `chat_read_only` for broken chains, checked right below).
             assert_eq!(
-                target::related_write_refusal(&w.c, &bob, &send_t3, false).unwrap().is_none(),
+                related_write_refusal(&w.c, &bob, &send_t3, false).unwrap().is_none(),
                 expect,
                 "{case}: related_write send"
             );
             assert_eq!(
-                target::related_write_refusal(&w.c, &bob, &react_m3, false).unwrap().is_none(),
+                related_write_refusal(&w.c, &bob, &react_m3, false).unwrap().is_none(),
                 expect,
                 "{case}: related_write react"
             );
             assert_eq!(
-                target::related_write_refusal(&w.c, &bob, &thread_m3, false).unwrap().is_none(),
+                related_write_refusal(&w.c, &bob, &thread_m3, false).unwrap().is_none(),
                 expect,
                 "{case}: related_write thread"
             );
@@ -1406,7 +1406,7 @@ fn group_e_refusal_order_matrix() {
             70,
             json!({"message_id": alice_open, "text": "hijack", "entities": []}),
         );
-        let pd = rules::write_decision(&w.c, &bob, &edit_op, t).unwrap().unwrap();
+        let pd = write_decision(&w.c, &bob, &edit_op, t).unwrap().unwrap();
         assert_eq!(
             (pd.code, pd.message.as_str()),
             ("forbidden", "only its author can edit a message"),
@@ -2103,7 +2103,7 @@ fn forward_of_id_requires_channel_view() {
                 }),
             );
             assert!(
-                !target::related_write_refusal(&w.c, &bob, &op, false).unwrap().is_none(),
+                !related_write_refusal(&w.c, &bob, &op, false).unwrap().is_none(),
                 "{label} {field}: related_write_refusal must refuse hidden/cross-space/deleted target"
             );
             let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
@@ -2128,10 +2128,7 @@ fn forward_of_id_requires_channel_view() {
                     field: pub_msg
                 }),
             );
-            assert!(
-                target::related_write_refusal(&w.c, &bob, &op, false).unwrap().is_none(),
-                "control {field} allowed"
-            );
+            assert!(related_write_refusal(&w.c, &bob, &op, false).unwrap().is_none(), "control {field} allowed");
         }
     }
 

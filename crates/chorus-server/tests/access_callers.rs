@@ -753,8 +753,8 @@ fn a_poll_vote_reads_a_message_exactly_as_rest_does() {
     let on_damaged = vote_on(&mut f.w, &bob, &b_member, &damaged);
     let on_unknown = vote_on(&mut f.w, &bob, &b_member, &unknown);
     let at = f.w.at();
-    let damaged_answer = chorus_server::access::write::poll::denied(&f.w.c, &bob, &on_damaged, at).unwrap();
-    let unknown_answer = chorus_server::access::write::poll::denied(&f.w.c, &bob, &on_unknown, at).unwrap();
+    let damaged_answer = chorus_server::access::write::for_tests::poll_denied(&f.w.c, &bob, &on_damaged, at).unwrap();
+    let unknown_answer = chorus_server::access::write::for_tests::poll_denied(&f.w.c, &bob, &on_unknown, at).unwrap();
     assert_eq!(damaged_answer, unknown_answer, "a poll vote tells a hidden damaged row apart from an unknown id");
 }
 
@@ -1064,9 +1064,7 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
             ),
             "purged before D-463" => {
                 f.w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
-                f.w.c
-                    .execute("UPDATE op SET payload = '{\"purged\":true}' WHERE entity_id = ?1", [&parent])
-                    .unwrap();
+                f.w.c.execute("UPDATE op SET payload = '{\"purged\":true}' WHERE entity_id = ?1", [&parent]).unwrap();
                 f.w.c.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL WHERE id = ?1", [&ch])
             }
             _ => f.w.c.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL WHERE id = ?1", [&ch]),

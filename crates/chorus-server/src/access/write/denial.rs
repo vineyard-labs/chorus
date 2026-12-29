@@ -241,13 +241,18 @@ impl WriteDenial {
     /// chat's state (G6), the speakers (G7) or the action's right (G8) was applied when the op was
     /// first written, and re-deciding it now would lose the op (review r8 high 1). Callers on the
     /// live-only path use this; a caller that reads the mode itself uses [`Self::live_if`].
-    pub fn live(site: LiveSite, code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn live(site: LiveSite, code: &'static str, message: impl Into<String>) -> Self {
         let _ = site;
         Self { code, message: message.into(), retry_after_ms: None, sealed: Seal }
     }
     /// [`Self::live`] for a caller that is reached in both modes: `None` when `preserved` (the
     /// replay passes this rule).
-    pub fn live_if(preserved: bool, site: LiveSite, code: &'static str, message: impl Into<String>) -> Option<Self> {
+    pub(super) fn live_if(
+        preserved: bool,
+        site: LiveSite,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Option<Self> {
         (!preserved).then(|| Self::live(site, code, message))
     }
     /// A retryable hold — `ACCESS.md` §2.2's **one place** the live/replay distinction is made for

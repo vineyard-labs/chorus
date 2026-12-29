@@ -1842,12 +1842,12 @@ fn channel_images_are_independent_lww_fields_and_survive_rebuild() {
     attempt.payload = json!({"avatar_blob":"not-a-hash"});
     assert!(chorus_core::op::validate_new(&attempt).is_err());
     assert!(
-        chorus_server::access::write::rules::write_decision(&c, "stranger", &ops[0], chorus_server::now_ms())
+        chorus_server::access::write::for_tests::write_decision(&c, "stranger", &ops[0], chorus_server::now_ms())
             .unwrap()
             .is_some()
     );
     assert!(
-        chorus_server::access::write::rules::write_decision(&c, &account, &ops[0], chorus_server::now_ms())
+        chorus_server::access::write::for_tests::write_decision(&c, &account, &ops[0], chorus_server::now_ms())
             .unwrap()
             .is_none()
     );
