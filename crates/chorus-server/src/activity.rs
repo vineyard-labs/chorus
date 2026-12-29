@@ -1324,41 +1324,46 @@ pub(crate) fn deliver_due(
     pushes: &mut Vec<push::Outbound>,
 ) -> anyhow::Result<()> {
     let held = holds.keys(Part::Activity, now);
-    let but = if held.is_empty() { "" } else { "AND id NOT IN (SELECT value FROM json_each(?2))" };
+    let but = if held.is_empty() { String::new() } else { format!("AND {}", crate::notifier::NOT_HELD_SQL) };
     let mut st = conn.prepare_cached(&format!(
-        "SELECT id, recipient_account_id, payload, kind, source_op_id FROM notification
+        "SELECT rowid, id, recipient_account_id FROM notification
          WHERE kind IN ('mention', 'dm', 'reply', 'message', 'member_dm', 'own_switch', 'post', 'post_reply', 'poll_nudge', 'alert_request', 'alert_accepted', 'handover')
            AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1 {but}
          ORDER BY due_at, id LIMIT 500"
     ))?;
-    let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2).unwrap_or_default(), r.get(3)?, r.get(4)?));
-    let rows: Vec<(String, String, String, String, Option<String>)> = if held.is_empty() {
+    let row = |r: &rusqlite::Row<'_>| Ok((r.get(1)?, r.get(2)?));
+    let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, row(r)));
+    let rows: Vec<(i64, rusqlite::Result<(String, String)>)> = if held.is_empty() {
         st.query_map([now], read)?.collect::<Result<_, _>>()?
     } else {
         st.query_map(params![now, serde_json::to_string(&held)?], read)?.collect::<Result<_, _>>()?
     };
-    // one lineage handle per account across the batch: delivery writes no remap row
-    crate::access::identity::lineage_scope(|| {
-        for (id, recipient, payload, kind, source) in rows {
-            let unit = Unit { part: Part::Activity, account: &recipient, keys: std::slice::from_ref(&id) };
-            let work = || deliver_row(conn, now, &id, &recipient, &payload, &kind, source.as_deref());
-            pushes.extend(holds.run(conn, now, &unit, work)?.into_iter().flatten());
-        }
-        Ok(())
-    })
+    for (rowid, row) in rows {
+        let Ok((id, recipient)) = row else {
+            crate::notifier::drop_unreadable(conn, Part::Activity, rowid, holds, now)?;
+            continue;
+        };
+        let unit = Unit { part: Part::Activity, account: &recipient, keys: std::slice::from_ref(&id) };
+        // (one lineage handle per account and alert: delivery writes no remap row)
+        let work = || crate::access::identity::lineage_scope(|| deliver_row(conn, now, &id, &recipient));
+        pushes.extend(holds.run(conn, now, &unit, work)?.into_iter().flatten());
+    }
+    Ok(())
 }
 
-/// Deliver one notification, or cancel it if its recipient may not have it any more.
-fn deliver_row(
-    conn: &Connection,
-    now: i64,
-    id: &str,
-    recipient: &str,
-    payload: &str,
-    kind: &str,
-    source_op_id: Option<&str>,
-) -> anyhow::Result<Vec<push::Outbound>> {
-    let mut p: Value = serde_json::from_str(payload).unwrap_or(json!({}));
+/// Deliver one notification, or cancel it if its recipient may not have it any more. It is read here, in the unit's
+/// own transaction: since the queue was read it can have been purged, over another connection.
+fn deliver_row(conn: &Connection, now: i64, id: &str, recipient: &str) -> anyhow::Result<Vec<push::Outbound>> {
+    let row = conn
+        .prepare_cached(
+            "SELECT payload, kind, source_op_id FROM notification
+             WHERE id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?2",
+        )?
+        .query_row(params![id, now], |r| Ok((r.get(0).unwrap_or_default(), r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((payload, kind, source)): Option<(String, String, Option<String>)> = row else { return Ok(Vec::new()) };
+    let (kind, source_op_id) = (kind.as_str(), source.as_deref());
+    let mut p: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
     let mut payload_changed = false;
     // D-449: may it still reach the recipient now (the post, the source chain, the chat's
     // policy, `access::notify::may`), and under which chat policy?

@@ -191,6 +191,25 @@ impl Holds {
     }
 }
 
+/// What a pass read in one unit and uses again in the next ones. The server has one writer, which the pass holds, but
+/// `chorus-server purge --online` commits over a connection of its own between two units: then it is read again.
+#[derive(Default)]
+pub struct Kept<T> {
+    version: i64,
+    read: T,
+}
+
+impl<T: Default> Kept<T> {
+    /// Ask inside the unit: its transaction is what fixes what can be seen.
+    pub fn get(&mut self, conn: &Connection) -> anyhow::Result<&mut T> {
+        let version = conn.prepare_cached("PRAGMA data_version")?.query_row([], |r| r.get(0))?;
+        if self.version != version {
+            *self = Kept { version, read: T::default() };
+        }
+        Ok(&mut self.read)
+    }
+}
+
 /// One part on its own, for a caller that keeps nothing between passes: any failure is its error.
 pub fn alone<T>(now: i64, part: impl FnOnce(&mut Holds) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let mut holds = Holds::default();

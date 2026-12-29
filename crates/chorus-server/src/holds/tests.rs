@@ -61,6 +61,21 @@ fn a_success_in_the_same_pass_as_the_failure_ends_no_pause() {
     }
 }
 
+/// What one unit read is used again until another connection commits.
+#[test]
+fn what_is_kept_is_read_again_after_somebody_elses_commit() {
+    let dir = crate::app::TestDir::new("holds-kept");
+    let path = dir.path().join("kept.db");
+    let (ours, theirs) = (crate::db::open(&path).unwrap(), crate::db::open(&path).unwrap());
+    ours.execute_batch("CREATE TABLE done(x)").unwrap();
+    let mut kept = Kept::<Vec<u8>>::default();
+    kept.get(&ours).unwrap().push(1);
+    ours.execute("INSERT INTO done VALUES (1)", []).unwrap();
+    assert_eq!(*kept.get(&ours).unwrap(), [1], "our own commits change nothing");
+    theirs.execute("INSERT INTO done VALUES (2)", []).unwrap();
+    assert!(kept.get(&ours).unwrap().is_empty());
+}
+
 /// What never comes up again is forgotten, and a clock set back holds nothing for longer than a pause.
 #[test]
 fn a_hold_does_not_outlive_its_use() {

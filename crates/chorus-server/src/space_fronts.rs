@@ -30,7 +30,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::holds::{Holds, Part, Unit};
+use crate::holds::{Holds, Kept, Part, Unit};
 use crate::notifier::Shown;
 
 /// Default delay of a space's fronting status, minutes (`space_sharing.fronts_delay_min` NULL).
@@ -456,7 +456,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<usize> {
 }
 
 /// Each account's current publication fold while held review is active (Astra H1), read once per pass.
-type SafeViews = BTreeMap<String, Option<Vec<Seen>>>;
+type SafeViews = Kept<BTreeMap<String, Option<Vec<Seen>>>>;
 
 /// What one row of the queue holds besides its space and account.
 struct Due {
@@ -471,43 +471,52 @@ struct Due {
 /// What `holds` holds back waits. The query has no limit, so it takes nobody's place.
 pub(crate) fn reveal_due(conn: &Connection, now: i64, holds: &mut Holds) -> anyhow::Result<usize> {
     let mut st = conn.prepare_cached(
-        "SELECT space_id, account_id, entries, pending, due_at, waits FROM space_front_view
-         WHERE due_at IS NOT NULL AND due_at <= ?1",
+        "SELECT space_id, account_id FROM space_front_view WHERE due_at IS NOT NULL AND due_at <= ?1",
     )?;
-    // (a value that can't be read is its own row's failure)
-    let due =
-        |r: &rusqlite::Row<'_>| Ok(Due { entries: r.get(2)?, pending: r.get(3)?, due_at: r.get(4)?, waits: r.get(5)? });
-    let rows: Vec<(String, String, rusqlite::Result<Due>)> =
-        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, due(r))))?.collect::<Result<_, _>>()?;
-    let mut safe_views = SafeViews::new();
+    let whose = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+    let rows: Vec<rusqlite::Result<(String, String)>> =
+        st.query_map([now], |r| Ok(whose(r)))?.collect::<Result<_, _>>()?;
+    let mut safe_views = SafeViews::default();
     let mut revealed = 0usize;
-    for (space, account, due) in rows {
+    for row in rows {
+        let Ok((space, account)) = row else { continue }; // it names no space or account, so nobody is shown it
         let key = [format!("{space}|{account}")];
         if holds.holds(Part::Spaces, &key, now) {
             continue;
         }
         let unit = Unit { part: Part::Spaces, account: &account, keys: &key };
-        let shown = holds.run(conn, now, &unit, || reveal_row(conn, &space, &account, due?, &mut safe_views, now))?;
+        let shown = holds.run(conn, now, &unit, || reveal_row(conn, &space, &account, &mut safe_views, now))?;
         revealed += usize::from(shown == Some(true));
     }
     Ok(revealed)
 }
 
 /// Reveal one row, rechecked against the current held publication fold when that is active (Astra H1).
-/// False: the space knows it already.
+/// False: the space knows it already, or it isn't due any more. (It is read in the unit's own transaction: a purge
+/// commits over a connection of its own.)
 fn reveal_row(
     conn: &Connection,
     space_id: &str,
     account_id: &str,
-    Due { entries: entries_raw, pending: pending_raw, due_at, waits }: Due,
     safe_views: &mut SafeViews,
     now: i64,
 ) -> anyhow::Result<bool> {
+    let row = conn
+        .prepare_cached(
+            "SELECT entries, pending, due_at, waits FROM space_front_view
+             WHERE space_id = ?1 AND account_id = ?2 AND due_at <= ?3",
+        )?
+        .query_row(params![space_id, account_id, now], |r| {
+            Ok(Due { entries: r.get(0)?, pending: r.get(1)?, due_at: r.get(2)?, waits: r.get(3)? })
+        })
+        .optional()?;
+    let Some(Due { entries: entries_raw, pending: pending_raw, due_at, waits }) = row else { return Ok(false) };
     // what the space is told now is news no more, even if an undo of a later leave brings it back
     let still = |shown: &[Seen]| {
         let waits = waits_in(waits.as_deref()).into_iter().filter(|w| w.due > now && w.is_open(shown));
         waits_json(&waits.collect::<Vec<_>>())
     };
+    let safe_views = safe_views.get(conn)?;
     if !safe_views.contains_key(account_id) {
         let safe = if crate::held::load_ledger(conn, account_id)?.is_some() {
             Some(view_now(conn, account_id)?.0)
