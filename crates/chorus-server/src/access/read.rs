@@ -157,8 +157,7 @@ trait Lookups {
 
 /// The effective per-account sync rule for a shared-space op. The sender always retains their
 /// own ops; read marks go nowhere else. Everything tied to a channel needs that channel's `view`
-/// permission (perms.rs) and,
-/// for messages, public visibility; attachment metadata waits for a visible message link. A guest
+/// permission (`access::rights`) and, for messages, public visibility; attachment metadata waits for a visible message link. A guest
 /// of a channel (not in the space) gets that channel's ops and the space's name, nothing else.
 fn visible_with(account: &str, o: &Op, look: &mut dyn Lookups) -> anyhow::Result<bool> {
     if o.account_id.as_deref() == Some(account) || !o.scope.starts_with("space:") {

@@ -750,6 +750,8 @@ const RULES: &[Rule] = &[
             MatchKind::CodeWord("related_write_refusal"),
             MatchKind::CodeWord("replay_refusal"),
             MatchKind::CodeWord("unproven_blob"),
+            MatchKind::CodeWord("foreign_front"),
+            MatchKind::CodePath("poll::denied"),
         ],
         allow: &[
             AllowEntry { file: "crates/chorus-server/src/access/write.rs", reason: "the judge" },

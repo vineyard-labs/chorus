@@ -54,7 +54,7 @@ pub(crate) fn foreign_speaker(conn: &Connection, author: &str, o: &Op) -> anyhow
 /// A message or attachment belongs to the account that created it: another account can't
 /// change an attachment's fields (alt text, spoiler) or send a second create for an existing id,
 /// which would overwrite its text or file. (Moderation of messages goes through the channel
-/// rules in `perms.rs`: delete, restore and pin.)
+/// rules in [`super::rules`]: delete, restore and pin.)
 pub(crate) fn foreign_item(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
     let Some(spec) = op::spec(&o.kind) else { return Ok(None) };
     let table = match (spec.table, spec.action) {
@@ -556,6 +556,37 @@ pub(crate) fn replay_refusal(
             if conn.prepare_cached(&sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
                 return Ok(Some(WriteDenial::standing(StandingSite::ReferPrivate, "no such message")));
             }
+        }
+    }
+    Ok(None)
+}
+
+/// A front change is its own account's, and so are the members, groups and states it puts in front.
+pub(crate) fn foreign_front(conn: &Connection, author: &str, op: &Op) -> anyhow::Result<Option<String>> {
+    if !op.kind.starts_with("front.") {
+        return Ok(None);
+    }
+    if op.scope != format!("account:{author}") {
+        return Ok(Some("front changes belong to the owning account".into()));
+    }
+    let Ok(Some(event)) = chorus_core::front_history::Event::from_op(author, op) else { return Ok(None) };
+    use chorus_core::front_history::{Action, Change};
+    let subjects: Vec<(chorus_core::front::SubjectType, &str)> = match &event.action {
+        Action::Change(Change::Switch { entries, .. } | Change::Amend { entries: Some(entries), .. }) => {
+            entries.iter().map(|e| (e.subject_type, e.subject_id.as_str())).collect()
+        }
+        Action::Change(Change::Add { entry, .. }) => vec![(entry.subject_type, &entry.subject_id)],
+        Action::Change(Change::Update { subject_type, subject_id, .. }) => {
+            vec![(*subject_type, subject_id)]
+        }
+        // Removing this account's saved reference never grants access to its subject, and
+        // must remain possible when an offline reference later resolves to a foreign owner.
+        Action::Change(Change::Remove { .. }) => vec![],
+        _ => vec![],
+    };
+    for (kind, id) in subjects {
+        if crate::fronts::subject_owner(conn, kind, id)?.is_some_and(|owner| owner != author) {
+            return Ok(Some("front subjects belong to the owning account".into()));
         }
     }
     Ok(None)

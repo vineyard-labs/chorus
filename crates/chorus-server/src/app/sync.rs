@@ -1981,7 +1981,7 @@ pub(crate) fn fan_out(
         .iter()
         .map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| 2 * text.len() + 256)))
         .collect();
-    // ops that change who may view which channel (perms.rs): connected devices get the scope's
+    // ops that change who may view which channel (`access::rights`): connected devices get the scope's
     // digest again, and one that gained or lost a channel repairs by re-pulling (SYNC.md §4.2).
     // Only a rule that names `view`/`history`, or did, can have moved a predicate (D8's audit).
     let mut rechecked: BTreeSet<&str> = BTreeSet::new();

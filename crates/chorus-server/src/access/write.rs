@@ -7,6 +7,7 @@
 //! | [`judge`] | The gates, in their order (§2.1), in both modes (§2.2) |
 //! | [`owner`] | Whose are the entity, the scope and the ids the op names (G0, G5)? |
 //! | [`rules`] | What may the author do in the chat it can see (G4 to G8)? |
+//! | [`poll`] | May the author vote, nudge or close here (G4 to G8)? |
 //! | [`denial`] | A refusal or a hold, and its class |
 //! | [`target`] | May the author see, and so act on or refer to, what the op names (G2 to G4)? |
 
@@ -22,10 +23,10 @@ use crate::oplog;
 
 mod denial;
 pub(crate) mod owner;
+pub mod poll;
 pub mod rules;
 pub mod target;
 
-pub(crate) use denial::UNKNOWN_PARENT;
 pub use denial::{Gate, LiveSite, RefusalClass, RefusalSite, StandingSite, WriteDenial};
 
 /// How a push is taken (`ACCESS.md` §2.2): live, or put back by a restore.
@@ -178,7 +179,7 @@ fn gates(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> anyhow
         let text = "a person's self profile must stay active";
         return Ok(Some(WriteDenial::live(LiveSite::SelfMember, "forbidden", text)));
     }
-    if let Some(why) = crate::fronts::write_denied(conn, &author, o)? {
+    if let Some(why) = owner::foreign_front(conn, &author, o)? {
         return standing(StandingSite::FrontOwnership, why);
     }
     if let Some(denial) = server_only(s, o, mode) {
@@ -269,28 +270,11 @@ fn gates(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> anyhow
     if !preserved && let Some((why, wait_ms)) = rules::slow_mode(conn, &author, o, now)? {
         return Ok(WriteDenial::hold(preserved, "slow_mode", why, wait_ms));
     }
-    // a vote must be one of the author's members, on a poll its account can read (D-081)
-    if let Some((why, early)) = match crate::polls::vote_denied(conn, &author, o, now)? {
-        None => crate::polls::close_denied(conn, &author, o)?,
-        other => other,
-    } {
-        // §2.3: a poll the server hasn't seen yet holds live and passes a restore replay (§2.2);
-        // every other poll refusal is this rule's (G6–G8), so a replay does not answer it either.
-        let denial = if early {
-            WriteDenial::hold(preserved, UNKNOWN_PARENT, why, 30_000)
-        } else {
-            WriteDenial::live_if(preserved, LiveSite::PollVote, "forbidden", why)
-        };
-        if denial.is_some() {
-            return Ok(denial);
-        }
-    }
-    // a nudge names our own members on an open poll, and not too often (D-136)
-    if let Some(denial) = crate::polls::nudge_denied(conn, &author, o, now, preserved)? {
-        return Ok(Some(denial));
-    }
     if preserved {
         return Ok(None);
+    }
+    if let Some(denial) = poll::denied(conn, &author, o, now)? {
+        return Ok(Some(denial));
     }
     if o.kind.ends_with(".restore") {
         let id = o.entity().unwrap_or_default();

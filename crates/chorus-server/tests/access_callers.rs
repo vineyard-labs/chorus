@@ -752,8 +752,8 @@ fn a_poll_vote_reads_a_message_exactly_as_rest_does() {
     let on_damaged = vote_on(&mut f.w, &bob, &b_member, &damaged);
     let on_unknown = vote_on(&mut f.w, &bob, &b_member, &unknown);
     let at = f.w.at();
-    let damaged_answer = chorus_server::polls::vote_denied(&f.w.c, &bob, &on_damaged, at).unwrap();
-    let unknown_answer = chorus_server::polls::vote_denied(&f.w.c, &bob, &on_unknown, at).unwrap();
+    let damaged_answer = chorus_server::access::write::poll::denied(&f.w.c, &bob, &on_damaged, at).unwrap();
+    let unknown_answer = chorus_server::access::write::poll::denied(&f.w.c, &bob, &on_unknown, at).unwrap();
     assert_eq!(damaged_answer, unknown_answer, "a poll vote tells a hidden damaged row apart from an unknown id");
 }
 
@@ -913,14 +913,14 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         true,
     ),
     (
-        "polls.rs",
+        "access/write/poll.rs",
         "vote_denied",
         "poll.vote",
         |_, _, me, m, _| ("poll.vote", String::new(), m.into(), json!({"member_id": me, "choices": ["y"]})),
         true,
     ),
     (
-        "polls.rs",
+        "access/write/poll.rs",
         "nudge_denied",
         "poll.nudge",
         |_, _, me, m, _| ("poll.nudge", String::new(), m.into(), json!({"member_ids": [me]})),
@@ -930,13 +930,13 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
 
 /// The same of a post, whose poll is voted on, nudged and closed too.
 const POST_ROWS: &[(&str, &str, &str, NamingWrite)] = &[
-    ("polls.rs", "vote_denied", "poll.vote", |_, _, me, p, _| {
+    ("access/write/poll.rs", "vote_denied", "poll.vote", |_, _, me, p, _| {
         ("poll.vote", String::new(), p.into(), json!({"member_id": me, "choices": ["y"]}))
     }),
-    ("polls.rs", "nudge_denied", "poll.nudge", |_, _, me, p, _| {
+    ("access/write/poll.rs", "nudge_denied", "poll.nudge", |_, _, me, p, _| {
         ("poll.nudge", String::new(), p.into(), json!({"member_ids": [me]}))
     }),
-    ("polls.rs", "close_denied", "post.poll_close", |_, _, _, p, _| {
+    ("access/write/poll.rs", "close_denied", "post.poll_close", |_, _, _, p, _| {
         ("post.poll_close", String::new(), p.into(), json!({}))
     }),
     ("access/write/target.rs", "post_readable", "reaction.add on a post", |s, _, me, p, new| {
@@ -949,6 +949,17 @@ const POST_ROWS: &[(&str, &str, &str, NamingWrite)] = &[
         ("post.create", String::new(), new.into(), payload)
     }),
 ];
+
+/// A row names the function whose answer it holds: the matrix's message points a reader there, so it must be there.
+#[test]
+fn every_write_row_names_a_function_that_is_there() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let of_messages = WRITE_ROWS.iter().map(|(file, func, ..)| (*file, *func));
+    for (file, func) in of_messages.chain(POST_ROWS.iter().map(|(file, func, ..)| (*file, *func))) {
+        let code = std::fs::read_to_string(src.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(code.contains(&format!("fn {func}(")), "{file} has no `fn {func}`");
+    }
+}
 
 /// Every kind that names a message has a row, so a new one is judged by this matrix too.
 #[test]

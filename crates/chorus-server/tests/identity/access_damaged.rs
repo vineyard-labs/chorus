@@ -4309,7 +4309,7 @@ fn reg_r6_private_and_unknown_post_references_answer_alike() {
 
 /// Review r6 (Kimi) high 3, `ACCESS.md` §2.3: `post.poll_close` checked authorship before
 /// readability, so a non-author learned that a private poll existed ("only the poll's author can
-/// close it") while a fresh id was held. `can_act` now answers first, as it already did for a vote
+/// close it") while a fresh id was held. Whether the poll can be read is now asked first, as it already did for a vote
 /// and a nudge, and both halves are the same retryable unknown-poll answer.
 #[test]
 fn reg_r6_post_poll_close_private_and_unknown_answer_alike() {
@@ -5471,7 +5471,7 @@ fn own_non_poll_message_without_view_answers_view_before_no_such_poll() {
 
 /// Wave 11 Hydrogen Finding 5: `channel.create` on an existing channel must check all four
 /// create-only structural fields (`space_id`, `kind`, `parent_message_id`, `special`) identically
-/// in both server (`perms::foreign_space`, `StandingSite::ForeignSpace`) and reference
+/// in both server (`access::write::owner::foreign_space`, `StandingSite::ForeignSpace`) and reference
 /// (`check_foreign_space`), in both Replay and Live, while keeping matching repeated creates valid.
 #[test]
 fn channel_create_structural_override_matches_reference_in_replay() {

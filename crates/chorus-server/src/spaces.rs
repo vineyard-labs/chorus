@@ -214,7 +214,7 @@ pub fn leave(conn: &Connection, me: &str, space: &str, now: i64) -> Result<Vec<i
 
 /// The spaces an account is in, with the other accounts in each (for names and DM titles).
 pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
-    // yours, and (`guest: true`) spaces where only some channels are shared with you (perms.rs)
+    // yours, and (`guest: true`) spaces where only some channels are shared with you (`access::rights`)
     let mut st = conn.prepare(crate::access::read::SPACE_SQL)?;
     // (id, kind, name, owner)
     type Row = (String, Option<String>, Option<String>, String);

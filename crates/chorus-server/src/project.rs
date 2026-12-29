@@ -1834,7 +1834,7 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 vals.extend([Sql::Text(allow.to_string()), Sql::Text(deny.to_string()), Sql::Text(o.hlc.to_string())]);
                 vals.push(crate::access::let_in::after(conn, o)?.map_or(Sql::Null, Sql::Integer)); // D-454
                 upsert(conn, "channel_permission", &["channel_id", "target_type", "target_id"], &names, &vals)?;
-                // an account override can make an outside account a guest of the space (perms.rs)
+                // an account override can make an outside account a guest of the space (`access::rights`)
                 if p("target_type") == "account"
                     && let Some(space) = query_cached(
                         conn,
@@ -1851,7 +1851,7 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             Ok(())
         }
         // D-133: overrides for the whole space. Unlike a channel's, an account override here never
-        // makes an outsider a guest: the space levels apply to present members only (perms.rs).
+        // makes an outsider a guest: the space levels apply to present members only (`access::rights`).
         "space.set_permission" => {
             let key = [
                 ("space_id", o.entity().unwrap_or("").to_string()),

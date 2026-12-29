@@ -433,7 +433,7 @@ fn on_op_scoped(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         if let Some(kind) = own_kind(conn, p, o.time(), author, channel_id, member_dm)? {
             why.insert(author.to_string(), kind);
         }
-        // and below, the guests of a channel shared out of it (perms.rs): other accounts only
+        // and below, the guests of a channel shared out of it (`access::rights`): other accounts only
     }
     // one walk of the chain for the whole fan-out: the sync rule, every chat policy and the
     // queue reuse it, and each recipient's policy is worked out once (D3 r9, r10)

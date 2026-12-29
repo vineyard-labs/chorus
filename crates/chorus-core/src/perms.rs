@@ -1,6 +1,6 @@
 //! Shared-space permissions (SPEC §5.1, DATA_MODEL §4.4, D-047, D-133): the pure rule.
 //!
-//! The server is the authority (`chorus-server/src/perms.rs` decides in SQL, property-tested
+//! The server is the authority (its `access::rights` decides in SQL, property-tested
 //! against [`resolve`]); clients call [`allowed`] through wasm/UniFFI to hide controls an account
 //! can't use. Callers gather the [`Levels`] for one account (and, for channel permissions, one
 //! channel) from their rows:

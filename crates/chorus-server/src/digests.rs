@@ -417,7 +417,7 @@ pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 
 /// The rows one visibility-changing op can actually affect, and nothing else. A dropped row is
 /// always safe; a surviving one must still be right, so every rule below is justified from
-/// `visibility.rs` and `perms.rs` in NOTES' table "Rule-deletion check (G3b)".
+/// `access::read` and `access::rights` (once `visibility.rs` and `perms.rs`) in NOTES' table "Rule-deletion check (G3b)".
 ///
 /// The scopes it reaches are wider than the op's own: an op of *another* scope can name one of
 /// this space's messages, channels or files (an order the log allows before the target arrives),
@@ -432,7 +432,7 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
     let for_account = |account: &str| -> rusqlite::Result<usize> {
         conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*' AND account_id=?1", [account])
     };
-    // The same for every account whose role or membership rules `perms.rs` applies in this space:
+    // The same for every account whose role or membership rules `access::rights` applies in this space:
     // its present members and its owner (who is not always a member row).
     let for_members = || -> rusqlite::Result<usize> {
         conn.execute(

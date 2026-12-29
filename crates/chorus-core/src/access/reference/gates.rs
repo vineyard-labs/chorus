@@ -973,7 +973,7 @@ fn g7_identity_read(
 /// the channel's `send` permission for [`Action::Speak`] — the question a `message.send` /
 /// `message.forward` destination channel asks in G2 before the op's references are judged
 /// (round 7: a viewer who may not speak must not learn anything about a reference first, as the
-/// server's `perms::pre_related_channel_denial` orders it).
+/// server's `access::write::target::pre_related_channel_denial` orders it).
 fn g8_right_read(w: &World, s: &Subject, a: Action, target: &ResolvedTarget<'_>, trace: &mut Vec<TraceStep>) -> bool {
     if a == Action::Speak {
         let ch = match target {
@@ -1563,7 +1563,7 @@ fn g2_to_g4_write_targets(
             return Some(apply_hold_rule(w, s, op, &wt.obj, wt.kind, trace));
         }
         // A send that carries a reference must also be able to speak here, before the reference is
-        // judged (round 7; the server's `perms::pre_related_channel_denial`): a reader who may view
+        // judged (round 7; the server's `access::write::target::pre_related_channel_denial`): a reader who may view
         // but not speak gets the send text, never a hint about the referenced message.
         if wt.kind == TargetKind::DestinationChannel
             && op::REFERENCE_KEYS
@@ -2618,7 +2618,7 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
             if ch.space_id.as_deref().is_some_and(|home| home != space) {
                 return Some("channel");
             }
-            // Match `perms::foreign_space` (StandingSite::ForeignSpace): all four create-only
+            // Match `access::write::owner::foreign_space` (StandingSite::ForeignSpace): all four create-only
             // structural fields on an existing channel are immutable in both Live and Replay, while
             // matching repeated creates remain valid.
             for (key, before) in [

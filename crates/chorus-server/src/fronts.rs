@@ -17,37 +17,12 @@ use serde_json::Value;
 
 use crate::oplog;
 
-pub fn write_denied(conn: &Connection, author: &str, op: &Op) -> anyhow::Result<Option<String>> {
-    if !op.kind.starts_with("front.") {
-        return Ok(None);
-    }
-    if op.scope != format!("account:{author}") {
-        return Ok(Some("front changes belong to the owning account".into()));
-    }
-    let Ok(Some(event)) = Event::from_op(author, op) else { return Ok(None) };
-    use chorus_core::front_history::{Action, Change};
-    let subjects: Vec<(chorus_core::front::SubjectType, &str)> = match &event.action {
-        Action::Change(Change::Switch { entries, .. } | Change::Amend { entries: Some(entries), .. }) => {
-            entries.iter().map(|e| (e.subject_type, e.subject_id.as_str())).collect()
-        }
-        Action::Change(Change::Add { entry, .. }) => vec![(entry.subject_type, &entry.subject_id)],
-        Action::Change(Change::Update { subject_type, subject_id, .. }) => {
-            vec![(*subject_type, subject_id)]
-        }
-        // Removing this account's saved reference never grants access to its subject, and
-        // must remain possible when an offline reference later resolves to a foreign owner.
-        Action::Change(Change::Remove { .. }) => vec![],
-        _ => vec![],
-    };
-    for (kind, id) in subjects {
-        if subject_owner(conn, kind, id)?.is_some_and(|owner| owner != author) {
-            return Ok(Some("front subjects belong to the owning account".into()));
-        }
-    }
-    Ok(None)
-}
-
-fn subject_owner(conn: &Connection, kind: chorus_core::front::SubjectType, id: &str) -> anyhow::Result<Option<String>> {
+/// Whose the member, group or state is that a front names; `None`: the server has no such row yet.
+pub(crate) fn subject_owner(
+    conn: &Connection,
+    kind: chorus_core::front::SubjectType,
+    id: &str,
+) -> anyhow::Result<Option<String>> {
     let table = match kind {
         chorus_core::front::SubjectType::Member => "member",
         chorus_core::front::SubjectType::Group => "member_group",

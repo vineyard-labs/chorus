@@ -4082,7 +4082,7 @@ fn deps_cover_attachments_own_members_channel_space_and_post_reactions() {
     assert_eq!(store.parent_state(&rel_member.id), ParentState::Pending, "relationship target member dep");
 
     // Confirm space, attachment and post but leave mem1 pending: post reactions name mem1 on the
-    // server (`visibility::related_write_allowed`), so they are still Pending, not Confirmed.
+    // server (`access::write::target::related_write_refusal`), so they are still Pending, not Confirmed.
     for (seq, mut o) in [op_space, op_post, op_att].into_iter().enumerate() {
         o.seq = Some(seq as i64 + 10);
         store.put_remote(o);

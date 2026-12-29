@@ -6,7 +6,7 @@
 
 /// The code of `ACCESS.md` §2.3's hold (§2.2: live only), named once so no other module spells it
 /// out — the §6.5 scan fails on a retryable answer built anywhere but [`WriteDenial::hold`].
-pub(crate) const UNKNOWN_PARENT: &str = "unknown_parent";
+pub(super) const UNKNOWN_PARENT: &str = "unknown_parent";
 
 /// A refusal, or a hold the device retries: what [`super::judge`] answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +111,7 @@ refusal_sites! {
         Validate => G0,
         // A speaker of another account (D-119; `owner::foreign_speaker`).
         ForeignSpeaker => G0,
-        // Another account's front subject (`fronts::write_denied`).
+        // Another account's front subject (`owner::foreign_front`).
         FrontOwnership => G0,
         // A relationship's target this account may not open (`profiles::relationship_write_allowed`).
         RelationshipTarget => G0,
@@ -186,9 +186,9 @@ refusal_sites! {
         ReadOnly,
         // Only the creator or deleting account restores an item (D-053): G8.
         RestoreAllowed,
-        // A live poll vote/close rule (`polls::vote_denied`, `polls::close_denied`): G6–G8.
+        // A live poll vote/close rule (`poll::denied`): G6–G8.
         PollVote,
-        // A live poll nudge rule (`polls::nudge_denied`): G6–G8.
+        // A live poll nudge rule (`poll::denied`): G6–G8.
         PollNudge,
         // A custom emoji name another live emoji has: G8. A restored collision is stored and
         // renamed to the first free `name_2` (D-485, `project::emoji_name_in_force`).

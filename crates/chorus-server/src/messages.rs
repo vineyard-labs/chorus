@@ -1,7 +1,7 @@
 //! Channel and message reads, and message writes, over the API (API.md §3–§4, M2.7).
 //!
 //! Reads use the same rule as search (`search.rs`): the channel's space must be one the account
-//! is in (`scope_access`), the channel one it may view (`perms.rs`), and a message must be the
+//! is in (`scope_access`), the channel one it may view (`access::rights`), and a message must be the
 //! account's own or visible (`crate::access::read::shared_message_sql`: public, in a channel the account
 //! may view; it also hides threads under private asides). An API
 //! token only ever reaches its own account's messages (API.md §2.3); device sessions see

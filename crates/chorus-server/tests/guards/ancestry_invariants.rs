@@ -24,7 +24,10 @@ use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{access::read::CurrentView, app, digests, ingest, messages, polls, receipts};
+use chorus_server::{
+    access::{read::CurrentView, write::poll},
+    app, digests, ingest, messages, receipts,
+};
 use common::identity::World;
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 use serde_json::{Value, json};
@@ -842,7 +845,7 @@ fn per_site_ancestry_matrix() {
             "{case}: app::typing::channel"
         );
 
-        // 7. polls::vote_denied
+        // 7. access::write::poll::denied
         let vote_t = w.at();
         let vote = make_op(
             w.id(),
@@ -854,9 +857,9 @@ fn per_site_ancestry_matrix() {
             json!({"member_id": pat, "choices": ["a"]}),
         );
         assert_eq!(
-            polls::vote_denied(&w.c, &bob, &vote, vote_t).unwrap().is_none(),
+            poll::denied(&w.c, &bob, &vote, vote_t).unwrap().is_none(),
             expect_bob_visible,
-            "{case}: polls::vote_denied"
+            "{case}: access::write::poll::denied"
         );
 
         // 8. identity_load: chat_policy (its no-resolve shortcut here) equals the full resolve
@@ -1229,7 +1232,7 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
         93,
         json!({"member_id": pat, "choices": ["y"]}),
     );
-    assert!(polls::vote_denied(&w.c, &bob, &vote, vt).unwrap().is_some(), "poll vote under deleted root must fail");
+    assert!(poll::denied(&w.c, &bob, &vote, vt).unwrap().is_some(), "poll vote under deleted root must fail");
 
     // Queued notification for `@bob` must cancel rather than deliver.
     let _ = w.due();
