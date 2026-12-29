@@ -2,8 +2,9 @@
 //! moved onto `access::read`, and every notify, redact, blob, scope and space surface stage B moved
 //! into `access/`, is driven by one closure over one world, for an owner, a member, a guest and an
 //! outsider, and must give the answer the world's labels say — and, for channels, the same answer
-//! as `access::read` itself. An export holds what its account wrote, whatever it can read. A row drives the production surface (the handler, the relay, the live
-//! fan-out) and asserts what it returns or sends, so a caller that stops applying its check fails
+//! as `access::read` itself. An export holds what its account wrote, whatever it can read. Since stage C
+//! every kind of write that names a message has a row too: hidden and unknown ones answer alike. A row
+//! drives the production surface (the handler, the relay, the live fan-out) and asserts what it returns or sends, so a caller that stops applying its check fails
 //! its own row (Astra stage-A review, finding 5). A source scan keys coverage to the production
 //! function: every `(file, fn)` outside `access/` that names something from `access::read` has a
 //! row here, or names the test that drives it.

@@ -138,7 +138,7 @@ is reloaded; they do not subscribe to the foreign account's private op scope.
    Conformance fixtures are done (2026-10-27): `fixtures/poll/` covers definitions, immutable
    edits, vote validation, LWW vote/tally projection and counts-only tallies through the Rust
    fixture runner (test-only adapters; no added wasm exports).
-2. **Done (2026-10-27).** `chorus-server/src/polls.rs`: `vote_denied` (own live member, parent
+2. **Done (2026-10-27).** `chorus-server/src/polls.rs`: `vote_denied` (now in `access::write::poll`; own live member, parent
    readable by the voter's account, choices valid for the poll; a parent not yet on the server is
    held with a 30 s `unknown_parent` retry) and `after_op`/`publish`, which recomputes totals after
    a vote, parent delete/restore or `post.set_visibility` and appends a tally op only when they

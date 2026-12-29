@@ -134,7 +134,7 @@ wrote them (no read receipts as ops: per member, they'd show another account who
 channels of a space an account receives, and the `history` permission (D-133) whether a member receives
 messages the server got before its latest join, or a guest those from before it was let in (D-454, DATA_MODEL §4.4) — this is how a single internal channel is shared with an
 outside account (a *guest*: it gets the space's scope but only that channel's ops). Permission
-resolution is one SQL rule on the server (`chorus-server/src/perms.rs`, DATA_MODEL §4.4): clients
+resolution is one SQL rule on the server (`chorus-server/src/access/rights.rs`, DATA_MODEL §4.4): clients
 never decide delivery (the same rule is in `chorus_core::perms` only so they can hide controls).
 Because different accounts see different
 subsets, the digest (§6.4) is computed per *(scope, account)*. When an op that changes the rule's

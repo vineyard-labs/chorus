@@ -530,7 +530,7 @@
   handler.
 - Query traps: rusqlite's `conn.execute`/`query_row` re-prepare every time — use the statement
   cache (`query_cached`) on hot paths; a `json_extract` index is used only with the identical
-  expression; steer `kind IN (…) AND scope = ?` with `+scope`. `perms::can_sql` uses `perm_*`
+  expression; steer `kind IN (…) AND scope = ?` with `+scope`. `access::rights::can_sql` uses `perm_*`
   aliases because a nested `channel c` silently shadowed the outer query's.
 - FTS5 tables are plain (own text copy), not external-content; `DELETE FROM` one is slow, so
   rebuild drops and recreates it.
@@ -1313,3 +1313,19 @@ that later time, and may ping though it was silent. Left for the simpler model.
   to a release without it needs a backup from before.
 - `purge_stores` and `identity_held` leave their databases in `<target>/tmp` (1 to 2 MB each, some thousands after a
   few whole runs). They can be deleted when F: is short.
+
+## Access tests that prove nothing (ACCESS-1b stage C, 2026-12-29, Claude Opus 5.6)
+
+- **A chat written with SQL has no recorded root**, and a chat with none shows nobody anything, so every "hidden"
+  assertion on it passes for the wrong reason. Call `access::chain::fill_roots(&conn)` after inserting channels,
+  and assert what someone *can* see too.
+- **A malformed row in a "same answer" matrix can't fail**: `bad_request` comes before every access gate, for the
+  hidden message and the unknown one alike. The write matrix in `access_callers.rs` refuses `bad_request`.
+- **Take a caller's check out and see its row fail** before trusting a new row.
+- `access_callers`, `access_differential` and `access_choke_point` are test binaries of their own: `t.py` takes
+  their path, and a name filter for a suite doesn't reach them. The guards read the sources when they run, so don't
+  edit while one is running.
+- **The differential's writes go through `access_common::accept_judged`**, which asserts that ingest's ack is what
+  `write::judge` said. A new test that pushes ops should use it instead of `ingest::accept`.
+- An author's own message still opens by its id in a chat that shows them nothing (D-453, until it lands), so "the
+  page is what `messages::one` says" holds only for a chat that lists at all.

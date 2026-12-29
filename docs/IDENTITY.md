@@ -67,7 +67,7 @@ Checked against the code; each is fixed in the section named.
 
 1. **"Default as today" for subsystems is not "display only".** D-110 (owner, 2026-11-02) already
    makes a chat that lists a subsystem member everyone's inside it, recursively and never upward:
-   the server's D-098 speaker rule and DM pings (`perms::kept_to` → `perms::with_parts`), its
+   the server's D-098 speaker rule and DM pings (`access::identity`), its
    current-front search (`access::read::CurrentView::channel_visible`), web `subsystems.ts chatMembers` and
    Android `Subsystems.including`. The plan's Contains template turned on only `side`. Today's
    defaults are `see` and `act` toward the subsystem on and `side` on; of the rest only R05's new
@@ -358,7 +358,7 @@ every purpose off. In the table, an edge x → y carries the effect.
 | Effect | x → y means | Surfaces it changes | Never changes |
 | --- | --- | --- | --- |
 | `see` | x sees y's chats: while x is here, a chat that lists y shows, and its "while fronting" ping may ring | chat lists, pickers, Home, search on devices and in `CurrentView` (results, context, cards, blob reads), Chat info, D-098 `member_dm` pings | message-level `members` audiences (they stay on recorded presence, §0.13; only `see_messages` widens them); delivery of ops (an account's devices get all its scopes, D-010) |
-| `act` | x may speak where y is kept | D-098 speaker check (`perms::private_chat`), send-as and room speakers in that chat, inline-reply `reply_as` | who authored anything; front purposes |
+| `act` | x may speak where y is kept | D-098 speaker check (`access::identity::speaker_denial`), send-as and room speakers in that chat, inline-reply `reply_as` | who authored anything; front purposes |
 | `inseparable` | excluding x excludes y | chat exclusions (§5.7) | — |
 | `one_shown` | of the row's ends, at most one is shown at once in each chosen scope: `fronts` (our front card, switcher, widget), `lists` (member list, pickers), `others` (follower views, space front views, directories, profiles of other accounts) | those scopes | recorded presence; who may speak or see |
 | `side` | x's messages sit on our side when y is a speaker | bubble alignment (D-103) | authorship |
@@ -594,9 +594,9 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | core `front_history::fold`, `front_projection::Index::append` | own history and current state | the held fold (§8) and v2 semantics (§7.1) | everything for v1 ops; append only for genuinely newest, unlate ops |
 | core `front::reviews`, `front_history::own_reviews` | D-037 review cards | the clash test after the account's turn-on `seq` (§8.2) | cards for pairs before it |
 | core `handles::member_handles` | default handle paths | not a consumer | D-126 paths come from groups, which Contains doesn't change |
-| server `perms::kept_answer` | who a D-098 chat is kept to, parts included | stage 4 `ChatPolicy.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
-| server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `ChatPolicy.speakers` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
-| server `perms::write_denied` | calls `private_chat` outside internal spaces | D-098 restrictions and any applicable `chat_exclude:` rule (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
+| server `access::identity::kept` | who a D-098 chat is kept to, parts included | stage 4 `ChatPolicy.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
+| server `access::identity::speaker_denial` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `ChatPolicy.speakers` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
+| server `access::write::judge` | calls `speaker_denial` outside internal spaces | D-098 restrictions and any applicable `chat_exclude:` rule (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
 | server `access::read::CurrentView::channel_visible` (formerly `search_view`) | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
 | server `CurrentView::audience` (`access::item`), `selection`, `find_message_sql` (`access::read`); `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), widened by `see_messages` edges (stage 4 `access::audience`, D-265), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
 | server `activity.rs` (`kept_answer`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
@@ -610,7 +610,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `profiles::names_for`, `pronouns_for`, `reaction_name_for`, `visible_card`, `targets`, `blob_visible`; `posts::for_viewer` (its own `AUTHOR` audience query); callers `posts.rs`, `spaces.rs` author cards, `blobs.rs`, `post_alerts.rs` (`profiles::profile`) | names, pronouns, reaction names, cards, mention targets, avatar/banner blobs and post authors for another account | the viewer's released identity revision with §6.4's blend audience and §1.6's lead half, through one helper all of them call, instead of raw `member.visibility` | D-101, D-147 pronouns rule, D-160; a member not yet released reads as today's unknown author, never as a new name, avatar or count |
 | server `spaces::public_author_source`, `spaces::authors` | author cards | heir cards (§4.8) | D-147 pronouns rule; D-160 member names off |
 | server `polls::recount` | tallies | merged groups (§4.9) | final after close (D-136) |
-| server `ingest::foreign_reference` | payload ids must be the author's | also relation ends, composition parts, remap members, exclusions, `follow_layers` | D-119 |
+| server `owner::foreign_reference` | payload ids must be the author's | also relation ends, composition parts, remap members, exclusions, `follow_layers` | D-119 |
 | server `ingest::accept_op`, `store_and_project` | ingest order | gate `upgrade_required` (§11.1); held fold after insert (§8) | D-123 ownership checks inside the restore window |
 | core `handover.rs` `delivered_at`, `last_fronted`, `acked`; server `handover.rs` `body_intervals` | next-switch delivery, last here, non-author acknowledgment | held-filtered effective Body intervals, exact `front`/`cocon` layers; authors and acknowledgers lineage-read as records | D-132 delivery times; no relation/blend equivalence grants an acknowledgment; no new layer purpose implied |
 | server `feeds.rs` `Fronts::any` | own/revealed `fronting:` filter | own held-filtered stage 2 history, lineage-read authors; other accounts' released views only | D-069 exact `front` layer, no `shown`/`present` inference |
@@ -698,7 +698,7 @@ sending a reply; a mapping with no unique eligible member supplies no suggestion
 All in the account's own `account:` scope. "Plain" and "sealed" are ENCRYPTION §2's classes; every
 field the server's stages read is plain. Unless said otherwise, ingest validation is
 `op::validate_new` (core, run by every client too) plus the server's ownership checks
-(`ingest::foreign_reference`, extended to every id below: D-119).
+(`owner::foreign_reference`, extended to every id below: D-119).
 
 | Record | Payload | Merge, and why it converges | Validation at ingest | Classes |
 | --- | --- | --- | --- | --- |
@@ -706,8 +706,8 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `relationship.set` v2–v3 (entity: the row) | sparse: `ends` (≤ 32 `{role: from/to/peer, kind, id}`), `since_at`, `until_at`, `certain` (bool), `priority` (int or null = the type's), `condition` (§9.2, the presence subset, reserved v2), effect overrides (same keys as the type; v3 adds explicit `"inherit"` wire reset per effect / direction / purpose, §5.2), `supersedes` (a row id); and, only for rows with no v1 form and with `form: "v2"` (§3.1), `type_id`, `note`, `to_label`, `visibility` | LWW-F per field; `ends` as a whole (Dual membership changes use fresh rows, §5.4.1; explicit legacy Contains link target persisted separately from migrations, §3.6) | every end id is the author's own (effects are intra-account; a relation to another account's member stays v1 and descriptive); end kinds allowed by the type; directional types need a `from` and a `to`, symmetric ones `peer` only; `since_at` < `until_at`; condition ≤ 64 nodes, depth ≤ 8; `"inherit"` allowed only on v3 (refused on v2 and on `reltype.set`). Not refused at ingest: exclusivity, reciprocity, settling (the resolver decides them the same everywhere, §1.6, §5.3) | all plain; `note`, `to_label` sealed (Audience `visibility`), as v1 |
 | `member.set` v2 | `composition`: §6.2 (empty `parts` un-blends from its `since_at`; null is refused, having no `since_at`) | **not** plain LWW-F: one version per `since_at`, the greatest (HLC, smaller op id) winning within it; the version in force at t is §6.2's fold, so a later technical edit of an earlier period never replaces a later one | parts are own members; ≤ 64; `share_pm` 1–1000, sum ≤ 1000; no part is the member itself | plain |
 | `state.set` v2 | `composition` (forms `state`, `preset`) | as `member.set` | as `member.set` | plain |
-| `front.change` v2 (I2; entity: the front) | v1 `history_only` single-layer presence action carrying `replaces` (≤ 100 `held:` item ids, §8.5); frozen at step 2 | TL (SYNC §5.6); stays out of every fold until selected by a `replaced` resolution (§8.1, §8.5) | `history_only` must be true; `replaces` non-empty ≤ 100 valid `held:` ids; single-layer v1 entry shape only (I6 fields refused on v2); subjects owned (`fronts::write_denied`) | plain; `note` sealed (Private) |
-| `front.change` v3 (I6; entity: the front) | v1 actions with v3 entries `{subject_type, subject_id, layer_id, layer_ids?, is_primary, blend_id?, annotation?}`; `remove` takes `layer_ids?`; `resume` takes `layer_id?`; every presence action takes `break_locks`, `break_stuck` (bools); a `history_only` change may also take `replaces` (held item ids, §8.5) | TL (SYNC §5.6) with write-ordered controls, as v1 (FRONTS "Event contract"); v3 semantics in §7.1 | `front_history::validate_new` extended: `layer_ids` 1–16 unique, first = `layer_id`; `blend_id` an own state; `annotation` a string ≤ 200 (readers check an envelope's length); `replaces` only with `history_only`, ≤ 100 `held:` ids; subjects owned (`fronts::write_denied`) | plain; `note`, `annotation` sealed (Private) |
+| `front.change` v2 (I2; entity: the front) | v1 `history_only` single-layer presence action carrying `replaces` (≤ 100 `held:` item ids, §8.5); frozen at step 2 | TL (SYNC §5.6); stays out of every fold until selected by a `replaced` resolution (§8.1, §8.5) | `history_only` must be true; `replaces` non-empty ≤ 100 valid `held:` ids; single-layer v1 entry shape only (I6 fields refused on v2); subjects owned (`owner::foreign_front`) | plain; `note` sealed (Private) |
+| `front.change` v3 (I6; entity: the front) | v1 actions with v3 entries `{subject_type, subject_id, layer_id, layer_ids?, is_primary, blend_id?, annotation?}`; `remove` takes `layer_ids?`; `resume` takes `layer_id?`; every presence action takes `break_locks`, `break_stuck` (bools); a `history_only` change may also take `replaces` (held item ids, §8.5) | TL (SYNC §5.6) with write-ordered controls, as v1 (FRONTS "Event contract"); v3 semantics in §7.1 | `front_history::validate_new` extended: `layer_ids` 1–16 unique, first = `layer_id`; `blend_id` an own state; `annotation` a string ≤ 200 (readers check an envelope's length); `replaces` only with `history_only`, ≤ 100 `held:` ids; subjects owned (`owner::foreign_front`) | plain; `note`, `annotation` sealed (Private) |
 | `front.define` v2 | `follow_layers`: sparse `{<layer id>: {front, layer} or null}` | LWW per key (clock `follow:<layer id>`), as `purpose_layers` | own fronts (Body is the account id); no link to itself; cycles accepted (held by the resolver if they don't settle) | plain |
 | `front.lock` (new; entity: the front) | `{subject_type, subject_id, layer_id, strength: none/lock/stuck}` | LWW per (front, subject, layer) by HLC, the smaller id winning an equal clock (canonical, like `front.review_resolve`) | subject owned; values | plain |
 | `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced/erase, by?: [op ids]}` (`erase`: D-262, §8.7) | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
@@ -779,13 +779,13 @@ discarded, reversed), not by every switch.
   counting a holder giving the handle up in this same plan); (2) over the entries left, net handle counts are computed and while any
   member exceeds 5 the last entry in plan order adding to an over-limit member is dropped
   (`unprocessable`) and the counts are made again; (3) in one savepoint all removals are
-  written and then all additions, in plan order, each op judged by `ingest::refusal_of` and stamped
+  written and then all additions, in plan order, each op judged by `access::write::judge` and stamped
   strictly above its own member's fresh `handles` clock and never below `at`; (4) a non-transient write
   refusal or failure rolls back the savepoint, records that entry's code and restarts without it (a
   transient error still fails the push); (5) a half lost in a restore rebases on its member's current
   list and stamps strictly above that member's clock, never taking the other half's stamp.
 - Every other entry (`member.archive`, `group.add_member`, Trash) stands alone: judged as a pushed op
-  (`ingest::refusal_of`) and stored in a savepoint of its own before the next is judged. What can't be
+  (`access::write::judge`) and stored in a savepoint of its own before the next is judged. What can't be
   made is recorded by code: `gone` (no such member or group in this account, or a deleted group),
   `deleted` (a deleted member archived or added to a group), `taken`, `id_taken` (another op has the
   derived id), else `unprocessable`. Only a lock or a full disk fails the push, which is sent again.
@@ -1769,8 +1769,8 @@ through stages 1–4, natively, from `identity_cache`:
 
 | Server path | Uses |
 | --- | --- |
-| `perms::private_chat` (D-098 speaking) | `ChatPolicy.speakers` (`act`, exclusions, lineage) |
-| `perms::write_denied` in a space chat with an explicit exclusion (D-264) | `ChatPolicy.speakers` (exclusions only: no speaker list) |
+| `access::identity::speaker_denial` (D-098 speaking) | `ChatPolicy.speakers` (`act`, exclusions, lineage) |
+| `access::write::judge` in a space chat with an explicit exclusion (D-264) | `ChatPolicy.speakers` (exclusions only: no speaker list) |
 | `activity.rs` `member_dm` pings, title, `reply_as` | `ChatPolicy.kept`, `present[chat_alerts]` at the message's time |
 | `access::read::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions (D-098 chats and D-264 space chats) |
 | `activity.rs` notifications to our account for a D-264 space chat | none while an excluded member is here (recorded `here`, §5.7) |
@@ -1778,7 +1778,7 @@ through stages 1–4, natively, from `identity_cache`:
 | `profiles` (`Viewer`, `members`, `relationships`) | blend audiences, lead halves (`one_shown_external(r, Surface::Directory)`), relations only with every end visible |
 | `CurrentView::audience` (`access::item`; message `members` audiences) | `access::audience`: lineage, then `see_messages` (D-265); recorded front/cocon match unchanged |
 | `polls::recount` | merged groups |
-| `ingest::foreign_reference`, `fronts::write_denied` | ends, parts, remap members, exclusions, layer links are own |
+| `owner::foreign_reference`, `owner::foreign_front` | ends, parts, remap members, exclusions, layer links are own |
 
 The server never runs stage 5 and never reads a sealed field.
 

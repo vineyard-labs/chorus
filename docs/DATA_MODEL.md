@@ -1136,17 +1136,17 @@ the other keys.
 
 ### 4.4 Channel and space permissions: the rule (D-047, M5.10, D-133)
 
-One rule, `chorus-server/src/perms.rs::can_sql` (and `can_space_sql` for the whole-space
+One rule, `chorus-server/src/access/rights.rs::can_sql` (and `can_space_sql` for the whole-space
 permissions), is spliced into every server path that decides
-what an account may see or do in a space: writes (`perms::write_denied`, from `ingest::accept`),
+what an account may see or do in a space: writes (`access::write::judge`, from `ingest::accept`),
 sync fan-out and catch-up (`crate::access::read::op_visible_to` and the batched `visible_digest`), the REST
 message reads, search, blobs, author cards and notification recipients. Before any of it, a
-write must stay in its own space (`perms::foreign_space`, for everyone including the owner): the
+write must stay in its own space (`access::write::owner::foreign_space`, for everyone including the owner): the
 channel, message or thread parent an op names, and a `channel.create`'s `space_id`, belong to the
 op's `space:` scope; and the members a message, reaction or post speaks as (`authors`, segment
 `authors`, `member_id`, the envelope's `member_id`) are the author account's own or not yet known
-(`ingest::foreign_speaker`); and a message or attachment stays its creator's: no other account
-sets an attachment's fields or re-creates an existing id (`ingest::foreign_item`). The pure rule is
+(`owner::foreign_speaker`); and a message or attachment stays its creator's: no other account
+sets an attachment's fields or re-creates an existing id (`owner::foreign_item`). The pure rule is
 `chorus_core::perms` (`resolve`, `can`, `allowed`, `base`, `PERMISSIONS`, `SPACE_ONLY`), which the
 clients call through wasm/UniFFI (`spacePerms` / `space_perms`) to hide controls; the server's SQL is
 property-tested against it (`tests/permissions.rs`) and `fixtures/perms/` pins it.
@@ -1164,7 +1164,7 @@ allow; a space-only permission resolves from the space levels alone and needs no
 2. The space's owner, an `admin`, and any participant of a `dm` space: everything.
 3. The channel's override for the account.
 4. An account that isn't a present member of the space gets nothing more — a **guest**. Allowing a
-   guest `view` gives them the space's scope (`scope_access`, `perms::refresh_guest`), but only that
+   guest `view` gives them the space's scope (`scope_access`, `access::scope::refresh`), but only that
    channel's ops sync to them (plus `space.create` and `space.set`, so they can name it). Removing
    the last `view` removes the scope. Space-level overrides never reach a guest.
 5. Then, most specific first: the space's override for the account, the channel's for its role, the
@@ -1187,16 +1187,16 @@ for what they carry; `message.pin`/`unpin` need `pin`;
 other `message.*` need `view` on your own message and `manage` on someone else's, except
 `message.edit`, which only the message's author may send (D-073); `reaction.*`
 needs `react`; `read.*` needs `view`. Outside the internal space, a channel whose `member_ids`
-name some of the author account's members is a private chat (D-098, `perms::kept_answer`; a thread
+name some of the author account's members is a private chat (D-098, `access::identity::kept`; a thread
 uses its parent's channel): that account's `message.send`/`forward`, edit segments and
 `reaction.*` may only speak as those members; `member_ids` may only name members of accounts in
 the space; and a `channel.set` or repeated `channel.create` against an existing channel may change only the author account's own entries in it. Existing channels keep their create-only structural fields (`space_id`, `kind`, `parent_message_id`); ingest checks their stored scope rather than trusting the incoming scope. This
 applies to the owner too. A refused op is acked `forbidden` with the reason. A join written by an
 account allowed to `invite` (the owner, an admin, or by override) grants the joiner the space's scope.
 
-**History before joining** (`history`, D-133): `visibility::visible_message_sql` (and so sync
+**History before joining** (`history`, D-133): `access::read::shared_message_sql` (and so sync
 fan-out, catch-up and the digest, REST message reads, polls, receipts and author cards) and the
-search view (`access::read::CurrentView`, formerly `search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
+search view (`access::read::CurrentView`, formerly `search_view`: search hits, context, blobs) also require `access::item::history_sql`: the
 message is the account's own, or the server received it (`message.received_at`) at or after a floor
 of the account's. A present member's floor is `space_member.joined_at` — the earliest join received
 after its latest leave, so a rejoin counts from the rejoin — and none with `history`. An account let
@@ -1205,7 +1205,7 @@ earliest `view` grant received after the latest removal, so a new grant counts f
 and none when that override allows `history`. Someone who is both keeps the earlier floor (Q54). An
 unknown time gives no floor to pass (fails closed). A message in a thread follows its parent too, and a thread under a hidden message
 is hidden. Ingest refuses reactions, replies, forwards, threads and votes on a message the author
-can't read this way (`visibility::message_accessible`). A message sent offline before the join but
+can't read this way (`access::write::target::message_accessible`). A message sent offline before the join but
 received after it counts as after: the server's clock is the only one it trusts here.
 
 ### 4.5 Special channels: Handover and Notes to ourselves (D-132, D-162)
@@ -1224,15 +1224,15 @@ Trash restores.
   clients show it only as the Notes row, D-093). A role the space has ever had, a deleted channel
   included, is never made again, and ordinary channels (whatever their name) are left alone. See
   D-162.
-- **Rules at ingest** (`perms::special_denied`, for every author, the owner included): `special`
+- **Rules at ingest** (`access::write::rules::special_denied`, for every author, the owner included): `special`
   only on a new text channel (never a thread) in an `internal` space, by the space's owner; at most
   one **live** (not deleted) channel of each role per space (a second `channel.create`, or a
   `channel.restore` while another is live, is refused: clients offer Restore, not a new one); the
   role is create-only (`channel.set` can't carry it; a repeated `channel.create` can't give an
-  existing channel a role or take it away, `perms::foreign_space`).
+  existing channel a role or take it away, `owner::foreign_space`).
 - **Never shared out.** `channel.set_permission` on a special channel is refused, and nobody but
   the owner joins an internal space (`space.join` naming another account there is refused). The
-  view rule (`perms::can_sql`, so sync, catch-up, digests, search, REST reads, blobs, notifications
+  view rule (`access::rights::can_sql`, so sync, catch-up, digests, search, REST reads, blobs, notifications
   and receipts) gives a special channel to its space's owner only, whatever any override or
   membership says.
 - **Handover.** `message.send` may carry `handover: {deliver, checklist?}` only in the `handover`
@@ -1242,7 +1242,7 @@ Trash restores.
   from the owner, on a live handover in a `handover` channel, as one of its own live members, and a
   tick only for an item the checklist has. Projected to `handover_ack` and `checklist_item_state`
   (core rows keyed `<message>|<member>` and `<message>|<item>`); they sync only where the message
-  does (`visibility::visible_with`). Delivery, unread, the checklist and "last fronted" are pure
+  does (`access::read::visible_with`). Delivery, unread, the checklist and "last fronted" are pure
   functions of those rows and the Body front's folded history (`chorus_core::handover`,
   `fixtures/handover/`).
 - **Notes.** No payload of its own: its tag chips read `#tags` from the text

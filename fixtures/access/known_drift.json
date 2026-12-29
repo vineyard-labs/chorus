@@ -14,7 +14,7 @@
     "area": "write_hold",
     "tracking": "D-446",
     "kind": "over_denial",
-    "rule": "ingest scope_writable (G1) runs before unproven_blob hold (G0) pre-1b",
-    "summary": "Before Slice 1b reorders write gates strictly G0->G8, ingest rejects unwritable scope (`forbidden`, retry=false) before checking unproven blob holds (`blob_pending`, retry=true)."
+    "rule": "ingest scope_writable (G1) runs before unproven_blob hold (G0)",
+    "summary": "`write::judge` keeps the order ingest had (stage C moved the checks and changed no answer): it rejects an unwritable scope (`forbidden`, retry=false) before checking unproven blob holds (`blob_pending`, retry=true)."
   }
 ]

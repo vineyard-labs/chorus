@@ -5538,8 +5538,8 @@ which is what moving servers needs.
 | Job | Reads (plain) |
 | --- | --- |
 | Ownership at ingest (D-119, D-123) | op scopes and entity ids, payload ids (`member_id`, `field_id`, attachments, `profile_member_id`, relationship targets), `authors` |
-| Permissions (`perms.rs`, D-047, D-133, D-160) | roles, overrides, `attachments` non-empty, `poll` present, `visibility` |
-| Delivery (`visibility.rs`, SYNC §4.2) | scopes, channels, `visibility`, threads, `joined_at`, history |
+| Permissions (`access::rights`, `access::write`, D-047, D-133, D-160) | roles, overrides, `attachments` non-empty, `poll` present, `visibility` |
+| Delivery (`access::read`, SYNC §4.2) | scopes, channels, `visibility`, threads, `joined_at`, history |
 | Delayed and fuzzed reveals (NOTIFICATIONS §2–§6) | front ops' structure, ceilings, buckets, `notify_policy`, prefs listed in §2.2 |
 | Poll tallies, closes, nudges (D-086, D-136) | option ids, choices, times |
 | Statistics | UTC intervals only; local-day boundaries and aggregation move to devices (§2.5, D-343) |
@@ -5849,7 +5849,7 @@ another.
   the space's applied epoch 1's: it was written before the space had epochs. In a space with an
   applied epoch 1 an old message op takes the key of the message it belongs to, never its own:
   in a shared space or DM, when the message is **public** as the server reads it
-  (`PUBLIC_MESSAGE_SQL`, `visibility.rs`: its visibility null or `all`, and not in a thread under
+  (`PUBLIC_MESSAGE_SQL`, `access::item`: its visibility null or `all`, and not in a thread under
   a message that isn't), its author's history key covering the message's `received_at` (History
   keys, below); otherwise the author's current `P`: an aside, a members-only message, one in a
   thread under either, and every old message of an internal space (D-513: before its first guest

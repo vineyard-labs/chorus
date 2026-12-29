@@ -149,8 +149,8 @@ stay where they are.
 G0 Shape → G1 Standing → G2 Reach → G3 Chain → G4 Item → G5 Ownership → G6 State → G7 Identity → G8 Right
 ```
 
-The first gate that denies gives the answer. The order is today's (`ingest::accept` then
-`perms::write_decision` on D3 `95b0a0c6`), written down:
+The first gate that denies gives the answer. The order is D3's (`95b0a0c6`), written down;
+`access::write::judge` keeps it (§4.1):
 
 - **G2–G4 first**: nothing about a hidden thing (its state, its author, its speakers, its depth)
   can be learned before the subject may know it exists (D-271, r6 Hydrogen 4, r7 Opus 5).
@@ -162,7 +162,7 @@ The first gate that denies gives the answer. The order is today's (`ingest::acce
   sending into an archived chat gets D-271's `chat_read_only` with its reason, never "you don't
   have the send permission" or D-264's "closed to some of your members" (D-271's text says so).
 - **G8 Right last**: the action's own permission bit and action rules, restore included (today
-  `restore::allowed` runs after `write_decision`).
+  `restore::allowed` runs last in `judge`).
 
 **The top level only narrows.** Alternatives live inside a gate (owner *or* admin *or* an account
 override); no gate's answer can turn another gate's `Deny` into `Allow`. §2.14 lists every current
@@ -192,11 +192,11 @@ whatever G2–G4 say, plus the blobs it uploaded or holds; never another account
 - **Restore replay** (D-057, D-123: the window is open and the op is `preserved`, carrying its
   original `account_id` and `occurred_at`): G0 with `op::validate` and without `subject_mismatch`
   plus its account-entity ownership; G1's scope writability for the **original** author; G5's
-  same-space and reference checks (`foreign_scope`, `foreign_reference`, `related_write_allowed`).
+  same-space and reference checks (`foreign_scope`, `foreign_reference`, `replay_refusal`).
   Holds, create-only, authorship and G6–G8 are skipped, as today: a replayed op was judged when first
   written, and refusing it now would lose data. **A refusal of a skipped gate is skipped with the
   gate** — a reach, state, speaker or right rule that denied live is not asked again
-  (`perms::WriteDenial::live`, `perms::replay_refusal`) — while a refusal that stands in both modes
+  (`WriteDenial::live`, `owner::replay_refusal`) — while a refusal that stands in both modes
   (G0, G1, G5) stands. Replay is a named mode of `judge_write`.
 
 **D-488 (pending enforcement).** For an unseen protected replay, G1 will also require verified
@@ -209,7 +209,7 @@ reference evaluator must agree on the protected forms and dispositions in the
 **The two refusal classes (round 10).** Every refusal the server builds on the write path names its
 class where it is built: `WriteDenial::standing(StandingSite::…)` (G0, G1 or G5: asked in live
 *and* in a replay) or `WriteDenial::live(LiveSite::…)` / `live_if(preserved, LiveSite::…)` (a rule
-a replay skips). The site enums are the registry: one `refusal_sites!` list in `perms` declares each
+a replay skips). The site enums are the registry: one `refusal_sites!` list in `access::write::denial` declares each
 site once with its class, `WriteDenial` is sealed (a private field) so nothing else can build one,
 ingest turns a denial into an ack in one place (`ingest::denial_ack`), and a §6.5 scan fails on an
 unclassified constructor, a `WriteDenial { … }` literal or a bare `AckResult::err` anywhere else.
@@ -220,38 +220,40 @@ are **raw**: the live suppressions that answer a hidden target's space as unknow
 channel of another space is refused "in another space", as the reference's
 `check_foreign_space`/`check_foreign_scope` refuse it.
 
+In the table, `owner`, `target`, `rules` and `poll` are the modules of `access::write`.
+
 | Site | Class | Server rule | Reference rule |
 | --- | --- | --- | --- |
 | `Validate` | standing G0 | `op::validate` (`validate_new` live) | `g0_write_shape` `validate` |
-| `ForeignSpeaker` | standing G0 | `ingest::foreign_speaker` | `check_foreign_speaker` |
-| `FrontOwnership` | standing G0 | `fronts::write_denied` | `check_front_write_ownership` |
+| `ForeignSpeaker` | standing G0 | `owner::foreign_speaker` | `check_foreign_speaker` |
+| `FrontOwnership` | standing G0 | `owner::foreign_front` | `check_front_write_ownership` |
 | `RelationshipTarget` | standing G0 | `profiles::relationship_write_allowed` | `check_relationship_target` |
 | `HandleConflict` | standing G0 | `handles::refused` (collision and `valid_claim`) | `check_handle_conflict` (both, since round 10; one text, `handles::INVALID_CLAIM`) |
-| `ForeignReference` | standing G0 | `ingest::foreign_reference` | `check_account_entity_refs` (relationship `type_id` since round 10) |
+| `ForeignReference` | standing G0 | `owner::foreign_reference` | `check_account_entity_refs` (relationship `type_id` since round 10) |
 | `KeyShape` | standing G0 | `keys::shape` (E2a: a key record's shape, D-504's algorithm checks first) | `g0_write_shape` `key_shape` (the same core `keys::records::shape`) |
-| `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
+| `ScopeWritable` | standing G1 | `access::scope::can_write`/`can_access` | `g1_write_standing` |
 | `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
 | `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
 | `ServerOnlyMarker` | standing G1 | a `remap.unpacked` from a device (D-548; a preserved restore copy of the server's own passes); a held change's marked tombstone from anyone (IDENTITY §8.7) | `g1_write_standing` `server_only_marker` |
-| `SealGate` | standing G1 | `accounts::gate_of` (`Gate::Seal`) in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
+| `SealGate` | standing G1 | `accounts::gate_of` (`Gate::Seal`) at the top of `write::judge`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
 | `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
-| `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
-| `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
-| `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
+| `ForeignScope` | standing G5 | `owner::foreign_scope` (raw in a replay) | `check_foreign_scope` |
+| `ForeignSpace` | standing G5 | `owner::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
+| `ReferPrivate` | standing G5 | `owner::replay_refusal` | `g5_replay_checks` `refer_private` |
 | `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
 | `HeldErase` | standing G5 | `ingest::erase`: "Delete forever" of what is not the account's, and a restore copy of one where it was not deleted; live, what `admit_erase_group` refuses (IDENTITY §8.7) | `g5_replay_checks` `delete_forever`, the part that needs no ledger |
-| `LevelGate` | live | `accounts::gate_of` (`Gate::Level`) and `accounts::below_level_may_push` in `ingest::accept_op`, beside `SealGate` (IDENTITY §11.2, D-185, D-528); also `held::waits_for_held_review` there, which with held review off judges a restore replay too (D-556) | `below_level`, `below_level_may_write`, top of `eval_write` |
+| `LevelGate` | live | `accounts::gate_of` (`Gate::Level`) and `accounts::below_level_may_push` at the top of `write::judge`, beside `SealGate` (IDENTITY §11.2, D-185, D-528); also `held::waits_for_held_review` there, which with held review off judges a restore replay too (D-556) | `below_level`, `below_level_may_write`, top of `eval_write` |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
-| `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
-| `TargetHold` | live | `perms::target_hold`'s permanent half | `apply_hold_rule` (G2–G4) |
-| `PreRelatedChannel` | live | `perms::pre_related_channel_denial` | `g2_to_g4_write_targets` |
-| `RelatedReach` | live | `visibility::related_write_refusal` | `g2_to_g4_write_targets` |
-| `WriteDecision` | live | `perms::write_decision` (bar its G5 pair) | G4, `g6_state_write`, `g7_identity_write`, `g8_right_write` |
-| `ReadOnly` | live | `perms::read_only` (D-271) | `g6_state_write` |
+| `ForeignItem` | live | `owner::foreign_item` | `check_foreign_item_owner`, `!preserved` |
+| `TargetHold` | live | `target::target_hold`'s permanent half | `apply_hold_rule` (G2–G4) |
+| `PreRelatedChannel` | live | `target::pre_related_channel_denial` | `g2_to_g4_write_targets` |
+| `RelatedReach` | live | `target::related_write_refusal` | `g2_to_g4_write_targets` |
+| `WriteDecision` | live | `rules::write_decision` (bar its G5 pair) | G4, `g6_state_write`, `g7_identity_write`, `g8_right_write` |
+| `ReadOnly` | live | `access::state::of` (D-271) | `g6_state_write` |
 | `RestoreAllowed` | live | `restore::allowed` (D-053) | `g8_right_write` |
-| `PollVote` | live | `polls::vote_denied`/`close_denied` | `g8_right_write` |
-| `PollNudge` | live | `polls::nudge_denied` | `g8_right_write` |
+| `PollVote` | live | `poll::denied` (vote, close) | `g8_right_write` |
+| `PollNudge` | live | `poll::denied` (nudge) | `g8_right_write` |
 | `EmojiName` | live | the emoji name pre-check | `g8_right_write` (emoji name); a replayed collision is stored and renamed to the first free `name_2` (D-485) |
 | `ReplacesErased` | live | `ingest::erase::replaces_erased`: a placement for a change deleted for good (IDENTITY §8.7) | `g5_ownership` `replaces_erased` |
 
@@ -259,11 +261,11 @@ Not refusals, and outside the registry: the holds (`WriteDenial::hold`, `blob_pe
 all live-only), the D-167 suspension hold (a device push of a suspended account waits, in both
 modes), and `ingest::unprocessable` (the projection could not apply an op the gates allowed).
 
-Every site after the two version gates is asked by one function, `ingest::refusal_of` (D-548, 2026-12-24):
-`judge` calls it before it stamps and stores, and the server's unpack of a remap's plan will ask
-each entry through it. A new check goes there, in its place in the order; the table test
-`refusal_of_answers_as_judge_did` pins each row's answer and the order of six pairs of sites. One
-answer is `judge`'s own, right after it: whether a "Delete forever" may be taken
+Every site is asked by one function, `access::write::judge` (since ACCESS-1b stage C, 2026-12-29; D-548's
+`ingest::refusal_of` was its middle). Ingest calls it once, after op-id idempotency and before it stamps and
+stores, and so does the server's unpack of a remap's plan, for each entry. A new check goes there, in its place
+in the order; the table test `judge_answers_as_accept_does` pins each row's answer and the order of six pairs of
+sites. One answer is ingest's own, right after it: whether a "Delete forever" may be taken
 (`ingest::admit_erase_group`), which needs the op's whole unit. With `HeldErase` and `ReplacesErased`
 there are 34 sites, 20 standing.
 
@@ -339,9 +341,9 @@ G0 reads the payload and the op's own scope; it never looks at a message or chan
   `target_type`/`target_id`, a read mark's `message_id`), no fallback; a payload id that disagrees
   is `bad_request` (`op::subject_mismatch`, D-123). Historical ops are judged by their entity.
 - **Ownership of account entities** (D-119): a member, group, field, state, follow, bucket, list or
-  feed lives in its first scope (`ingest::foreign_scope`; for message and channel entities the same
+  feed lives in its first scope (`owner::foreign_scope`; for message and channel entities the same
   check runs in G5); payload ids of other accounts' members, fields and attachments are refused;
-  front writes are `account:<author>` with owned subjects (`fronts::write_denied`; a `remove` of a
+  front writes are `account:<author>` with owned subjects (`owner::foreign_front`; a `remove` of a
   foreign subject is allowed); relationship targets (`profiles::relationship_write_allowed`); handle
   claims (`conflict`); a blob hash needs having it, else `Pending(blob_pending)`.
 - **Damaged rows fail closed**: NULL `space_id`, a thread with no `parent_message_id`, a missing
@@ -440,7 +442,7 @@ reference): every hop in the starting channel's space, no repeated channel, at m
 | --- | --- | --- |
 | reaches the root, all ancestors pass | pass | pass |
 | an ancestor hidden from the subject (fails `item_ok`) **or** never seen | `Unknown` | the hold rule (§2.3): one answer for both, for every write kind |
-| an ancestor **erased** (its creating op is in the log, purged: `perms::target_erased`) | `Unknown` | pass to G6 if G2 passed on the recorded root and the erased message passes the aside, token and history parts of `item_ok` on its kept fields; G6 refuses with "The message this thread belongs to was deleted" |
+| an ancestor **erased** (its creating op is in the log, purged: `chain::message_erased`) | `Unknown` | pass to G6 if G2 passed on the recorded root and the erased message passes the aside, token and history parts of `item_ok` on its kept fields; G6 refuses with "The message this thread belongs to was deleted" |
 | damaged (NULL ids, cross-space, cycle, too deep) | `Unknown` | `Unknown` (the hold rule) |
 
 D3's `WalkOutcome::MissingParentMessage` covers erased and not arrived; `access/chain.rs` splits it
@@ -464,12 +466,12 @@ Run only on targets that passed G2–G4 (§2.3 answers the others):
   "in another space" when public and "that item is private" when not).
   Exact retries are answered by op id first. A channel's `space_id`, `kind`, `parent_message_id`,
   `special` and root never change.
-- **Same space**: a target in another space is refused (`perms::foreign_space`); a message or
-  channel entity in another scope (`ingest::foreign_scope`); payload message ids of another account
+- **Same space**: a target in another space is refused (`owner::foreign_space`); a message or
+  channel entity in another scope (`owner::foreign_scope`); payload message ids of another account
   (`foreign_reference`).
 - **References (`refer`)**: `reply_to` and `forward_of_id` must name a message the author may
-  `fetch` (`view` included, closing D3's `related_write_allowed` drift where `view` was skipped); a
-  hidden or never-seen one takes §2.3.
+  `fetch` (`view` included); a hidden or never-seen one takes §2.3, for an owner or member too (since
+  ACCESS-1b stage C).
 - **Authorship**: only the author edits a message (D-073). Deleting your own message needs only
   `view`; deleting others' needs `manage` (G8). Moderation targets passed G2–G4 for the moderator, so
   another account's aside is `Unknown` (r6 Astra 8).
@@ -517,7 +519,7 @@ the subject's own members:
 - **Restore** (`message`, `post`, `member`, `group`, `channel`): the creator or the latest deleter
   (`chorus_core::restore::allowed`), never the owner or a moderator by role; here, after G6, as today.
 - Space ops: `space.*` other than the below need owner or admin, **and DM participants may not**
-  (`perms.rs` on D3); `space.leave` of yourself: any present member except the owner and never in an
+  (`rules::write_decision`); `space.leave` of yourself: any present member except the owner and never in an
   internal space; `space.join` of another account: `invite` (admins have it) and a follow connection
   to them (`spaces::connected`), shared spaces only; `space.join` on an internal space: never by
   anyone but its owner; `space.set_sharing`: any present member of a **shared** space (D-133).
@@ -595,7 +597,7 @@ shows parts' posts only on its own devices (D-452). Feeds, lists, relationships,
 | Guests of one channel | D-047, D-160 | G2 | W |
 | Guests see from when they were let in, unless allowed history on the channel (+ earliest floor when joining without `history`) | D-454 (Q49, Q54) | item rule | W (channel `history` for guest floor; earliest floor) |
 | Owner, admins, DM participants | D-047, D-160 | G2, G8 | W |
-| DM participants never change `space.*` | `perms.rs` | G8 | |
+| DM participants never change `space.*` | `rules::write_decision` | G8 | |
 | Owner and admins read-only in closed chats | D-271 | G6 | |
 | Only the author edits; `manage` moderates; `refer` checks `fetch` | D-073 | G5, G8 | |
 | Restore by creator or latest deleter | D-053, `restore.rs` | G8 (after G6, as today) | |
@@ -772,7 +774,8 @@ them.
 ### 4.1 The module
 
 `crates/chorus-server/src/access/`, the only place in the server that answers an access question.
-Every name in the right column exists on D3 merge `d859c6f6`:
+The right column is where the answer used to be (names of D3 merge `d859c6f6`; `perms.rs`,
+`visibility.rs` and `ancestry.rs` are gone):
 
 | Question | One function / generator | Replaces |
 | --- | --- | --- |
@@ -784,11 +787,18 @@ Every name in the right column exists on D3 merge `d859c6f6`:
 | Does this op reach this reader? | `read::receives` (Rust, per op) and `read::receives_sql` (batched): one rule, two forms | `visibility::op_recipients` with `Chains`, `op_visible_to`, `visible_page`, `visible_digest_in`, `filtered_digest` |
 | Chat closed, kept, who may speak? | `identity::policy(conn, account, channel, now)` (§4.3) | `identity_load::chat_policy`, `chat_policy_after`, `perms::kept_answer`, `private_chat`, `attribution`, `chat_target` |
 | Chain state | `state::of` | `perms::read_only` |
-| May this write be accepted? | `write::judge(conn, session, op, mode, now)` | `perms::write_decision`, `foreign_space`, `special_denied`, `visibility::related_write_allowed`, `channel_accessible`, `message_accessible`, `polls::vote_denied`, `close_denied`, `nudge_denied`, the access parts of `ingest::accept` |
+| May this write be accepted? | `write::judge(conn, session, op, mode, now)` | `perms::write_decision`, `foreign_space`, `special_denied`, `visibility::related_write_allowed`, `channel_accessible`, `message_accessible`, `polls::vote_denied`, `close_denied`, `nudge_denied`, `fronts::write_denied`, the access parts of `ingest::accept` |
 | Notification: queue, deliver, payload | `notify::may(..., now)`, `notify::payload` | the access parts of `activity::on_op`, `recipients`, `poll_nudge`, `handovers_after_front`, `source_accessible_for_delivery`, `refresh_poll_nudge`, `process_due`; `post_alerts::still_deliverable` |
 | Export contents | `export::set` | the filters in `exports.rs`, `export_job.rs` |
 | Field scrubbing | `redact::row` | `messages::link_replies`, `CurrentView::card`, `spaces::names_hidden`, `author_avatar_visible`, `authors` |
 | Scopes held | `scope::refresh`, the only writer of `space:*` `scope_access` | `project.rs` space access, `perms::refresh_guest` |
+
+`write::judge` (stage C, 2026-12-29) holds the gates in their order and asks its four parts:
+`write::owner` (whose the entity, the scope and the named ids are), `write::target` (what the author may
+see, act on and refer to; §2.3's holds), `write::rules` (what it may do in a chat it sees) and
+`write::poll`; `write::denial` is the refusal type and its site registry (§2.2). Its `now` reaches
+`identity::policy`. A scan (§6.5) fails when anything but ingest and the remap unpacker asks `judge`, or
+anything but `judge` asks one of its parts.
 
 The version gate (ENCRYPTION §9.1, E2a) is **not an access rule**: it is a filter on the reading
 *device*, applied beside the access answer. Since the ACCESS-1b merge (2026-12-08) it lives in
@@ -808,8 +818,8 @@ item-rule part. No other module may hold either form.
 (c) `visibility::channel_accessible`/`message_accessible`; (d) `CurrentView::channel_visible`.
 Integration had a fifth (`CurrentView::kept_chat_uncached`, capped at 8); the D3 merge (`d3b8aec3`)
 already rewrote it over `ancestry::walk` as `CurrentView::kept_chat_visible` (sharing `kept_chat_rule`,
-capped at 32). Slice 1b folds (c) into `write::judge` and (d)/(e) into `read::message_sql`/`channel_sql`;
-(a) and (b) become the declared twin.
+capped at 32). Slice 1b moved (c) under `write::judge` (`write::target`) and (d)/(e) into `access::read`;
+(a) and (b) are the declared twin. All of them ask for a recorded root.
 
 `scope_access` keeps one writer: `access::scope` recomputes an account's `space:*` row whenever
 membership, roles or account overrides change (owner, present member, or guest with some `view`),
@@ -819,7 +829,9 @@ and the differential test checks it against the reference's reach (Neon 3.5).
 
 Appendix B lists every module and the `access/` function it calls, and the caller matrix (§6.5) has
 a row for each. Ingest calls `write::judge` once, after op-id idempotency; nothing else in ingest
-decides access. A guest gets a space's name from `read::space_sql`, never its member list (D3's
+decides access (`ingest::admit_erase_group` judges a unit, not one write: §2.2). A reader of many
+messages of one chat asks where the reader's history starts once (`item::channel_history_cutoff`:
+`messages::page`, `CurrentView`), not per row. A guest gets a space's name from `read::space_sql`, never its member list (D3's
 `spaces::accounts_in` returns it today: a leak for slice 1a).
 
 ### 4.3 Identity policy: D3's shortcut, then `identity_cache`
@@ -1314,21 +1326,21 @@ threads `now` through `identity::policy`.
   not read and one the log never saw get one account-scoped `unknown_parent` hold — a space-scoped
   post reaction holds for the space's owner or a present member and answers "no such message" for
   anyone else, the same pair `target_hold` gives a message. The server answers the same
-  (`visibility::post_readable` now distinguishes *unreadable* from *absent*, and
-  `perms::related_refusal_denial` makes both a hold). This changes user-visible behaviour for an
+  (`access::write::target::post_readable` now distinguishes *unreadable* from *absent*, and
+  `target::related_refusal_denial` makes both a hold). This changes user-visible behaviour for an
   honest offline reference (a quote or highlight of a post that has not arrived waits instead of
   failing), which the owner's brief for round 7 asked for; the round-7 report records it for the
   owner to confirm.
 - **Send destinations and channel ops.** A `message.send`/`forward` destination the log never saw
-  takes the send-permission text before the owner's shortcut (`perms::write_decision`), and an
+  takes the send-permission text before the owner's shortcut (`target::destination_hidden`), and an
   owner's `channel.*` write reaches the target rules for a channel the server placed in another
   space (the manage text, never a cross-space write), while a channel the log never saw keeps the
-  owner's shortcut so a create-then-set batch converges (§2.3's accepted create-only oracle). `perms::foreign_space` and
-  `ingest::foreign_scope` apply the reach-first rule (a channel it cannot see is not named as "in
+  owner's shortcut so a create-then-set batch converges (§2.3's accepted create-only oracle). `owner::foreign_space` and
+  `owner::foreign_scope` apply the reach-first rule (a channel it cannot see is not named as "in
   another space"), and the reference gains `Action::Speak` (G8's channel `send`), asked for a
   referenced send before the reference is judged, matching the server's
-  `perms::pre_related_channel_denial`.
-- **Poll parents.** `polls::close_denied` asks `can_act` right after loading the parent, before
+  `target::pre_related_channel_denial`.
+- **Poll parents.** `poll::close_denied` asks `polls::can_read` right after loading the parent, before
   authorship and scope, as vote and nudge already did.
 
 **Bounds.** A member, group, field or highlight row is the account's own payload id (D-119,
@@ -1346,8 +1358,8 @@ reasons).
   `hidden == unknown` for the server alone, then each half against the reference; before, a split
   was skipped whenever the reference made the same one, so two implementations agreeing on a leak
   passed (the new `Plant::SharedSplit` control plants exactly that and must fail). Only named slots
-  may differ: the D-446 first-scope slots are listed by kind and field in `PROBE_SKIPPED`, the
-  pre-1b `reply_to`/`forward_of_id` drift in `A4_ACCEPTED_SPLITS`, and a split is accepted only when
+  may differ: the D-446 first-scope slots are listed by kind and field in `PROBE_SKIPPED`, any
+  known drift in `A4_ACCEPTED_SPLITS` (the pre-1b `reply_to`/`forward_of_id` one is gone), and a split is accepted only when
   each half is explained by one of those entries on its exact
   condition. The derived pass records every `(kind, role, field)` it offers and fails at tier B if
   one never ran a pair.
@@ -1366,7 +1378,7 @@ reasons).
 - **D-480 sends hold.** A `message.send`/`forward` into a destination channel that is hidden or never
   seen is a live `unknown_parent` hold carrying the send text (§2.3's row), one answer for both
   halves, so an honest early-arriving send waits instead of being lost.
-- **Holds are live-only.** `perms::WriteDenial::hold(preserved, …)` is the one constructor of a
+- **Holds are live-only.** `WriteDenial::hold(preserved, …)` is the one constructor of a
   retryable denial; `target_hold` reads the mode itself, the reference-graph door passes a
   destination that only holds, and a §6.5 scan fails on an `unknown_parent` built anywhere else. A
   restore replay of a preserved post reference or of a send into a channel that is now hidden is
@@ -1377,14 +1389,14 @@ reasons).
 
 - **A permanent refusal of a skipped gate is skipped too.** §2.2 skips G2–G4, holds, authorship and
   G6–G8 in a replay, so the *refusal* of any of those gates is live-only; only G0, G1 and G5's
-  same-space and reference checks stand. `perms::WriteDenial::live(preserved, …)` is the second
+  same-space and reference checks stand. `WriteDenial::live(preserved, …)` is the second
   mode-reading constructor (with `hold`): the poll nudge's closed-poll, own-member, unreadable and
   no-such/erased-poll refusals all answer through it, and the reference-graph door
-  (`visibility::related_write_refusal`, the channel/item/reference/post reach checks) now returns
+  (`target::related_write_refusal`, the channel/item/reference/post reach checks) now returns
   before any of them in a replay. The one refusal a replay still asks there is the reference's
-  `refer_private`: `perms::replay_refusal` answers §2.2's G5 pair — `foreign_space` ("that
+  `refer_private`: `owner::replay_refusal` answers §2.2's G5 pair — `foreign_space` ("that
   channel/message is in another space") and a send's `reply_to`/`forward_of_id` naming another
-  account's message that is not public (§2.3's never-seen text, the named pre-1b drift) — in one
+  account's message that is not public (§2.3's never-seen text) — in one
   place, so a replay never re-decides a reach rule. `every_hold_site_answers_live_only` and the new
   `every_refusal_site_answers_like_the_reference_in_replay` compare the replay answer with
   `judge_write(..., Mode::Replay)` exactly (code, text, retry), and a row per site proves its live
@@ -1407,7 +1419,7 @@ reasons).
   (`handles::valid_claim`, one text `handles::INVALID_CLAIM`) and relationship-type ownership
   (`check_account_entity_refs`, the world's `relationship_types`). A preserved invalid claim or a
   `relationship.set` naming another account's type is refused on both sides in a replay.
-- **Replay's G5 checks are raw.** `ingest::foreign_scope` and `perms::foreign_space` take the mode;
+- **Replay's G5 checks are raw.** `owner::foreign_scope` and `owner::foreign_space` take the mode;
   their `channel_lacks_view`/`read_target_reachable` suppressions are live-only, so a preserved
   `channel.set` or `read.*` naming a hidden channel of another space is refused "that channel is in
   another space" on both sides (`reg_r9_restore_replay_hidden_foreign_channel_is_refused`); live
@@ -1481,17 +1493,21 @@ Slice 1a runs the test against today's server. Each difference:
 | Product change | D-453 (Q48), D-454 (Q49) + Q54 | listed as drift in 1a, removed by their own commits in 1c (D-454 removed 2026-12-29) |
 
 The list can only shrink: the test fails on any unlisted difference and on any listed one that no
-longer reproduces. Expected entries already known: guests see a space's member list
-(`spaces::accounts_in`, a leak), `related_write_allowed` skips `view` for `reply_to` (a leak),
-search reads the front through `api_data::current_front` rather than `present[access]` (to settle
-against IDENTITY §5.8), own messages after losing `view` (D-453), guest history (D-454).
+longer reproduces. Two entries are left (2026-12-29): own messages after losing `view`
+(`d453_own_message_visible`, until D-453 lands) and `pre1b_scope_before_unproven_blob`: the server says
+"you can't write there" before "that file isn't here yet", the reference the other way round. It tells
+nobody anything new, so stage C, which moved the checks without changing an answer, kept it.
 
-**Intended answer changes** (recorded as drift in 1a and removed in 1b):
-- **Visible to honest clients unless `ACCESS-core-deps` lands first (I-D3c, §2.3, §7):** `reply_to` /
-  `forward_of_id` naming an unarrived or hidden message takes §2.3 (`Pending(unknown_parent, 30 s)` for
-  space members, instead of passing `related_write_allowed`). Without core's `parent_state`/`pump` fix,
-  replying/forwarding your own uploading (`blob_pending`) or slow-mode-held message hits the 5-retry
-  cap in *Sync issues*; `ACCESS-core-deps` lands **before** slice 1b's ingest commit so it waits uncapped.
+**Intended answer changes** (recorded as drift in 1a, removed in 1b):
+- **`reply_to` / `forward_of_id` naming an unarrived or hidden message** takes §2.3
+  (`Pending(unknown_parent, 30 s)`, one answer for a hidden and a never-seen one, for the space's owner and
+  members too; it used to be stored). What an honest device sees: a reply to its own message that is still
+  uploading or held by slow mode waits behind it without a cap (`ACCESS-core-deps`); a reply to a message
+  neither the server nor the device has is sent again five times, then kept in *Sync issues* with its words
+  and "that message isn't here yet" (`sync_e2e::a_reply_waits_for_a_message_the_restored_server_lost`).
+- **Half-arrived and damaged chats** (stage C): on a message whose channel has not arrived only its author
+  writes, and public, aside and unknown are one answer; in a thread whose parent message is in another space
+  every write of the space's owner gets the damaged chain's refusal, whatever the foreign message is.
 - **Forged, damaged, or pre-D-463 inputs:** hidden polls are `Pending` like unknown ones (today "you
   can't vote on a poll you can't read"); writes into an unknown channel get the permission text (today
   "no such channel"); owner early reactions are held; D3's fifth read-only text ("This thread's chat
@@ -1527,6 +1543,8 @@ shape, which an alias or a wrapper would get past:
 | `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs` (formerly `identity_load.rs`), `access/notify.rs` (a closed chat cancels, a kept chat names its members), `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
 | `scope_access` writes | `access/scope.rs` |
 | `restore::allowed`, `subject_mismatch`, `message_subject` | `access/write.rs`, `access/subject.rs`, core |
+| `write::judge` | `ingest::accept_op`, `remap::plan::judged` |
+| `write_decision`, `slow_mode`, `target_hold`, `pre_related_channel_denial`, `related_write_refusal`, `replay_refusal`, `unproven_blob`, `foreign_front`, `poll::denied` | `access/write.rs` and its parts |
 | `audience_sql`, `bucket_assignment` in a read | `posts.rs`, `profiles.rs` until slice 4, then `access/journal.rs` |
 | clients: `member_ids`, `system_only`, `"mode"`, `chat_exclude` in access decisions | the client's access adapter only |
 
@@ -1536,7 +1554,8 @@ exemption. A rule about one predicate (space membership, the guest roster) allow
 **named functions** (`FnAllow`: file + function + reason), never a whole file, so a second copy in
 the same file still fails (1a review r3); membership rebuilt in Rust from the role row
 (`role(..).is_some()`) is its own rule. The **caller matrix** (`tests/access_callers.rs`) has one row per surface in Appendix B
-with a closure that drives it; the scan also lists every HTTP route, socket frame handler and job
+with a closure that drives it, and one per kind of write that names a message (hidden, aside, foreign and
+unknown ones answer alike, damaged chats included); the scan also lists every HTTP route, socket frame handler and job
 loop, and fails if one has no row.
 
 ### 6.6 Named regression cases
@@ -1737,7 +1756,7 @@ Each slice ships alone and leaves the server no worse; each maps to a row in `PR
 - **With purge (`ecf5a573`, D-457 amended + D-463):** already keeps `chorus_core::op::TOMBSTONE_KEYS` (`channel_id`, `reply_to`, `visibility` mode only with `{"mode":"all"}` for omitted public visibility, `thread_id`, `parent_message_id`, `space_id`; re-exported by `data_locations`); 1b reads purged parent `channel_id` from the op row.
 - **Slice 1a (`ACCESS-1a`) — reference + tests on merged tree:** `chorus-core/src/access/` (reference, `World::from_log`, `effects`), `access_differential.rs` via D3's public entry points (§6.1; synthetic then wall clock; full matrix every 3rd step, A.4 rotated every 4 steps, A.5 subset + ring-all/test wants), `access_damaged.rs`, named cases, `known_drift.json`, `tests/access_choke_point.rs` (extending `ancestry_invariants` + `chat_policy_choke_point`). First commit sets `ACCESS_CASES` (§6.2). Leaks fixed at once. No migration.
 - **Pre-1b core dependency fix (`ACCESS-core-deps`, closes I-D3c client half):** `ClientStore::parent_state` (`sync.rs`) evaluates the `Rejected > Pending > Unknown > Confirmed` lattice over `deps(op)` (a typed `(table, entity)` union: non-creating `op.entity()`/`op::message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`, `attachments`, `repost_of`/`quote.post_id`, own-account member targets and post-reaction `member_id`, excluding a creating op's own new entity), and `ClientEngine::pump` holds a dependent behind the op that creates what it names — in flight, held or still pending, keyed by `(table, entity)` and one round trip per level — plus server `app/sync.rs` transitive same-batch `held` propagation over those same `deps` when holding a creating dependent (`reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`, `reg_id3c_transitive_hold_3op`, `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`, each with a raw single-batch half). **Must land before slice 1b's ingest commit.**
-- **Slice 1b (`ACCESS-1b`) — one access module.** Move checks into `crates/chorus-server/src/access/` (§4.1), reads first and ingest (`write::judge`) last (after `ACCESS-core-deps`), threading `now` through `identity::policy`; `channel.root_channel_id` + `depth` migration with whole-subtree late fill (late thread `channel.create` and purged parent `channel_id` from op row); `access_callers.rs`; strict micro-benches and load gate (`1b ≤ 1a baseline + 5%`, §4.7).
+- **Slice 1b (`ACCESS-1b`) — one access module (done: stages A to C, 2026-12-29).** Move checks into `crates/chorus-server/src/access/` (§4.1), reads first and ingest (`write::judge`) last (after `ACCESS-core-deps`), threading `now` through `identity::policy`; `channel.root_channel_id` + `depth` migration with whole-subtree late fill (late thread `channel.create` and purged parent `channel_id` from op row); `access_callers.rs`; strict micro-benches and load gate (`1b ≤ 1a baseline + 5%`, §4.7).
 - **Slice 1c (`ACCESS-1c`) — owner's product changes, one commit each.** D-453 (Q48/Q51: hide own, export keeps own, `access_notice` log + `access` frame) and D-454 (Q49/Q54) (Q49: `let_in_at`, guest-scoped `history` on channel account overrides, earliest applicable floor when guest joins).
 - **Slice 2 (`ACCESS-2`):** §5.2 then §5.3 only if an `access::*` timer blames access for a failing gate or >5% load regression.
 - **Slice 3 (`ACCESS-3`, after `ACCESS-core-cap` / I-D3f depth cap in `chat_at` and `exclusions`):** scoped `access` exports via wasm/UniFFI (§3.3), client fixtures, client scan, adapter tests.
@@ -1871,8 +1890,9 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 
 | Module | Surface | Slice |
 | --- | --- | --- |
-| `ingest.rs`, `perms.rs`, `polls.rs` (write half), `fronts.rs`, `restore` | `write::judge(..., now)` + `identity::policy(..., now)` | 1b (last) |
-| `app/sync.rs` (fan-out, catch-up, `welcome`, `scope`), `visibility.rs`, `digests.rs` | `read::receives` | 1b |
+| `ingest.rs`, `remap/plan.rs` (each entry it unpacks) | `write::judge(..., now)`, which asks `identity::policy(..., now)` | 1b (done, stage C) |
+| `import.rs` (ops it brings in unjudged) | `write::owner::foreign_*` | 1b (done, stage C) |
+| `app/sync.rs` (fan-out, catch-up, `welcome`, `scope`), `digests.rs` | `read::receives` | 1b |
 | `messages.rs`, `api_data.rs`, `api_reads.rs` | `read::message_sql(fetch)`, `channel_sql`, `redact` | 1b |
 | `spaces.rs` (`list`, `accounts_in`, `authors`) | `read::space_sql`, `redact` | 1b |
 | `search.rs`, `search_view.rs` (moved into `access::read`, stage B) | `read::message_sql(find)`, `redact` | 1b |
@@ -1883,6 +1903,6 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | `polls.rs` (reads) | `message_sql(fetch)` | 1b |
 | `space_fronts.rs` | `read::space_sql`; reveal pipeline (F3) | 1b |
 | `exports.rs`, `export_job.rs` | `export::set` | 1b |
-| `project.rs` (`space_access`), `perms::refresh_guest` | `access::scope` | 1b |
+| `project.rs` (`space_access`) | `access::scope` | 1b |
 | `posts.rs`, `profiles.rs`, `feeds.rs`, `api_journal.rs`, `follows.rs`, `notifier.rs` | `access::journal` | 4 |
 | web, Android | scoped exports, client scan | 3 |
