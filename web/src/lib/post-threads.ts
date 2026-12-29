@@ -119,6 +119,14 @@ export function threadAncestors(rows: PostRow[], id: string, remote: ThreadPost[
   return localAncestors(rows, id).map((parent) => item(parent, undefined, counts));
 }
 
+/** What the server lists for each post of a thread: with the post itself (`detail`; nobody is an answer too),
+ *  else, for ours, with the activity on our posts (`GET /posts/activity`, this account's). Undefined: it said nothing. */
+export function servedReactions(detail: PostDetail | null, activity: Record<string, ThreadPost['reactions']> | null | undefined): (id: string) => ThreadPost['reactions'] {
+  const read = new Map([detail, ...(detail?.ancestors ?? []), ...(detail?.replies ?? []), ...(detail?.quotes ?? [])]
+    .flatMap((p) => (p?.reactions ? [[p.id, p.reactions] as const] : [])));
+  return (id) => read.get(id) ?? activity?.[id];
+}
+
 /** "Kai & Rin" for a remote post, from its author cards. */
 export function remoteNames(post: ThreadPost): string {
   return (post.author_cards ?? []).map((a) => a.display_name || a.name || '').filter(Boolean).join(' & ') || 'Someone';

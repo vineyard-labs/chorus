@@ -3,7 +3,8 @@
   // (reacting, and the composer's author); "Current front" follows the front.
   import { members, type MemberRow } from '../../data';
   import { canWriteAs } from '../../posts';
-  import { bodyAuthors } from '../../front-view';
+  import { bodyAuthor } from '../../front-view';
+  import { postSpeaker } from '../../many-members';
   import { sync, type Projection } from '../../sync/client';
   import { journalUi } from '../../journal-ui.svelte';
   import Icon from '../Icon.svelte';
@@ -16,8 +17,8 @@
   const active = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId)));
   const byId = $derived(new Map(members(projection).map((m) => [m.id, m] as [string, MemberRow])));
   const nameOf = (m: MemberRow | undefined) => m ? m.display_name ?? m.name : 'someone';
-  const front = $derived(bodyAuthors(projection, sync.accountId)[0]);
-  const shown = $derived(journalUi.as || front || active[0]?.id);
+  const front = $derived(bodyAuthor(projection, sync.accountId));
+  const shown = $derived(journalUi.as || postSpeaker(projection, sync.accountId));
   const pick = (id: string) => { journalUi.as = id; open = false; };
 </script>
 

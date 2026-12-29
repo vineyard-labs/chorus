@@ -8,6 +8,8 @@ import { core, loadCore } from './core';
 import { project, WebReplica } from './core/pkg/chorus_wasm.js';
 import { members, messages } from './data';
 import { lineageOf } from './lineage';
+import { actors, memberChange, postSpeaker, ticked, touch, type Touched } from './many-members';
+import { servedReactions, type PostDetail } from './post-threads';
 import { posts } from './posts';
 import { countedName, countOf, countsOf, reactionChips, recordedIn, tapChange, type Served } from './reaction-count';
 import { reactToPost, REACTION_REFUSED, type ReactionStore } from './reaction-write';
@@ -25,24 +27,68 @@ interface Case {
   name: string; at: number; ops: unknown[]; server?: Record<string, Served>;
   expect: Record<string, Record<string, { members: (string | null)[]; label: string }[]>>;
   taps: { target: string; emoji: string; speaker: string; add: string[]; remove: string[] }[];
+  order?: Record<string, string[]>;
 }
+interface Write { name: string; at: number; ops: unknown[]; channel: string | null; target: string; emoji: string; add: string[]; remove: string[]; allowed: boolean }
 const fixture = JSON.parse(readFileSync(new URL('../../../fixtures/reaction_counts.json', import.meta.url), 'utf8')) as
-  { account: string; names: Record<string, string>; friends: Record<string, string>; before: unknown[]; cases: Case[] };
+  { account: string; names: Record<string, string>; friends: Record<string, string>; before: unknown[]; cases: Case[];
+    people: { name: string; at: number; ops: unknown[]; writers: string[]; speaker: string | null }[]; writes: Write[];
+    sheets: { name: string; order: string[]; steps: { had?: string[]; tap?: string; only?: string[] }[]; add: string[]; remove: string[] }[];
+    threads: { name: string; detail: PostDetail | null; activity: Record<string, Served> | null; expect: Record<string, string[] | null> }[] };
+const made = (ops: unknown[]) => JSON.parse(project(JSON.stringify([...fixture.before, ...ops]))) as Projection;
 
 describe('the shared cases', () => {
   it('are there', () => expect(fixture.cases.length).toBeGreaterThanOrEqual(20));
-  for (const c of fixture.cases) it(c.name, () => {
-    const p = JSON.parse(project(JSON.stringify([...fixture.before, ...c.ops]))) as Projection;
+  // as opened, and as if every reaction had arrived one by one the other way round
+  for (const c of fixture.cases) for (const late of [false, true]) it(`${c.name}${late ? ', arriving backwards' : ''}`, () => {
+    const p = made(c.ops);
+    if (late) p.sets.reaction = Object.fromEntries(Object.entries(p.sets.reaction ?? {}).reverse());
     const chips = reactionChips(p, lineageOf(p, fixture.account, c.at), fixture.account);
     const of = (target: string) => chips(target, c.server?.[target]);
     const name = (id: string) => fixture.names[id] ?? fixture.friends[id] ?? 'Someone';
     expect(Object.fromEntries(Object.keys(c.expect).map((target) => [target, Object.fromEntries(of(target).map(({ emoji, counts }) => [emoji,
       counts.map((g) => ({ members: g.ids.map((id) => (id.startsWith('someone:') ? null : id)), label: countedName(g, name) }))]))]))).toEqual(c.expect);
+    for (const [target, emojis] of Object.entries(c.order ?? {})) expect(of(target).map((x) => x.emoji)).toEqual(emojis);
     for (const t of c.taps) {
       const counts = countsOf(of(t.target), t.emoji);
       expect(tapChange(counts, t.speaker), `${name(t.speaker)} taps ${t.emoji}`).toEqual({ add: t.add, remove: t.remove });
       expect(!!countOf(counts, t.speaker)).toBe(t.remove.length > 0);
     }
+  });
+});
+
+describe('the shared cases of the apps', () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.spyOn(sync, 'accountId', 'get').mockReturnValue(fixture.account); vi.spyOn(sync, 'accountScope', 'get').mockReturnValue(`account:${fixture.account}`); });
+  afterEach(() => { vi.useRealTimers(); });
+  for (const c of fixture.people) it(`a post: ${c.name}`, () => {
+    vi.setSystemTime(c.at);
+    const p = made(c.ops);
+    expect(actors(p, fixture.account).map((m) => m.id).sort()).toEqual([...c.writers].sort());
+    expect(postSpeaker(p, fixture.account)).toBe(c.speaker);
+  });
+  for (const c of fixture.writes) it(c.name, () => {
+    vi.setSystemTime(c.at);
+    const p = made(c.ops);
+    const written: unknown[] = [];
+    const store: ReactionStore = { newId: () => 'x', create: (kind, _s, _e, x) => written.push([kind, x.member_id]), createUnit: (ops) => written.push(...ops.map((o) => [o.kind, o.payload.member_id])) };
+    const change = { add: c.add, remove: c.remove };
+    const said = c.channel ? queueReactionNow(store, p, fixture.account, c.channel, 'space:x', c.target, c.emoji, change, { together: true, now: c.at })
+      : reactToPost(p, c.target, c.emoji, change, true, store);
+    expect(said).toBe(c.allowed ? null : REACTION_REFUSED);
+    expect(written).toHaveLength(c.allowed ? c.add.length + c.remove.length : 0);
+  });
+  for (const c of fixture.sheets) it(`the sheet: ${c.name}`, () => {
+    let had = new Set<string>(), touched: Touched = new Map();
+    for (const s of c.steps) {
+      if (s.had) had = new Set(s.had);
+      else if (s.tap) touched = touch(touched, had, [s.tap], new Set(ticked(touched, had, s.tap) ? [] : [s.tap]));
+      else touched = touch(touched, had, c.order, new Set(s.only));
+    }
+    expect(memberChange(c.order, had, touched)).toEqual({ add: c.add, remove: c.remove });
+  });
+  for (const c of fixture.threads) it(`a thread: ${c.name}`, () => {
+    const served = servedReactions(c.detail, c.activity as never);
+    for (const [id, whom] of Object.entries(c.expect)) expect(served(id)?.map((r) => r.member_id) ?? null, id).toEqual(whom);
   });
 });
 

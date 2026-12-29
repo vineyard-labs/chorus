@@ -71,6 +71,6 @@ internal fun SharedPostPreview(post: SharedPost, accountName: String, chorus: Ch
         JournalPostActions(garden.vayne.chorus.data.PostThreads.foreignPost(post.id, post.kind, post.title, post.text, post.occurredAt, post.cw),
             model, chorus, onReply = { (onThread ?: onReply)?.invoke(post) }, foreign = true, replies = post.replyCount,
             onQuote = onQuote?.let { quote -> { quote(post) } },
-            chips = postChips(post.id, model, chorus, post.reactions, foreign = true))
+            chips = postChips(post.id, model, post.reactions))
     }
 }

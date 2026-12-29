@@ -26,7 +26,13 @@ const mocks: Record<string, string> = {
       const state = window.reactive(props), app = mount({ RemotePostActions, Message }[name], { target, props: state });
       flushSync();
       window.state = state;
+      window.close = () => unmount(app);
     };
+    const noop = () => {};
+    window.message = (p, props) => window.show('Message', { m: { id: 't', account_id: 'me', channel_id: 'c', authors: ['wren'], text: 'hi', entities: [], occurred_at: 1, segments: [], attachments: [] },
+      cont: false, people: new Map(), dark: false, lookup: () => undefined, mine: true, onreply: noop, onreplyin: noop, onquote: noop, onedit: noop, ondelete: noop, onrestore: noop,
+      onpin: noop, onforward: noop, onselect: noop, selecting: false, selected: false, onthread: noop, cwAutoExpand: false, emojiById: new Map(), speaker: 'wren',
+      chips: window.chipsOf(p, 't'), onreact: (emoji, change, together) => window.saved.push([emoji, change, together]), ...props });
     window.chipsOf = (p, id) => reactionChips(p, lineageOf(p))(id);`,
   css: ' ',
   'state.svelte.js': `export const reactive = (value) => { const state = $state(value); return state; }; window.reactive = reactive;`,
@@ -66,6 +72,7 @@ const projection = (on: Record<string, boolean>, remap = false) => {
 };
 async function open(told: boolean): Promise<Page> {
   const page = await browser.newPage();
+  page.setDefaultTimeout(5_000);
   await page.setContent('<html><body></body></html>');
   await page.evaluate((yes) => {
     const store = new Map(yes ? [['chorus.journal.name-notice', '1']] : []);
@@ -123,24 +130,54 @@ it('the question before a name is shown adds for whoever was asked about, or doe
   } finally { await other.close(); }
 });
 
+it('a sheet saves what was ticked in it, over whoever reacted elsewhere while it was open: on a post and on a message', async () => {
+  const page = await open(true);
+  try {
+    const show = async (name: string, props: object, heart: string) => {
+      await page.evaluate(([n, p]) => (window as any).show(n, p), [name, props] as const);
+      await page.locator(heart).first().dispatchEvent('contextmenu');
+      await page.locator('[role=checkbox]', { hasText: 'Wren' }).click();
+    };
+    const save = async () => { await page.locator('.fr-wide').click(); return saved(page); };
+    const base = { post: post(), speaker: 'wren', speakerName: 'Wren' };
+    await show('RemotePostActions', { ...base, projection: projection({}) }, '.heart');
+    await set(page, { projection: projection({ '💜 kai': true }) }); // another tab
+    expect(await page.locator('[role=checkbox][aria-checked=true]').count()).toBe(2);
+    expect(await save()).toEqual([['react', '💜', 'wren']]);
+    // and one taken back there does not come back
+    await page.evaluate(() => (window as any).close());
+    await show('RemotePostActions', { ...base, projection: projection({ '💜 kai': true }) }, '.heart');
+    await set(page, { projection: projection({ '💜 kai': false }) });
+    expect(await save()).toEqual([['react', '💜', 'wren']]);
+    await page.evaluate(() => (window as any).close());
+    // a message, with nobody picked to speak: a hold needs no speaker, a tap does
+    await page.evaluate((p) => { const w = window as any; w.message(p, { speaker: null, reactors: ['ember', 'kai', 'wren'].map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1), sigils: [] })) }); }, projection({ '👍 ember': true }));
+    await page.locator('.react').click({ force: true });
+    expect(await saved(page)).toEqual([]);
+    await page.locator('.react').dispatchEvent('contextmenu');
+    await page.locator('[role=checkbox]', { hasText: 'Wren' }).click();
+    await page.evaluate((p) => { const w = window as any; w.state.chips = w.chipsOf(p, 't'); }, projection({ '👍 ember': true, '👍 kai': true }));
+    expect(await save()).toEqual([['👍', { add: ['wren'], remove: [] }, false]]);
+    // the palette opens too, for a hold
+    await page.locator('.action-trigger').click();
+    await page.locator('.actions button[title="React"]').click();
+    await page.locator('.palette button:text-is("🔥")').dispatchEvent('contextmenu');
+    expect(await page.locator('[role=checkbox]').count()).toBe(3);
+  } finally { await page.close(); }
+});
+
 it('a message: a chip and the palette agree about a merged count, and nothing reacts while it is held or read only', async () => {
   const page = await open(true);
   try {
     const custom = { id: 'fox', name: 'fox', blob_hash: 'h', deleted: false };
     const both = { '👍 wren': true, '👍 kai': true, 'custom:fox wren': true, 'custom:fox kai': true, '👀 june': true };
-    await page.evaluate(({ p, custom }) => {
-      const w = window as any, noop = () => {};
-      w.show('Message', { m: { id: 't', account_id: 'me', channel_id: 'c', authors: ['wren'], text: 'hi', entities: [], occurred_at: 1, segments: [], attachments: [] },
-        cont: false, people: new Map(), dark: false, lookup: () => undefined, mine: true, onreply: noop, onreplyin: noop, onquote: noop, onedit: noop, ondelete: noop, onrestore: noop,
-        onpin: noop, onforward: noop, onselect: noop, selecting: false, selected: false, onthread: noop, cwAutoExpand: false, emojiById: new Map([['fox', custom]]), speaker: 'wren',
-        chips: w.chipsOf(p, 't'), onreact: (emoji: string, change: object, together: boolean) => w.saved.push([emoji, change, together]) });
-    }, { p: projection(both, true), custom });
+    await page.evaluate(({ p, custom }) => (window as any).message(p, { emojiById: new Map([['fox', custom]]) }), { p: projection(both, true), custom });
     const palette = async (pick: string) => {
       await page.locator('.action-trigger').click();
       await page.locator('.actions button[title="React"]').click();
       await page.locator(`.palette button${pick}`).click();
     };
-    const away = { add: [], remove: ['wren', 'kai'] };
+    const away = { add: [], remove: ['kai', 'wren'] };
     await page.locator('.react', { hasText: '👍' }).click();
     expect(await saved(page)).toEqual([['👍', away, true]]);
     await palette(':text-is("👍")');

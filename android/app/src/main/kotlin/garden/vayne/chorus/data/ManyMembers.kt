@@ -10,9 +10,17 @@ object ManyMembers {
         val empty get() = add.isEmpty() && remove.isEmpty()
     }
 
-    /** Who to add and who to take back, in [order], when [had] have it and [chosen] should. */
-    fun change(order: List<String>, had: Set<String>, chosen: Set<String>): Change =
-        Change(order.filter { it in chosen && it !in had }, order.filter { it in had && it !in chosen })
+    /** What the person changed in the drawer ([touched]) once [ids] are to have it if they are in [on]; as it is
+     * already: no change of theirs (any more). Whoever they left alone stays as they are when it is saved,
+     * also if that changed on another device while the drawer was open. */
+    fun touch(touched: Map<String, Boolean>, had: Set<String>, ids: Collection<String>, on: Set<String>): Map<String, Boolean> =
+        touched - ids.toSet() + ids.filter { (it in on) != (it in had) }.associateWith { it in on }
+    /** How [id] shows in the drawer. */
+    fun ticked(touched: Map<String, Boolean>, had: Set<String>, id: String): Boolean = touched[id] ?: (id in had)
+
+    /** Who to add and who to take back, in [order], over who has it now. */
+    fun change(order: List<String>, had: Set<String>, touched: Map<String, Boolean>): Change =
+        Change(order.filter { it !in had && ticked(touched, had, it) }, order.filter { it in had && !ticked(touched, had, it) })
 
     /**
      * The votes to write when [chosen] (of [members]) should pick [option]: each member whose

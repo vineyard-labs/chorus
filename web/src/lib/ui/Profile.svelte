@@ -20,6 +20,7 @@
   import { openMemberDm } from '../member-dm';
   import { memberHandles } from '../handles';
   import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
   import { statusLines } from '../member-status-line';
   import { authorIds, lineageOf } from '../lineage';
   import { whoKey, whoMap } from '../fronting-subjects';
@@ -34,6 +35,8 @@
   const who = $derived(whoMap(projection).get(whoKey('member', id)));
   let stating = $state(false);
   const own = $derived(canWriteAs(projection, id, sync.accountId));
+  /** Reacting to a post is whoever speaks everywhere else, not whose page it is on. */
+  const speaker = $derived(postSpeaker(projection, sync.accountId));
   const writeAs = $derived(own ? id : members(projection).find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
   // Message: our chat with this member, written from whoever fronts (else another of ours)
   const dmFrom = $derived.by(() => {
@@ -107,13 +110,13 @@
       <span>{messageCount} messages</span>
     </div>
     {#if lineage?.touching(id).length}<Lazy load={screens.lineage} {lineage} {id} nameOf={memberName} />{/if}
-    {#if pinned}<section class="pinned"><h2>Pinned post</h2><PostCard {projection} post={pinned} quote={quoteView(pinned.quote_post_id, postById, memberName)} {people} {dark} speaker={writeAs} {social} {saved} replyCount={social.replies.get(pinned.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(pinned.id)}`)} />{#if own}<button onclick={() => pin(null)}>Unpin post</button>{/if}</section>{/if}
+    {#if pinned}<section class="pinned"><h2>Pinned post</h2><PostCard {projection} post={pinned} quote={quoteView(pinned.quote_post_id, postById, memberName)} {people} {dark} {speaker} {social} {saved} replyCount={social.replies.get(pinned.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(pinned.id)}`)} />{#if own}<button onclick={() => pin(null)}>Unpin post</button>{/if}</section>{/if}
     {#if writeAs}
       <Lazy load={screens.composer} c={composerFor('main')} {projection} {dark} surface="quick" authors={[writeAs]} onexpand={() => openComposer({ inline: true })} />
     {/if}
     <UnderlineTabs label="Profile sections" bind:value={tab} tabs={[{ id: 'posts', label: 'Posts' }, { id: 'replies', label: 'Replies' }, { id: 'highlights', label: 'Highlights' }, { id: 'relationships', label: 'Relationships' }]} />
     {#if tab === 'relationships'}<Lazy load={screens.relationships} {projection} {id} {own} {dark} />
-    {:else}<div class="list">{#each shown as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark} speaker={writeAs} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} />{#if own}<div class="post-tools">{#if member.pinned_post_id !== post.id}<button onclick={() => pin(post.id)}>Pin to profile</button>{/if}<button onclick={() => highlight(post.id)}>{highlighted.has(post.id) ? 'Remove highlight' : 'Highlight post'}</button></div>{/if}{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>{/if}
+    {:else}<div class="list">{#each shown as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark} {speaker} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} />{#if own}<div class="post-tools">{#if member.pinned_post_id !== post.id}<button onclick={() => pin(post.id)}>Pin to profile</button>{/if}<button onclick={() => highlight(post.id)}>{highlighted.has(post.id) ? 'Remove highlight' : 'Highlight post'}</button></div>{/if}{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>{/if}
   {:else}<p>This member is unavailable.</p>{/if}
 </section>
 {#if stating && who}<MemberState {projection} {dark} {who} onclose={() => (stating = false)} />{/if}

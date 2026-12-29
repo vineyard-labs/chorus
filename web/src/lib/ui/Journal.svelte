@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { channels, groups, members, selfMember, type MemberRow } from '../data';
-  import { canWriteAs, posts, type PostRow } from '../posts';
+  import { posts, type PostRow } from '../posts';
   import { sync, type Projection } from '../sync/client';
-  import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
   import PostCard from './PostCard.svelte';
   import Lazy from './Lazy.svelte';
   import { screens } from '../lazy-screens';
@@ -58,9 +58,7 @@
     ...switchRows.map((sw) => ({ kind: 'switch' as const, id: sw.id, at: sw.occurred_at, sw })),
     ...pinned.map((pin) => ({ kind: 'pin' as const, id: pin.id, at: pin.at, pin })),
   ].sort((a, b) => b.at - a.at || b.id.localeCompare(a.id)));
-  const active = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId)));
-  const frontSpeaker = $derived(bodyAuthors(projection, sync.accountId)[0]);
-  const speaker = $derived(journalUi.as || frontSpeaker || active[0]?.id || null);
+  const speaker = $derived(journalUi.as || postSpeaker(projection, sync.accountId));
   // Android's tabs (Our system, Friends, Journals), then what Android keeps in its menu
   // the tabs are the pinned feeds (F6.8): the built-ins, then saved feeds, as the Feeds screen arranges them
   const feedRows = $derived(savedFeeds(projection));

@@ -3,7 +3,9 @@
   import { core } from '../core';
   import { members, type MemberRow } from '../data';
   import { feedCandidates, feedContext, filterFeed, type FeedRow } from '../feeds';
-  import { canWriteAs, posts } from '../posts';
+  import { posts } from '../posts';
+  import { postSpeaker } from '../many-members';
+  import { journalUi } from '../journal-ui.svelte';
   import { sync, type Projection } from '../sync/client';
   import { quoteView } from '../post-threads';
   import { savedPosts, socialIndex } from '../journal-social';
@@ -25,7 +27,7 @@
   const social = $derived(socialIndex(posts(projection)));
   const saved = $derived(savedPosts(projection.rows.pref ?? {}, sync.accountId));
   const postById = $derived(new Map(posts(projection).map((p) => [p.id, p])));
-  const speaker = $derived(members(projection).find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
+  const speaker = $derived(journalUi.as || postSpeaker(projection, sync.accountId));
   const memberName = (m: string) => people.get(m)?.display_name ?? people.get(m)?.name ?? 'Someone';
 </script>
 

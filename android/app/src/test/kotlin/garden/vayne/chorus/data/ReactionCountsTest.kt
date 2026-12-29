@@ -46,6 +46,7 @@ class ReactionCountsTest {
                     rows(e.getJSONArray(emoji)).map { g -> g.getJSONArray("members").let { m -> (0 until m.length()).filter { !m.isNull(it) }.map(m::getString) } to g.getString("label") } } }
                 assertEquals(case, want, chips(target).associate { (emoji, counts) -> emoji to counts.map { it.ids to ReactionCounts.name(it, ::nameOf) } })
             }
+            c.optJSONObject("order")?.let { o -> for (target in o.keys()) assertEquals(case, list(o.getJSONArray(target)), chips(target).map { it.emoji }) }
             for (t in rows(c.getJSONArray("taps"))) {
                 val counts = countsOf(chips(t.getString("target")), t.getString("emoji"))
                 val speaker = t.getString("speaker")
@@ -54,6 +55,50 @@ class ReactionCountsTest {
                 assertEquals(case, change.remove.isNotEmpty(), countOf(counts, speaker) != null)
             }
         }
+    }
+
+    private fun model(c: JSONObject) = Model.parse(JSONObject(project(JSONArray(rows(fixture.getJSONArray("before")) + rows(c.getJSONArray("ops"))).toString())),
+        fixture.getString("account"), now = c.getLong("at"))
+    /** Every case of the fixture's list [key]; all that fail are told at once. */
+    private fun each(key: String, check: (JSONObject) -> Unit) {
+        val cases = rows(fixture.getJSONArray(key))
+        assertTrue(cases.isNotEmpty())
+        val failed = cases.mapNotNull { c -> try { check(c); null } catch (e: AssertionError) { "${c.getString("name")}: ${e.message}" } }
+        assertEquals("", failed.joinToString("\n"))
+    }
+
+    @Test fun whoMayBePickedForAPostAndWhoATapActsAs() = each("people") { c ->
+        val m = model(c)
+        assertEquals(list(c.getJSONArray("writers")).sorted(), PostReactions.writers(m, fixture.getString("account")).map { it.id }.sorted())
+        assertEquals(c.getString("speaker"), PostReactions.speaker(m, fixture.getString("account"))?.id)
+    }
+
+    @Test fun whatMayBeAddedOrTakenBack() = each("writes") { c ->
+        val m = model(c)
+        val account = fixture.getString("account")
+        val change = ManyMembers.Change(list(c.getJSONArray("add")), list(c.getJSONArray("remove")))
+        val ops = if (c.isNull("channel")) PostReactions.opsNow(m, account, c.getString("target"), c.getString("emoji"), change)
+            else ChatExclusions.reactionOpsNow(m, account, c.getString("target"), c.getString("channel"), c.getString("emoji"), change.add, change.remove, now = c.getLong("at"))
+        assertEquals(if (c.getBoolean("allowed")) change.add + change.remove else null, ops?.map { it.payload.getString("member_id") })
+    }
+
+    @Test fun theSheetSavesWhatWasChangedInIt() = each("sheets") { c ->
+        val order = list(c.getJSONArray("order"))
+        var had = emptySet<String>()
+        var touched = emptyMap<String, Boolean>()
+        for (s in rows(c.getJSONArray("steps"))) when {
+            s.has("had") -> had = list(s.getJSONArray("had")).toSet()
+            s.has("tap") -> s.getString("tap").let { touched = ManyMembers.touch(touched, had, listOf(it), if (ManyMembers.ticked(touched, had, it)) emptySet() else setOf(it)) }
+            else -> touched = ManyMembers.touch(touched, had, order, list(s.getJSONArray("only")).toSet())
+        }
+        assertEquals(ManyMembers.Change(list(c.getJSONArray("add")), list(c.getJSONArray("remove"))), ManyMembers.change(order, had, touched))
+    }
+
+    @Test fun whoTheServerListsForEachPostOfAThread() = each("threads") { c ->
+        val detail = c.optJSONObject("detail")?.let(PostThreads::parseDetail)
+        val activity = c.optJSONObject("activity")?.let { JournalActivityApi.parse(JSONObject().put("reactions", it)) }
+        val expect = c.getJSONObject("expect")
+        for (id in expect.keys()) assertEquals(id, expect.optJSONArray(id)?.let(::list), PostThreads.served(detail, activity, id)?.map { it.memberId })
     }
 
     private val both = LineageFixture.Remap(LineageFixture.Change(listOf(wren), listOf(ember), "replaced"), LineageFixture.Change(listOf(kai), listOf(ember), "replaced"))
@@ -90,14 +135,16 @@ class ReactionCountsTest {
         val thread = src.resolve("Journal.kt").readText()
         assertTrue("the numbers above the actions and the actions read one list",
             thread.contains("ReactionCounts.countsOf(chips, PostReactions.HEART).size") && thread.contains("foreign = rootPost == null, chips = chips)"))
+        assertTrue("the post, and our own cards above and below it, use the lists of the thread",
+            thread.contains("postChips(postId, model, chorus, remote, foreign") && Regex("JournalPostCard\\(own,[^)]*(\\{[^}]*\\}[^)]*)*thread = remote").findAll(thread).count() == 2)
     }
 
-    @Test fun aMessageShowsItsMostCountedFirst() {
+    @Test fun aMessagesEmojiStayWhereTheyAre() {
         fun on(emoji: String, vararg who: String) = who.map { LineageFixture.Op(BEFORE, "reaction.add", post, ChatReactions.payload(post, emoji, it), "space:${LineageFixture.recordId(1)}") }
         val ops = on("👍", moss, ember) + on("❤️", wren, kai, moss) + on("😂", moss)
         assertEquals(listOf("❤️" to 3, "👍" to 2, "😂" to 1), counts(emptyList(), ops).chips(post).map { it.emoji to it.counts.size })
         // two of the three are one now
-        assertEquals(setOf("❤️" to 2, "👍" to 2), counts(listOf(both), ops).chips(post).take(2).map { it.emoji to it.counts.size }.toSet())
+        assertEquals(listOf("❤️" to 2, "👍" to 2, "😂" to 1), counts(listOf(both), ops).chips(post).map { it.emoji to it.counts.size })
         assertEquals(listOf(kai, wren, moss, moss, ember, moss).sorted(), counts(listOf(both), ops).recorded.sorted())
     }
 

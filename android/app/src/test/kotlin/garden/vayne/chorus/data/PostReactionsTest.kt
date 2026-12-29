@@ -20,8 +20,9 @@ class PostReactionsTest {
         // counted under its emoji
         assertEquals(2, reactions.count { it.emoji == PostReactions.HEART })
         // never taken for one of ours
-        assertEquals(listOf(emptyList(), listOf("mine")), ReactionCounts.NONE.chips("p", reactions).first().counts.map { it.ids })
-        assertEquals(listOf("Someone", "Kai"), ReactionCounts.NONE.chips("p", reactions).first().counts.map { c -> ReactionCounts.name(c) { it } })
+        val hearts = ReactionCounts.countsOf(ReactionCounts.NONE.chips("p", reactions), PostReactions.HEART)
+        assertEquals(listOf(listOf("mine"), emptyList()), hearts.map { it.ids })
+        assertEquals(listOf("Kai", "Someone"), hearts.map { c -> ReactionCounts.name(c) { it } })
         // a name without a member isn't shown either
         assertEquals("Someone", PostReactions.fromServer(JSONObject("""{"reactions":[{"emoji":"💜","member_name":"Leak"}]}""")).single().memberName)
     }

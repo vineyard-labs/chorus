@@ -6,15 +6,16 @@
   // accounts' come from `GET /posts/{id}`, read through the server's audience check.
   import { core } from '../core';
   import { buckets, members, type MemberRow } from '../data';
-  import { canWriteAs, posts } from '../posts';
+  import { posts } from '../posts';
   import { authorText, lineageOf } from '../lineage';
   import { replyAudience } from '../profile-audience';
-  import { authorProfileHref, opensPost, quoteRead, quoteView, remoteNames, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
+  import { authorProfileHref, opensPost, quoteRead, quoteView, remoteNames, servedReactions, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
   import QuoteEmbed from './QuoteEmbed.svelte';
   import { apiFetch } from '../http';
   import { apiBase } from '../sync/device';
   import { sync, type Projection } from '../sync/client';
-  import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
+  import { inbox } from '../inbox-state.svelte';
   import { router } from '../router.svelte';
   import PostMedia from './PostMedia.svelte';
   import { savedPosts, socialIndex } from '../journal-social';
@@ -37,14 +38,13 @@
   const rows = $derived(posts(projection));
   const social = $derived(socialIndex(rows));
   const saved = $derived(savedPosts(projection.rows.pref ?? {}, sync.accountId));
-  const active = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId)));
-  const speaker = $derived(bodyAuthors(projection, sync.accountId)[0] || active[0]?.id || null);
+  const speaker = $derived(postSpeaker(projection, sync.accountId));
   const own = $derived(rows.find((post) => post.id === id && !post.deleted));
   const ownPoll = $derived(own ? pollOf(projection, own.id) : null);
 
   let detail = $state<PostDetail | null>(null);
   // the replica has only our reactions to our posts: friends' come with the server read
-  const served = $derived(new Map([detail, ...(detail?.ancestors ?? []), ...(detail?.replies ?? [])].flatMap((p) => (p?.reactions?.length ? [[p.id, p.reactions] as const] : []))));
+  const served = $derived(servedReactions(detail, inbox.account === sync.accountId ? inbox.activity?.reactions : null));
   let error = $state('');
   let menu = $state(false);
   let historyOpen = $state(false);
@@ -179,7 +179,7 @@
       {#each ancestors as parent (parent.id)}
         <!-- own parents keep every action, as own replies do -->
         {#if parent.local}
-          <div class="own-parent"><PostCard {projection} post={parent.local} {people} {dark} served={served.get(parent.id)} {speaker} {social} {saved} inThread
+          <div class="own-parent"><PostCard {projection} post={parent.local} {people} {dark} served={served(parent.id)} {speaker} {social} {saved} inThread
             quote={quoteFor(parent)} replyCount={parent.replyCount} onreply={() => open(parent.id)} /></div>
         {:else}{@render row(parent, true, true)}{/if}
       {/each}
@@ -188,7 +188,7 @@
 
   {#if own}
     <div class="focus" class:joined={ancestors.length > 0}>
-      <PostCard {projection} post={own} {people} {dark} served={served.get(own.id)} {speaker} {social} {saved} inThread full
+      <PostCard {projection} post={own} {people} {dark} served={served(own.id)} {speaker} {social} {saved} inThread full
         quoteCount={quotes.length} onquotes={() => (showQuotes = true)}
         quote={quoteView(own.quote_post_id, postById, name, detail?.quoted ?? (own.quote_post_id && !postById.has(own.quote_post_id) ? remotePost(own.quote_post_id) : null))}
         replyCount={replies.length} onreply={focusReply} />
@@ -223,7 +223,7 @@
     {#each listed as reply (reply.id)}
       <div class="reply">
         {#if reply.local}
-          <PostCard {projection} post={reply.local} {people} {dark} served={served.get(reply.id)} {speaker} {social} {saved} inThread={listed === replies}
+          <PostCard {projection} post={reply.local} {people} {dark} served={served(reply.id)} {speaker} {social} {saved} inThread={listed === replies}
             quote={quoteFor(reply)}
             replyCount={reply.replyCount} onreply={() => open(reply.id)} />
         {:else}

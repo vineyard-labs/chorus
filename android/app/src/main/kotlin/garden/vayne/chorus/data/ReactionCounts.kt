@@ -13,7 +13,9 @@ data class Chip(val emoji: String, val counts: List<Counted>)
 /**
  * The one list of what is shown under a message or post (D-564, IDENTITY §4.9; web:
  * reaction-count.ts): what a chip counts, who it says reacted and what a tap on it does are all
- * read from it. Members who count as one after a remap are one count, on our own devices only.
+ * read from it, in one order whatever arrived first: emoji by the emoji, counts by the first recorded
+ * member's id, names in a count by theirs, somebody nameless last. Members who count as one after a
+ * remap are one count, on our own devices only.
  *
  * Whose a reaction is, is decided first, by the reacting member's account: only our own go to core,
  * in one call on the store thread for every chip ([of]), and core says who counts together and
@@ -25,11 +27,11 @@ class ReactionCounts private constructor(private val own: Set<String>, private v
     private val shown = here.mapValues { (_, emojis) -> emojis.mapNotNull { (emoji, h) -> h.counts.takeIf { it.isNotEmpty() }?.let { Chip(emoji, it) } } }
 
     /** The chips of a message or post. What was decided here about a member wins over what the server
-     * lists ([served]); what only the server has follows it, each a count of its own. */
+     * lists ([served]); what only the server has is a count of its own. */
     fun chips(target: String, served: List<PostReaction> = emptyList()): List<Chip> {
         val ours = shown[target].orEmpty()
         if (served.isEmpty()) return ours
-        val out = LinkedHashMap<String, MutableList<Counted>>()
+        val out = java.util.TreeMap<String, MutableList<Counted>>()
         for (c in ours) out[c.emoji] = c.counts.toMutableList()
         val seen = HashSet<Pair<String, String>>()
         for (r in served) {
@@ -41,7 +43,7 @@ class ReactionCounts private constructor(private val own: Set<String>, private v
             }
             out.getOrPut(r.emoji) { ArrayList() }.add(one)
         }
-        return out.map { (emoji, counts) -> Chip(emoji, counts) }
+        return out.map { (emoji, counts) -> Chip(emoji, counts.sortedWith(inOrder)) }
     }
 
     /** Who every reaction here was recorded with, one entry for each. */
@@ -49,6 +51,7 @@ class ReactionCounts private constructor(private val own: Set<String>, private v
 
     companion object {
         val NONE = ReactionCounts(emptySet(), emptyMap())
+        private val inOrder = compareBy<Counted, String?>(nullsLast()) { it.ids.firstOrNull() }
 
         fun of(p: JSONObject, lineage: Lineage?, accountId: String): ReactionCounts {
             val set = p.optJSONObject("sets")?.optJSONObject("reaction") ?: return NONE
@@ -56,7 +59,6 @@ class ReactionCounts private constructor(private val own: Set<String>, private v
             val own = ownMemberIds(p.optJSONObject("rows")?.optJSONObject("member"), accountId, deleted = true)
             class Chosen { val decided = HashSet<String>(); val kept = ArrayList<Pair<String, Long?>>() }
             val targets = HashMap<String, java.util.TreeMap<String, Chosen>>()
-            val messages = HashSet<String>()
             for (key in set.keys()) {
                 val bar = key.indexOf('|')
                 if (bar < 0) continue
@@ -67,7 +69,6 @@ class ReactionCounts private constructor(private val own: Set<String>, private v
                 if (type != "message" && type != "post" || text("target_id") != target) continue
                 val member = text("member_id") ?: continue
                 val chosen = targets.getOrPut(target) { java.util.TreeMap() }.getOrPut(text("emoji") ?: continue) { Chosen() }
-                if (type == "message") messages.add(target)
                 chosen.decided.add(member)
                 if (set.optBoolean(key)) chosen.kept.add(member to
                     times?.optJSONObject(key)?.optJSONObject("fields")?.takeIf { it.has("at") && !it.isNull("at") }?.getLong("at"))
@@ -83,13 +84,11 @@ class ReactionCounts private constructor(private val own: Set<String>, private v
                     one.ids.map { it to one }
                 }.toMap()
             }
-            return ReactionCounts(own, targets.mapValues { (target, emojis) ->
-                val chips = emojis.map { (emoji, c) ->
+            return ReactionCounts(own, targets.mapValues { (_, emojis) ->
+                emojis.map { (emoji, c) ->
                     // each at the place of its first member
                     emoji to Here(c.kept.map { (id, _) -> merged[c]?.get(id) ?: Counted(listOf(id), taps = listOf(id).filter(own::contains)) }.distinct(), c.decided)
-                }
-                // a message shows the most counted first
-                (if (target in messages) chips.sortedByDescending { it.second.counts.size } else chips).toMap()
+                }.toMap()
             })
         }
 

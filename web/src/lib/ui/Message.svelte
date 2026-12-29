@@ -238,19 +238,21 @@
   const OWN_MENU = 'a, img, video, audio, input, textarea';
   // D-142: a held (or right-clicked) reaction chooses which of our members react with it
   // a message still held isn't sent: nobody can react to it, not even through a chip it already has
-  const canReact = $derived(!readOnly && !heldUntil && reactable && !!speaker);
+  const open = $derived(!readOnly && !heldUntil && reactable);
+  /** A tap needs somebody speaking; a hold chooses who. */
+  const canReact = $derived(open && !!speaker);
   /** A tap on a chip: our count there goes whoever it was recorded with, or the speaker's is added. */
   function tapReaction(emoji: string) {
     if (canReact && speaker) onreact(emoji, tapChange(countsOf(chips, emoji), speaker), true);
   }
   /** Chosen from the palette: it adds the speaker's, but a count that is several of ours as one answers like its chip. */
   function pick(emoji: string) {
-    palette = false;
     if (!canReact || !speaker) return;
+    palette = false;
     if (countOf(countsOf(chips, emoji), speaker)?.heirs.length) tapReaction(emoji);
     else onreact(emoji, { add: [speaker], remove: [] }, true);
   }
-  const canMany = $derived(canReact && reactors.length > 1);
+  const canMany = $derived(open && reactors.length > 1);
   let manyEmoji = $state<string | null>(null);
   function holdReaction(emoji: string, e?: Event) {
     if (!canMany) return;
@@ -424,7 +426,7 @@
         <div class="reacts">
           {#each chips as { emoji, counts } (emoji)}
             {@const mine = !!countOf(counts, speaker)}
-            <button class="react" class:mine disabled={!canReact} onclick={() => tapReaction(emoji)} title={counts.map((c) => countedName(c, nameOf)).join(', ')}
+            <button class="react" class:mine disabled={!canReact && !canMany} aria-disabled={!canReact} onclick={() => tapReaction(emoji)} title={counts.map((c) => countedName(c, nameOf)).join(', ')}
               oncontextmenu={(e) => holdReaction(emoji, e)} use:longPress={{ enabled: canMany, onpress: () => holdReaction(emoji) }}>
               {#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}
                 {@const custom = emojiById.get(emoji.slice(7))!}
@@ -451,14 +453,14 @@
         {#if shownTick}<span class="sent" class:pending={shownTick === 'pending'} class:saved={shownTick === 'saved'} title={TICK_TITLE[shownTick]}><Icon name={TICK_ICON[shownTick]} size={14} /></span>{/if}
       </div>
     {/if}
-    {#if palette && canReact}
+    {#if palette && (canReact || canMany)}
       <div class="palette" role="listbox" aria-label="React">
         {#each PALETTE as e (e)}
-          <button onclick={() => pick(e)} oncontextmenu={(ev) => holdReaction(e, ev)}
+          <button aria-disabled={!canReact} onclick={() => pick(e)} oncontextmenu={(ev) => holdReaction(e, ev)}
             use:longPress={{ enabled: canMany, onpress: () => holdReaction(e) }}>{e}</button>
         {/each}
         {#each [...emojiById.values()].filter((e) => !e.deleted) as e (e.id)}
-          <button onclick={() => pick(`custom:${e.id}`)} title={`:${e.name}:`}
+          <button aria-disabled={!canReact} onclick={() => pick(`custom:${e.id}`)} title={`:${e.name}:`}
             oncontextmenu={(ev) => holdReaction(`custom:${e.id}`, ev)} use:longPress={{ enabled: canMany, onpress: () => holdReaction(`custom:${e.id}`) }}><EmojiImage hash={e.blob_hash} name={e.name} /></button>
         {/each}
       </div>
@@ -504,7 +506,7 @@
 {/if}
 
 {#snippet row(id: Action)}
-  {#if id === 'react'}<button onclick={() => runAction(() => (palette = !palette))} title="React" disabled={!canReact}><Icon name="smile" size={20} />React</button>
+  {#if id === 'react'}<button onclick={() => runAction(() => (palette = !palette))} title="React" disabled={!canReact && !canMany}><Icon name="smile" size={20} />React</button>
   {:else if id === 'reply'}<button onclick={() => runAction(onreply)} title="Reply"><Icon name="action-reply" size={20} />Reply</button>
   {:else if id === 'thread'}<button onclick={() => runAction(onthread)} title={thread ? 'Open thread' : 'Reply in thread'} aria-label={thread ? 'Open thread' : 'Reply in thread'}><Icon name="action-thread" size={20} />{thread ? 'Open thread' : 'Reply in thread'}</button>
   {:else if id === 'copy'}<button onclick={() => runAction(copyText)} title="Copy the selected words, or the whole message"><Icon name="copy" size={20} />Copy text</button>

@@ -17,11 +17,13 @@ export interface Counted { ids: string[]; heirs: string[]; taps: string[]; name?
 export interface Chip { emoji: string; counts: Counted[] }
 /** What the server lists for a post: other accounts' reactions too, and possibly older than ours here. */
 export type Served = readonly { emoji: string; member_id?: string | null; member_name?: string | null }[];
-/** The chips of a message or post. What was decided here about a member (reacted, or taken back) wins
- *  over what the server lists; what only the server has follows it, each a count of its own. */
+/** The chips of a message or post, the same whatever arrived first: emoji by the emoji, counts by the first
+ *  recorded member's id, names in a count by theirs, somebody nameless last. What was decided here about a member
+ *  (reacted, or taken back) wins over what the server lists; what only the server has is a count of its own. */
 export type Chips = (target: string, served?: Served | null) => Chip[];
 
 interface Here { counts: Counted[]; decided: Set<string> }
+const SOMEONE = 'someone:';
 const NONE: Record<string, boolean> = {};
 const EMPTY = {};
 const made = new WeakMap<object, { from: unknown[]; chips: Chips }>();
@@ -37,6 +39,10 @@ export function reactionChips(p: Projection, l: Lineage | null | undefined, acco
   made.set(set, { from, chips });
   return chips;
 }
+
+const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const nameless = (c: Counted) => c.ids[0].startsWith(SOMEONE);
+const inOrder = (a: Counted, b: Counted) => Number(nameless(a)) - Number(nameless(b)) || (nameless(a) ? 0 : byText(a.ids[0], b.ids[0]));
 
 const alone = (id: string, ours: boolean): Counted => ({ ids: [id], heirs: [], taps: ours ? [id] : [] });
 
@@ -57,6 +63,8 @@ function build(set: Record<string, boolean>, times: Record<string, { fields: { a
     const mine = votes.get(here);
     if (mine) mine.push([r.member_id, at]); else votes.set(here, [[r.member_id, at]]);
   }
+  for (const emojis of targets.values()) for (const here of emojis.values()) if (here.counts.length > 1) here.counts.sort(inOrder);
+  for (const mine of votes.values()) if (mine.length > 1) mine.sort((a, b) => byText(a[0], b[0]));
   if (l && votes.size) {
     const groups = l.counts([...votes.values()]);
     [...votes].forEach(([here, mine], i) => {
@@ -70,7 +78,7 @@ function build(set: Record<string, boolean>, times: Record<string, { fields: { a
     });
   }
   const shown = new Map([...targets].map(([target, emojis]) =>
-    [target, [...emojis].flatMap(([emoji, here]) => (here.counts.length ? [{ emoji, counts: here.counts }] : []))]));
+    [target, [...emojis].sort((a, b) => byText(a[0], b[0])).flatMap(([emoji, here]) => (here.counts.length ? [{ emoji, counts: here.counts }] : []))]));
   return (target, served) => {
     const ours = shown.get(target) ?? [];
     if (!served?.length) return ours;
@@ -78,14 +86,14 @@ function build(set: Record<string, boolean>, times: Record<string, { fields: { a
     const seen = new Set<string>();
     served.forEach((r, i) => {
       // one this reader may not see comes without its member (D-154): it still counts, as "Someone"
-      const id = r.member_id || `someone:${target}:${i}`;
+      const id = r.member_id || `${SOMEONE}${target}:${i}`;
       if (targets.get(target)?.get(r.emoji)?.decided.has(id) || seen.has(`${r.emoji}|${id}`)) return;
       seen.add(`${r.emoji}|${id}`);
       const one: Counted = { ...alone(id, own.has(id)), ...(own.has(id) ? {} : { name: r.member_name ?? undefined }) };
       const counts = out.get(r.emoji);
       if (counts) counts.push(one); else out.set(r.emoji, [one]);
     });
-    return [...out].map(([emoji, counts]) => ({ emoji, counts }));
+    return [...out].map(([emoji, counts]) => ({ emoji, counts: counts.sort(inOrder) })).sort((a, b) => byText(a.emoji, b.emoji));
   };
 }
 

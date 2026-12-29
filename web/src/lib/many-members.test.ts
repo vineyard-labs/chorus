@@ -4,7 +4,7 @@ import { memberChange, votesFor } from './many-members';
 const poll = (multiple: boolean) => ({ options: [{ id: 'x', text: 'Soup' }, { id: 'y', text: 'Rice' }], multiple });
 
 it('adds and takes back in list order', () => {
-  expect(memberChange(['a', 'b', 'c', 'd'], new Set(['b', 'd']), new Set(['d', 'c', 'a']))).toEqual({ add: ['a', 'c'], remove: ['b'] });
+  expect(memberChange(['a', 'b', 'c', 'd'], new Set(['b', 'd']), new Map([['c', true], ['b', false], ['a', true], ['d', true]]))).toEqual({ add: ['a', 'c'], remove: ['b'] });
 });
 
 it('moves single-choice votes and withdraws whoever is left out', () => {

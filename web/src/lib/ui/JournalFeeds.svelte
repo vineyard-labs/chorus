@@ -7,7 +7,9 @@
   import { core } from '../core';
   import { members, type MemberRow } from '../data';
   import { feedCandidates, feedContext, filterFeed, savedFeeds } from '../feeds';
-  import { canWriteAs, posts } from '../posts';
+  import { posts } from '../posts';
+  import { postSpeaker } from '../many-members';
+  import { journalUi } from '../journal-ui.svelte';
   import { sync, type Projection } from '../sync/client';
   import { apiBase } from '../sync/device';
   import { apiFetch } from '../http';
@@ -36,7 +38,7 @@
   const postById = $derived(new Map(posts(projection).map((p) => [p.id, p])));
   const memberName = (m: string) => people.get(m)?.display_name ?? people.get(m)?.name ?? 'Someone';
   const people = $derived(new Map(members(projection).map((m) => [m.id, m] as [string, MemberRow])));
-  const speaker = $derived(members(projection).find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
+  const speaker = $derived(journalUi.as || postSpeaker(projection, sync.accountId));
   const tabIds = $derived(pinnedTabs(storedPins(projection, sync.accountId), new Set(feeds.map((f) => f.id))));
   const pinnedRows = $derived(tabIds.map((id) => ({ id, name: BUILT_IN_NAMES[id] ?? feeds.find((f) => f.id === id)?.name ?? 'Feed',
     line: BUILT_IN_NAMES[id] ? '' : feeds.find((f) => f.id === id)?.description ?? '', builtIn: !!BUILT_IN_NAMES[id] })));

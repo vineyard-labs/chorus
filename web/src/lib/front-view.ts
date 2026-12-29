@@ -79,12 +79,20 @@ export function bodyPresence(p: Projection | null, account: string): BodyEntry[]
   return frontView(p, account).entries.map(({ layer_id, ...e }) => ({ ...e, level: layer_id }));
 }
 
-/** Body's default authors: the configured authorship pool, else legacy fronting members. */
-export function bodyAuthors(p: Projection | null, account: string): string[] {
+function bodyAuthorship(p: Projection | null, account: string): { subject_id: string; is_primary: boolean }[] {
   const named = p?.front_systems?.[account];
-  if (!named) return (p?.fronts[account]?.current ?? []).filter((e) => e.subject_type === 'member' && e.level === 'front').map((e) => e.subject_id);
+  if (!named) return (p?.fronts[account]?.current ?? []).filter((e) => e.subject_type === 'member' && e.level === 'front');
   const body = named.resolved[account];
-  return !body || body.deleted ? [] : body.authorship.filter((e) => e.subject_type === 'member').map((e) => e.subject_id);
+  return !body || body.deleted ? [] : body.authorship.filter((e) => e.subject_type === 'member');
+}
+
+/** Body's default authors: the configured authorship pool, else legacy fronting members. */
+export const bodyAuthors = (p: Projection | null, account: string): string[] => bodyAuthorship(p, account).map((e) => e.subject_id);
+
+/** The one of them who speaks when only one can: the primary, else the first. */
+export function bodyAuthor(p: Projection | null, account: string): string | undefined {
+  const all = bodyAuthorship(p, account);
+  return (all.find((e) => e.is_primary) ?? all[0])?.subject_id;
 }
 
 /** The member a delete is attributed to (Trash's "Deleted by"): the first of whoever fronts now. */

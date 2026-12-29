@@ -8,7 +8,7 @@
   import { savedPosts, socialIndex } from '../journal-social';
   import { quoteView } from '../post-threads';
   import { remotePost } from '../remote-posts.svelte';
-  import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
   import { sync, type Projection } from '../sync/client';
   import { router } from '../router.svelte';
   import PostCard from './PostCard.svelte';
@@ -22,7 +22,7 @@
   const postById = $derived(new Map(all.map((p) => [p.id, p])));
   const social = $derived(socialIndex(all));
   const saved = $derived(savedPosts(projection.rows.pref ?? {}, sync.accountId));
-  const speaker = $derived(bodyAuthors(projection, sync.accountId)[0] || members(projection)[0]?.id || null);
+  const speaker = $derived(postSpeaker(projection, sync.accountId));
   const systemName = $derived(String(projection.rows.system?.[sync.accountId]?.fields.name ?? ''));
   let tab = $state<'posts' | 'polls'>('posts');
   const shown = $derived(boardPosts(all, (id) => !!pollOf(projection, id), tab));

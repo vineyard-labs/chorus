@@ -82,12 +82,21 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
   const affected = new Set<string>();
   for (const [channel, ids] of exclusions) if (ids && ids.length) affected.add(channel);
   const acting = useResolver(p, accountId);
+  /** Whose a private chat in a DM is on our side (D-098) decides who may take back what was recorded in it, or in a
+   *  thread of it: core is asked there whatever else is set. A chain that can't be read counts as private. */
+  const kept = (channel: ChannelRow) => {
+    if (p.rows.space?.[channel.space_id]?.fields.kind !== 'dm') return false;
+    const chain = threadChain(p, channel, undefined, ancestors);
+    return !chain || !!chain[chain.length - 1].member_ids?.some(isOwnMember);
+  };
+  const recorded = (channel: ChannelRow, memberIds: readonly string[]) =>
+    deviceIdentity(p, accountId, { reader: viewingAs, ancestors }).recorded(channel.id, memberIds, now ?? Date.now()).recordedAllowed === true;
   if (!affected.size && !acting) return {
     acting,
     hasExclusions: false,
     visible: (channel) => knownChannel(channel),
     maySpeak: (channel, memberId) => knownChannel(channel) && isOwnMember(memberId),
-    mayTakeBack: (channel, memberIds) => knownChannel(channel) && memberIds.every(isOwnMember),
+    mayTakeBack: (channel, memberIds) => knownChannel(channel) && memberIds.every(isOwnMember) && (!kept(channel) || recorded(channel, memberIds)),
   };
   const identity = deviceIdentity(p, accountId, { reader: viewingAs, ancestors });
   const at = () => now ?? Date.now();
@@ -118,8 +127,7 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
     },
     mayTakeBack(channel, memberIds) {
       if (!knownChannel(channel) || !memberIds.every(isOwnMember)) return false;
-      if (!mayBeAffected(channel)) return true;
-      return identity.recorded(channel.id, memberIds, at()).recordedAllowed === true;
+      return (!mayBeAffected(channel) && !kept(channel)) || recorded(channel, memberIds);
     },
   };
 }

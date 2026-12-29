@@ -613,7 +613,10 @@ class Model(
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
             val accountPrefs = AccountPrefs.fromProjection(p, accountId)
-            val chats = useResolver(p, accountId, read) || accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() }
+            // whose a private chat in a DM (or a thread there) is, core answers when a reaction is taken back
+            val dms = spaces.filter { it.kind == "dm" }.mapTo(HashSet()) { it.id }
+            val chats = useResolver(p, accountId, read) || accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() } ||
+                channels.any { it.spaceId in dms && (it.kind == "thread" || it.memberIds.isNotEmpty()) }
             val key = identityInputs(p, accountId, chats)
             val inputs = previous?.takeIf { it.identityKey == key }?.authorshipProjection
                 ?.takeIf { !chats || sameParents(p, it) } ?: identitySnapshot(p, accountId, chats)

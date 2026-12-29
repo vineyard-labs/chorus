@@ -509,8 +509,8 @@ internal fun ownMemberIds(rows: JSONObject?, accountId: String, deleted: Boolean
     return out
 }
 
-private fun ownMemberIds(snapshot: JSONObject?, model: Model, accountId: String): Set<String> =
-    if (snapshot != null) ownMemberIds(snapshot.optJSONObject("rows")?.optJSONObject("member"), accountId, deleted = false)
+private fun ownMemberIds(snapshot: JSONObject?, model: Model, accountId: String, deleted: Boolean = false): Set<String> =
+    if (snapshot != null) ownMemberIds(snapshot.optJSONObject("rows")?.optJSONObject("member"), accountId, deleted)
     else model.members.filter { ownMember(it.createdByAccountId, accountId) }.mapTo(HashSet()) { it.id }
 
 /** The one client adapter for §5.7 list/composer visibility. Acting rows and saved exclusions
@@ -526,7 +526,12 @@ internal class DeviceChatGuard(
     private val ownIds: Set<String>,
     private val now: Long?,
     private val ancestors: Map<String, ChatMessage>,
+    ours: () -> Set<String>,
+    /** Core, also where nothing else asks it. */
+    private val records: () -> DeviceIdentity?,
 ) {
+    /** Ours, those in Trash too: what they left may still be taken back. */
+    private val everOurs by lazy(ours)
     val hasExclusions: Boolean get() = acting || affected.isNotEmpty()
 
     private fun at(): Long = now ?: System.currentTimeMillis()
@@ -575,12 +580,22 @@ internal class DeviceChatGuard(
         return member in id.speakers(info.id, at())
     }
 
+    /** Whose a private chat in a DM is on our side (D-098) decides who may take back what was recorded in it, or in
+     * a thread of it: core is asked there whatever else is set. A chain that can't be read counts as private. */
+    private fun kept(info: RawChannelInfo): Boolean {
+        val raw = snapshot ?: return false // Model.parse keeps one wherever a DM has such a chat or a thread
+        val rows = raw.optJSONObject("rows")
+        if (rawString(rowFields(rows?.optJSONObject("space"), info.spaceId), "kind") != "dm") return false
+        val root = rawThreadChain(raw, info.id, ancestors)?.last() ?: return true
+        return rowFields(rows?.optJSONObject("channel"), root.id)?.ids("member_ids").orEmpty().any { it in everOurs }
+    }
+
     /** What these members recorded here may be taken back: core's rule for records, not who may speak now. */
     fun mayTakeBack(channel: ChatChannel?, members: Collection<String>): Boolean {
         val info = info(channel) ?: return false
-        if (members.isEmpty() || !members.all { it in ownIds }) return false
-        if (!hasExclusions || !mayBeAffected(info)) return true
-        return identity?.recorded(info.id, members, at()) == true
+        if (members.isEmpty() || !members.all { it in everOurs }) return false
+        if ((!hasExclusions || !mayBeAffected(info)) && !kept(info)) return true
+        return (identity ?: records())?.recorded(info.id, members, at()) == true
     }
 
     fun readers(channel: ChatChannel, candidates: List<String>): List<String> {
@@ -630,12 +645,12 @@ internal fun deviceChatGuard(
     val affected = model.accountPrefs.chatExclusions.entries
         .filter { !it.value.isNullOrEmpty() }.mapTo(LinkedHashSet()) { it.key }
     val snapshot = model.identityProjection
-    val identity = if ((model.acting || affected.isNotEmpty()) && snapshot != null) {
-        deviceIdentity(model, accountId, viewingAs, ancestors, resolver, strict && !model.accountPrefs.hidePrivate)
-    } else null
+    val core = { deviceIdentity(model, accountId, viewingAs, ancestors, resolver, strict && !model.accountPrefs.hidePrivate) }
+    val identity = if ((model.acting || affected.isNotEmpty()) && snapshot != null) core() else null
     val channels = if (snapshot != null) emptyMap() else model.channels.associateBy { it.id }
     return DeviceChatGuard(model.acting, affected, snapshot, identity, channels,
-        ownMemberIds(snapshot, model, accountId), now, ancestors)
+        ownMemberIds(snapshot, model, accountId), now, ancestors,
+        { ownMemberIds(model.authorshipProjection ?: snapshot, model, accountId, deleted = true) }, core)
 }
 
 internal fun JSONObject.inseparableClasses() = optJSONObject("counted")?.optJSONObject("inseparable")

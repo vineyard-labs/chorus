@@ -187,14 +187,18 @@ internal fun JournalActions(/** Its reactions as they count (D-564). */ chips: L
 private data class HeartAsked(val change: ManyMembers.Change, val by: String?)
 
 /** A post's reactions as every number, name and button about it shows them: ours as decided here, the
- * others' as the server last listed them: with the post itself ([detail]), else, on our own posts,
+ * others' as the server last listed them: with the [thread] it is shown in, else, on our own posts,
  * with their activity (GET /posts/activity). */
 @Composable
-internal fun postChips(postId: String, model: Model, chorus: Chorus, detail: List<PostReaction>?, foreign: Boolean): List<Chip> {
+internal fun postChips(postId: String, model: Model, chorus: Chorus, thread: PostDetail?, foreign: Boolean): List<Chip> {
     val activity by JournalActivityApi.state.collectAsState()
-    val served = detail ?: activity?.takeIf { !foreign && it.first == chorus.device?.accountId }?.second?.reactions?.get(postId)
-    return remember(model.reactionCounts, postId, served) { model.reactionCounts.chips(postId, served.orEmpty()) }
+    return postChips(postId, model, PostThreads.served(thread, activity?.takeIf { !foreign && it.first == chorus.device?.accountId }?.second, postId))
 }
+
+/** The same for a post that came with its own list. */
+@Composable
+internal fun postChips(postId: String, model: Model, served: List<PostReaction>?): List<Chip> =
+    remember(model.reactionCounts, postId, served) { model.reactionCounts.chips(postId, served.orEmpty()) }
 
 /** How far each action's target reaches past its icon; the row bleeds as far on both sides. */
 private val ActionPad = 8.dp
@@ -284,16 +288,16 @@ private fun PopIcon(icon: Int, active: Boolean, tint: Color, size: Dp, burst: Bo
 @Composable
 internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus, onReply: () -> Unit,
     onQuote: ((JournalPost) -> Unit)? = null, large: Boolean = false,
-    foreign: Boolean = false, chips: List<Chip> = postChips(post.id, model, chorus, null, foreign), replies: Int? = null) {
+    foreign: Boolean = false, thread: PostDetail? = null, chips: List<Chip> = postChips(post.id, model, chorus, thread, foreign), replies: Int? = null) {
     val p = LocalChorusPalette.current
     val actions = rememberCoroutineScope()
     val ctx = LocalContext.current
     var busy by remember(post.id) { mutableStateOf(false) }
     var error by remember(post.id) { mutableStateOf<String?>(null) }
     val account = chorus.device?.accountId
-    val member = Reply.speaker(model)?.takeIf { it.createdByAccountId == null || it.createdByAccountId == account }
+    val member = remember(model, account) { PostReactions.speaker(model, account.orEmpty()) }
     // D-142: any of our members can heart it too, held down
-    val ours = remember(model.members, account) { ChatCompose.members(model, account.orEmpty()) }
+    val ours = remember(model.members, account) { PostReactions.writers(model, account.orEmpty()) }
     fun write(failure: String, block: suspend () -> Unit) {
         if (busy) return
         busy = true; error = null

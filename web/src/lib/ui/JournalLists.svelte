@@ -1,7 +1,7 @@
 <script lang="ts">
   import Button from './kit/Button.svelte';
   import { memberListItems, memberLists, members, type MemberRow } from '../data';
-  import { canWriteAs, posts } from '../posts';
+  import { posts } from '../posts';
   import { sync, type Projection } from '../sync/client';
   import PostCard from './PostCard.svelte';
   import { quoteView } from '../post-threads';
@@ -11,7 +11,8 @@
   import Face from './Face.svelte';
   import EmptyState from './kit/EmptyState.svelte';
   import { savedFeeds } from '../feeds';
-  import { faceOf } from '../many-members';
+  import { faceOf, postSpeaker } from '../many-members';
+  import { journalUi } from '../journal-ui.svelte';
 
   let { projection, dark, open = '' }: { projection: Projection; dark: boolean; open?: string } = $props();
   const lists = $derived(memberLists(projection));
@@ -27,7 +28,7 @@
   const postById = $derived(new Map(posts(projection).map((p) => [p.id, p])));
   const memberName = (m: string) => byId.get(m)?.display_name ?? byId.get(m)?.name ?? 'Someone';
   const timeline = $derived(posts(projection).filter((post) => !post.deleted && !post.repost_of && post.authors.some((id) => selectedMembers.has(id))));
-  const speaker = $derived(people.find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
+  const speaker = $derived(journalUi.as || postSpeaker(projection, sync.accountId));
   // svelte-ignore state_referenced_locally
   let opened = $state(!!open);
   let creating = $state(false);

@@ -17,14 +17,15 @@ data class ThreadReply(val id: String, val authorNames: List<String>, val text: 
     val attachments: List<ChatAttachment> = emptyList(), val tags: List<String> = emptyList(),
     /** Whose post it is, and whose of its authors' profiles open for this reader. */
     val accountId: String? = null, val profiles: List<String> = emptyList(),
-    val reactions: List<PostReaction> = emptyList(),
+    /** Null: the server sent no list; an empty one says nobody reacted. */
+    val reactions: List<PostReaction>? = null,
     /** A lone author's handle as we may see it (D-126). */
     val handle: String? = null,
     /** Raw `visibility` JSON from the server (D-440), for starting a reply with the parent's audience. */
     val visibilityRaw: String? = null)
 /** A post as a thread view shows it: what it answers ([ancestors], oldest first), its replies,
- * the posts quoting it and its reactions. */
-data class PostDetail(val replies: List<ThreadReply>, val reactions: List<PostReaction>, val root: ThreadReply? = null,
+ * and the posts quoting it. */
+data class PostDetail(val replies: List<ThreadReply>, val root: ThreadReply? = null,
     val ancestors: List<ThreadReply> = emptyList(), val quotes: List<ThreadReply> = emptyList())
 
 object PostThreads {
@@ -50,10 +51,16 @@ object PostThreads {
                 item.optJSONObject("quote")?.text("post_id"),
                 item.optJSONObject("quoted")?.let { parse(JSONObject().put("replies", org.json.JSONArray().put(it))).firstOrNull() },
                 PeopleApi.attachments(item), PeopleApi.tags(item), item.text("account_id"), AuthorLooks.of(item).profiles,
-                PostReactions.fromServer(item), AuthorLooks.of(item).handle,
+                item.optJSONArray("reactions")?.let { PostReactions.fromServer(item) }, AuthorLooks.of(item).handle,
                 item.opt("visibility")?.takeIf { it != JSONObject.NULL }?.toString())
         } }
     }
+
+    /** What the server lists for post [id] (web's servedReactions): in the thread it was read with ([detail]; nobody is
+     * an answer too), else, for ours, with the [activity] on our posts. Null: it said nothing. */
+    fun served(detail: PostDetail?, activity: JournalActivity?, id: String): List<PostReaction>? =
+        detail?.run { listOfNotNull(root) + ancestors + replies + quotes }?.firstNotNullOfOrNull { p -> p.reactions.takeIf { p.id == id } }
+            ?: activity?.reactions?.get(id)
 
     /** The replies under a post as the server nests them (`?depth=`), in reading order, each with the
      * id of the post or reply it answers (a post's stage, F8.5). */
@@ -76,7 +83,7 @@ object PostThreads {
     /** One post object as the server sends it. */
     fun one(j: JSONObject): ThreadReply? = parse(JSONObject().put("replies", org.json.JSONArray().put(j))).firstOrNull()
 
-    fun parseDetail(j: JSONObject): PostDetail = PostDetail(parse(j), PostReactions.fromServer(j),
+    fun parseDetail(j: JSONObject): PostDetail = PostDetail(parse(j),
         if (j.has("id") && j.has("text")) parse(JSONObject().put("replies", org.json.JSONArray().put(j))).firstOrNull() else null,
         j.optJSONArray("ancestors")?.let { parse(JSONObject().put("replies", it)) }.orEmpty(),
         j.optJSONArray("quotes")?.let { parse(JSONObject().put("replies", it)) }.orEmpty())
