@@ -5,7 +5,7 @@
 // Bound once per set of remap rows. An account with no remaps gets null, and no caller does any
 // work. Only our own records are read: a friend's never is (§4.8).
 import { createSubscriber } from 'svelte/reactivity';
-import { core, type Heirs, type LineageReading, type ReadMark } from './core';
+import { core, type Heirs, type LineageReading, type ReadMark, type VoteGroup } from './core';
 import { memberMarks } from './data';
 import { sync, type Projection } from './sync/client';
 
@@ -54,7 +54,7 @@ export class Lineage {
   private readonly records = new Map<number, Map<string, Heirs>>();
   private now: Map<string, Heirs> | undefined;
   private readonly lines = new Map<string, Byline | null>();
-  private readonly counted = new Map<string, { votes: number[]; heirs: string[] }[]>();
+  private readonly counted = new Map<string, VoteGroup[]>();
 
   constructor(p: Projection, readonly me: string, readonly at: number) {
     const table = (name: string) => Object.entries((p.rows[name] ?? {}) as Rows).filter(([, r]) => r.exists);
@@ -123,7 +123,7 @@ export class Lineage {
 
   /** §4.9: which votes of each chip count as one (only reaction-count.ts asks). One call to core for
    *  all it has not answered yet; the same members at the same stretch of time have one answer. */
-  counts(chips: [string, number][][]): { votes: number[]; heirs: string[] }[][] {
+  counts(chips: [string, number][][]): VoteGroup[][] {
     const keys = chips.map((chip) => chip.map(([id, at]) => `${id}@${this.epoch(at)}`).join());
     const open = new Map(keys.flatMap((key, i) => (this.counted.has(key) ? [] : [[key, chips[i]] as const])));
     if (open.size) {

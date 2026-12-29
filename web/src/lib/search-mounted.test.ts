@@ -6,7 +6,7 @@ import { bundleMounted, launchChrome, WEB_ROOT as root } from './testing/mounted
 let browser:Browser, script:string;
 beforeAll(async()=>{
  const mocks:Record<string,string>={
-  '../data':`export const channels=()=>[];export const members=()=>[];export const messageById=()=>undefined;export const customEmojis=()=>[];export const reactions=()=>new Map();`,
+  '../data':`export const channels=()=>[];export const members=()=>[];export const messageById=()=>undefined;export const customEmojis=()=>[];export const ownMemberIds=()=>new Set();`,
   '../search':`export class SearchIndex{find(){return []}apply(){}}export class JournalIndex{searchPosts(){return []}searchSwitches(){return []}apply(){}}export const parseSearch=q=>({terms:q?[q]:[]});`,
   '../core':`export const core={searchParse:q=>({words:[q]})};`,
   '../sync/client':`class Client{accountId='a';status='live';device={session:'old'};listeners=new Set();subscribe(f){this.listeners.add(f);return()=>this.listeners.delete(f)}projectionListeners=new Set();subscribeProjection(f){this.projectionListeners.add(f);return()=>this.projectionListeners.delete(f)}notifyProjection(){for(const f of this.projectionListeners)f({rows:{}},{})}frontHistory(){return null}notify(){for(const f of this.listeners)f()}}export const sync=new Client();window.searchSync=sync;`,

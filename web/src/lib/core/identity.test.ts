@@ -90,13 +90,14 @@ beforeAll(async () => {
 
 it('matches the device chat vectors through wasm', () => {
   const cases = JSON.parse(readFileSync(new URL('../device_chat/cases.json', root), 'utf8')) as Array<{
-    name: string; cfg: IdentityCfg; moment: IdentityMoment; visible: boolean; speak: boolean;
+    name: string; cfg: IdentityCfg; moment: IdentityMoment; visible: boolean; speak: boolean; recorded?: boolean;
   }>;
-  expect(cases.length).toBeGreaterThanOrEqual(18);
+  expect(cases.length).toBeGreaterThanOrEqual(26);
   for (const c of cases) {
     const dto = core.identityResolve(c.cfg, c.moment);
     expect(chatOf(dto)?.visible, c.name).toBe(c.visible);
     expect(dto.maySpeak, c.name).toBe(c.speak);
+    expect(dto.recordedAllowed, c.name).toBe(c.recorded);
   }
 });
 

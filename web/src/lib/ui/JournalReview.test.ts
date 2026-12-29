@@ -27,7 +27,7 @@ function fixture(person = false, text = '🪴'.repeat(300) + 'HIDDEN_SUFFIX') {
 it('defaults every timeline card to 300 Unicode characters and leaves detail complete', () => {
   const projection = fixture();
   const post = posts(projection)[0];
-  const props = { post, people: new Map(), dark: true, reactions: new Map(), speaker: null, onreply() {}, onreact() {} };
+  const props = { post, people: new Map(), dark: true, speaker: null, onreply() {} };
   for (const kind of ['note', 'entry'] as const) {
     const html = render(PostCard, { props: { ...props, post: { ...post, kind } } }).body;
     expect(html).toContain('🪴'.repeat(300));
@@ -52,7 +52,7 @@ it('keeps short multiline and exactly 300 character posts whole without Show mor
   for (const text of ['one\ntwo\nthree\nfour', '🪴'.repeat(300)]) {
     const projection = fixture(false, text);
     const html = render(PostCard, { props: { post: posts(projection)[0], people: new Map(), dark: true,
-      reactions: new Map(), speaker: null, onreply() {}, onreact() {} } }).body;
+      speaker: null, onreply() {} } }).body;
     expect(html).toContain(text);
     expect(html).not.toContain('Show more');
   }

@@ -75,6 +75,10 @@ export type LineageReading = 'record' | 'current';
 /** Core `expand::Hidden`: member ids as they read now, but `hidden_fronts` as the front stores them. */
 export interface Shown { groups: { rows: string[]; members: string[] }[]; hidden_lists: string[]; hidden_fronts: Record<string, string[]> }
 
+/** IDENTITY §4.9 (core `counting::Group`): votes that count once, by their places; who they count as; whose tap
+ *  takes the count away (a member in no group's `taps` adds theirs). */
+export interface VoteGroup { votes: number[]; heirs: string[]; taps: string[] }
+
 /** IDENTITY §1.3/§4.2 (core `lineage::Heirs`). `recorded_as` is set when the id reads as anyone else. */
 export interface Heirs {
   ids: string[];
@@ -99,6 +103,8 @@ export interface IdentityQuery {
   member?: string | null;
   speakers?: string[] | null;
   listed?: string[] | null;
+  /** Members a record in `channel` names (a reaction to take back): `recordedAllowed` answers for all of them. */
+  recorded?: string[];
 }
 /** R2p: what a change to one relationship row does (core `preview::ImpactPreview`), in core's own
  *  sentences. `incomplete_warning` is shown as it comes whenever it is set (D-545). */
@@ -134,6 +140,7 @@ export interface IdentityResolution {
   authorship?: SpeakerContext;
   deviceExcluded?: string[];
   deviceList?: Record<string, boolean>;
+  recordedAllowed?: boolean;
   counted: Json;
   chatAccess: Json;
   maySpeak: boolean | null;
@@ -224,7 +231,7 @@ export const core = {
     JSON.parse(wasm.lineageResolveMany(JSON.stringify(rows), JSON.stringify(items), at, reading)),
   /** Which votes count as one (IDENTITY §4.9): each chip is `[member, written at]` per vote, and
    *  gives its groups, by their places in it. */
-  countGroups: (rows: Json, chips: [string, number][][], at: number): { votes: number[]; heirs: string[] }[][] =>
+  countGroups: (rows: Json, chips: [string, number][][], at: number): VoteGroup[][] =>
     JSON.parse(wasm.countGroups(JSON.stringify(rows), JSON.stringify(chips), at)),
   /** What a remap would change, before anything is written (IDENTITY §4.6; core `remap::preview`). */
   remapPreview: (input: Json): Json => JSON.parse(wasm.remapPreview(JSON.stringify(input))),

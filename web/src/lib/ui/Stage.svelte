@@ -6,7 +6,7 @@
   import { onDestroy } from 'svelte';
   import { stagePlan } from '../core/pkg/chorus_wasm.js';
   import { core } from '../core';
-  import { channels, customEmojis, members, messages, reactions, selfMember, spaces, threadSummaries, type MessageRow } from '../data';
+  import { channels, customEmojis, members, messages, selfMember, spaces, threadSummaries, type MessageRow } from '../data';
   import { activeViewers, memberVisible } from '../hidden';
   import { chatShown } from '../chat-visible';
   import { segmentRich } from '../segments';
@@ -15,7 +15,7 @@
   import { sync, type Projection } from '../sync/client';
   import { bodyPresence } from '../front-view';
   import { lineageOf } from '../lineage';
-  import { countReactions } from '../reaction-count';
+  import { reactionChips } from '../reaction-count';
   import RichText from './RichText.svelte';
   import AttachmentView from './AttachmentView.svelte';
   import AvatarImage from './AvatarImage.svelte';
@@ -64,8 +64,7 @@
   const byId = $derived(new Map(list.map((m) => [m.id, m])));
   const people = $derived(new Map(members(projection).map((m) => [m.id, m])));
   const authors = $derived([...new Set(list.flatMap((m) => m.authors))].map((id) => stageAuthor(id, people.get(id))));
-  const reacts = $derived(reactions(projection));
-  const counted = $derived(countReactions(projection, lineageOf(projection)));
+  const chips = $derived(reactionChips(projection, lineageOf(projection)));
   const threads = $derived(threadSummaries(projection));
   const emojiById = $derived(new Map(customEmojis(projection).map((e) => [e.id, e])));
   const saved = $derived(
@@ -260,10 +259,10 @@
                   {@const n = threads.get(m.id)!.replyCount}
                   <span class="thread">{n === 1 ? '1 reply' : `${n} replies`}</span>
                 {/if}
-                {#if reacts.get(m.id)?.size && !def.render.hide_reactions}
+                {#if chips(m.id).length && !def.render.hide_reactions}
                   <div class="reacts">
-                    {#each [...reacts.get(m.id)!] as [emoji, who] (emoji)}
-                      <span class="react">{#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}{@const custom = emojiById.get(emoji.slice(7))!}<EmojiImage hash={custom.blob_hash} name={custom.name} />{:else}{emoji}{/if} {counted(m.id, emoji, who).length}</span>
+                    {#each chips(m.id) as { emoji, counts } (emoji)}
+                      <span class="react">{#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}{@const custom = emojiById.get(emoji.slice(7))!}<EmojiImage hash={custom.blob_hash} name={custom.name} />{:else}{emoji}{/if} {counts.length}</span>
                     {/each}
                   </div>
                 {/if}

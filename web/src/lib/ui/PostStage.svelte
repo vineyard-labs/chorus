@@ -6,9 +6,9 @@
   import { onDestroy } from 'svelte';
   import { stagePlan } from '../core/pkg/chorus_wasm.js';
   import { core, type Entity } from '../core';
-  import { members, reactions, type MemberRow } from '../data';
+  import { members, type MemberRow } from '../data';
   import { lineageOf } from '../lineage';
-  import { countReactions } from '../reaction-count';
+  import { countsOf, reactionChips } from '../reaction-count';
   import { posts } from '../posts';
   import { memberHandles, shownHandle } from '../handles';
   import { apiFetch } from '../http';
@@ -141,8 +141,7 @@
     ? new Date(t).toLocaleTimeString([], { timeStyle: 'short' })
     : new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }));
 
-  const reacts = $derived(reactions(projection));
-  const likes = $derived(countReactions(projection, lineageOf(projection))(id, HEART, reacts.get(id)?.get(HEART) ?? []).length);
+  const likes = $derived(countsOf(reactionChips(projection, lineageOf(projection))(id), HEART).length);
   const reposts = $derived(posts(projection).filter((p) => p.repost_of === id && !p.deleted).length);
 
   const kind = $derived(post?.kind === 'entry' ? 'Journal entry' : 'Journal post');

@@ -1,8 +1,8 @@
 <script lang="ts">
   // D-135 / F6.9: our system's own private posts, with Posts and Polls tabs. A view over posts this
   // device already holds, so it reads offline. "+" writes a private post (the Journal composer).
-  import { members, reactions, type MemberRow } from '../data';
-  import { posts, postReaction, type PostRow } from '../posts';
+  import { members, type MemberRow } from '../data';
+  import { posts, type PostRow } from '../posts';
   import { pollOf } from '../polls';
   import { boardPosts } from '../board';
   import { savedPosts, socialIndex } from '../journal-social';
@@ -22,17 +22,12 @@
   const postById = $derived(new Map(all.map((p) => [p.id, p])));
   const social = $derived(socialIndex(all));
   const saved = $derived(savedPosts(projection.rows.pref ?? {}, sync.accountId));
-  const reacts = $derived(reactions(projection));
   const speaker = $derived(bodyAuthors(projection, sync.accountId)[0] || members(projection)[0]?.id || null);
   const systemName = $derived(String(projection.rows.system?.[sync.accountId]?.fields.name ?? ''));
   let tab = $state<'posts' | 'polls'>('posts');
   const shown = $derived(boardPosts(all, (id) => !!pollOf(projection, id), tab));
   const name = (id: string) => people.get(id)?.display_name ?? people.get(id)?.name ?? 'Someone';
   const quoteOf = (post: PostRow) => quoteView(post.quote_post_id, postById, name, post.quote_post_id && !postById.has(post.quote_post_id) ? remotePost(post.quote_post_id) : null);
-  function react(post: PostRow, emoji: string, add: boolean, as = speaker) {
-    if (!as) return;
-    sync.create(add ? 'post.react' : 'post.unreact', sync.accountScope, post.id, postReaction(post.id, emoji, as));
-  }
 </script>
 
 <section class="board">
@@ -44,9 +39,8 @@
   <UnderlineTabs label="System board" bind:value={tab} tabs={[{ id: 'posts', label: 'Posts' }, { id: 'polls', label: 'Polls' }]} />
   <div class="list">
     {#each shown as post (post.id)}
-      <PostCard {projection} {post} quote={quoteOf(post)} {people} {dark} reactions={reacts.get(post.id) ?? new Map()} {speaker} compactEntry {social} {saved}
-        replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)}
-        onreact={(emoji, add, as) => react(post, emoji, add, as)} />
+      <PostCard {projection} {post} quote={quoteOf(post)} {people} {dark} {speaker} compactEntry {social} {saved}
+        replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} />
     {:else}
       <EmptyState icon={tab === 'polls' ? 'poll' : 'journal'} label={tab === 'polls' ? 'No polls yet' : 'Nothing yet'} />
     {/each}

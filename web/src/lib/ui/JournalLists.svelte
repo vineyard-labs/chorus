@@ -1,7 +1,7 @@
 <script lang="ts">
   import Button from './kit/Button.svelte';
-  import { memberListItems, memberLists, members, reactions, type MemberRow } from '../data';
-  import { canWriteAs, postReaction, posts, type PostRow } from '../posts';
+  import { memberListItems, memberLists, members, type MemberRow } from '../data';
+  import { canWriteAs, posts } from '../posts';
   import { sync, type Projection } from '../sync/client';
   import PostCard from './PostCard.svelte';
   import { quoteView } from '../post-threads';
@@ -18,7 +18,6 @@
   const items = $derived(memberListItems(projection));
   const people = $derived(members(projection).filter((m) => !m.deleted));
   const byId = $derived(new Map(people.map((m) => [m.id, m] as [string, MemberRow])));
-  const reacts = $derived(reactions(projection));
   // svelte-ignore state_referenced_locally
   let selected = $state(open);
   const list = $derived(lists.find((row) => row.id === selected));
@@ -53,9 +52,6 @@
     if (!list) return;
     sync.create(selectedMembers.has(memberId) ? 'list.remove' : 'list.add', sync.accountScope, list.id, { member_id: memberId });
   }
-  function react(post: PostRow, emoji: string, add: boolean, as = speaker) {
-    if (as) sync.create(add ? 'post.react' : 'post.unreact', sync.accountScope, post.id, postReaction(post.id, emoji, as));
-  }
 </script>
 
 <section class="lists" aria-label="Member lists">
@@ -82,7 +78,7 @@
       <button type="button" onclick={() => { sync.create("list.delete", sync.accountScope, list.id, {}); selected = ""; opened = false; }}>Delete list</button></div>
     {#if list.description}<p class="muted">{list.description}</p>{/if}
     <fieldset><legend>Members</legend><div class="members">{#each people as member (member.id)}<label><input type="checkbox" checked={selectedMembers.has(member.id)} onchange={() => toggle(member.id)} /> {member.display_name ?? member.name}</label>{/each}</div></fieldset>
-    <div class="timeline">{#each timeline as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} people={byId} {dark} reactions={reacts.get(post.id) ?? new Map()} {speaker} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} onreact={(emoji, add, as) => react(post, emoji, add, as)} />{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>
+    <div class="timeline">{#each timeline as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} people={byId} {dark} {speaker} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} />{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>
   {/if}
 </section>
 

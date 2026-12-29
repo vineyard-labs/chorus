@@ -1,79 +1,120 @@
-// What a chip counts, who it says reacted and what a tap on it does (D-564, IDENTITY §4.9;
-// Android's ReactionCounts.kt). Members who count as one after a remap are one count, on our own
-// devices only. Core decides who belongs together; this only asks it, for every chip at once.
+// The one list of what is shown under a message or post (D-564, IDENTITY §4.9; Android's
+// ReactionCounts.kt): what a chip counts, who it says reacted and what a tap on it does are all read
+// from it. Members who count as one after a remap are one count, on our own devices only.
+//
+// Whose a reaction is, is decided first, by the reacting member's account: only our own go to core,
+// for every chip at once, and core says who counts together and whose tap takes a count away. Another
+// account's is always a count of its own.
+import { ownMemberIds } from './data';
 import { andNames, type Lineage } from './lineage';
 import type { MemberChange } from './many-members';
-import type { Projection } from './sync/client';
+import { sync, type Projection } from './sync/client';
 
-/** One count: the members it was recorded with, and who they count as (nobody: as recorded). */
-export interface Counted { ids: string[]; heirs: string[] }
-/** The counts of one emoji on one message or post. `who`: everyone recorded under it, other
- *  accounts' reactors too; each of those is a count of their own. */
-export type CountReactions = (target: string, emoji: string, who: readonly string[]) => Counted[];
+/** One count: the members it was recorded with, who they count as (nobody: as recorded) and whose tap
+ *  takes it away. `name`: what the server calls somebody who isn't ours. */
+export interface Counted { ids: string[]; heirs: string[]; taps: string[]; name?: string }
+/** One emoji on one message or post, with at least one count. */
+export interface Chip { emoji: string; counts: Counted[] }
+/** What the server lists for a post: other accounts' reactions too, and possibly older than ours here. */
+export type Served = readonly { emoji: string; member_id?: string | null; member_name?: string | null }[];
+/** The chips of a message or post. What was decided here about a member (reacted, or taken back) wins
+ *  over what the server lists; what only the server has follows it, each a count of its own. */
+export type Chips = (target: string, served?: Served | null) => Chip[];
 
-/** No remap in the way: everyone counts. */
-export const EACH: CountReactions = (_target, _emoji, who) => who.map((id) => ({ ids: [id], heirs: [] }));
+interface Here { counts: Counted[]; decided: Set<string> }
+const NONE: Record<string, boolean> = {};
+const EMPTY = {};
+const made = new WeakMap<object, { from: unknown[]; chips: Chips }>();
 
-const bound = new WeakMap<Lineage, { set: unknown; times: unknown; count: CountReactions }>();
-
-/** The same function while no reaction and no remap changes, so nothing is worked out again. */
-export function countReactions(p: Projection, l: Lineage | null | undefined): CountReactions {
-  const set = p.sets.reaction;
-  if (!l || !set) return EACH;
-  const times = (p.rows.reaction_at ?? {}) as Record<string, { fields: { at?: number } }>;
-  const last = bound.get(l);
-  if (last && last.set === set && last.times === times) return last.count;
-  const chips = new Map<string, [string, number][]>();
-  for (const key in set) {
-    const at = times[key]?.fields.at;
-    if (!set[key] || at === undefined) continue;
-    const r = JSON.parse(key.slice(key.indexOf('|') + 1)) as { target_id: string; emoji: string; member_id: string };
-    const chip = `${r.target_id}|${r.emoji}`;
-    const votes = chips.get(chip);
-    if (votes) votes.push([r.member_id, at]); else chips.set(chip, [[r.member_id, at]]);
-  }
-  // nobody a change starts from: everyone there reads as recorded
-  for (const [chip, votes] of chips) if (!votes.some(([id]) => l.moved(id))) chips.delete(chip);
-  const groups = l.counts([...chips.values()]);
-  const byChip = new Map([...chips].map(([chip, votes], i) => {
-    const of = new Map<string, Counted>();
-    for (const g of groups[i]) {
-      const one = { ids: g.votes.map((v) => votes[v][0]), heirs: g.heirs };
-      for (const id of one.ids) of.set(id, one);
-    }
-    return [chip, of];
-  }));
-  const count: CountReactions = (target, emoji, who) => {
-    const of = byChip.get(`${target}|${emoji}`);
-    if (!of) return EACH(target, emoji, who);
-    const seen = new Set<Counted>();
-    return who.flatMap((id) => {
-      const one = of.get(id);
-      if (!one) return [{ ids: [id], heirs: [] }];
-      if (seen.has(one)) return [];
-      seen.add(one);
-      return [{ ids: who.filter((x) => one.ids.includes(x)), heirs: one.heirs }];
-    });
-  };
-  bound.set(l, { set, times, count });
-  return count;
+/** The same function while no reaction, member or remap changes, so nothing is worked out again. */
+export function reactionChips(p: Projection, l: Lineage | null | undefined, account: string = sync.accountId): Chips {
+  const set = p.sets.reaction ?? NONE;
+  const times = (p.rows.reaction_at ?? EMPTY) as Record<string, { fields: { at?: number } }>;
+  const from = [times, p.rows.member, l ?? null, account];
+  const last = made.get(set);
+  if (last && last.from.every((x, i) => x === from[i])) return last.chips;
+  const chips = build(set, times, ownMemberIds(p, account), l ?? null);
+  made.set(set, { from, chips });
+  return chips;
 }
+
+const alone = (id: string, ours: boolean): Counted => ({ ids: [id], heirs: [], taps: ours ? [id] : [] });
+
+function build(set: Record<string, boolean>, times: Record<string, { fields: { at?: number } }>, own: Set<string>, l: Lineage | null): Chips {
+  const targets = new Map<string, Map<string, Here>>();
+  const votes = new Map<Here, [string, number][]>();
+  for (const key in set) {
+    const r = JSON.parse(key.slice(key.indexOf('|') + 1)) as { target_id: string; emoji: string; member_id: string };
+    let emojis = targets.get(r.target_id);
+    if (!emojis) targets.set(r.target_id, (emojis = new Map()));
+    let here = emojis.get(r.emoji);
+    if (!here) emojis.set(r.emoji, (here = { counts: [], decided: new Set() }));
+    here.decided.add(r.member_id);
+    if (!set[key]) continue;
+    here.counts.push(alone(r.member_id, own.has(r.member_id)));
+    const at = times[key]?.fields.at;
+    if (!l || at === undefined || !own.has(r.member_id)) continue;
+    const mine = votes.get(here);
+    if (mine) mine.push([r.member_id, at]); else votes.set(here, [[r.member_id, at]]);
+  }
+  if (l && votes.size) {
+    const groups = l.counts([...votes.values()]);
+    [...votes].forEach(([here, mine], i) => {
+      const of = new Map<string, Counted>();
+      for (const g of groups[i]) {
+        const one = { ids: g.votes.map((v) => mine[v][0]), heirs: g.heirs, taps: g.taps };
+        for (const id of one.ids) of.set(id, one);
+      }
+      // each at the place of its first member
+      here.counts = [...new Set(here.counts.map((c) => of.get(c.ids[0]) ?? c))];
+    });
+  }
+  const shown = new Map([...targets].map(([target, emojis]) =>
+    [target, [...emojis].flatMap(([emoji, here]) => (here.counts.length ? [{ emoji, counts: here.counts }] : []))]));
+  return (target, served) => {
+    const ours = shown.get(target) ?? [];
+    if (!served?.length) return ours;
+    const out = new Map(ours.map((c) => [c.emoji, [...c.counts]]));
+    const seen = new Set<string>();
+    served.forEach((r, i) => {
+      // one this reader may not see comes without its member (D-154): it still counts, as "Someone"
+      const id = r.member_id || `someone:${target}:${i}`;
+      if (targets.get(target)?.get(r.emoji)?.decided.has(id) || seen.has(`${r.emoji}|${id}`)) return;
+      seen.add(`${r.emoji}|${id}`);
+      const one: Counted = { ...alone(id, own.has(id)), ...(own.has(id) ? {} : { name: r.member_name ?? undefined }) };
+      const counts = out.get(r.emoji);
+      if (counts) counts.push(one); else out.set(r.emoji, [one]);
+    });
+    return [...out].map(([emoji, counts]) => ({ emoji, counts }));
+  };
+}
+
+const NO_COUNTS: Counted[] = [];
+export const countsOf = (chips: readonly Chip[], emoji: string): Counted[] => chips.find((c) => c.emoji === emoji)?.counts ?? NO_COUNTS;
+/** Everyone recorded under it. */
+export const recordedIn = (counts: readonly Counted[]): string[] => counts.flatMap((c) => c.ids);
 
 /** "Wren", or "Ember (from Wren and Kai)" for a count that is somebody else's now. */
 export function countedName(c: Counted, name: (id: string) => string): string {
+  if (c.name) return c.name;
   const recorded = andNames(c.ids.map(name));
   return !c.heirs.length || c.heirs.join() === c.ids.join() ? recorded : `${andNames(c.heirs.map(name))} (from ${recorded})`;
 }
 
-/** The count `speaker` is part of: they reacted, or a reaction of theirs would count with it. */
-export function countOf(l: Lineage | null | undefined, counts: readonly Counted[], speaker: string | null | undefined): Counted | undefined {
+/** The count a tap by `speaker` takes away; none: it adds theirs. */
+export function countOf(counts: readonly Counted[], speaker: string | null | undefined): Counted | undefined {
   if (!speaker) return undefined;
-  const now = l?.record(speaker, l.at).ids ?? [];
-  return counts.find((c) => c.ids.includes(speaker)) ?? counts.find((c) => c.heirs.some((h) => now.includes(h)));
+  return counts.find((c) => c.ids.includes(speaker)) ?? counts.find((c) => c.taps.includes(speaker));
 }
 
 /** A tap by `speaker`: their count goes, with everyone's reaction in it, or theirs is added. */
-export function tapChange(l: Lineage | null | undefined, counts: readonly Counted[], speaker: string): MemberChange {
-  const mine = countOf(l, counts, speaker);
+export function tapChange(counts: readonly Counted[], speaker: string): MemberChange {
+  const mine = countOf(counts, speaker);
   return mine ? { add: [], remove: mine.ids } : { add: [speaker], remove: [] };
+}
+
+/** What is left to do of `change` once `counts` moved on, for an answer given later. */
+export function stillOpen(change: MemberChange, counts: readonly Counted[]): MemberChange {
+  const now = new Set(recordedIn(counts));
+  return { add: change.add.filter((id) => !now.has(id)), remove: change.remove.filter((id) => now.has(id)) };
 }

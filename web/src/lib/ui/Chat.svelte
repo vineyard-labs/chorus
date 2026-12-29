@@ -4,7 +4,7 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import { core, type Composed, type Entity } from '../core';
   import RichText from './RichText.svelte';
-  import { messages as allMessages, channels, contentWarningsAutoExpand, customEmojis, lastRead, latestMessage, members, messageById, messagePage, pinnedMessages, reactions, readPerMember, segmentParsing, shareReads, spaces, threadSummaries, unread, type MessageRow, type QuoteValue, type SnapshotItem, type TextRange } from '../data';
+  import { messages as allMessages, channels, contentWarningsAutoExpand, customEmojis, lastRead, latestMessage, members, messageById, messagePage, pinnedMessages, readPerMember, segmentParsing, shareReads, spaces, threadSummaries, unread, type MessageRow, type QuoteValue, type SnapshotItem, type TextRange } from '../data';
   import { activeViewers, filterOlderMessages, memberVisible } from '../hidden';
   import { router } from '../router.svelte';
   import { quoteForTarget, snapshot } from '../selection';
@@ -64,9 +64,10 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatSpeakerCheck, privateChatState, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
+  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatSpeakerCheck, privateChatState, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow, reactionsOpen } from '../chat-visible';
   import { executeStagedSend, type SendSnapshot } from '../chat-send';
-  import { countReactions } from '../reaction-count';
+  import { reactionChips } from '../reaction-count';
+  import { REACTION_REFUSED } from '../reaction-write';
   import { andNames, asRead, authorIds, authorText, closedLine, COMPOSER_CLOSED, keptOpenLine, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
@@ -1254,22 +1255,18 @@
   const pinned = $derived(
     current && !lockedOut ? pinnedMessages(projection, current.id).filter((m) => canSeeMsg(m, space?.kind)) : [],
   );
-  const reacts = $derived(reactions(projection));
-  const counted = $derived(countReactions(projection, lineage));
-
-  function react(m: MessageRow, emoji: string, on: boolean) {
-    if (!current || !speaker) return;
-    const create = (kind: string, opScope: string, id: string | null, payload: Record<string, unknown>) => sync.create(kind, opScope, id, payload);
-    // add and remove must carry the identical element key (LWW element set)
-    queueReactionNow(create, projection, sync.accountId, current.id, scope, m.id, emoji,
-      on ? { add: [speaker] } : { remove: [speaker] }, { viewingAs });
-  }
+  const chips = $derived(reactionChips(projection, lineage));
+  const reactable = $derived(reactionsOpen(projection, current));
+  /** Why the last reaction changed nothing, for the message it was for. */
+  let notReacted = $state<{ id: string; why: string } | null>(null);
   // D-142: the same reaction as several of our members at once (in a private chat only its own)
   const frontingIds = $derived(countedFronting(projection, sync.accountId));
-  function reactAs(m: MessageRow, emoji: string, change: MemberChange) {
+  /** `together`: a tap, which is one change however many of ours it takes back. */
+  function react(m: MessageRow, emoji: string, change: MemberChange, together: boolean) {
     if (!current) return;
-    const create = (kind: string, opScope: string, id: string | null, payload: Record<string, unknown>) => sync.create(kind, opScope, id, payload);
-    queueReactionNow(create, projection, sync.accountId, current.id, scope, m.id, emoji, change, { viewingAs });
+    // one still held isn't sent: the server doesn't know it yet
+    const why = held[m.id] ? REACTION_REFUSED : queueReactionNow(sync, projection, sync.accountId, current.id, scope, m.id, emoji, change, { together, viewingAs });
+    notReacted = why ? { id: m.id, why } : null;
   }
 
   // reading the channel moves the read mark forward (never backward, SYNC.md §5.5); only while
@@ -1724,21 +1721,22 @@
           selected={selectedIds.has(m.id)}
           thread={threads.get(m.id)}
           onthread={() => openThread(m)}
-          reacts={reacts.get(m.id)} {counted}
+          chips={chips(m.id)} {reactable}
           {speaker}
           {systemName}
           {emojiById}
           {cwAutoExpand}
           heldUntil={held[m.id]?.until}
           oncancelheld={() => void sync.cancelHeld(m.id).catch(() => {})}
-          onreact={(emoji, on) => react(m, emoji, on)}
-          reactors={ownSenders} fronting={frontingIds} onreactas={(emoji, change) => reactAs(m, emoji, change)}
+          onreact={(emoji, change, together) => react(m, emoji, change, together)}
+          reactors={ownSenders} fronting={frontingIds}
           onjump={(t) => showMessage(t, m.id)}
           profileOf={(id) => profileHref(people.get(id), sync.accountId)}
           postOf={(id) => postsById.get(id)}
           {embedLookup}
           extra={pollFor}
         />
+        {#if notReacted?.id === m.id}<p class="hint" role="alert">{notReacted.why}</p>{/if}
         {#if m.visibility?.mode === 'members' && m.account_id === sync.accountId && !m.deleted}
           {@const reasons = audienceInfo(projection, sync.accountId, m.visibility.member_ids ?? [], viewingAs ? [...activeMembers, viewingAs] : activeMembers)}
           {#if reasons.length}

@@ -14,6 +14,7 @@ import {
   queueEditNow,
   queueReactionNow,
 } from './chat-visible';
+import { REACTION_REFUSED } from './reaction-write';
 import { editedSegments } from './segments';
 import { searchView } from './search-view';
 import type { Projection } from './sync/client';
@@ -441,43 +442,68 @@ describe('device chat exclusions through shared core identityResolve', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it('guards react and multi-member reactAs, including removes and hard chats', () => {
+  it('guards a tap and several members at once, including removes and hard chats', () => {
     const prefs = { internalEx: ['b'], shared1: ['b'], dm1: ['b'] };
     const away = buildProjection([{ id: 'a' }], prefs);
-    const create = vi.fn();
+    const create = vi.fn(), createUnit = vi.fn();
+    let n = 0;
+    const store = { create, createUnit, newId: () => `op${++n}` };
+    const react = (p: Projection, chat: string, scope: string, message: string, emoji: string, change: { add?: string[]; remove?: string[] }, together = false) =>
+      queueReactionNow(store, p, ACCOUNT, chat, scope, message, emoji, { add: [], remove: [], ...change }, { ...opts, together });
     const opts = { now: 100 };
-    expect(queueReactionNow(create, away, ACCOUNT, 'internalEx', 'space:home', 'm1', '👍', { add: ['a'] }, opts)).toBe(true);
+    expect(react(away, 'internalEx', 'space:home', 'm1', '👍', { add: ['a'] })).toBeNull();
     expect(create).toHaveBeenLastCalledWith('reaction.add', 'space:home', 'm1', {
       target_type: 'message', target_id: 'm1', emoji: '👍', member_id: 'a',
     });
     create.mockClear();
     for (const id of ['internalEx', 'shared1', 'dm1']) {
-      expect(queueReactionNow(create, away, ACCOUNT, id, 'space:x', 'm1', '👍', { add: ['b'] }, opts), id).toBe(false);
+      expect(react(away, id, 'space:x', 'm1', '👍', { add: ['b'] }), id).toBe(REACTION_REFUSED);
     }
     expect(create).not.toHaveBeenCalled();
-    // multi-member reactAs refuses all-or-nothing when any add or remove id is excluded
-    expect(queueReactionNow(create, away, ACCOUNT, 'internalEx', 'space:home', 'm1', '👍', { add: ['a', 'b'] }, opts)).toBe(false);
-    expect(queueReactionNow(create, away, ACCOUNT, 'shared1', 'space:club', 'm1', '👍', { add: ['a'], remove: ['b'] }, opts)).toBe(false);
-    expect(queueReactionNow(create, away, ACCOUNT, 'dm1', 'space:direct', 'm1', '👍', { add: [], remove: ['b'] }, opts)).toBe(false);
+    // several members at once: refuses all-or-nothing when any add or remove id is excluded
+    expect(react(away, 'internalEx', 'space:home', 'm1', '👍', { add: ['a', 'b'] })).toBe(REACTION_REFUSED);
+    expect(react(away, 'shared1', 'space:club', 'm1', '👍', { add: ['a'], remove: ['b'] })).toBe(REACTION_REFUSED);
+    expect(react(away, 'dm1', 'space:direct', 'm1', '👍', { add: [], remove: ['b'] })).toBe(REACTION_REFUSED);
     expect(create).not.toHaveBeenCalled();
-    expect(queueReactionNow(create, away, ACCOUNT, 'internalEx', 'space:home', 'm2', '👀', { add: ['a'], remove: ['c'] }, opts)).toBe(true);
+    expect(react(away, 'internalEx', 'space:home', 'm2', '👀', { add: ['a'], remove: ['c'] })).toBeNull();
     expect(create.mock.calls).toEqual([
       ['reaction.add', 'space:home', 'm2', { target_type: 'message', target_id: 'm2', emoji: '👀', member_id: 'a' }],
       ['reaction.remove', 'space:home', 'm2', { target_type: 'message', target_id: 'm2', emoji: '👀', member_id: 'c' }],
     ]);
     create.mockClear();
-    expect(queueReactionNow(create, away, ACCOUNT, 'internalEx', 'space:home', 'm3', '', { add: ['a'] }, opts)).toBe(false);
-    expect(queueReactionNow(create, away, ACCOUNT, 'internalEx', 'space:home', 'm3', '👍', { add: [] }, opts)).toBe(false);
-    expect(queueReactionNow(create, away, ACCOUNT, 'internalEx', 'space:home', 'm3', '👍', { add: ['a', 7 as never] }, opts)).toBe(false);
-    expect(queueReactionNow(create, away, ACCOUNT, 'internalEx', 'space:home', 'm3', '👍', { add: 'a' as never }, opts)).toBe(false);
+    expect(react(away, 'internalEx', 'space:home', 'm3', '', { add: ['a'] })).toBe(REACTION_REFUSED);
+    expect(react(away, 'internalEx', 'space:home', 'm3', '👍', { add: [] })).toBe(REACTION_REFUSED);
+    expect(react(away, 'internalEx', 'space:home', 'm3', '👍', { add: ['a', 7 as never] })).toBe(REACTION_REFUSED);
+    expect(react(away, 'internalEx', 'space:home', 'm3', '👍', { add: 'a' as never })).toBe(REACTION_REFUSED);
     expect(create).not.toHaveBeenCalled();
     // hidden chat (excluded member recorded here) refuses every author and every write
     const here = buildProjection([{ id: 'b' }], prefs);
-    expect(queueReactionNow(create, here, ACCOUNT, 'internalEx', 'space:home', 'm4', '👍', { add: ['a'] }, opts)).toBe(false);
+    expect(react(here, 'internalEx', 'space:home', 'm4', '👍', { add: ['a'] })).toBe(REACTION_REFUSED);
     expect(queueEditNow(create, here, ACCOUNT, 'internalEx', 'space:home', 'm4', {
       text: 'x', entities: [], segments: [{ offset: 0, length: 1, authors: ['a'] }],
     }, opts)).toBe(false);
     expect(create).not.toHaveBeenCalled();
+
+    // two taken back by one tap are one unit; the sheet's stay one each
+    expect(react(away, 'internalEx', 'space:home', 'm5', '👍', { remove: ['a', 'c'] }, true)).toBeNull();
+    expect(create).not.toHaveBeenCalled();
+    expect(createUnit.mock.calls).toEqual([[['a', 'c'].map((id, i) => ({ id: `op${i + 1}`, kind: 'reaction.remove', scope: 'space:home', entity_id: 'm5',
+      payload: { target_type: 'message', target_id: 'm5', emoji: '👍', member_id: id } }))]]);
+    // one that core refuses (too many, too heavy) is told, not half done
+    createUnit.mockImplementation(() => { throw new Error('at most 64 changes go together'); });
+    expect(react(away, 'internalEx', 'space:home', 'm5', '👍', { remove: ['a', 'c'] }, true)).toMatch(/^Nothing changed/);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('an archived chat, or a thread of one, takes no reactions and gives none back', () => {
+    const p = buildProjection([{ id: 'a' }]);
+    const create = vi.fn();
+    const store = { create, createUnit: vi.fn(), newId: () => 'op' };
+    const tap = (chat: string, change: { add: string[]; remove: string[] }) => queueReactionNow(store, p, ACCOUNT, chat, 'space:home', 'm1', '👍', change, { now: 100, together: true });
+    expect(tap('leaf', { add: ['a'], remove: [] })).toBeNull();
+    p.rows.channel.root.fields.archived_at = 5;
+    for (const chat of ['root', 'mid', 'leaf']) for (const change of [{ add: ['a'], remove: [] }, { add: [], remove: ['a'] }]) expect(tap(chat, change), chat).toBe(REACTION_REFUSED);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('hides excluded search hits, context and inherited thread children', () => {
@@ -510,7 +536,7 @@ describe('D-443 device adapter and action choke points', () => {
     const resolve = /\bidentityResolve\s*\(/;
     const preview = /\bidentityPreview\w*\s*\(/;
     const deviceView = /\bdeviceView\b/;
-    const rawAccess = /\bchatAccess\b|\bmaySpeak\b/;
+    const rawAccess = /\bchatAccess\b|\bmaySpeak\b|\brecordedAllowed\b/;
     const excludeKey = /chat_exclude/;
     const readers = (re: RegExp) => files.filter((f) => re.test(readFileSync(f, 'utf8'))).map(rel).sort();
     expect(readers(resolve)).toEqual(['core/index.ts', 'identity-device.ts']);

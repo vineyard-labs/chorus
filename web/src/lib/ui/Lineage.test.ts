@@ -50,7 +50,7 @@ const message = (p: Projection, over: Partial<MessageRow>) => html(Message, {
   m: { id: 'm1', account_id: ME, channel_id: 'c1', authors: [wren], text: 'hello', entities: [], occurred_at: DEC1 - DAY, segments: [], attachments: [], reactions: {}, forward_snapshot: [], ...over },
   lineage: lineageOf(p), cont: false, people: new Map(members(p).map((m) => [m.id, m])), dark: true, lookup: () => undefined, mine: false, onreply: noop, onreplyin: noop, onquote: noop,
   onedit: noop, ondelete: noop, onrestore: noop, onpin: noop, onforward: noop, onselect: noop, selecting: false, selected: false, onthread: noop,
-  reacts: undefined, speaker: null, onreact: noop, emojiById: new Map(), cwAutoExpand: false, readOnly: true,
+  speaker: null, onreact: noop, emojiById: new Map(), cwAutoExpand: false, readOnly: true,
 });
 
 it('a message: the heir, and who it was recorded as, linking to them', () => {

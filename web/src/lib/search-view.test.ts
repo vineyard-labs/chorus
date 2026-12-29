@@ -51,7 +51,7 @@ it('reuses the complete message renderer, without mutation controls, preserving 
  const text='full message '.repeat(60)+'TAIL_BEYOND_EXCERPT';
  const noop=()=>{};
  const props={m:{...m,text,entities:[{type:'bold',offset:0,length:4}] as never[]},cont:false,people:new Map(),dark:true,lookup:()=>undefined,mine:false,
- onreply:noop,onreplyin:noop,onquote:noop,onedit:noop,ondelete:noop,onrestore:noop,onpin:noop,onforward:noop,onselect:noop,selecting:false,selected:false,onthread:noop,reacts:undefined,speaker:null,onreact:noop,emojiById:new Map(),cwAutoExpand:false,readOnly:true};
+ onreply:noop,onreplyin:noop,onquote:noop,onedit:noop,ondelete:noop,onrestore:noop,onpin:noop,onforward:noop,onselect:noop,selecting:false,selected:false,onthread:noop,speaker:null,onreact:noop,emojiById:new Map(),cwAutoExpand:false,readOnly:true};
  const html=render(Message,{props}).body;
  expect(html).toContain('TAIL_BEYOND_EXCERPT');
  expect(html).not.toContain('Message actions');
