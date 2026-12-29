@@ -62,14 +62,12 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op, now: i64) -> anyh
         )));
     }
     // A purged message has a structural tombstone but nothing mutable or pinnable (D-453, D-463):
-    // refuse every `message.*` and `reaction.*` op naming one, after `view` and before the
-    // `owner == author` bypass. `handover.ack` and `checklist.set` name message targets too.
+    // a send or forward that uses its id again is refused, after `view` and before the `owner == author` bypass. Every
+    // other write naming one was answered by `target_hold`.
     // Only the account that authored the erased target is told it was erased (`ACCESS.md` §2.3):
     // another account's erased target takes the never-seen answer, so a dependent write can never
     // use the refusal text as an author or existence oracle (D-443).
-    if (o.kind.starts_with("message.")
-        || o.kind.starts_with("reaction.")
-        || matches!(o.kind.as_str(), "handover.ack" | "checklist.set"))
+    if matches!(o.kind.as_str(), "message.send" | "message.forward")
         && let Some(id) = crate::access::subject::of(o)
         && !id.is_empty()
         && let Some(told) = target::erased_target_told(conn, author, id)?
@@ -206,38 +204,18 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op, now: i64) -> anyh
             )));
         }
     }
-    // G4/target liveness before G6: creating a thread requires a non-deleted, non-erased parent
-    // message (`Fetch` target), even for the space owner (`ACCESS.md` §2.3, §2.7). `target::target_hold` has held one
-    // that hasn't arrived.
+    // G4/target liveness before G6: a thread needs a live parent message (`ACCESS.md` §2.3, §2.7), even for the space
+    // owner. `target::target_hold` answered an erased or unknown one, and a deleted one but the author's own in a
+    // damaged chat.
     if o.kind == "channel.create"
         && let Some(parent) = str_of(&o.payload, "parent_message_id")
+        && conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM message WHERE id = ?1 AND deleted_at IS NOT NULL)")?
+            .query_row([parent], |r| r.get::<_, bool>(0))?
     {
-        let deleted: Option<bool> = conn
-            .prepare_cached("SELECT deleted_at IS NOT NULL FROM message WHERE id = ?1")?
-            .query_row([parent], |r| r.get(0))
-            .optional()?;
-        let missing_text =
-            |member: bool| if member { "the thread's message isn't here yet" } else { "no such message" };
-        let is_space_member = || is_member(conn, author, space);
-        match deleted {
-            Some(false) => {}
-            Some(true) => {
-                return Ok(Some(WriteDenial::live(
-                    LiveSite::WriteDecision,
-                    "forbidden",
-                    missing_text(is_space_member()?),
-                )));
-            }
-            None => {
-                if let Some(told) = target::erased_target_told(conn, author, parent)? {
-                    let text = if told { "that message was erased" } else { missing_text(is_space_member()?) };
-                    return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", text)));
-                }
-                if !is_space_member()? {
-                    return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "no such message")));
-                }
-            }
-        }
+        let text =
+            if is_member(conn, author, space)? { "the thread's message isn't here yet" } else { "no such message" };
+        return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", text)));
     }
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
@@ -388,10 +366,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op, now: i64) -> anyh
             (!manager || kind.as_deref() == Some("dm")).then(|| "only the space's owner or an admin can do that".into())
         }
         "channel.create" => match str_of(p, "parent_message_id") {
-            Some(parent) => match message_channel(conn, parent)? {
-                Some((channel, _)) => need(Some(&channel), "thread")?,
-                None => Some("the thread's message isn't here yet".into()),
-            },
+            Some(parent) => need(message_channel(conn, parent)?.map(|(c, _)| c).as_deref(), "thread")?,
             None => (!manager).then(|| "only the space's owner or an admin can add channels".into()),
         },
         _ if k.starts_with("channel.") => need(o.entity(), "manage")?,
