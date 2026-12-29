@@ -154,7 +154,7 @@ fn closed(parent: &Parent, now: i64) -> bool {
 /// row another caller cannot read (`ACCESS.md` §2.3; review r2 finding 4). `poll.*` is
 /// `account:`-scoped, so a stranger can send it: a permanent refusal for a row it cannot read
 /// would tell it the id is a message or post somewhere. Who is told a poll was erased is
-/// `visibility::erased_*_told` alone (its author only, as for every other write; review r2
+/// `access::write::target::erased_*_told` alone (its author only, as for every other write; review r2
 /// finding 5), so the text is not an existence or author oracle.
 fn missing_parent_reason(
     conn: &Connection,
@@ -208,9 +208,9 @@ fn missing_parent_reason(
         return Ok(("that poll isn't here yet", true));
     }
     let erased = match kind {
-        PollParentKind::Any => crate::visibility::erased_target_told(conn, author, id)?,
-        PollParentKind::Message => crate::visibility::erased_message_told(conn, author, id)?,
-        PollParentKind::Post => crate::visibility::erased_post_told(conn, author, id)?,
+        PollParentKind::Any => crate::access::write::target::erased_target_told(conn, author, id)?,
+        PollParentKind::Message => crate::access::write::target::erased_message_told(conn, author, id)?,
+        PollParentKind::Post => crate::access::write::target::erased_post_told(conn, author, id)?,
     };
     if erased == Some(true) {
         return Ok(("that poll was erased", false));

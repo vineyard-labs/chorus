@@ -370,8 +370,8 @@ const RULES: &[Rule] = &[
                 reason: "dev demo fixture op generator (`channel.create` payload key `parent_message_id`)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "`related_write_allowed` payload field extraction until slice 1b stage C (`access::write`)",
+                file: "crates/chorus-server/src/access/write/target.rs",
+                reason: "a write's targets: the payload fields that name them, not a walk",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/access/subject.rs",

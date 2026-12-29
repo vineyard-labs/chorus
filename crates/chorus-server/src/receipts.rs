@@ -1,7 +1,7 @@
 //! Read receipts across accounts (D-131, NOTIFICATIONS.md §5.9): a view computed on request and
 //! relayed live over the socket, never ops and never stored.
 //!
-//! Read marks stay account-private ops (SYNC.md §4.2, `visibility.rs` refuses `read.*` to other
+//! Read marks stay account-private ops (SYNC.md §4.2, `access::read` refuses `read.*` to other
 //! accounts). What crosses is one fact: "this account has read up to your message X", and only when
 //!
 //! - the channel is in a `shared` or `dm` space (never `internal`) that both accounts can still

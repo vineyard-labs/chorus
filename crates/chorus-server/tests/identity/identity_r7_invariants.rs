@@ -11,8 +11,9 @@ use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::{
-    access::read::CurrentView, api_data::Principal, digests, ingest, messages, oplog, perms, push, receipts, reconcile,
-    visibility,
+    access::{read::CurrentView, write::target},
+    api_data::Principal,
+    digests, ingest, messages, oplog, perms, push, receipts, reconcile,
 };
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
@@ -172,7 +173,7 @@ fn group_a_op_subject_matrix() {
             json!({"target_id": pub_msg, "text": "mod hijack", "entities": []}),
         );
         assert!(
-            !visibility::related_write_allowed(&w.c, &bob, &aside_attack).unwrap(),
+            !target::related_write_allowed(&w.c, &bob, &aside_attack).unwrap(),
             "{kind} with target_id=pub_msg on Alice's aside must be denied by related_write_allowed"
         );
         let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), aside_attack, t, false).unwrap();
@@ -465,17 +466,17 @@ fn group_b_ancestor_walk_matrix() {
             // cycles, and cross-space broken chains are refused by `perms::write_decision`
             // (preserving D-271 `chat_read_only` for broken chains, checked right below).
             assert_eq!(
-                visibility::related_write_allowed(&w.c, &bob, &send_t3).unwrap(),
+                target::related_write_allowed(&w.c, &bob, &send_t3).unwrap(),
                 expect,
                 "{case}: related_write send"
             );
             assert_eq!(
-                visibility::related_write_allowed(&w.c, &bob, &react_m3).unwrap(),
+                target::related_write_allowed(&w.c, &bob, &react_m3).unwrap(),
                 expect,
                 "{case}: related_write react"
             );
             assert_eq!(
-                visibility::related_write_allowed(&w.c, &bob, &thread_m3).unwrap(),
+                target::related_write_allowed(&w.c, &bob, &thread_m3).unwrap(),
                 expect,
                 "{case}: related_write thread"
             );
@@ -2098,7 +2099,7 @@ fn forward_of_id_requires_channel_view() {
                 }),
             );
             assert!(
-                !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
+                !target::related_write_allowed(&w.c, &bob, &op).unwrap(),
                 "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
             );
             let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
@@ -2123,7 +2124,7 @@ fn forward_of_id_requires_channel_view() {
                     field: pub_msg
                 }),
             );
-            assert!(visibility::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
+            assert!(target::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
         }
     }
 

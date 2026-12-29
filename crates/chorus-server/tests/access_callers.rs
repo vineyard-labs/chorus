@@ -426,16 +426,6 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "upto_for",
         "a receipt's message: `app::reads::tests::live_read_receipts_respect_ancestor_visibility`, `ancestry_invariants`",
     ),
-    (
-        "visibility.rs",
-        "referenced_message_accessible",
-        "the write side (stage C, `access::write`): `access_differential`, `access_damaged::reg_o_hidden_vs_unknown_oracle`",
-    ),
-    (
-        "visibility.rs",
-        "write_target_visible",
-        "the write side (stage C, `access::write`): `access_differential`, `access_damaged`",
-    ),
 ];
 
 /// What every row says that disagrees with the world's labels (or, for channels, with the rule).
@@ -780,7 +770,7 @@ fn in_space(space: &str) -> String {
 /// create-only oracle).
 const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
     (
-        "visibility.rs",
+        "access/write/target.rs",
         "related_write_refusal",
         "message.send of an id already used",
         |s, ch, me, m, _| {
@@ -794,14 +784,14 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         false,
     ),
     (
-        "visibility.rs",
+        "access/write/target.rs",
         "related_write_refusal",
         "message.forward of an id already used",
         |s, ch, me, m, _| ("message.forward", in_space(s), m.into(), json!({"channel_id": ch, "authors": [me]})),
         false,
     ),
     (
-        "visibility.rs",
+        "access/write/target.rs",
         "referenced_message_accessible",
         "message.send reply_to",
         |s, ch, me, m, new| {
@@ -811,7 +801,7 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         true,
     ),
     (
-        "visibility.rs",
+        "access/write/target.rs",
         "referenced_message_accessible",
         "message.forward forward_of_id",
         |s, ch, me, m, new| {
@@ -943,11 +933,11 @@ const POST_ROWS: &[(&str, &str, &str, NamingWrite)] = &[
     ("polls.rs", "close_denied", "post.poll_close", |_, _, _, p, _| {
         ("post.poll_close", String::new(), p.into(), json!({}))
     }),
-    ("visibility.rs", "post_readable", "reaction.add on a post", |s, _, me, p, new| {
+    ("access/write/target.rs", "post_readable", "reaction.add on a post", |s, _, me, p, new| {
         let payload = json!({"target_type": "post", "target_id": p, "emoji": "heart", "member_id": me});
         ("reaction.add", in_space(s), new.into(), payload)
     }),
-    ("visibility.rs", "post_readable", "post.create reply_to", |_, _, me, p, new| {
+    ("access/write/target.rs", "post_readable", "post.create reply_to", |_, _, me, p, new| {
         let payload = json!({"kind": "entry", "text": "x", "authors": [me], "visibility": {"mode": "server"},
                              "reply_to": p});
         ("post.create", String::new(), new.into(), payload)

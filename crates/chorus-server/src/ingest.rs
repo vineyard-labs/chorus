@@ -561,7 +561,7 @@ pub fn refusal_of(conn: &Connection, s: &Session, o: &Op, now: i64, mode: Replay
             crate::perms::WriteDenial::live(crate::perms::LiveSite::PreRelatedChannel, "forbidden", why),
         ));
     }
-    if let Some(refusal) = crate::visibility::related_write_refusal(conn, &author, o, preserved)? {
+    if let Some(refusal) = crate::access::write::target::related_write_refusal(conn, &author, o, preserved)? {
         // the typed answer reads §2.2's mode itself: a post hold passes a restore replay
         if let Some(denial) = crate::perms::related_refusal_denial(conn, &author, o, refusal, preserved)? {
             return Ok(Some(denial_ack(o, denial)));

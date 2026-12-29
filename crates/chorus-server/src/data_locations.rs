@@ -2238,7 +2238,7 @@ mod tests {
     /// D-443 (round 4 findings 2/3/4): the purged-tombstone predicate and the "which channel is
     /// this message in" lookup each have one home. A raw `$.purged` lives only in this registry
     /// (which owns `is_purged_sql`); a parent-channel lookup by message id lives only in
-    /// `access/chain.rs` (the walk and the structural SQL generators) and `visibility.rs`.
+    /// `access/chain.rs` (the walk and the structural SQL generators) and `access/write/target.rs`.
     fn purged_sql_violations(sources: &[(String, String)]) -> Vec<String> {
         sources
             .iter()
@@ -2247,10 +2247,10 @@ mod tests {
             .collect()
     }
 
-    /// The one module that answers "which channel is this message in" (D-443): `visibility.rs`'s
+    /// The one module that answers "which channel is this message in" (D-443): `access/write/target.rs`'s
     /// SQL generators, over both the live row and the purge tombstone, and `access/chain.rs`'s walk.
     /// `data_locations.rs` is here because this guard holds the fixtures.
-    const PARENT_CHANNEL_MODULES: [&str; 3] = ["access/chain.rs", "visibility.rs", "data_locations.rs"];
+    const PARENT_CHANNEL_MODULES: [&str; 3] = ["access/chain.rs", "access/write/target.rs", "data_locations.rs"];
 
     /// Live-message readers that may read one message's channel by id. Each proves the row readable
     /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`,
@@ -2625,7 +2625,7 @@ mod tests {
             ),
             // the two modules the rule lives in are allowed
             (
-                "visibility.rs".to_string(),
+                "access/write/target.rs".to_string(),
                 "fn f() {\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}".to_string(),
             ),
             (

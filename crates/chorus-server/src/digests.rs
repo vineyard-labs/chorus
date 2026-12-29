@@ -310,7 +310,7 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
         | "channel.restore" | "message.delete" | "message.restore" | "message.poll_close" | "message.pin"
         | "message.unpin" | "message.poll_tally" => Ok(false),
         // The tables these write are not read by any visibility predicate: a reaction, an ack and a
-        // checklist tick travel with their message (`visibility.rs` asks about the message, never
+        // checklist tick travel with their message (`access::read` asks about the message, never
         // the new row), a read mark is the account's own and reaches nobody, and an attachment's
         // visibility is the message link that named it (`visible_attachment_sql` joins
         // `item_attachment` to `message`; the attachment row's own columns are not read). One op in
@@ -347,7 +347,7 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
 /// on a channel (`can_sql`), `history` on a space (the history rule). A guest's `history` on a channel (D-454)
 /// counts only in a rule that also allows `view`, so `view` finds it. Every other permission -
 /// `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside`, `invite` - is not read by
-/// `visibility.rs` or `perms.rs`'s predicates, so an override naming only those moves nothing.
+/// `access::read` or `access::rights`'s predicates, so an override naming only those moves nothing.
 ///
 /// An override replaces the whole rule of its target. One that takes `view` back names it no more (a channel's
 /// `view` set to "—" again), so what any op of the same rule in the log names counts as well. That answer is the
@@ -527,7 +527,7 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             // op accepted earlier while its target was unknown can name this message from another
             // space (`backfill_for_public_send`, `foreign_space`).
             "message.send" | "message.forward" => everywhere()?,
-            // Proved to change no visibility input: the structural fields `visibility.rs` reads —
+            // Proved to change no visibility input: the structural fields `access::read` reads —
             // `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent — and the
             // link set (`attachments`, D-227) are create-only, the text is not read, and no
             // predicate reads `deleted_at` or a poll's state. Listed one by one; anything new drops

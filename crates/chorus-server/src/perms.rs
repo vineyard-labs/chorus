@@ -70,7 +70,7 @@ pub fn slow_mode(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow::R
 }
 
 /// The refusal text for a write naming an erased target (`ACCESS.md` §2.3), given
-/// `visibility::erased_target_told` (`told`: the caller's account wrote it): only that account is
+/// `access::write::target::erased_target_told` (`told`: the caller's account wrote it): only that account is
 /// told it was erased; every other caller gets the never-seen answer, so the text never becomes an
 /// author or existence oracle (D-443, D-446).
 fn erased_target_text(o: &Op, told: bool) -> &'static str {
@@ -98,14 +98,14 @@ pub(crate) fn perm_label(o: &Op) -> &'static str {
     }
 }
 
-/// The refusal text for a write [`crate::visibility::related_write_refusal`] stopped, from the op's
+/// The refusal text for a write [`crate::access::write::target::related_write_refusal`] stopped, from the op's
 /// kind and which target failed only (`ACCESS.md` §2.3; review r3 high 1): `read.*` (never
 /// hold-eligible) and a write into a channel whose chain the author may not see take the
 /// permission text a never-seen target gets, and so does a hidden `reply_to`/`forward_of_id` of the
 /// author's own (§2.3's own-target row); another account's is "no such message" (for a member of the space
 /// [`related_refusal_denial`] holds it instead); anything else the author may not see stays "that item is private".
-pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRefusal) -> String {
-    use crate::visibility::RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
+pub(crate) fn related_refusal_text(o: &Op, refusal: crate::access::write::target::RelatedRefusal) -> String {
+    use crate::access::write::target::RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
     match refusal {
         _ if o.kind.starts_with("read.") => "you don't have the view permission in this channel".into(),
         Channel | OwnReference => format!("you don't have the {} permission in this channel", perm_label(o)),
@@ -115,17 +115,17 @@ pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRe
     }
 }
 
-/// The typed answer for a [`crate::visibility::related_write_refusal`]: a post, or a `reply_to`/`forward_of_id`
+/// The typed answer for a [`crate::access::write::target::related_write_refusal`]: a post, or a `reply_to`/`forward_of_id`
 /// message, that the author may not read or that the server has not seen is an `unknown_parent` hold
 /// (`ACCESS.md` §2.3; live only, §2.2 — a restore replay passes it), every other refusal stays the permanent text.
 pub(crate) fn related_refusal_denial(
     conn: &Connection,
     author: &str,
     o: &Op,
-    refusal: crate::visibility::RelatedRefusal,
+    refusal: crate::access::write::target::RelatedRefusal,
     preserved: bool,
 ) -> anyhow::Result<Option<WriteDenial>> {
-    use crate::visibility::RelatedRefusal::{Post, Reference};
+    use crate::access::write::target::RelatedRefusal::{Post, Reference};
     if matches!(refusal, Post | Reference) {
         // §2.3's two rows for a post target: an `account:`-scoped op holds for anyone (a quote, a
         // repost, a highlight, a post reaction); a space-scoped one (a post reaction sent in a
@@ -149,7 +149,7 @@ pub(crate) fn related_refusal_denial(
 /// Whether a `message.send`/`message.forward`'s destination channel is outside its author's view —
 /// hidden by its space, its permissions or its thread's chain, or an id the log never saw
 /// (`ACCESS.md` §2.3, D-480). One predicate for the hold [`target_hold`] answers and for the
-/// reference-graph door (`visibility::related_write_refusal`), so the two can never disagree. An
+/// reference-graph door (`access::write::target::related_write_refusal`), so the two can never disagree. An
 /// unprojected op space has no standing to judge (§2.3 reads the author's standing in the op's own
 /// space), and a fresh id there is the pre-1b pass it always was (`ACCESS.md` §6.3).
 pub(crate) fn destination_hidden(
@@ -164,7 +164,8 @@ pub(crate) fn destination_hidden(
         // a channel the log never saw (or a row with no space): unknown, answered like a hidden one
         None => space_projected,
         Some(_) => {
-            !can(conn, author, channel, "view")? || !crate::visibility::channel_accessible(conn, author, channel)?
+            !can(conn, author, channel, "view")?
+                || !crate::access::write::target::channel_accessible(conn, author, channel)?
         }
     })
 }
@@ -235,7 +236,7 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
             Some(WriteDenial::live(LiveSite::TargetHold, "forbidden", "no such message"))
         })
     };
-    if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
+    if let Some(told) = crate::access::write::target::erased_target_told(conn, author, id)? {
         return Ok(if told {
             Some(WriteDenial::live(LiveSite::TargetHold, "forbidden", erased_target_text(o, true)))
         } else {
@@ -256,7 +257,7 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
         // under a purged parent from before D-463, which closes the chat (§2.8).
         return if own || chain.has_purged_parent() { Ok(None) } else { Ok(never_seen()?) };
     }
-    if !projected || crate::visibility::write_target_visible(conn, author, id, fetch)? {
+    if !projected || crate::access::write::target::write_target_visible(conn, author, id, fetch)? {
         return Ok(None);
     }
     if own {
@@ -281,12 +282,12 @@ pub(crate) fn channel_lacks_view(
 }
 
 /// Reach for a `read.*` target (`ACCESS.md` 2.6, 2.7): the message's own audience, join history
-/// and ancestry (`visibility::message_accessible`) **and** root `view` on its stored channel. The
+/// and ancestry (`access::write::target::message_accessible`) **and** root `view` on its stored channel. The
 /// item check alone omits root `view`, so a public message in a space the author never joined
 /// passed it; `read.*` is not hold-eligible, so its hidden-or-unknown answer must be one text
 /// (`ACCESS.md` 2.3, review r4 high 1: one read-side rule for both).
 fn read_target_reachable(conn: &Connection, author: &str, id: &str) -> anyhow::Result<bool> {
-    if !crate::visibility::message_accessible(conn, author, id)? {
+    if !crate::access::write::target::message_accessible(conn, author, id)? {
         return Ok(false);
     }
     let Some((channel, _)) = message_channel(conn, id)? else { return Ok(false) };
@@ -496,7 +497,7 @@ mod denial {
             TargetHold,
             // Early channel reach before the reference door (`perms::pre_related_channel_denial`): G2.
             PreRelatedChannel,
-            // The reference-graph door's reach refusals (`visibility::related_write_refusal`): G2–G4.
+            // The reference-graph door's reach refusals (`access::write::target::related_write_refusal`): G2–G4.
             RelatedReach,
             // `perms::write_decision`'s own rules (channel `view`, erasure, authorship, poll close,
             // thread depth, sharing, special channels): G4, G6–G8.
@@ -713,7 +714,7 @@ pub fn write_decision_at(conn: &Connection, author: &str, o: &Op, now: i64) -> a
         || matches!(o.kind.as_str(), "handover.ack" | "checklist.set"))
         && let Some(id) = crate::access::subject::of(o)
         && !id.is_empty()
-        && let Some(told) = crate::visibility::erased_target_told(conn, author, id)?
+        && let Some(told) = crate::access::write::target::erased_target_told(conn, author, id)?
     {
         return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", erased_target_text(o, told))));
     }
@@ -807,7 +808,7 @@ pub fn write_decision_at(conn: &Connection, author: &str, o: &Op, now: i64) -> a
             if !owner_here(&msg_ch)? && !can(conn, author, &msg_ch, "view")? {
                 return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", NEVER_SEEN)));
             }
-            if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
+            if let Some(told) = crate::access::write::target::erased_target_told(conn, author, id)? {
                 return Ok(Some(WriteDenial::live(
                     LiveSite::WriteDecision,
                     "forbidden",
@@ -821,7 +822,7 @@ pub fn write_decision_at(conn: &Connection, author: &str, o: &Op, now: i64) -> a
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
         for key in chorus_core::op::REFERENCE_KEYS {
             if let Some(mid) = str_of(&o.payload, key)
-                && crate::visibility::erased_target_told(conn, author, mid)? == Some(true)
+                && crate::access::write::target::erased_target_told(conn, author, mid)? == Some(true)
             {
                 return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "that message was erased")));
             }
@@ -870,7 +871,7 @@ pub fn write_decision_at(conn: &Connection, author: &str, o: &Op, now: i64) -> a
                 )));
             }
             None => {
-                if let Some(told) = crate::visibility::erased_target_told(conn, author, parent)? {
+                if let Some(told) = crate::access::write::target::erased_target_told(conn, author, parent)? {
                     let text = if told { "that message was erased" } else { missing_text(is_space_member()?) };
                     return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", text)));
                 }
@@ -1202,7 +1203,7 @@ fn special_denied(
 }
 
 /// Early channel-reach denial (`view`, plus `send` on `message.send`/`forward`) checked BEFORE
-/// `visibility::related_write_allowed` so callers lacking permission in the target chat cannot
+/// `access::write::target::related_write_allowed` so callers lacking permission in the target chat cannot
 /// probe `reply_to`/`forward_of_id` or aside existence/ownership inside hidden channels.
 pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };

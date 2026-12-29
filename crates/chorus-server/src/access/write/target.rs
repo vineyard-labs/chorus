@@ -1,7 +1,5 @@
-//! The write side of chat visibility: may an author act on, or refer to, a message, a channel or a
-//! post (`related_write_allowed`, `write_target_visible`, `erased_target_told`). Slice 1b's last
-//! stage folds this file into `access::write::judge` (`docs/ACCESS.md` §4.1); every read question
-//! is `crate::access::read`'s.
+//! What a write names (`docs/ACCESS.md` §2.3 to §2.9): may its author see, and so act on or refer to, a message, a
+//! channel or a post? Every read question is `crate::access::read`'s.
 
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};

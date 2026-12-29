@@ -12,6 +12,7 @@
 //! | When a guest was let into a channel | [`let_in`] |
 //! | Read a message, a channel; does this op reach this reader? | [`read`] |
 //! | Chain state (archived, deleted, erased parent) | [`state`] |
+//! | May this write be accepted? | [`write`] |
 //!
 //! Slice 1b moves the rest in stages (`docs/handoff/access-1b-plan.md`): identity policy, notify,
 //! export, redact and scope next, `write::judge` last.
@@ -29,3 +30,4 @@ pub mod rights;
 pub mod scope;
 pub mod state;
 pub mod subject;
+pub mod write;
