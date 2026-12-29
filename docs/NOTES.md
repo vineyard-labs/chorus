@@ -610,6 +610,8 @@
 
 ## Sync
 
+- **The oldest app this server suits has `64734a03` (2026-11-22).** An older one sends a reply or forward to a message
+  that is gone again every 30 s for ever, where a newer one stops after 5 tries or 5 minutes and keeps it in Sync issues.
 - Acks carry the full stamp (account, device, received_at); after a restore old-epoch seqs are
   reused, so reconcile re-pushes everything; unconfirmed reconcile pushes are demoted to the
   outbox, never fire-and-forget. A digest repair sweeps ops the re-pull didn't deliver.
