@@ -237,8 +237,9 @@ impl WalkOutcome {
         matches!(self, WalkOutcome::Root { hops, .. } if hops.first().is_some_and(|h| h.channel.recorded_root.is_some()))
     }
 
-    /// Whether a hop in this chain resolved through a purged message tombstone. Reads and sync may
-    /// still follow the surviving structure (D-463), but the chat is read-only (D-271).
+    /// Whether a hop in this chain resolved through a purged message tombstone: the chat is read-only (D-271), for whom
+    /// it is there at all. Reads and sync still follow the structure a D-463 tombstone kept; one from before it kept
+    /// none, so its chain ends there and the chat is a damaged one ([`WalkOutcome::is_placed`], §2.8).
     pub fn has_purged_parent(&self) -> bool {
         self.hops().iter().any(|h| h.via_parent.as_ref().is_some_and(|p| p.purged))
     }

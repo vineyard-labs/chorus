@@ -442,8 +442,8 @@ reference): every hop in the starting channel's space, no repeated channel, at m
 | --- | --- | --- |
 | reaches the root, all ancestors pass | pass | pass |
 | an ancestor hidden from the subject (fails `item_ok`) **or** never seen | `Unknown` | the hold rule (§2.3): one answer for both, for every write kind |
-| an ancestor **erased** (its creating op is in the log, purged: `chain::message_erased`) | `Unknown` | pass to G6 if G2 passed on the recorded root and the erased message passes the aside, token and history parts of `item_ok` on its kept fields; G6 refuses with "The message this thread belongs to was deleted" |
-| damaged (NULL ids, cross-space, cycle, too deep) | `Unknown` | `Unknown` (the hold rule) |
+| an ancestor **erased**, its tombstone saying where it was (D-463; its creating op is in the log, purged: `chain::message_erased`) | `Unknown` | pass to G6 if G2 passed on the recorded root and the erased message passes the aside, token and history parts of `item_ok` on its kept fields; G6 refuses with "The message this thread belongs to was deleted" |
+| damaged (NULL ids, cross-space, cycle, too deep, or an ancestor purged before D-463) | `Unknown` | `Unknown` (the hold rule) |
 
 D3's `WalkOutcome::MissingParentMessage` covers erased and not arrived; `access/chain.rs` splits it
 with `target_erased`. An erased message keeps its op row's `account_id` and `received_at` and, under
@@ -452,8 +452,10 @@ payload `channel_id`, parent/thread ids, and **only** `visibility.mode` (never `
 a purged public `message.send`/`message.forward` that omitted `visibility` writes `{"mode":"all"}` so
 threads below stay open. That satisfies G2 on the recorded root plus aside/history checks, sending
 D-271's reason only to those who could see the chat (`#secret` non-viewers get `forbidden`). Pre-D-463
-purges lack `channel_id` (`NULL` root → `forbidden`, §6.3); legacy bare `{"purged":true}` tombstones
-without `visibility` fail closed as not public for other accounts.
+purges left a bare `{"purged":true}` tombstone, without `channel_id` or `visibility`: the chain ends there, the thread has
+no recorded root, and it is a damaged chat like any other. Nobody is shown it, and a write on another account's message in it
+gets the hold rule's answer. The author's own message there is refused (delete too): with D-271's reason if the purged parent
+was theirs, else "that item is private".
 
 ### 2.9 G5 Ownership and target checks (writes)
 
@@ -1512,7 +1514,7 @@ nobody anything new, so stage C, which moved the checks without changing an answ
   can't vote on a poll you can't read"); writes into an unknown channel get the permission text (today
   "no such channel"); owner early reactions are held; D3's fifth read-only text ("This thread's chat
   can't be found", `GONE`) becomes `Unknown`; threads whose parent was purged **before D-463 / amended
-  D-457** (tombstones lacking `channel_id`) keep NULL `root_channel_id` and get `Deny(forbidden, ...)`.
+  D-457** (tombstones lacking `channel_id`) keep NULL `root_channel_id` and answer like any damaged chat (§2.8).
 - **Post references** (round 7): a private or not-yet-arrived post named by `post.create`'s
   `reply_to`/`repost_of`/`quote`, `highlight.add`, `post.react` or a post reaction is
   `Pending(unknown_parent, 30 s)` for an `account:`-scoped op (a space-scoped post reaction holds

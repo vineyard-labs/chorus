@@ -436,9 +436,9 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
     let chain = crate::access::chain::walk(conn, &channel)?;
     if !matches!(chain, crate::access::chain::WalkOutcome::Root { .. }) {
         // A chat that has not arrived or is damaged shows nobody a message (§2.4), whichever space the write names: a
-        // message in it answers as one never seen. Its author's own write goes on to the later rules, and so does one
-        // under a purged parent from before D-463, which closes the chat (§2.8).
-        return if own || chain.has_purged_parent() { Ok(None) } else { Ok(never_seen()?) };
+        // message in it answers as one never seen. So does one under a parent purged before D-463, whose tombstone does
+        // not say where it was (§2.8). Its author's own write goes on to the later rules.
+        return if own { Ok(None) } else { Ok(never_seen()?) };
     }
     if !projected || write_target_visible(conn, author, id, fetch)? {
         return Ok(None);
@@ -626,13 +626,13 @@ fn stored_chat_hidden(conn: &Connection, author: &str, channel: &str) -> rusqlit
     channel_lacks_view(conn, author, &home, channel)
 }
 
-/// Whether the message `id` is another account's, in a chat `author` may not view; nobody views a damaged one (§2.4;
-/// one under a purged parent is closed instead, §2.8). An unknown id is not.
+/// Whether the message `id` is another account's, in a chat `author` may not view; nobody views a damaged one (§2.4,
+/// §2.8). An unknown id is not.
 pub(crate) fn foreign_chat_hidden(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
     let Some((channel, sender)) = message_channel(conn, id)? else { return Ok(false) };
     if sender.as_deref() == Some(author) {
         return Ok(false);
     }
     let chain = crate::access::chain::walk(conn, &channel)?;
-    Ok(!chain.is_placed() && !chain.has_purged_parent() || stored_chat_hidden(conn, author, &channel)?)
+    Ok(!chain.is_placed() || stored_chat_hidden(conn, author, &channel)?)
 }

@@ -985,7 +985,8 @@ fn every_kind_that_names_a_message_has_a_write_row() {
 
 /// A message the writer may not see never answers as anything but hidden: public, aside, a poll, in a thread, in
 /// another space or in a damaged chat are one answer, and (but for the exception of [`WRITE_ROWS`]) so is an id
-/// the server never saw. For a guest and for a member kept out of the chat. A post is judged the same way.
+/// the server never saw. For a guest, a member kept out of the
+/// chat, the owner of another space and somebody who left. A post is judged the same way.
 #[test]
 fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
     let mut f = world();
@@ -1036,16 +1037,19 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
     hidden.push(("aside, in another space", aside(&mut f, &other, &back)));
     hidden.push(("a poll, in another space", poll(&mut f, &other, &back)));
     // Damaged chats everybody could view if they were whole: the channel row is gone (a restore has not brought it
-    // yet), a thread's parent message is another space's, and a chat has no recorded root.
+    // yet), a thread's parent message is another space's, a chat has no recorded root, and a thread's parent was purged
+    // when a purge still kept nothing (before D-463).
     for (what, damage) in [
         (["public, its channel not here", "aside, its channel not here", "a poll, its channel not here"], "gone"),
         (["public, its thread torn", "aside, its thread torn", "a poll, its thread torn"], "torn"),
         (["public, no recorded root", "aside, no recorded root", "a poll, no recorded root"], "unplaced"),
+        (["public, old purged parent", "aside, old purged parent", "a poll, old purged parent"], "purged before D-463"),
     ] {
         let mut ch = f.w.channel(&alice, &space, "text", damage, json!({}));
         rule(&mut f, &space, &ch, &carol, &["view", "send", "react", "pin", "thread"], &[]);
-        if damage == "torn" {
-            let parent = f.w.say(&alice, &space, &ch, &[&a_member], "torn off");
+        let mut parent = String::new();
+        if matches!(damage, "torn" | "purged before D-463") {
+            parent = f.w.say(&alice, &space, &ch, &[&a_member], "torn off");
             ch = f.w.channel(&alice, &space, "thread", "t", json!({"parent_message_id": parent}));
         }
         let said =
@@ -1058,10 +1062,38 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
                 "UPDATE channel SET parent_message_id = ?2, root_channel_id = NULL, depth = NULL WHERE id = ?1",
                 [&ch, &foreign],
             ),
+            "purged before D-463" => {
+                f.w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
+                f.w.c
+                    .execute("UPDATE op SET payload = '{\"purged\":true}' WHERE entity_id = ?1", [&parent])
+                    .unwrap();
+                f.w.c.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL WHERE id = ?1", [&ch])
+            }
             _ => f.w.c.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL WHERE id = ?1", [&ch]),
         };
         assert_eq!(done.unwrap(), 1);
     }
+    // Dave owns a space and is in none of Alice's. Finch was in the shared one, spoke there and left, and owns one too.
+    let dave = f.viewers[3].clone();
+    let d_member = f.w.member(&dave, "Dogwood");
+    let finch = f.w.account("system", "finch");
+    let f_member = f.w.member(&finch, "Finch");
+    f.w.join(&alice, &space, &finch);
+    f.w.say(&finch, &space, &open, &[&f_member], "bye");
+    f.w.op(&finch, "space.leave", &in_space(&space), &space, json!({"account_id": finch}));
+    let own_space = |f: &mut Fixture, who: &str| {
+        let home = f.w.space(who, "shared", "Own");
+        let ch = f.w.channel(who, &home, "text", "own", json!({}));
+        (home, ch)
+    };
+    let (d_space, d_open) = own_space(&mut f, &dave);
+    let (f_space, f_open) = own_space(&mut f, &finch);
+    // to those two the open chat is another space's as well
+    let mut outside = hidden.clone();
+    outside.push(("public, in #open", id_of(&f.messages, "public message")));
+    outside.push(("aside, in #open", id_of(&f.messages, "aside")));
+    outside.push(("a poll, in #open", poll(&mut f, &space, &open)));
+
     let fresh = f.w.id();
     let post = |f: &mut Fixture, extra: serde_json::Value| {
         let (id, scope) = (f.w.id(), format!("account:{alice}"));
@@ -1077,8 +1109,13 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
     ];
 
     let mut wrong = Vec::new();
-    for (who, me) in [(&bob, &b_member), (&carol, &c_member)] {
-        let guest = who == &carol;
+    for (standing, who, me, space, open, hidden) in [
+        ("member", &bob, &b_member, &space, &open, &hidden),
+        ("guest", &carol, &c_member, &space, &open, &hidden),
+        ("owner of another space", &dave, &d_member, &d_space, &d_open, &outside),
+        ("former member", &finch, &f_member, &space, &open, &outside),
+        ("former member, from a space of their own", &finch, &f_member, &f_space, &f_open, &outside),
+    ] {
         let of_messages = WRITE_ROWS.iter().map(|(file, func, surface, write, unknown_too)| {
             let mut targets: Vec<(&str, &String)> = hidden.iter().map(|(n, m)| (*n, m)).collect();
             if *unknown_too {
@@ -1093,7 +1130,7 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
             let mut answers: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
             for (name, m) in targets {
                 let new = f.w.id();
-                let (kind, scope, entity, payload) = write(&space, &open, me, m, &new);
+                let (kind, scope, entity, payload) = write(space, open, me, m, &new);
                 let scope = if scope.is_empty() { format!("account:{who}") } else { scope };
                 let answer = f.w.refusal(who, kind, &scope, &entity, payload);
                 assert_ne!(
@@ -1103,8 +1140,7 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
                 answers.entry(answer).or_default().push(name);
             }
             if answers.len() != 1 {
-                let who = if guest { "guest" } else { "member" };
-                wrong.push(format!("{who}: {file}::{func} {surface}: {answers:?}"));
+                wrong.push(format!("{standing}: {file}::{func} {surface}: {answers:?}"));
             }
         }
     }
