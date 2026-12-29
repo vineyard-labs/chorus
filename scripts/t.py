@@ -257,8 +257,8 @@ def main(argv=None):
             gradle = os.path.join(ROOT, 'android', 'gradlew.bat' if os.name == 'nt' else 'gradlew')
             import verify
             commands.append((verify.ffi_build(PROFILE), ROOT))
-            tests = [a for name in android for a in ('--tests', f'*.{name}')]
-            task = [':app:testDebugUnitTest', *tests] if tests else [':app:compileDebugKotlin']
+            classes = [a for name in android for a in ('--tests', f'*.{name}')]
+            task = [':app:testDebugUnitTest', *classes] if classes else [':app:compileDebugKotlin']
             commands.append(([gradle, *task, '-Pchorus.devVersion=true', '--console=plain'], os.path.join(ROOT, 'android')))
         if scripts:
             commands.append(([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'], ROOT))

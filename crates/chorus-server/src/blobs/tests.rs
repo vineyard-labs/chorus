@@ -90,6 +90,7 @@ fn an_attachment_on_a_reply_under_a_purged_public_parent_stays_readable() {
         params![reply, attachment],
     )
     .unwrap();
+    crate::access::chain::fill_roots(&conn).unwrap();
 
     assert!(
         can_read(&conn, b, &hash, a).unwrap(),

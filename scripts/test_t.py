@@ -1,5 +1,7 @@
 """Tests for t.py's choice of tests, buildenv.py's defaults and steps.py's summaries."""
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -84,6 +86,17 @@ class NameTests(unittest.TestCase):
                             ('holds', True), ('other::finds', False), ('absent', False), ('sear', True)):
             with self.subTest(name=name):
                 self.assertEqual(t.names_a_test(name, 'search::', self.SOURCE), found)
+
+
+class MainTests(unittest.TestCase):
+    def test_a_change_in_rust_and_android_lists_both(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = t.main(['--list', 'crates/chorus-core/src/perms.rs',
+                           'android/app/src/main/kotlin/garden/vayne/chorus/data/ChannelPermissions.kt'])
+        self.assertEqual(code, 0)
+        self.assertIn('chorus-core --lib perms::', out.getvalue())
+        self.assertIn('*.ChannelPermissionsTest', out.getvalue())
 
 
 class StepTests(unittest.TestCase):

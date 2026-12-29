@@ -9,15 +9,6 @@
     "summary": "Before Slice 1c replaces author-wide self-read with access notices (D-453), pre-1b server lets an author read their own messages in channels where `view` was revoked."
   },
   {
-    "id": "d454_guest_or_history_drift",
-    "suite": "both",
-    "area": "read_matrix",
-    "tracking": "D-454",
-    "kind": "product_change",
-    "rule": "Q49/Q54: guest pre-let-in messages and earliest-floor history differences until 1c",
-    "summary": "Before Slice 1c adds `let_in_at` and guest channel `history` overrides (D-454), channel guests see pre-let-in messages."
-  },
-  {
     "id": "pre1b_scope_before_unproven_blob",
     "suite": "differential",
     "area": "write_hold",

@@ -33,6 +33,7 @@ const FULL: i64 = i64::MIN;
 ///   and NULL `space_id` fail closed).
 /// - v4: the rule is v3's, but rows of before may be wrong: an override that took `view` or `history` back
 ///   left them ([`permission_moves_visibility`]).
+/// - v5: a guest's floor is their let-in, unless `history` on that channel lifts it (D-454).
 ///
 /// Rollback note (D3 r7 Opus 8): because the rule stamp lives once in `server_meta` rather than
 /// per row, downgrading to an older binary that still leaves `digest_rule_version` untouched and
@@ -45,7 +46,7 @@ const FULL: i64 = i64::MIN;
 /// reads, stores, touches or extends a `scope_digest` row — its digest is always folded from the log
 /// with the gate's filter — and every row stays a capable reader's. Measured against SPEC §9 in
 /// docs/NOTES.md ("A gated device's hello").
-pub const RULE_VERSION: &str = "4";
+pub const RULE_VERSION: &str = "5";
 const RULE_VERSION_KEY: &str = "digest_rule_version";
 
 /// How many D-075 cutoffs one pair keeps beside its full row (the full row does not count).
@@ -343,7 +344,8 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
 }
 
 /// Whether a permission override op names a permission that a visibility predicate reads: `view`
-/// on a channel (`can_sql`), `history` on a space (the history rule). Every other permission -
+/// on a channel (`can_sql`), `history` on a space (the history rule). A guest's `history` on a channel (D-454)
+/// counts only in a rule that also allows `view`, so `view` finds it. Every other permission -
 /// `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside`, `invite` - is not read by
 /// `visibility.rs` or `perms.rs`'s predicates, so an override naming only those moves nothing.
 ///

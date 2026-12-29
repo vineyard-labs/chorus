@@ -532,6 +532,9 @@
 - **A deferred transaction cannot wait for the write lock (D-519):** SQLite's `busy_timeout` runs only at `BEGIN`, so a `DEFERRED` transaction upgrading to a write fails immediately with `SQLITE_BUSY`. Never call bare `conn.transaction()`, `unchecked_transaction()`, or bare `SAVEPOINT`; always use `db::open` / `db::open_existing` / `db::write_immediately` (`TransactionBehavior::Immediate`) and `db::savepoint`. A still-busy database maps through `app::failure::api` to wire code `busy`, never `internal`.
 - **Migration helper trap (since `0040_key_root`):** `0040` adds columns in Rust (`db::key_root_columns`), so never replay raw `MIGRATIONS[..n]` SQL alone; use `db::apply_bare(conn, name, sql)` / `db::migrate_to`, and never assert a named migration is `MIGRATIONS.last()`.
 - **Access choke-point guards:** source guards in `tests/guards/` and `tests/access_choke_point.rs` track callers outside `access/` by path (`access/chain.rs`, `access/read.rs`); moving or adding public ancestry/access helpers requires updating the guard metadata in the same commit.
+- **A guest in a test needs a let-in time (D-454):** an override written with raw SQL has `let_in_at` NULL, which hides
+  every message from that guest, and the floor is found by the chat's recorded root, which raw `channel` rows don't have:
+  set the column, and call `access::chain::fill_roots` after the inserts. Better, push `channel.set_permission`.
 - Migrations must be idempotent (`IF NOT EXISTS`, delete-then-fill): restore tests rerun them by
   lowering `schema_version`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so three `tests/api/posts.rs`
   cases that lower it to 17 also drop `bucket.icon` (0019); undo any new `ADD COLUMN` there too.

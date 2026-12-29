@@ -8,6 +8,7 @@
   import { apiFetch } from '../http';
   import { sync, type Projection } from '../sync/client';
   import type { SpaceInfo } from '../spaces';
+  import { isGuest, OLDER_ROW, overrideLists } from '../space-perms';
 
   let { projection, channelId, spaceId, info, open = false }: {
     projection: Projection; channelId?: string; spaceId: string; info: SpaceInfo | undefined;
@@ -77,7 +78,13 @@
       [p.id, found?.deny.includes(p.id) ? 'deny' : found?.allow.includes(p.id) ? 'allow' : 'inherit']))]);
   });
   $effect(() => { choices = JSON.parse(savedChoices)[2]; });
-  const outsider = $derived(target.startsWith('account:') && !(info?.accounts ?? []).some((a) => a.id === target.slice(8)));
+  // a guest reads this channel from when they were let in, unless allowed its history (D-454)
+  const savedOlder = $derived(!wholeSpace && overrides.some((o) => `${o.type}:${o.target}` === target && o.allow.includes(OLDER_ROW.perm) && !o.deny.includes(OLDER_ROW.perm)));
+  let older = $state(false);
+  const outsider = $derived(isGuest(target, info));
+  // also when a list arrives: a switch set for a guest means nothing for a member
+  $effect(() => { void savedChoices; void outsider; older = savedOlder; });
+  const permName = (p: string) => (!wholeSpace && p === OLDER_ROW.perm ? 'see older messages' : p);
 
   function save(type: string, id: string, allow: string[], deny: string[]) {
     sync.create(wholeSpace ? 'space.set_permission' : 'channel.set_permission', `space:${spaceId}`, entity, { target_type: type, target_id: id, allow, deny });
@@ -87,10 +94,10 @@
     const [type, id] = target.split(':');
     // what this form doesn't draw stays as it was (another client may have set it)
     const found = overrides.find((o) => o.type === type && o.target === id);
-    const drawn = new Set<string>(PERMS.map((p) => p.id));
-    save(type, id,
-      [...(found?.allow.filter((p) => !drawn.has(p)) ?? []), ...PERMS.filter((p) => choices[p.id] === 'allow').map((p) => p.id)],
-      [...(found?.deny.filter((p) => !drawn.has(p)) ?? []), ...PERMS.filter((p) => choices[p.id] === 'deny').map((p) => p.id)]);
+    // a guest's switch as it shows; taking the chat away takes it along, any other save leaves a hidden one alone
+    const shown = !wholeSpace && outsider && (choices.view === 'allow' || JSON.parse(savedChoices)[2].view === 'allow');
+    const { allow, deny } = overrideLists(found, PERMS.map((p) => p.id), choices, shown ? choices.view === 'allow' && older : null);
+    save(type, id, allow, deny);
   }
 </script>
 
@@ -102,8 +109,8 @@
       {#each overrides as o (`${o.type}|${o.target}`)}
         <li>
           <strong>{o.type === 'account' ? personName(o.target) : roleName(o.target)}</strong>
-          {#if o.allow.length}<span class="allow">can {o.allow.join(', ')}</span>{/if}
-          {#if o.deny.length}<span class="deny">can't {o.deny.join(', ')}</span>{/if}
+          {#if o.allow.length}<span class="allow">can {o.allow.map(permName).join(', ')}</span>{/if}
+          {#if o.deny.length}<span class="deny">can't {o.deny.map(permName).join(', ')}</span>{/if}
           <button type="button" onclick={() => save(o.type, o.target, [], [])} aria-label={`Clear the setting for ${o.type === 'account' ? personName(o.target) : roleName(o.target)}`}>Clear</button>
         </li>
       {/each}
@@ -130,7 +137,13 @@
         </label>
       {/each}
     </div>
-    {#if outsider && choices.view === 'allow'}<p class="hint">They're not in this space: this shares just this channel with them.</p>{/if}
+    {#if outsider && choices.view === 'allow'}
+      <p class="hint">They're not in this space: this shares just this channel with them.</p>
+      {#if !wholeSpace}
+        <label class="older"><input type="checkbox" bind:checked={older} aria-describedby="older-hint" /> {OLDER_ROW.label}</label>
+        <p class="hint" id="older-hint">{OLDER_ROW.hint}</p>
+      {/if}
+    {/if}
     <Button variant="primary" round class="primary" style="justify-self: start">Save</Button>
   </form>
 </details>
@@ -148,6 +161,7 @@
   form { display: grid; gap: var(--s-2); }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-1) var(--s-2); }
   .grid label, form > label { display: grid; gap: 2px; color: var(--ink-2); }
+  form > .older { display: flex; align-items: center; gap: var(--s-2); color: var(--ink); }
   select { font: inherit; color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 2px var(--s-1); }
   button { font: inherit; cursor: pointer; background: none; border: 0; color: var(--accent); }
 </style>

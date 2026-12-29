@@ -1248,12 +1248,10 @@ fn reg_q_history_floors_q48_q49_q54() {
 
     let world = w.world();
     let c_subj = Subject::owner(&c, false);
-    // Charlie is guest without history permission in reference: D-454 documented difference
+    // Charlie is a guest without `history`: nothing from before the let-in (D-454)
     let ref_c = can(&world, &c_subj, Action::Fetch, &Object::Message(pre_msg.clone()), w.now).is_allowed();
     let srv_c = db_op(&w.env, |conn| messages::one(conn, &ServerPrincipal::owner(&c), &pre_msg).unwrap().is_some());
-    if ref_c != srv_c {
-        check_or_record_drift("d454_guest_or_history_drift", "Q49 pre-let-in guest history");
-    }
+    assert!(!ref_c && !srv_c, "a guest must not see a message from before they were let in");
 
     // Bravo rejoined without `history` must NOT read `mid_msg` from before latest `joined_at`
     let b_subj = Subject::owner(&b, false);

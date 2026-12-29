@@ -167,6 +167,8 @@ custom order.
   Deny beats allow at the same level; account overrides beat role overrides. This also lets a
   system share **one internal channel** with an outside account (e.g. a partner can view
   #announcements) without sharing the rest of the internal space.
+  They see what is written after they were let in; an admin can also let them see older messages
+  in that channel (D-454).
 - **Space permissions** (D-133, F5.11): a shared space also has overrides for the whole space,
   under each channel's own, and three more channel permissions — `attach` (photos and files),
   `poll` (create polls), `aside` (system asides) — plus two for the whole space: `invite` (bring in

@@ -99,7 +99,7 @@ const ONE_HOP_READERS: [&str; 9] = [
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 33] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 34] = [
     "placement_probes_on_this_thread",
     "Structure",
     // the recorded root (migration 0041, ACCESS.md §4.6): placement from the parent's recorded root
@@ -107,6 +107,7 @@ const WHOLE_CHAIN_OR_VALUE: [&str; 33] = [
     "place_waiting_on",
     "fill_roots",
     "recorded_root",
+    "recorded_root_sql",
     "message_known_sql",
     "message_erased_sql",
     "message_erased",

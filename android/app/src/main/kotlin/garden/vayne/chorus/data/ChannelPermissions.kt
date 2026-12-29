@@ -10,6 +10,10 @@ object ChannelPermissions {
         "attach" to "Photos and files", "poll" to "Polls", "aside" to "System asides")
     /** What the space's own overrides can carry: the channel names plus the two that only mean the whole space (D-133). */
     val spaceLabels = labels + linkedMapOf("invite" to "Invite other systems", "history" to "History before they joined")
+    /** One channel shared with somebody outside the space (D-454): `history` in their own override of it. */
+    const val OLDER = "history"
+    const val OLDER_LABEL = "Can see older messages"
+    const val OLDER_HINT = "When this is off, they see only what is written after you let them in."
     enum class Choice { Inherit, Allow, Deny }
     data class Target(val type: String, val id: String, val label: String)
 
@@ -41,6 +45,34 @@ object ChannelPermissions {
         fields(state, table, "$channel|${target.type}|${target.id}")
     fun choices(row: JSONObject, keys: Collection<String> = labels.keys): Map<String, Choice> = keys.associateWith {
         when (it) { in list(row, "deny") -> Choice.Deny; in list(row, "allow") -> Choice.Allow; else -> Choice.Inherit }
+    }
+    /**
+     * Whether [target] is a guest of a channel: one account the space's member list doesn't have. Nobody is before the
+     * list is known, and a space we are only a guest of ourselves lists nobody.
+     */
+    fun guest(target: Target, space: SpaceInfo?): Boolean =
+        target.type == "account" && space != null && !space.guest && space.accounts.none { it.id == target.id }
+    /** An edit of one target's override: only what the form draws ([labels], and a [guest]'s [OLDER]), so nothing hidden is changed. */
+    data class Draft(val guest: Boolean, val baseline: Map<String, Choice>, val choices: Map<String, Choice>) {
+        val changed: Boolean get() = choices != baseline
+        /** A guest's [OLDER] is drawn only while they may see the chat. */
+        private val drawn: Set<String> get() = if (guest && choices["view"] != Choice.Allow) choices.keys - OLDER else choices.keys
+        val anySet: Boolean get() = drawn.any { choices[it] != Choice.Inherit }
+        fun choose(permission: String, choice: Choice): Draft = copy(choices = choices + (permission to choice)).settled()
+        fun inherited(): Draft = copy(choices = choices + drawn.associateWith { Choice.Inherit }).settled()
+        /** The edit over what is saved and drawn now: untouched, it follows; else its edits stay, but for what is no longer drawn. */
+        fun on(row: JSONObject, labels: Set<String>, guest: Boolean): Draft {
+            val saved = of(row, labels, guest)
+            return if (!changed) saved else Draft(guest, saved.baseline.mapValues { baseline[it.key] ?: it.value },
+                saved.choices.mapValues { choices[it.key] ?: it.value }).settled()
+        }
+        /** A guest who may no longer see the chat loses its older messages with it. */
+        private fun settled(): Draft =
+            if (guest && choices["view"] != baseline["view"] && choices["view"] != Choice.Allow) copy(choices = choices + (OLDER to Choice.Inherit)) else this
+        companion object {
+            fun of(row: JSONObject, labels: Set<String>, guest: Boolean): Draft =
+                choices(row, if (guest) labels + OLDER else labels).let { Draft(guest, it, it) }
+        }
     }
     /** Change only edited permissions, rebasing on the newest lists. Unknown grants survive. */
     fun patch(latest: JSONObject, target: Target, baseline: Map<String, Choice>, draft: Map<String, Choice>): JSONObject? {

@@ -9,7 +9,7 @@ type Rows = Pick<Projection, 'rows'>;
 
 /** In core's order (`perms::PERMISSIONS`). */
 export const PERMISSIONS = ['view', 'send', 'react', 'thread', 'pin', 'manage', 'attach', 'poll', 'aside', 'invite', 'history'] as const;
-/** Only meaningful for the whole space; a channel override can't carry them. */
+/** Only meaningful for the whole space; a channel override can't carry them, but for a guest's `history` ({@link OLDER_ROW}). */
 export const SPACE_ONLY = ['invite', 'history'] as const;
 
 export interface Level { allow: string[]; deny: string[] }
@@ -84,6 +84,26 @@ export const EVERYONE_ROWS: { perm: string; label: string }[] = [
   { perm: 'aside', label: 'Allow system asides' },
 ];
 export const HISTORY_ROW = { perm: 'history', label: 'History before they joined' };
+
+/** One channel shared with somebody outside the space (D-454): `history` in their own override of it. */
+export const OLDER_ROW = { perm: 'history', label: 'Can see older messages', hint: 'When this is off, they see only what is written after you let them in.' };
+
+/**
+ * Whether an override form's `target` (`account:<id>`) is a guest of the chat: an account the space's member list
+ * doesn't have. Nobody is before the list is known, and a space we are only a guest of ourselves lists nobody.
+ */
+export const isGuest = (target: string, info: { guest?: boolean; accounts: { id: string }[] } | undefined): boolean =>
+  target.startsWith('account:') && !!info && !info.guest && !info.accounts.some((a) => a.id === target.slice(8));
+
+/**
+ * One target's whole lists as an override form saves them (LWW is per target): what it draws as chosen, what it
+ * doesn't draw as it was. `older` is a guest's `history` on this channel, or null where the form doesn't offer it.
+ */
+export function overrideLists(found: Level | null | undefined, drawn: string[], choices: Record<string, string>, older: boolean | null): Level {
+  const keep = (l: string[] | undefined) => (l ?? []).filter((p) => !drawn.includes(p) && (older === null || p !== OLDER_ROW.perm));
+  const chosen = (c: string) => drawn.filter((p) => choices[p] === c);
+  return { allow: [...keep(found?.allow), ...chosen('allow'), ...(older ? [OLDER_ROW.perm] : [])], deny: [...keep(found?.deny), ...chosen('deny')] };
+}
 
 export type Switches = Record<string, boolean>;
 

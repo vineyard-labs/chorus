@@ -171,6 +171,10 @@ const RULES: &[Rule] = &[
                 reason: "`scope::refresh`: a guest holds a space while a channel override lets it `view`",
             },
             AllowEntry {
+                file: "crates/chorus-server/src/access/let_in.rs",
+                reason: "when an account's override let it in: its row, and the time's fill from the log (§4.4)",
+            },
+            AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
                 reason: "projector writes & `refresh_channel_guests` table maintenance",
             },

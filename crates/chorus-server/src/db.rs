@@ -75,6 +75,8 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0049_identity_held", include_str!("../migrations/0049_identity_held.sql")),
     ("0050_space_waits", include_str!("../migrations/0050_space_waits.sql")),
     ("0051_purged_ledger", include_str!("../migrations/0051_purged_ledger.sql")),
+    // D-454 (ACCESS §4.4). Filled from the log: [`crate::access::let_in::migrate`].
+    ("0052_let_in", include_str!("../migrations/0052_let_in.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -82,6 +84,9 @@ const KEY_ROOT: &str = "0040_key_root";
 
 /// The migration whose recorded roots [`crate::access::chain::fill_roots`] fills by the walk.
 const CHANNEL_ROOT: &str = "0041_channel_root";
+
+/// The migration whose column [`crate::access::let_in::migrate`] adds and fills from the log.
+const LET_IN: &str = "0052_let_in";
 
 /// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
 fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
@@ -121,6 +126,9 @@ fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
         )?
     {
         return Ok(());
+    }
+    if name == LET_IN {
+        return crate::access::let_in::migrate(tx, sql).with_context(|| format!("migration {name}"));
     }
     tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
     if name == "0013_front_review_resolution" {
@@ -480,6 +488,9 @@ fn migrate_loop(conn: &mut Connection, from: usize, quiet: bool) -> anyhow::Resu
 /// missing `account.sealed_at` (the ACCESS-1b merge found five such loops).
 #[doc(hidden)]
 pub fn apply_bare(conn: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    if name == LET_IN {
+        return crate::access::let_in::migrate(conn, sql).with_context(|| format!("migration {name}"));
+    }
     conn.execute_batch(sql).with_context(|| format!("migration {name}"))?;
     if name == KEY_ROOT {
         key_root_columns(conn)?;

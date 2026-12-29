@@ -121,8 +121,7 @@ enum Plant {
     /// §2.3's `unknown_parent` hold comes back after 1 s instead of 30 s (review r3 medium 3).
     ShortHold,
     /// Negative control (review r3 high 4): REST shows another account's private aside from
-    /// before the reader joined. The history floor hides it too, but its audience alone does, so
-    /// D-454 must not explain it.
+    /// before the reader joined. The history floor hides it too, but its audience alone does.
     PreJoinAsideShown,
     /// Negative control (review r3 high 4): search finds a public message from before the
     /// reader's clear-chat cutoff. No current-front difference may explain it.
@@ -232,7 +231,7 @@ struct InitConfig {
     open_restore_early: bool,
     build_deep_thread: bool,
     /// Account 0 needs identity level 2, so its level-1 devices get `upgrade_required` (the
-    /// negative control for review r4 high 4: a device-standing refusal filed as D-454).
+    /// negative control for review r4 high 4: a device-standing refusal no entry may explain).
     identity_level: bool,
 }
 
@@ -745,14 +744,9 @@ const A4_ACCEPTED_SPLITS: &[(&str, &str, [&str; 2])] = &[
 
 /// Listed entries that may account for a hidden/unknown split *as a pair*, by name (round 8): each
 /// half must be explained by one of these on its exact condition, so a split can only be a known
-/// product drift — never an agreement between two implementations that are both wrong. D-454's
-/// legacy history floor is here because the server still shows a `members`-audience message the
-/// reference hides, and the two pre-1b reply/forward entries are here for the same reason.
-const A4_PAIR_DRIFTS: &[&str] = &[
-    "d454_guest_or_history_drift",
-    "pre1b_reply_or_forward_hidden_denied_not_held",
-    "pre1b_reply_or_forward_unknown_parent",
-];
+/// product drift — never an agreement between two implementations that are both wrong.
+const A4_PAIR_DRIFTS: &[&str] =
+    &["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"];
 
 /// The accepted-split entries for a probed slot, if it is one (`reply`/`forward` are the hand list's
 /// names for the same two slots).
@@ -2134,7 +2128,13 @@ impl WorldHarness {
                     2 => ("account", self.accounts[1].id.clone()),
                     _ => ("account", self.accounts[2].id.clone()),
                 };
-                let (allow_arr, deny_arr) = if *allow { (vec![perm], vec![]) } else { (vec![], vec![perm]) };
+                let (allow_arr, deny_arr) = match (perm, ttype, on_channel) {
+                    // D-454: a guest's `history` goes beside the `view` that lets them in
+                    ("history", "account", Some(_)) if *allow => (vec!["view", perm], vec![]),
+                    ("history", "account", Some(_)) => (vec!["view"], vec![perm]),
+                    _ if *allow => (vec![perm], vec![]),
+                    _ => (vec![], vec![perm]),
+                };
                 let payload = json!({
                     "target_type": ttype,
                     "target_id": tid,
@@ -2846,7 +2846,7 @@ ref={ref_ans:#?}",
 
                     if srv_one != ref_fetch.is_allowed() {
                         handle_drift(
-                            classify_read_drift(&w, acct, mid, srv_one, ref_fetch.is_allowed(), false, self.now),
+                            classify_read_drift(&w, acct, mid, srv_one, ref_fetch.is_allowed(), false),
                             "differential",
                             &format!(
                                 "messages::one mismatch acct={acct} msg={mid} srv={srv_one} ref_fetch={}",
@@ -2874,7 +2874,7 @@ ref={ref_ans:#?}",
                     }
                     if srv_cv != ref_find.is_allowed() {
                         handle_drift(
-                            classify_read_drift(&w, acct, mid, srv_cv, ref_find.is_allowed(), true, self.now),
+                            classify_read_drift(&w, acct, mid, srv_cv, ref_find.is_allowed(), true),
                             "differential",
                             &format!(
                                 "CurrentView::message mismatch acct={acct} msg={mid} srv={srv_cv} ref_find={} fetch={} message={:?} channel={:?}",
@@ -3780,8 +3780,6 @@ ref={ref_ans:#?}",
                     }
                     let drift_id = if srv_vis && !ref_vis && d453_explains(&w, acct, &srv_op, self.now) {
                         "d453_own_message_visible"
-                    } else if receives(&with_legacy_history_floor(&w, acct), acct, &srv_op, self.now) == srv_vis {
-                        "d454_guest_or_history_drift"
                     } else {
                         "op_visible_to_drift"
                     };
@@ -4153,7 +4151,7 @@ ref={ref_ans:#?}",
                         for mid in &seen {
                             if !expected.contains(mid) {
                                 handle_drift(
-                                    classify_read_drift(&w, acct, mid, true, false, false, self.now),
+                                    classify_read_drift(&w, acct, mid, true, false, false),
                                     "differential",
                                     &format!(
                                         "messages::list returned {mid} of {cid} to {acct}, which it may not fetch"
@@ -4171,7 +4169,7 @@ ref={ref_ans:#?}",
                             for mid in &expected {
                                 if !seen.contains(mid) {
                                     handle_drift(
-                                        classify_read_drift(&w, acct, mid, false, true, false, self.now),
+                                        classify_read_drift(&w, acct, mid, false, true, false),
                                         "differential",
                                         &format!(
                                             "messages::list omitted {mid} of {cid} from {acct}, which may fetch it"
@@ -4199,7 +4197,7 @@ ref={ref_ans:#?}",
                                 && !can(&w, &subj, Action::Find, &Object::Message(mid.into()), self.now).is_allowed()
                             {
                                 handle_drift(
-                                    classify_read_drift(&w, acct, mid, true, false, true, self.now),
+                                    classify_read_drift(&w, acct, mid, true, false, true),
                                     "differential",
                                     &format!("search::messages returned unreadable/excluded {mid} to {acct}"),
                                     None,
@@ -4226,10 +4224,6 @@ ref={ref_ans:#?}",
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.
                                 "d453_own_message_visible"
-                            } else if receives(&with_legacy_history_floor(&w, acct), acct, &srv_op, self.now) == srv_vis
-                            {
-                                // D-454: the same op judged with today's history floor (exact)
-                                "d454_guest_or_history_drift"
                             } else {
                                 "op_visible_to_drift"
                             };
@@ -4466,11 +4460,6 @@ fn classify_answer_drift(
     let refs = reference_ids(op);
     let sends = matches!(op.kind.as_str(), "message.send" | "message.forward") && !refs.is_empty();
     let held = |sig: &Sig| is_hold(sig, "that message isn't here yet");
-    // D-454 (Q49/Q54, product change until slice 1c): today's server applies the member's join
-    // floor alone and no guest let-in floor. The same op in the same world with that floor.
-    if ref_sig(&judge(&with_legacy_history_floor(w, &s.account), op)) == *srv {
-        return Some("d454_guest_or_history_drift");
-    }
     // D-446 changed answers (§6.3): until `ACCESS-core-deps`, a reference to a message that has
     // not arrived passes for the op space's owner or a present member, as if it were not there.
     if sends && held(rf) && in_op_space(w, op, &s.account) {
@@ -4815,33 +4804,6 @@ fn without_blobs(op: &Op) -> Op {
     out
 }
 
-/// `w` with the history floor today's server applies to `acct` in place of D-454's (Q49/Q54): a
-/// present member's floor is its join alone (a guest grant of its adds no earlier floor), and a
-/// guest of a channel sees its whole history (no let-in floor yet). Nothing else changes.
-fn with_legacy_history_floor(w: &World, acct: &str) -> World {
-    let mut legacy = w.clone();
-    let joined: BTreeMap<String, i64> = legacy
-        .spaces
-        .iter()
-        .filter_map(|(id, sp)| {
-            sp.members.get(acct).filter(|m| m.is_present).and_then(|m| m.joined_at).map(|j| (id.clone(), j))
-        })
-        .collect();
-    for ch in legacy.channels.values_mut() {
-        let join = ch.space_id.as_deref().and_then(|sp| joined.get(sp)).copied();
-        if let Some(g) = ch.guest_grants.get_mut(acct) {
-            match join {
-                Some(j) => {
-                    g.history = false;
-                    g.let_in_at = Some(j);
-                }
-                None => g.history = true,
-            }
-        }
-    }
-    legacy
-}
-
 /// D-453's legacy rule as today's server reads it (`messages::readable`'s own-row branch): the
 /// author reads its own message while the message is live and its channel chain and space are
 /// live, whatever its `view`.
@@ -4947,8 +4909,8 @@ fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> 
     chorus_server::access::read::op_visible_to(c, acct, op).unwrap()
 }
 
-/// D-454 (Q49/Q54): the earliest applicable history floor (guest let-in, or member join) hides
-/// this message from `acct`. Only such differences may be drift; anything else is a leak.
+/// D-454 (Q49/Q54): a history floor (guest let-in, or member join) of its hides
+/// this message from `acct`.
 fn history_floor_hides(w: &World, acct: &str, mid: &str) -> bool {
     let Some(m) = w.messages.get(mid) else { return false };
     if m.account_id.as_deref() == Some(acct) {
@@ -4969,17 +4931,8 @@ fn history_floor_hides(w: &World, acct: &str, mid: &str) -> bool {
 /// Attribute a read-matrix difference to a documented pre-1c product change, or leave it
 /// unclassified so the build fails (`ACCESS.md` §6.3: a leak is never listed, it is fixed). Each
 /// entry re-asks the reference with only its legacy rule put back and requires the server's answer
-/// to equal that (1a review r3): a private aside from before the reader joined is still hidden by
-/// its audience, so it is never D-454's.
-fn classify_read_drift(
-    w: &World,
-    acct: &str,
-    mid: &str,
-    srv_ok: bool,
-    ref_ok: bool,
-    is_find: bool,
-    now: i64,
-) -> &'static str {
+/// to equal that (1a review r3).
+fn classify_read_drift(w: &World, acct: &str, mid: &str, srv_ok: bool, ref_ok: bool, is_find: bool) -> &'static str {
     if srv_ok == ref_ok {
         return "unclassified_read_drift";
     }
@@ -4987,13 +4940,6 @@ fn classify_read_drift(
     // whatever its `view`; search never had that shortcut.
     if srv_ok && !is_find && legacy_own_row_readable(w, acct, mid) {
         return "d453_own_message_visible";
-    }
-    let subj = Subject::owner(acct, w.accounts.get(acct).is_some_and(|a| a.is_admin));
-    let action = if is_find { Action::Find } else { Action::Fetch };
-    if can(&with_legacy_history_floor(w, acct), &subj, action, &Object::Message(mid.to_string()), now).is_allowed()
-        == srv_ok
-    {
-        return "d454_guest_or_history_drift";
     }
     "unclassified_read_drift"
 }
@@ -5117,7 +5063,7 @@ fn run_case(spec: &TestCaseSpec, case_counter: &AtomicU64, step_counter: &Atomic
     Ok(())
 }
 
-/// Deterministic baseline spec exercising multi-step known drift paths (D-453, D-454,
+/// Deterministic baseline spec exercising multi-step known drift paths (D-453,
 /// pre-1b reply hold/deny, excluded search) through the real harness so random small case counts
 /// (`DEFAULT_DEBUG_CASES`) never flake on rare combinations while still verifying every drift entry
 /// genuinely fires until fixed.
@@ -5173,7 +5119,7 @@ fn baseline_drift_spec() -> TestCaseSpec {
             GenStep::SetPermission { actor: 0, on_channel: Some(2), target_role_or_acc: 2, perm_bit: 0, allow: false },
             // 4 (oracle step): Bravo votes on hidden poll -> pre1b_hold_vs_deny + hidden vs unknown oracle.
             GenStep::PollAction { actor: 1, msg: 0, action: PollOpKind::Vote },
-            // 5: Alpha grants guest Charlie view on #mods after step 0 msg -> d454_guest_or_history_drift.
+            // 5: Alpha grants guest Charlie view on #mods after step 0: that message stays hidden (D-454).
             GenStep::SetPermission { actor: 0, on_channel: Some(3), target_role_or_acc: 3, perm_bit: 0, allow: true },
             // 6 (full_scan): Alpha fronts `AlphaSub` (index 1), the member inside `InnerSub`.
             GenStep::FrontSwitch { actor: 0, member_sel: 1, clear: false },
@@ -5409,7 +5355,7 @@ fn access_differential_catches_planted_leaks() {
     }
     // Review r3 high 4, negative controls: a planted private pre-join aside on REST and a planted
     // cleared result in search are differences no entry may explain. Before the exact
-    // classifiers, the first was filed under D-454 and the second under the current-front entry.
+    // classifiers, an entry took each of them.
     let run_nc = |plant: Plant| -> Result<(), TestCaseError> {
         LOCAL_DRIFT.with(|cell| {
             *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
@@ -5550,16 +5496,10 @@ fn access_differential_catches_planted_leaks() {
             None,
             "an acceptance below the identity level is nobody's listed entry"
         );
-        assert_eq!(
-            classify_answer_drift(&w, &h.owner_subject(0), &send, &accepted, &rf, now, Mode::Live),
-            Some("d454_guest_or_history_drift"),
-            "the owner-subject judgement is what the old classifier filed"
-        );
     }
     // Review r4 high 4, negative control 2: a restore replay judged live. This op is preserved in
-    // an open window, so its replay is admitted while its live answer holds it. A classifier that
-    // always judged live hands the live answer to D-454's legacy-floor world; judged with the mode
-    // the op came in with, no entry explains it.
+    // an open window, so its replay is admitted while its live answer holds it. Judged with the
+    // mode the op came in with, no entry explains the live answer.
     {
         let mut h = WorldHarness::new(&InitConfig {
             seed: 0x000A_CCE5_51A0_0005,
@@ -5596,11 +5536,6 @@ fn access_differential_catches_planted_leaks() {
         let replay = judge_write(&w, &subj, &reply, Mode::Replay, now);
         assert!(replay.is_allowed() && !live.is_allowed(), "live={live} replay={replay}");
         let (srv, rf) = (ref_sig(&live), ref_sig(&replay));
-        assert_eq!(
-            classify_answer_drift(&w, &subj, &reply, &srv, &rf, now, Mode::Live),
-            Some("d454_guest_or_history_drift"),
-            "the live-only judgement is what the old classifier filed"
-        );
         assert_eq!(
             classify_answer_drift(&w, &subj, &reply, &srv, &rf, now, Mode::Replay),
             None,
@@ -5986,7 +5921,7 @@ impl WorldHarness {
                     let srv = CurrentView::new_at(conn, &p, self.now).unwrap().message(mid).unwrap();
                     if srv != ref_find.is_allowed() {
                         handle_drift(
-                            classify_read_drift(&w, acct, mid, srv, ref_find.is_allowed(), true, self.now),
+                            classify_read_drift(&w, acct, mid, srv, ref_find.is_allowed(), true),
                             "differential",
                             &format!("CurrentView::message at {} acct={acct} msg={mid} srv={srv}", self.now),
                             None,

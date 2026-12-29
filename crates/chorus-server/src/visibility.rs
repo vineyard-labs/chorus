@@ -48,17 +48,25 @@ fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<
 /// audience (`stored_public`) and join history (`message_history_sql`) at every ancestor message,
 /// matching `access::chain::chain_admits`. An unprojected starting channel or a broken/erased public
 /// post-join chain passes here so `perms::write_decision` applies root `view` first and then
-/// `forbidden` / D-271 `chat_read_only`.
+/// `forbidden` / D-271 `chat_read_only`. So does a thread whose parent message is in another space (damage; D-480): the
+/// history of that other space is not asked, because its chat is never this thread's root and the chain is refused.
 pub(crate) fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
     let outcome = crate::access::chain::walk(conn, channel_id)?;
     let hist_sql = format!("SELECT {}", crate::access::item::message_history_sql("?2", "?1"));
-    for step in outcome.hops() {
+    // the hop that left the space is the one before the channel the walk stopped at
+    let foreign = match &outcome {
+        crate::access::chain::WalkOutcome::CrossSpace { hops } => hops.len().checked_sub(2),
+        _ => None,
+    };
+    for (i, step) in outcome.hops().iter().enumerate() {
         let Some(parent) = step.via_parent.as_ref() else { continue };
         if parent.account_id.as_deref() != Some(author) {
             if !crate::access::item::stored_public(parent.visibility.as_deref(), parent.purged) {
                 return Ok(false);
             }
-            if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))? {
+            if foreign != Some(i)
+                && !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))?
+            {
                 return Ok(false);
             }
         }
@@ -68,19 +76,23 @@ pub(crate) fn channel_accessible(conn: &Connection, author: &str, channel_id: &s
 
 /// A message (row or purged tombstone) and its entire thread ancestry the author may act on; an
 /// unknown id passes. Routes through the visibility SQL choke point so purged asides, legacy bare
-/// tombstones, and pre-join purged messages fail closed identically to live rows. **No root
+/// tombstones, and pre-join purged messages fail closed identically to live rows. A message whose channel has not
+/// arrived is judged without the history rule, which has no chat to ask yet: its delete or restore must not wait. **No root
 /// `view`**: callers that answer for a read target add it ([`crate::perms::read_target_reachable`]).
 pub(crate) fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
     let sql = format!(
-        "SELECT {}, {}, {}, {}",
-        message_known_sql("?1"),
-        message_own_or_public_sql("?2", "?1"),
-        message_history_sql("?2", "?1"),
-        message_channel_sql("?1"),
+        "SELECT {known}, {own_or_public},
+                {history} OR ({channel} <> '' AND NOT EXISTS (SELECT 1 FROM channel vm_c WHERE vm_c.id = {channel})),
+                {channel}",
+        known = message_known_sql("?1"),
+        own_or_public = message_own_or_public_sql("?2", "?1"),
+        history = message_history_sql("?2", "?1"),
+        channel = message_channel_sql("?1"),
     );
-    let (known, own_or_public, history, channel_id): (bool, bool, bool, Option<String>) = conn
-        .prepare_cached(&sql)?
-        .query_row(params![id, author], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let (known, own_or_public, history, channel_id): (bool, bool, bool, Option<String>) =
+        conn.prepare_cached(&sql)?.query_row(params![id, author], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<bool>>(2)? == Some(true), r.get(3)?))
+        })?;
     if !known {
         return Ok(true);
     }
@@ -251,6 +263,13 @@ pub fn related_write_refusal(
         // "may this write's targets be read" gets the same verdict as ingest's hold.
         if let Some(cid) = o.payload.get("channel_id").and_then(Value::as_str)
             && crate::perms::destination_hidden(conn, author, o.scope.strip_prefix("space:").unwrap_or_default(), cid)?
+        {
+            return Ok(Some(Channel));
+        }
+        // an id already used in a chat the author may not view, of this space or another: the permission text,
+        // before anything about the message (§2.3), so public, aside and erased ones there read alike
+        if let Some(mid) = o.entity()
+            && crate::perms::foreign_chat_hidden(conn, author, mid)?
         {
             return Ok(Some(Channel));
         }

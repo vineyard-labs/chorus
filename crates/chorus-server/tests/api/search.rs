@@ -46,6 +46,7 @@ fn seed() -> Connection {
         params![CHANNEL, SPACE],
     )
     .unwrap();
+    chorus_server::access::chain::fill_roots(&conn).unwrap();
     for account in [ALICE, BOB] {
         conn.execute(
             "INSERT INTO scope_access(account_id,scope) VALUES (?1,?2)",
@@ -457,10 +458,12 @@ fn current_search_keeps_exact_chat_scope_and_private_thread_ancestry() {
     // a private chat (D-098) is a DM's; in a shared space `member_ids` limits nothing (D-155)
     conn.execute("UPDATE space SET kind='dm' WHERE id=?1", [SPACE]).unwrap();
     conn.execute("INSERT INTO channel(id,space_id,kind,name,member_ids,created_at) VALUES ('private',?1,'member_dm','private','[\"rose\"]',0)",[SPACE]).unwrap();
+    chorus_server::access::chain::fill_roots(&conn).unwrap();
     conn.execute("INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,text) VALUES ('private-msg','private',?1,?1,200,'violet private')",[ALICE]).unwrap();
     conn.execute("INSERT INTO message_fts(rowid,text,cw) SELECT rowid,text,'' FROM message WHERE id='private-msg'", [])
         .unwrap();
     conn.execute("INSERT INTO channel(id,space_id,kind,name,parent_message_id,created_at) VALUES ('thread',?1,'thread','thread','private-msg',0)",[SPACE]).unwrap();
+    chorus_server::access::chain::fill_roots(&conn).unwrap();
     conn.execute("INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,text) VALUES ('thread-msg','thread',?1,?1,210,'violet thread')",[ALICE]).unwrap();
     conn.execute("INSERT INTO message_fts(rowid,text,cw) SELECT rowid,text,'' FROM message WHERE id='thread-msg'", [])
         .unwrap();
@@ -759,6 +762,7 @@ fn malformed_channel_membership_never_becomes_unrestricted() {
     let conn = seed();
     conn.execute("UPDATE space SET kind='internal' WHERE id=?1", [SPACE]).unwrap();
     conn.execute("INSERT INTO channel(id,space_id,kind,name,parent_message_id,created_at) VALUES ('child',?1,'thread','Child','public',0)",[SPACE]).unwrap();
+    chorus_server::access::chain::fill_roots(&conn).unwrap();
     conn.execute("INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,text) VALUES ('child-msg','child',?1,?1,200,'violet child')",[ALICE]).unwrap();
     conn.execute("INSERT INTO message_fts(rowid,text,cw) SELECT rowid,text,'' FROM message WHERE id='child-msg'", [])
         .unwrap();
@@ -871,6 +875,7 @@ fn subsystem_search_fixture_matches_canonical_sql_and_context() {
             let visibility = fields.get("visibility").map(Value::to_string);
             conn.execute("INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,text,visibility) VALUES (?1,?2,'account','account',?3,?4,?5)",params![id,fields["channel_id"].as_str(),fields["occurred_at"].as_i64(),fields["text"].as_str(),visibility]).unwrap();
         }
+        chorus_server::access::chain::fill_roots(&conn).unwrap();
         conn.execute_batch("INSERT INTO message_fts(rowid,text,cw) SELECT rowid,text,'' FROM message").unwrap();
         for id in case["front"].as_array().unwrap() {
             conn.execute("INSERT INTO front_interval(id,account_id,subject_type,subject_id,level,is_primary,position,start_at,start_switch_id,start_tz_offset_min) VALUES (?1,'account','member',?1,?2,1,0,0,'switch',0)",params![id.as_str(),case["level"].as_str()]).unwrap();

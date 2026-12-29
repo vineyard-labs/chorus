@@ -9,6 +9,7 @@
 //! | What is this thread's chain (and its recorded root)? | [`chain`] |
 //! | Rights on a space or root channel | [`rights`] |
 //! | Item visibility, leaf or ancestor | [`item`] |
+//! | When a guest was let into a channel | [`let_in`] |
 //! | Read a message, a channel; does this op reach this reader? | [`read`] |
 //! | Chain state (archived, deleted, erased parent) | [`state`] |
 //!
@@ -20,6 +21,7 @@ pub mod chain;
 pub mod export;
 pub mod identity;
 pub mod item;
+pub mod let_in;
 pub mod notify;
 pub mod read;
 pub mod redact;

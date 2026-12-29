@@ -76,4 +76,67 @@ class ChannelPermissionsTest {
         assertTrue(ChannelPermissions.manages(s, "s", "o", owner = "o"))
         assertFalse(ChannelPermissions.manages(s, "s", ""))
     }
+
+    private val allow = ChannelPermissions.Choice.Allow
+    private val inherit = ChannelPermissions.Choice.Inherit
+    private val bo = ChannelPermissions.Target("account", "b", "Bo")
+    private fun directory(vararg accounts: String, guest: Boolean = false) =
+        SpaceInfo("s", "shared", "a", accounts.map { SpaceAccount(it, null, it) }, guest)
+    private fun row(vararg allow: String) = JSONObject().put("allow", org.json.JSONArray(allow.toList())).put("deny", org.json.JSONArray())
+    private fun allowed(row: JSONObject, draft: ChannelPermissions.Draft) =
+        ChannelPermissions.patch(row, bo, draft.baseline, draft.choices)?.getJSONArray("allow")?.let { a -> (0 until a.length()).map { a.getString(it) }.sorted() }
+    private fun draft(row: JSONObject, info: SpaceInfo?) =
+        ChannelPermissions.Draft.of(row, ChannelPermissions.labels.keys, ChannelPermissions.guest(bo, info))
+    private fun ChannelPermissions.Draft.on(row: JSONObject, info: SpaceInfo?) =
+        on(row, ChannelPermissions.labels.keys, ChannelPermissions.guest(bo, info))
+
+    @Test fun nobodyIsAGuestBeforeTheMemberListIsKnown() {
+        assertTrue(ChannelPermissions.guest(bo, directory("m")))
+        assertFalse(ChannelPermissions.guest(bo, directory("b")))
+        assertFalse(ChannelPermissions.guest(ChannelPermissions.Target("role", "member", "Members"), directory()))
+        assertFalse("no list yet", ChannelPermissions.guest(bo, null))
+        assertFalse("we are a guest ourselves: the list is not for us", ChannelPermissions.guest(bo, directory(guest = true)))
+    }
+
+    @Test fun aGuestSeesOlderMessagesOnlyWhenAllowed() {
+        val guest = directory("m")
+        val letIn = draft(JSONObject(), guest).choose("view", allow)
+        assertEquals(listOf("view"), allowed(JSONObject(), letIn))
+        assertEquals(listOf("history", "view"), allowed(JSONObject(), letIn.choose(ChannelPermissions.OLDER, allow)))
+        // out again: the next time they are let in starts without them
+        val saved = row("view", "history")
+        assertEquals(emptyList<String>(), allowed(saved, draft(saved, guest).choose("view", inherit)))
+        assertEquals("only an edit takes it away", listOf("history", "react"), allowed(row("history"), draft(row("history"), guest).choose("react", allow)))
+    }
+
+    @Test fun nothingHiddenIsChanged() {
+        val saved = row("view", "history")
+        for (info in listOf(null, directory("b"))) {
+            assertEquals(listOf("history"), allowed(saved, draft(saved, info).choose("view", inherit)))
+            assertEquals("use inherited settings", listOf("history"), allowed(saved, draft(saved, info).inherited()))
+            assertFalse("nothing shown is set", draft(row("history"), info).anySet)
+        }
+        assertEquals(emptyList<String>(), allowed(saved, draft(saved, directory("m")).inherited()))
+        // a guest who may not see the chat has the switch hidden too
+        assertFalse(draft(row("history"), directory("m")).anySet)
+        assertEquals(listOf("history"), allowed(row("send", "history"), draft(row("send", "history"), directory("m")).inherited()))
+    }
+
+    @Test fun aListThatArrivesDuringAnEditLeavesNothingStale() {
+        val saved = row("view", "history")
+        // unknown, then a guest: the edit stays and the switch shows what is saved
+        val early = draft(saved, null).choose("send", allow).on(saved, directory("m"))
+        assertEquals(allow, early.choices[ChannelPermissions.OLDER])
+        assertEquals(listOf("history", "send", "view"), allowed(saved, early))
+        assertEquals("taken out before the list came", emptyList<String>(),
+            allowed(saved, draft(saved, null).choose("view", inherit).on(saved, directory("m"))))
+        // a guest, then a member: what was set for a guest is gone, also if they leave again
+        val set = draft(row("view"), directory("m")).choose(ChannelPermissions.OLDER, allow)
+        val joined = set.on(row("view"), directory("b"))
+        assertNull(allowed(row("view"), joined))
+        assertNull(allowed(row("view"), joined.on(row("view"), directory("m"))))
+        // unrelated updates never erase an edit, and an untouched form follows what is saved
+        assertEquals(listOf("send", "view"), allowed(row("view"), draft(row(), null).choose("send", allow).on(row("view"), null)))
+        assertEquals(allow, draft(row(), null).on(row("view"), null).choices["view"])
+    }
 }
