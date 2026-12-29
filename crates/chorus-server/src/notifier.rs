@@ -2533,6 +2533,19 @@ fn close(conn: &Connection, id: &str, q: &mut Queued, now: i64) -> anyhow::Resul
     Ok(())
 }
 
+/// Whose switches wait. A row that can't be read names nobody; it is dropped when it is due.
+fn accounts_with_waiting(conn: &Connection) -> anyhow::Result<BTreeSet<String>> {
+    let accounts = conn
+        .prepare(&format!(
+            "SELECT DISTINCT CASE WHEN json_valid(payload) THEN CASE WHEN {PENDING_SQL}
+                    THEN json_extract(payload, '$.target_account_id') END END AS target FROM notification
+             WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND target IS NOT NULL"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(accounts)
+}
+
 /// One account's rules, states and past: read once per pass, whoever follows it.
 type Rules = BTreeMap<String, (Sharing, StateCtx, PastFronts)>;
 

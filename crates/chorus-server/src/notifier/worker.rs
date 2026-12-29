@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 
-use super::{PENDING_SQL, on_policy_change, reveal_due};
+use super::{accounts_with_waiting, on_policy_change, reveal_due};
 use crate::holds::{Holds, Part, Unit};
 use crate::push::Outbound;
 
@@ -90,17 +90,4 @@ impl Worker {
         }
         Ok(unrepaired.iter().cloned().collect())
     }
-}
-
-/// Whose switches wait. A row that can't be read names nobody; it is dropped when it is due.
-fn accounts_with_waiting(conn: &Connection) -> anyhow::Result<BTreeSet<String>> {
-    let accounts = conn
-        .prepare(&format!(
-            "SELECT DISTINCT CASE WHEN json_valid(payload) THEN CASE WHEN {PENDING_SQL}
-                    THEN json_extract(payload, '$.target_account_id') END END AS target FROM notification
-             WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND target IS NOT NULL"
-        ))?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(accounts)
 }
