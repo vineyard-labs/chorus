@@ -2,87 +2,123 @@ package garden.vayne.chorus.data
 
 import org.json.JSONObject
 
-/** One count: the members it was recorded with, and who they count as (nobody: as recorded). */
-data class Counted(val ids: List<String>, val heirs: List<String> = emptyList())
+/** One count: the members it was recorded with, who they count as (nobody: as recorded) and whose tap
+ * takes it away. [name]: what the server calls somebody who isn't ours. */
+data class Counted(val ids: List<String>, val heirs: List<String> = emptyList(), val taps: List<String> = emptyList(),
+    val name: String? = null)
 
-/** A count of a post's reactions, with the name "who reacted" shows. */
-data class PostCount(val emoji: String, val counted: Counted, val name: String)
+/** One emoji on one message or post, with at least one count. */
+data class Chip(val emoji: String, val counts: List<Counted>)
 
 /**
- * What a chip counts, who it says reacted and what a tap on it does (D-564, IDENTITY §4.9; web:
- * reaction-count.ts). Members who count as one after a remap are one count, on our own devices
- * only. Core decides who belongs together; [of] asks it on the store thread for every chip at
- * once, so no screen calls core. An account with no remap has [EACH]: everyone counts.
+ * The one list of what is shown under a message or post (D-564, IDENTITY §4.9; web:
+ * reaction-count.ts): what a chip counts, who it says reacted and what a tap on it does are all
+ * read from it. Members who count as one after a remap are one count, on our own devices only.
+ *
+ * Whose a reaction is, is decided first, by the reacting member's account: only our own go to core,
+ * in one call on the store thread for every chip ([of]), and core says who counts together and
+ * whose tap takes a count away. Another account's is always a count of its own.
  */
-class ReactionCounts private constructor(private val lineage: Lineage?, private val chips: Map<Pair<String, String>, Map<String, Counted>>) {
-    /** The counts of [emoji] on [target]. [who]: everyone recorded under it, other accounts'
-     * reactors too; each of those is a count of their own. */
-    fun counts(target: String, emoji: String, who: List<String>): List<Counted> {
-        val of = chips[target to emoji] ?: return who.map { Counted(listOf(it)) }
-        val seen = HashSet<Counted>()
-        return who.mapNotNull { id ->
-            val one = of[id] ?: return@mapNotNull Counted(listOf(id))
-            if (seen.add(one)) one.copy(ids = who.filter { it in one.ids }) else null
+class ReactionCounts private constructor(private val own: Set<String>, private val here: Map<String, Map<String, Here>>) {
+    /** [decided]: everyone whose reaction was given or taken back here. */
+    private class Here(val counts: List<Counted>, val decided: Set<String>)
+    private val shown = here.mapValues { (_, emojis) -> emojis.mapNotNull { (emoji, h) -> h.counts.takeIf { it.isNotEmpty() }?.let { Chip(emoji, it) } } }
+
+    /** The chips of a message or post. What was decided here about a member wins over what the server
+     * lists ([served]); what only the server has follows it, each a count of its own. */
+    fun chips(target: String, served: List<PostReaction> = emptyList()): List<Chip> {
+        val ours = shown[target].orEmpty()
+        if (served.isEmpty()) return ours
+        val out = LinkedHashMap<String, MutableList<Counted>>()
+        for (c in ours) out[c.emoji] = c.counts.toMutableList()
+        val seen = HashSet<Pair<String, String>>()
+        for (r in served) {
+            val id = r.memberId
+            // one this reader may not see comes without its member (D-154): it still counts, as "Someone"
+            val one = if (id == null) Counted(emptyList(), name = r.memberName) else {
+                if (here[target]?.get(r.emoji)?.decided?.contains(id) == true || !seen.add(r.emoji to id)) continue
+                if (id in own) Counted(listOf(id), taps = listOf(id)) else Counted(listOf(id), name = r.memberName)
+            }
+            out.getOrPut(r.emoji) { ArrayList() }.add(one)
         }
+        return out.map { (emoji, counts) -> Chip(emoji, counts) }
     }
 
-    fun counts(target: String, reaction: ChatReaction): List<Counted> = counts(target, reaction.emoji, reaction.memberIds)
-
-    /** A message's reactions, the most counted first. */
-    fun sorted(target: String, reactions: List<ChatReaction>): List<ChatReaction> = if (chips.isEmpty()) reactions
-        else reactions.sortedWith(compareByDescending<ChatReaction> { counts(target, it).size }.thenBy { it.emoji })
-
-    /** A post's reactions as they count, in the order they came; one without its member (D-154) by itself. */
-    fun post(target: String, reactions: List<PostReaction>, nameOf: (String) -> String): List<PostCount> {
-        val named = reactions.mapNotNull { r -> r.memberId?.let { it to r.memberName } }.toMap()
-        val counts = reactions.groupBy({ it.emoji }, { it.memberId }).mapValues { (emoji, who) -> counts(target, emoji, who.filterNotNull()) }
-        return reactions.mapNotNull { r ->
-            val id = r.memberId ?: return@mapNotNull PostCount(r.emoji, Counted(emptyList()), r.memberName)
-            counts.getValue(r.emoji).firstOrNull { it.ids.first() == id }
-                ?.let { c -> PostCount(r.emoji, c, name(c) { named[it] ?: nameOf(it) }) }
-        }
-    }
-
-    /** The count [speaker] is part of: they reacted, or a reaction of theirs would count with it. */
-    fun mine(counts: List<Counted>, speaker: String?): Counted? {
-        if (speaker == null) return null
-        val now = lineage?.let { it.record(speaker, it.at).ids }.orEmpty()
-        return counts.firstOrNull { speaker in it.ids } ?: counts.firstOrNull { c -> c.heirs.any { it in now } }
-    }
-
-    /** A tap by [speaker]: their count goes, with everyone's reaction in it, or theirs is added. */
-    fun tap(counts: List<Counted>, speaker: String): ManyMembers.Change =
-        mine(counts, speaker)?.let { ManyMembers.Change(emptyList(), it.ids) } ?: ManyMembers.Change(listOf(speaker), emptyList())
+    /** Who every reaction here was recorded with, one entry for each. */
+    val recorded: List<String> get() = here.values.flatMap { emojis -> emojis.values.flatMap { recordedIn(it.counts) } }
 
     companion object {
-        val EACH = ReactionCounts(null, emptyMap())
+        val NONE = ReactionCounts(emptySet(), emptyMap())
+
+        fun of(p: JSONObject, lineage: Lineage?, accountId: String): ReactionCounts {
+            val set = p.optJSONObject("sets")?.optJSONObject("reaction") ?: return NONE
+            val times = p.optJSONObject("rows")?.optJSONObject("reaction_at")
+            val own = ownMemberIds(p.optJSONObject("rows")?.optJSONObject("member"), accountId, deleted = true)
+            class Chosen { val decided = HashSet<String>(); val kept = ArrayList<Pair<String, Long?>>() }
+            val targets = HashMap<String, java.util.TreeMap<String, Chosen>>()
+            val messages = HashSet<String>()
+            for (key in set.keys()) {
+                val bar = key.indexOf('|')
+                if (bar < 0) continue
+                val target = key.substring(0, bar)
+                val r = runCatching { JSONObject(key.substring(bar + 1)) }.getOrNull() ?: continue
+                fun text(k: String) = (r.opt(k) as? String)?.takeIf { it.isNotBlank() }
+                val type = text("target_type")
+                if (type != "message" && type != "post" || text("target_id") != target) continue
+                val member = text("member_id") ?: continue
+                val chosen = targets.getOrPut(target) { java.util.TreeMap() }.getOrPut(text("emoji") ?: continue) { Chosen() }
+                if (type == "message") messages.add(target)
+                chosen.decided.add(member)
+                if (set.optBoolean(key)) chosen.kept.add(member to
+                    times?.optJSONObject(key)?.optJSONObject("fields")?.takeIf { it.has("at") && !it.isNull("at") }?.getLong("at"))
+            }
+            val all = targets.values.flatMap { it.values }
+            for (c in all) c.kept.sortBy { it.first }
+            val votes = if (lineage == null) emptyMap() else all.associateWith { c ->
+                c.kept.mapNotNull { (id, at) -> if (at != null && id in own) id to at else null } }.filterValues { it.isNotEmpty() }
+            val groups = lineage?.takeIf { votes.isNotEmpty() }?.counts(votes.values.toList()).orEmpty()
+            val merged = votes.entries.withIndex().associate { (i, chip) ->
+                chip.key to groups[i].flatMap { g ->
+                    val one = Counted(g.votes.map { chip.value[it].first }, g.heirs, g.taps)
+                    one.ids.map { it to one }
+                }.toMap()
+            }
+            return ReactionCounts(own, targets.mapValues { (target, emojis) ->
+                val chips = emojis.map { (emoji, c) ->
+                    // each at the place of its first member
+                    emoji to Here(c.kept.map { (id, _) -> merged[c]?.get(id) ?: Counted(listOf(id), taps = listOf(id).filter(own::contains)) }.distinct(), c.decided)
+                }
+                // a message shows the most counted first
+                (if (target in messages) chips.sortedByDescending { it.second.counts.size } else chips).toMap()
+            })
+        }
+
+        fun countsOf(chips: List<Chip>, emoji: String): List<Counted> = chips.firstOrNull { it.emoji == emoji }?.counts.orEmpty()
+
+        /** Everyone recorded under it. */
+        fun recordedIn(counts: List<Counted>): List<String> = counts.flatMap { it.ids }
 
         /** "Wren", or "Ember (from Wren and Kai)" for a count that is somebody else's now. */
         fun name(c: Counted, nameOf: (String) -> String): String {
+            if (c.name != null) return c.name
             val recorded = Lineage.andNames(c.ids.map(nameOf))
             return if (c.heirs.isEmpty() || c.heirs == c.ids) recorded else "${Lineage.andNames(c.heirs.map(nameOf))} (from $recorded)"
         }
 
-        fun of(p: JSONObject, lineage: Lineage?): ReactionCounts {
-            val set = p.optJSONObject("sets")?.optJSONObject("reaction")
-            if (lineage == null || set == null) return EACH
-            val times = p.optJSONObject("rows")?.optJSONObject("reaction_at")
-            val chips = LinkedHashMap<Pair<String, String>, ArrayList<Pair<String, Long>>>()
-            for (key in set.keys()) {
-                if (!set.optBoolean(key)) continue
-                val at = times?.optJSONObject(key)?.optJSONObject("fields")?.takeIf { it.has("at") }?.getLong("at") ?: continue
-                val r = runCatching { JSONObject(key.substringAfter('|')) }.getOrNull() ?: continue
-                chips.getOrPut(r.optString("target_id") to r.optString("emoji")) { ArrayList() }.add(r.optString("member_id") to at)
-            }
-            // nobody a change starts from: everyone there reads as recorded
-            val open = chips.filterValues { votes -> votes.any { lineage.moved(it.first) } }.mapValues { (_, votes) -> votes.sortedBy { it.first } }
-            val groups = lineage.counts(open.values.toList())
-            return ReactionCounts(lineage, open.entries.withIndex().associate { (i, chip) ->
-                chip.key to groups[i].flatMap { g ->
-                    val one = Counted(g.votes.map { chip.value[it].first }, g.heirs)
-                    one.ids.map { it to one }
-                }.toMap()
-            })
+        /** The count a tap by [speaker] takes away; none: it adds theirs. */
+        fun countOf(counts: List<Counted>, speaker: String?): Counted? = if (speaker == null) null
+            else counts.firstOrNull { speaker in it.ids } ?: counts.firstOrNull { speaker in it.taps }
+
+        /** A tap by [speaker]: their count goes, with everyone's reaction in it, or theirs is added. */
+        fun tap(counts: List<Counted>, speaker: String): ManyMembers.Change =
+            countOf(counts, speaker)?.let { ManyMembers.Change(emptyList(), it.ids) } ?: ManyMembers.Change(listOf(speaker), emptyList())
+
+        /** What is left to do of [asked] when the question about it is answered and [counts] moved on:
+         * a tap that was to add never takes anything away instead. */
+        fun confirmed(asked: ManyMembers.Change, tap: Boolean, counts: List<Counted>): ManyMembers.Change {
+            if (tap) return if (asked.add.any { countOf(counts, it) != null }) ManyMembers.Change(emptyList(), emptyList()) else asked
+            val now = recordedIn(counts).toSet()
+            return ManyMembers.Change(asked.add.filter { it !in now }, asked.remove.filter { it in now })
         }
     }
 }

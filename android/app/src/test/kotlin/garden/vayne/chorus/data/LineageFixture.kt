@@ -22,7 +22,7 @@ object LineageFixture {
     class Change(val from: List<String>, val to: List<String>, val mode: String, val past: String? = null)
     class Remap(vararg val changes: Change, val at: Long = DEC1, val until: Long? = null, val reversed: Boolean = false,
         val maintainer: String? = null)
-    class Op(val at: Long, val kind: String, val entity: String, val payload: JSONObject)
+    class Op(val at: Long, val kind: String, val entity: String, val payload: JSONObject, val scope: String = "account:$ME")
 
     fun remap(mode: String, from: String, vararg to: String, past: String? = null, at: Long = DEC1, until: Long? = null) =
         Remap(Change(listOf(from), to.toList(), mode, past), at = at, until = until)
@@ -45,7 +45,7 @@ object LineageFixture {
             if (r.reversed) ops += Op(NOW - DAY / 2, "remap.reverse", remapId(i), JSONObject().put("reversed", true))
         }
         val rows = JSONArray((ops + more).mapIndexed { i, o ->
-            JSONObject().put("id", id(i + 1)).put("scope", "account:$ME").put("kind", o.kind).put("entity_id", o.entity).put("payload", o.payload)
+            JSONObject().put("id", id(i + 1)).put("scope", o.scope).put("kind", o.kind).put("entity_id", o.entity).put("payload", o.payload)
                 .put("v", if (o.kind == "reltype.set" && !o.payload.has("name") || o.kind == "relationship.set" && o.payload.has("form")) 2 else 1).put("device_at", o.at).put("tz_offset_min", 0).put("hlc", "${o.at.toString(16).padStart(12, '0')}-0000-00000001")
         })
         return rows.toString()

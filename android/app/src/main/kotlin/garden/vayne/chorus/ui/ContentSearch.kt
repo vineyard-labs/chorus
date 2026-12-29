@@ -325,7 +325,7 @@ internal fun ContentSearch(chorus: Chorus, model: Model, online: Boolean, onClos
                         for (id in contextIds[doc.id].orEmpty()) cards[id]?.let { card ->
                             Box(Modifier.alpha(if (id == doc.id) 1f else .55f)) {
                                 ChatMessageCard(card,model,emptyMap(),chorus,emptyList(),null,null,onReply={},
-                                    onReplyPrivately=null,onEdit=null,reactions=model.messageReactions[card.id].orEmpty(),interactive=false,onStage={})
+                                    onReplyPrivately=null,onEdit=null,chips=model.reactionCounts.chips(card.id),interactive=false,onStage={})
                             }
                         }
                     }

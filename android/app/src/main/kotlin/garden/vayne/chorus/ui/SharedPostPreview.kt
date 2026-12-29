@@ -18,7 +18,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Model
-import garden.vayne.chorus.data.PostReactions
 import garden.vayne.chorus.data.Reply
 import garden.vayne.chorus.data.SharedPost
 import garden.vayne.chorus.data.authorNames
@@ -36,8 +35,6 @@ internal fun SharedPostPreview(post: SharedPost, accountName: String, chorus: Ch
     var revealed by rememberSaveable(post.id) { mutableStateOf(false) }
     var expanded by rememberSaveable(post.id) { mutableStateOf(false) }
     val preview = remember(post.text, post.entities) { garden.vayne.chorus.data.PostPreviews.of(post.text, post.entities) }
-    // the server's hearts; ours answer at once, before the next read
-    var reactions by remember(post.id, post.reactions) { mutableStateOf(post.reactions) }
     val names = post.authorNames.joinToString(" & ").ifBlank { accountName }
     JournalPostFrame(names, compactAgo(post.occurredAt), null, endsWithActions = true, handle = post.looks.handle, avatar = {
         val profile = post.looks.profile?.takeIf { onProfile != null && post.accountId.isNotEmpty() }
@@ -74,7 +71,6 @@ internal fun SharedPostPreview(post: SharedPost, accountName: String, chorus: Ch
         JournalPostActions(garden.vayne.chorus.data.PostThreads.foreignPost(post.id, post.kind, post.title, post.text, post.occurredAt, post.cw),
             model, chorus, onReply = { (onThread ?: onReply)?.invoke(post) }, foreign = true, replies = post.replyCount,
             onQuote = onQuote?.let { quote -> { quote(post) } },
-            reactions = PostReactions.merge(model.postReactions[post.id].orEmpty(), reactions),
-            onReacted = { who, on -> reactions = PostReactions.put(reactions, who.id, who.shownName, on) })
+            chips = postChips(post.id, model, chorus, post.reactions, foreign = true))
     }
 }

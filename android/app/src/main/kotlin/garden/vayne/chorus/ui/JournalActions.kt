@@ -57,28 +57,34 @@ private const val NAME_NOTICE = "heart_name_notice"
  * one member or none, to see who reacted. The row is the same on every post (D-127):
  * an action whose callback is null is shown disabled, never hidden, so the columns never move. */
 @Composable
-internal fun JournalActions(reactions: List<PostReaction>, member: Member?, enabled: Boolean = true,
-    onReply: (() -> Unit)? = null, onReact: (() -> Unit)? = null, replies: Int = 0,
+internal fun JournalActions(/** Its reactions as they count (D-564). */ chips: List<Chip>, member: Member?, enabled: Boolean = true,
+    onReply: (() -> Unit)? = null,
+    /** Who to add and take back; true: one tap, so one change. */
+    onReact: ((ManyMembers.Change, Boolean) -> Unit)? = null, replies: Int = 0,
     reposts: Int = 0, reposted: Boolean = false, onRepost: (() -> Unit)? = null,
     onUndoRepost: (() -> Unit)? = null, onQuote: (() -> Unit)? = null,
     saved: Boolean = false, onBookmark: (() -> Unit)? = null, onShare: (() -> Unit)? = null,
     readersSeeName: Boolean = true, large: Boolean = false, onCopyLink: (() -> Unit)? = null,
-    members: List<Member> = emptyList(), here: Set<String> = emptySet(), onReactAs: ((ManyMembers.Change) -> Unit)? = null,
-    /** [reactions] as they count (D-564), and the member's own count among their hearts. */
-    counts: List<PostCount>, selected: Boolean) {
+    members: List<Member> = emptyList(), here: Set<String> = emptySet(),
+    nameOf: (String) -> String) {
     val p = LocalChorusPalette.current
     val notice = LocalContext.current.getSharedPreferences("chorus.journal", 0)
     var who by remember { mutableStateOf(false) }
-    var disclose by remember { mutableStateOf(false) }
+    // what was asked for when the question about names came up, and who asked
+    var asked by remember { mutableStateOf<HeartAsked?>(null) }
     var repostMenu by remember { mutableStateOf(false) }
     var many by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<ManyMembers.Change?>(null) }
-    val canMany = onReactAs != null && members.size > 1
-    val hearts = counts.count { it.emoji == PostReactions.HEART }
+    val canMany = onReact != null && members.size > 1
+    val counts = ReactionCounts.countsOf(chips, PostReactions.HEART)
+    val hearts = counts.size
+    val selected = ReactionCounts.countOf(counts, member?.id) != null
+    val total = chips.sumOf { it.counts.size }
     val canReact = member != null && onReact != null
-    fun heart() {
-        if (!selected && readersSeeName && !notice.getBoolean(NAME_NOTICE, false)) disclose = true else onReact?.invoke()
+    fun react(change: ManyMembers.Change, by: String?) {
+        if (change.add.isNotEmpty() && readersSeeName && !notice.getBoolean(NAME_NOTICE, false)) asked = HeartAsked(change, by)
+        else if (!change.empty) onReact?.invoke(change, by != null)
     }
+    fun heart() { if (member != null) react(ReactionCounts.tap(counts, member.id), member.shownName) }
     // the large detail row repeats the counts in its stats line above, so it shows icons only
     fun shown(count: Int) = count.takeIf { !large }
     val icon = if (large) 22.dp else 18.dp
@@ -151,36 +157,43 @@ internal fun JournalActions(reactions: List<PostReaction>, member: Member?, enab
             key(name) { if (i < actions.lastIndex) Box(Modifier.weight(1f)) { action() } else action() }
         }
     }
-    if (disclose && member != null) ConfirmDrawer("React as ${member.shownName}?",
-        "Post readers can see this member’s name with the reaction. You’ll only be asked once on this device.", "Heart", {
+    asked?.let { ask -> ConfirmDrawer("React as ${ask.by ?: ask.change.add.size.let { "$it ${if (it == 1) "member" else "members"}" }}?",
+        "Post readers can see ${if (ask.by != null) "this" else "each"} member’s name with the reaction. You’ll only be asked once on this device.", "Heart", {
             notice.edit().putBoolean(NAME_NOTICE, true).apply()
-            disclose = false; onReact?.invoke()
-        }, { disclose = false }, enabled = enabled, icon = R.drawable.ic_heart)
+            asked = null
+            // the post may have changed under the question
+            val left = ReactionCounts.confirmed(ask.change, tap = ask.by != null, counts)
+            if (!left.empty) onReact?.invoke(left, ask.by != null)
+        }, { asked = null }, enabled = enabled, icon = R.drawable.ic_heart) }
+    val whoReacted = "$total ${if (total == 1) "reaction" else "reactions"}"
     if (many) {
         val ids = members.mapTo(HashSet()) { it.id }
-        val had = reactions.filter { it.emoji == PostReactions.HEART && it.memberId in ids }.mapNotNullTo(HashSet()) { it.memberId }
+        val had = ReactionCounts.recordedIn(counts).filterTo(HashSet()) { it in ids }
         ManyMembersDrawer("Heart as…", if (readersSeeName) "Post readers see each name" else null, members, had, here,
-            { many = false }, { change ->
-                many = false
-                if (change.add.isNotEmpty() && readersSeeName && !notice.getBoolean(NAME_NOTICE, false)) pending = change
-                else onReactAs?.invoke(change)
-            }) {
-            if (reactions.isNotEmpty()) MenuRow("Who reacted", R.drawable.ic_heart,
-                "${counts.size} ${if (counts.size == 1) "reaction" else "reactions"}") { many = false; who = true }
+            { many = false }, { change -> many = false; react(change, null) }) {
+            if (total > 0) MenuRow("Who reacted", R.drawable.ic_heart, whoReacted) { many = false; who = true }
         }
     }
-    pending?.let { change -> ConfirmDrawer("React as ${change.add.size} ${if (change.add.size == 1) "member" else "members"}?",
-        "Post readers can see each member’s name with the reaction. You’ll only be asked once on this device.", "Heart", {
-            notice.edit().putBoolean(NAME_NOTICE, true).apply()
-            pending = null; onReactAs?.invoke(change)
-        }, { pending = null }, enabled = enabled, icon = R.drawable.ic_heart) }
-    MenuDrawer(who, { who = false }, "Reactions", "${counts.size} ${if (counts.size == 1) "reaction" else "reactions"}") {
-        for (r in counts) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(r.emoji, fontSize = 20.sp)
-            Text(r.name, color = p.ink, fontSize = 16.sp)
+    MenuDrawer(who, { who = false }, "Reactions", whoReacted) {
+        for ((emoji, each) in chips) for (c in each) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(emoji, fontSize = 20.sp)
+            Text(ReactionCounts.name(c, nameOf), color = p.ink, fontSize = 16.sp)
         }
     }
+}
+
+/** A heart waiting for the question about names: [by] is who tapped, null for several members at once. */
+private data class HeartAsked(val change: ManyMembers.Change, val by: String?)
+
+/** A post's reactions as every number, name and button about it shows them: ours as decided here, the
+ * others' as the server last listed them: with the post itself ([detail]), else, on our own posts,
+ * with their activity (GET /posts/activity). */
+@Composable
+internal fun postChips(postId: String, model: Model, chorus: Chorus, detail: List<PostReaction>?, foreign: Boolean): List<Chip> {
+    val activity by JournalActivityApi.state.collectAsState()
+    val served = detail ?: activity?.takeIf { !foreign && it.first == chorus.device?.accountId }?.second?.reactions?.get(postId)
+    return remember(model.reactionCounts, postId, served) { model.reactionCounts.chips(postId, served.orEmpty()) }
 }
 
 /** How far each action's target reaches past its icon; the row bleeds as far on both sides. */
@@ -270,8 +283,8 @@ private fun PopIcon(icon: Int, active: Boolean, tint: Color, size: Dp, burst: Bo
  * `chorus.create` like any other op, so each works offline. Shown errors stay one quiet line. */
 @Composable
 internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus, onReply: () -> Unit,
-    onQuote: ((JournalPost) -> Unit)? = null, large: Boolean = false, reactions: List<PostReaction> = post.reactions,
-    foreign: Boolean = false, onReacted: ((Member, Boolean) -> Unit)? = null, replies: Int? = null) {
+    onQuote: ((JournalPost) -> Unit)? = null, large: Boolean = false,
+    foreign: Boolean = false, chips: List<Chip> = postChips(post.id, model, chorus, null, foreign), replies: Int? = null) {
     val p = LocalChorusPalette.current
     val actions = rememberCoroutineScope()
     val ctx = LocalContext.current
@@ -286,25 +299,17 @@ internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus,
         busy = true; error = null
         actions.launch {
             try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: ReactionRefused) { error = e.message }
             catch (_: Exception) { error = failure }
             finally { busy = false }
         }
     }
     // a post from another account isn't in the local replica: it can be hearted, quoted and shared, not reposted or saved
     val own = member?.takeIf { !foreign }?.let { JournalSocial.repostBy(model.posts, post.id, it.id) }
-    // our own posts also count other accounts' replies and show their hearts (GET /posts/activity)
+    // our own posts also count other accounts' replies (GET /posts/activity)
     val activity by JournalActivityApi.state.collectAsState()
     val theirs = activity?.takeIf { !foreign && it.first == account }?.second
-    val shownReactions = theirs?.reactions?.get(post.id)?.let { PostReactions.merge(reactions, it) } ?: reactions
-    val counts = model.reactionCounts.post(post.id, shownReactions, model::memberName)
-    val hearts = counts.filter { it.emoji == PostReactions.HEART }.map { it.counted }
-    // one op for each recorded member, as if each had tapped
-    fun react(change: ManyMembers.Change, failure: String) = write(failure) {
-        for (id in change.add) chorus.create("post.react", post.id, PostReactions.payload(post.id, id))
-        for (id in change.remove) chorus.create("post.unreact", post.id, PostReactions.payload(post.id, id))
-        for (id in change.add + change.remove) model.member(id)?.let { onReacted?.invoke(it, id in change.add) }
-    }
-    JournalActions(shownReactions, member, !busy, counts = counts, selected = model.reactionCounts.mine(hearts, member?.id) != null, onReply = onReply,
+    JournalActions(chips, member, !busy, nameOf = model::memberName, onReply = onReply,
         replies = replies ?: (JournalSocial.replyCount(model.posts, post.id) + (theirs?.replyCounts?.get(post.id) ?: 0)),
         reposts = JournalSocial.reposts(model.posts, post.id).size, reposted = own != null,
         onRepost = member?.takeIf { !foreign }?.let { who -> {
@@ -327,9 +332,11 @@ internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus,
         onBookmark = if (foreign) null else ({ write("Could not update your saved posts. Try again.") {
             chorus.create("pref.set", null, AccountPrefs.bookmarkPayload(post.id, !model.accountPrefs.isSaved(post.id)))
         } }),
-        onReact = member?.let { who -> { react(model.reactionCounts.tap(hearts, who.id), "Could not save the reaction. Try again.") } }, readersSeeName = foreign || post.visibility != "private", large = large,
-        members = ours, here = MemberDirectory.frontingIds(model),
-        onReactAs = { react(it, "Could not save the reactions. Try again.") })
+        onReact = { change, together ->
+            val owner = chorus.editorOwner
+            write(PostReactions.NOT_SAVED) { chorus.reactToPost(owner, post.id, PostReactions.HEART, change, together) }
+        }, readersSeeName = foreign || post.visibility != "private", large = large,
+        members = ours, here = MemberDirectory.frontingIds(model))
     if (error != null) Text(error.orEmpty(), color = p.danger, style = MaterialTheme.typography.bodySmall)
 }
 

@@ -256,7 +256,7 @@ private fun PostCardHead(chorus: Chorus, post: JournalPost, row: StagePlan.Row, 
             row.at?.takeIf { !s.hideDates }?.let { DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it)) })
         if (meta.isNotEmpty()) Text(meta.joinToString(" · "), color = p.ink3, fontSize = 12.sp)
         if (!s.hideCounts) {
-            val hearts = model.reactionCounts.post(post.id, model.postReactions[post.id].orEmpty(), model::memberName).size
+            val hearts = garden.vayne.chorus.data.ReactionCounts.countsOf(model.reactionCounts.chips(post.id), garden.vayne.chorus.data.PostReactions.HEART).size
             val reposts = model.posts.count { it.repostOf == post.id }
             val counts = listOfNotNull(hearts.takeIf { it > 0 }?.let { "♥ $it" }, reposts.takeIf { it > 0 }?.let { countLabel(it, "repost") })
             if (counts.isNotEmpty()) Text(counts.joinToString(" · "), color = p.ink2, fontSize = 13.sp)

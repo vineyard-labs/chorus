@@ -43,8 +43,8 @@ class Lineage private constructor(private val rows: String, val me: String, priv
     data class ClosedChat(val memberIds: List<String>, val remapId: String?)
     /** A member's stretch of time; [group] tells apart fronts and layers that run side by side. */
     data class Stretch(val type: String, val id: String, val start: Long, val end: Long?, val group: String)
-    /** Votes that count once: their places in the chip, and who they count as (§4.9). */
-    data class Group(val votes: List<Int>, val heirs: List<String>)
+    /** Votes that count once: their places in the chip, who they count as and whose tap takes them away (§4.9). */
+    data class Group(val votes: List<Int>, val heirs: List<String>, val taps: List<String>)
     private class Heirs(val ids: List<String>, val moved: Boolean, val why: List<Pair<String, String>>)
 
     private val changes = changes.sortedBy { it.effectiveAt }
@@ -110,7 +110,7 @@ class Lineage private constructor(private val rows: String, val me: String, priv
                 counted[key] = List(groups.length()) { n ->
                     val g = groups.getJSONObject(n)
                     val votes = g.getJSONArray("votes")
-                    Group(List(votes.length()) { votes.getInt(it) }, strings(g.getJSONArray("heirs")))
+                    Group(List(votes.length()) { votes.getInt(it) }, strings(g.getJSONArray("heirs")), strings(g.getJSONArray("taps")))
                 }
             }
         }

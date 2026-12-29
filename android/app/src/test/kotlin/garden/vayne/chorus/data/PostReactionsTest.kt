@@ -10,21 +10,6 @@ class PostReactionsTest {
         assertEquals("post", payload.getString("target_id"))
         assertEquals("post", payload.getString("target_type"))
         assertEquals("member", payload.getString("member_id"))
-        val added = PostReactions.put(emptyList(), "member", "Kai", true)
-        assertEquals(listOf(PostReaction("💜", "member", "Kai")), added)
-        // whatever the server's copy had: taking away never adds, adding never doubles
-        assertEquals(emptyList<PostReaction>(), PostReactions.put(emptyList(), "member", "Kai", false))
-        assertEquals(added, PostReactions.put(added, "member", "Kai", true))
-        assertEquals(emptyList<PostReaction>(), PostReactions.put(added, "member", "Kai", false))
-    }
-
-    @Test fun localProjectionIncludesOnlyPresentMatchingPostReactions() {
-        val sets = JSONObject().put("reaction", JSONObject()
-            .put("p|{\"target_type\":\"post\",\"target_id\":\"p\",\"emoji\":\"💜\",\"member_id\":\"m\"}", true)
-            .put("p|{\"target_type\":\"post\",\"target_id\":\"p\",\"emoji\":\"🎉\",\"member_id\":\"m\"}", false)
-            .put("p|{\"target_type\":\"message\",\"target_id\":\"p\",\"emoji\":\"✅\",\"member_id\":\"m\"}", true)
-            .put("p|not-json", true))
-        assertEquals(listOf(PostReaction("💜", "m", "Kai")), PostReactions.fromProjection(sets, mapOf("m" to "Kai"))["p"])
     }
 
     @Test fun aReactionByAMemberWeMayNotSeeCountsAsSomeoneAndIsNeverOurs() {
@@ -34,19 +19,10 @@ class PostReactionsTest {
         assertEquals(listOf(PostReaction("💜", null, "Someone"), PostReaction("💜", "mine", "Kai"), PostReaction("🎉", null, "Someone")), reactions)
         // counted under its emoji
         assertEquals(2, reactions.count { it.emoji == PostReactions.HEART })
-        // never matched as one of ours: toggling our heart touches only ours
-        assertEquals(listOf(PostReaction("💜", null, "Someone"), PostReaction("🎉", null, "Someone")),
-            PostReactions.put(reactions, "mine", "Kai", false))
-        // and our own local heart isn't taken for the hidden one
-        val local = listOf(PostReaction("💜", "june", "June"))
-        assertEquals(reactions + local, PostReactions.merge(local, reactions))
+        // never taken for one of ours
+        assertEquals(listOf(emptyList(), listOf("mine")), ReactionCounts.NONE.chips("p", reactions).first().counts.map { it.ids })
+        assertEquals(listOf("Someone", "Kai"), ReactionCounts.NONE.chips("p", reactions).first().counts.map { c -> ReactionCounts.name(c) { it } })
         // a name without a member isn't shown either
         assertEquals("Someone", PostReactions.fromServer(JSONObject("""{"reactions":[{"emoji":"💜","member_name":"Leak"}]}""")).single().memberName)
-    }
-
-    @Test fun serverAndLocalReactionsMergeWithoutDuplicatingOwnMember() {
-        val local = listOf(PostReaction("💜", "mine", "Kai"))
-        val remote = listOf(PostReaction("💜", "mine", "Kai"), PostReaction("🎉", "other", "June"))
-        assertEquals(remote, PostReactions.merge(local, remote))
     }
 }

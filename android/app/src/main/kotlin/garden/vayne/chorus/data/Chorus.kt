@@ -331,10 +331,12 @@ class Chorus private constructor(private val ctx: Context) {
     /**
      * Validate [validateAndBuild] against the live store-thread model and commit all produced ops in
      * one synchronous store-dispatcher turn with no suspension gap in between. The turn
-     * ([ChatManage.SendTurn]) also answers a thread's live ancestry.
+     * ([ChatManage.SendTurn]) also answers a thread's live ancestry. [unit]: the ops are one change
+     * (SYNC §6.5), saved and sent together and refused together.
      */
     internal suspend fun <T> sendValidated(
         expectedEditorOwner: String? = null,
+        unit: Boolean = false,
         validateAndBuild: ChatManage.SendTurn.(Model, String) -> Pair<List<ChatManage.QueuedOp>, T>,
     ): T {
         var turn: ChatManage.SendTurn? = null
@@ -351,7 +353,8 @@ class Chorus private constructor(private val ctx: Context) {
                 read.sendModel to account
             },
             validateAndBuild = { latest, account -> checkNotNull(turn).validateAndBuild(latest, account) },
-            commit = { ops ->
+            commit = commit@{ ops ->
+                if (unit && ops.size > 1) return@commit commitBatch(ops.map { it.json(newId()) }, unit = true)
                 val r = replica ?: error("not set up")
                 val now = deviceNow()
                 val frames = mutableListOf<JSONArray>()
@@ -378,6 +381,13 @@ class Chorus private constructor(private val ctx: Context) {
             },
         )
     }
+
+    /** [change] to who reacted to a post, on the latest model. [together]: one tap, so one unit;
+     * several members at once stay one op each (D-142). Throws [ReactionRefused]. */
+    internal suspend fun reactToPost(owner: String, postId: String, emoji: String, change: ManyMembers.Change, together: Boolean) =
+        sendValidated(expectedEditorOwner = owner, unit = together) { latest, account ->
+            (PostReactions.opsNow(latest, account, postId, emoji, change) ?: throw ReactionRefused()) to Unit
+        }
 
     internal suspend fun remapContext(includeHistory: Boolean = false) = withContext(dispatcher) {
         val account = checkNotNull(device).accountId
@@ -449,8 +459,12 @@ class Chorus private constructor(private val ctx: Context) {
 
     private fun commitEditorBatch(ops: List<RemapOp>, unit: Boolean = false) {
         val account = checkNotNull(device).accountId
+        commitBatch(ops.map { it.json(account) }, unit)
+    }
+
+    private fun commitBatch(ops: List<JSONObject>, unit: Boolean) {
         val live = checkNotNull(replica)
-        val json = JSONArray(ops.map { it.json(account) }).toString()
+        val json = JSONArray(ops).toString()
         val out = JSONObject(if (unit) live.createUnit(json, deviceNow()) else live.createBatch(json, deviceNow()))
         try {
             store.save(live.takeRecordChanges())

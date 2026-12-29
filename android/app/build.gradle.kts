@@ -129,6 +129,8 @@ tasks.withType<Test>().configureEach {
         .withPropertyName("chorusWelcomeCapsFixture").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(fixtures.resolve("ui_chat_visible.json"))
         .withPropertyName("chorusChatVisibleFixture").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(fixtures.resolve("reaction_counts.json"))
+        .withPropertyName("chorusReactionCountsFixture").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(fixtures.resolve("server_auth/bytes/v1.json"))
         .withPropertyName("chorusReceiptFixture").withPathSensitivity(PathSensitivity.RELATIVE)
     // the exported Room schemas, for the migration tests

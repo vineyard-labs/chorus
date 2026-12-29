@@ -64,13 +64,14 @@ class IdentityConformanceTest {
     @Test
     fun deviceChatVectors() {
         val cases = JSONArray(File(root.parentFile, "device_chat/cases.json").readText())
-        assertTrue(cases.length() >= 18)
+        assertTrue(cases.length() >= 26)
         for (i in 0 until cases.length()) {
             val c = cases.getJSONObject(i)
             val name = c.getString("name")
             val dto = JSONObject(identityResolve(c.getJSONObject("cfg").toString(), c.getJSONObject("moment").toString()))
             assertEquals(name, c.getBoolean("visible"), dto.getJSONObject("chatAccess").getBoolean("visible"))
             assertEquals(name, c.getBoolean("speak"), dto.getBoolean("maySpeak"))
+            assertEquals(name, c.opt("recorded"), dto.opt("recordedAllowed"))
         }
     }
 

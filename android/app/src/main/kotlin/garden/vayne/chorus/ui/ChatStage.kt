@@ -181,7 +181,7 @@ internal fun ChatStage(chorus: Chorus, channel: ChatChannel, messages: List<Chat
                             Box(Modifier.weight(1f)) {
                                 StageMessage(chorus, message, row, plan, s, authorById,
                                     ChatPresentation.own(message, account, aligned), byId[message.replyTo],
-                                    model.messageReactions[message.id].orEmpty().map { it.emoji to model.reactionCounts.counts(message.id, it).size }, threads[message.id]?.replies ?: 0,
+                                    model.reactionCounts.chips(message.id).map { it.emoji to it.counts.size }, threads[message.id]?.replies ?: 0,
                                     editingText = !capturing && tab == StageTab.Redact,
                                     onBlackout = { ranges -> s = s.copy(blackout = if (ranges.isEmpty()) s.blackout - message.id else s.blackout + (message.id to ranges)) },
                                     onTime = if (!capturing && s.timeMode == "manual") { at -> timing = message.id to at } else null)

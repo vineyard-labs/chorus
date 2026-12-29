@@ -103,6 +103,8 @@ import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.Polls
 import garden.vayne.chorus.data.PrivateReplies
+import garden.vayne.chorus.data.PostReactions
+import garden.vayne.chorus.data.ReactionRefused
 import garden.vayne.chorus.data.ReadTracking
 import garden.vayne.chorus.data.SearchAncestors
 import garden.vayne.chorus.data.SearchDocument
@@ -450,38 +452,21 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         guard
     }
     // add and remove carry the identical element (LWW element set), as the acting speaker
-    fun react(message: ChatMessage, emoji: String, on: Boolean) {
-        val member = replySpeakerId ?: run { error = "Choose who is speaking first."; return }
-        if (space == null) return
+    // a tap ([together]) is one change, whoever it was recorded with; several members at once are one each (D-142)
+    fun react(message: ChatMessage, emoji: String, change: ManyMembers.Change, together: Boolean) {
+        if (space == null || change.empty || heldMessages[message.id] != null) return
         val owner = chorus.editorOwner
         actions.launch {
             try {
-                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
-                    val ops = ChatExclusions.reactionOpsNow(latest, acct, message.id, message.channelId, emoji,
-                        add = if (on) listOf(member) else emptyList(),
-                        remove = if (on) emptyList() else listOf(member),
-                        viewingAs = viewingAs, ancestors = exclusionAncestors, turn = this)
-                        ?: throw IllegalStateException("Could not save the reaction.")
-                    ops to Unit
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: "Could not save the reaction." }
-        }
-    }
-    // D-142: the same reaction as several members at once, each its own element
-    fun reactAs(message: ChatMessage, emoji: String, change: ManyMembers.Change) {
-        if (space == null) return
-        val owner = chorus.editorOwner
-        actions.launch {
-            try {
-                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
+                chorus.sendValidated(expectedEditorOwner = owner, unit = together) { latest, acct ->
                     val ops = ChatExclusions.reactionOpsNow(latest, acct, message.id, message.channelId, emoji,
                         add = change.add, remove = change.remove, viewingAs = viewingAs, ancestors = exclusionAncestors, turn = this)
-                        ?: throw IllegalStateException("Could not save the reactions.")
+                        ?: throw ReactionRefused()
                     ops to Unit
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: "Could not save the reactions." }
+            catch (e: IllegalStateException) { error = e.message ?: PostReactions.NOT_SAVED }
+            catch (_: Exception) { error = PostReactions.NOT_SAVED }
         }
     }
     val locked = channel != null && !shownNow(channel.id)
@@ -1317,15 +1302,15 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 ChatMessageCard(message, model, shownAuthors, chorus, unseenByMessage[message.id].orEmpty(),
                     heldMessages[message.id], actingMemberId = replySpeakerId, voterId = actingId, aligned = alignedIds, tick = ticksByMessage[message.id],
                     audienceReader = viewingAs,
-                    reactions = model.messageReactions[message.id].orEmpty(),
+                    chips = model.reactionCounts.chips(message.id),
                     onForward = if (heldMessages[message.id] == null) ({ forwarding = message }) else null,
                     onPin = if (heldMessages[message.id] == null) ({ pin(message, acting) }) else null,
                     thread = threads[message.id],
                     onThread = if (channel.kind != "thread" && heldMessages[message.id] == null) ({ openThread(message) }) else null,
                     onDelete = if (chorus.device?.accountId?.let { it == message.accountId } == true &&
                         heldMessages[message.id] == null) ({ deleting = message }) else null,
-                    onReact = { emoji, on -> react(message, emoji, on) },
-                    reactors = reactors, here = reactionFront, onReactAs = { emoji, change -> reactAs(message, emoji, change) },
+                    onReact = { emoji, change, together -> react(message, emoji, change, together) },
+                    reactors = reactors, here = reactionFront,
                     showSender = groupStart, showAvatar = groupEnd, onStage = { stageSelection = listOf(message.id); staging = true },
                     quote = message.replyTo?.let { id -> messages.find { it.id == id } ?: everywhere[id] },
                     quoteElsewhere = message.replyTo?.let { id -> everywhere[id]?.takeIf { it.channelId != message.channelId } }
@@ -1365,7 +1350,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     if (parent != null) ChatMessageCard(parent, model, shownAuthors, chorus, emptyList(), null,
                         audienceReader = viewingAs,
                         actingMemberId = replySpeakerId, voterId = actingId, onReply = {}, onReplyPrivately = null, onEdit = null,
-                        reactions = model.messageReactions[parent.id].orEmpty(), interactive = false, onStage = {})
+                        chips = model.reactionCounts.chips(parent.id), interactive = false, onStage = {})
                     else Text("Original message unavailable in this view", color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(16.dp))
                     Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
                         Text(ChatThreads.repliesLabel(messages.size), color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp,

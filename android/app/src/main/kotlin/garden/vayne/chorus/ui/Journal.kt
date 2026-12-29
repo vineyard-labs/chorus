@@ -72,8 +72,8 @@ import garden.vayne.chorus.data.NamedHistory
 import garden.vayne.chorus.data.Entry
 import garden.vayne.chorus.data.PostCompose
 import garden.vayne.chorus.data.PostDetail
-import garden.vayne.chorus.data.PostReaction
 import garden.vayne.chorus.data.PostReactions
+import garden.vayne.chorus.data.ReactionCounts
 import garden.vayne.chorus.data.PostThreads
 import garden.vayne.chorus.data.Reply
 import garden.vayne.chorus.SharedDraft
@@ -899,8 +899,9 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
     val localAncestors = PostThreads.localAncestors(model, postId)
     // the server's chain reaches other accounts' posts; offline, own parents still give context
     val ancestors = remote?.ancestors?.takeIf { it.isNotEmpty() } ?: localAncestors
-    val reactions = PostReactions.merge(model.postReactions[postId].orEmpty(), remote?.reactions.orEmpty())
     val rootPost = model.posts.find { it.id == postId }
+    // the numbers above the actions and the actions themselves
+    val chips = postChips(postId, model, chorus, remote?.reactions, foreign = rootPost == null)
     val foreignRoot = remote?.root?.takeIf { rootPost == null }
     val liveBuckets = model.sharingBuckets.map { it.first }.toSet()
     // null until the parent has loaded: the reply starts from its audience (D-440)
@@ -911,9 +912,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
     val open: (String) -> Unit = { id -> if (id != postId) onOpenPost?.invoke(id) }
     val sticky = rootPost?.kind == "entry"
     @Composable fun actionRow(post: JournalPost) = JournalPostActions(post, model, chorus, onReply = { startReply() }, onQuote = onQuote, large = true,
-        reactions = reactions, foreign = rootPost == null, onReacted = { member, on ->
-            remote = remote?.copy(reactions = PostReactions.put(remote?.reactions.orEmpty(), member.id, member.shownName, on))
-        })
+        foreign = rootPost == null, chips = chips)
     // opens on the focused post, its context above; parents arriving later keep it in place (keyed)
     val scroll = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = localAncestors.size)
     Column(Modifier.fillMaxSize().background(p.bg).imePadding()) {
@@ -953,7 +952,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                     onOpenPost = open, onProfile = onProfile)
             }
             if (focused != null) item(key = "detail:$postId") {
-                val hearts = model.reactionCounts.post(postId, reactions, model::memberName).count { it.emoji == PostReactions.HEART }
+                val hearts = ReactionCounts.countsOf(chips, PostReactions.HEART).size
                 val reposts = JournalSocial.reposts(model.posts, postId).size
                 val at = Date(focused.occurredAt)
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
@@ -1112,8 +1111,6 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var revealed by rememberSaveable(reply.id) { mutableStateOf(false) }
     var historyOpen by remember(reply.id) { mutableStateOf(false) }
-    // the server's hearts; ours answer at once, before the next read
-    var reactions by remember(reply.id, reply.reactions) { mutableStateOf(reply.reactions) }
     // one of our own replies reads as whoever it belongs to now, also when the server sent it
     val recorded = model.lineage?.byline(reply.accountId, reply.authorIds, reply.occurredAt)
     val authorIds = recorded?.ids ?: reply.authorIds
@@ -1159,8 +1156,7 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
         }
         if (!full) JournalPostActions(PostThreads.foreignPost(reply.id, "note", reply.title, reply.text, reply.occurredAt, reply.cw),
             model, chorus, onReply = { onOpen?.invoke() }, onQuote = onQuote, foreign = true, replies = reply.replyCount,
-            reactions = PostReactions.merge(model.postReactions[reply.id].orEmpty(), reactions),
-            onReacted = { who, on -> reactions = PostReactions.put(reactions, who.id, who.shownName, on) })
+            chips = postChips(reply.id, model, chorus, reply.reactions, foreign = true))
     }
     if (historyOpen) PostHistoryDialog(reply.id, chorus) { historyOpen = false }
     if (divider) HorizontalDivider(color = p.line, thickness = .5.dp)
