@@ -79,9 +79,6 @@ fn run_notifier(state: AppState, every: std::time::Duration) {
                 .db_task(Class::Notifier, WorkLane::Write, move |state| {
                     let conn = state.db.write(Class::Notifier);
                     let now = now_ms();
-                    if let Err(e) = crate::identity_release::tick(&conn, now) {
-                        tracing::error!(error = %e, "identity release failed");
-                    }
                     if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now) {
                         tracing::error!(error = %e, "export expiry failed");
                     }

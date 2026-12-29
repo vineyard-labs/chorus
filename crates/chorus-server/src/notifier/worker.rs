@@ -1,4 +1,4 @@
-//! The worker's pass over everything that waits: the repair at start, switches, chat alerts, the fronting
+//! The worker's pass over everything that waits: identity releases, the repair at start, switches, chat alerts, the fronting
 //! spaces see. What fails holds back only itself ([`crate::holds`]).
 
 use std::collections::BTreeSet;
@@ -48,7 +48,9 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
 impl Worker {
     pub fn pass(&mut self, conn: &Connection, now: i64) -> Pass {
         let mut pushes = Vec::new();
-        let failed = self.go(conn, now, &mut pushes).err();
+        let releases = crate::identity_release::release_due(conn, now, &mut self.holds);
+        let released = self.holds.part(Part::Releases, releases);
+        let failed = released.and_then(|_| self.go(conn, now, &mut pushes)).err();
         self.holds.end_pass(now);
         Pass { pushes, failed }
     }

@@ -1,6 +1,6 @@
 //! What the notifier's worker holds back after a failure, and until when.
 //!
-//! The worker's pass is made of **units**: the repair of one account, one waiting reveal, one summary,
+//! The worker's pass is made of **units**: the repair of one account, one source's releases, one waiting reveal, one summary,
 //! one chat alert, one space's view. Each runs in its own savepoint ([`Holds::run`]) and is all there or
 //! not at all, so what a pass did before a unit failed stays done, and its pushes are sent. A unit that
 //! fails is held back with whatever may not overtake it, named by its `keys`; it is tried again after a
@@ -27,6 +27,8 @@ const LONGEST_PAUSE_MS: i64 = 15 * 60_000;
 pub enum Part {
     /// The pass over an account's waiting switches at server start (D-531).
     Repair,
+    /// What friends and spaces see of relations (identity_release.rs), by source.
+    Releases,
     Switches,
     Activity,
     Spaces,
@@ -36,6 +38,7 @@ impl Part {
     fn name(self) -> &'static str {
         match self {
             Part::Repair => "repair",
+            Part::Releases => "releases",
             Part::Switches => "switches",
             Part::Activity => "activity",
             Part::Spaces => "spaces",

@@ -1342,7 +1342,7 @@ that later time, and may ping though it was silent. Left for the simpler model.
 
 ## The worker's pass: what fails holds back only itself (2026-12-29, Claude Opus 5.6)
 
-- The pass is made of units (`holds.rs`): the repair of one account, one waiting reveal, one summary, one chat alert, one
+- The pass is made of units (`holds.rs`): the repair of one account, one source's releases, one waiting reveal, one summary, one chat alert, one
   space's view. Each is one savepoint and hands over its pushes only once it is committed. New work in the pass
   goes through `Holds::run` too: a `?` outside it stops everybody again, which is how one account's failed repair at
   start used to stop every alert on the server.

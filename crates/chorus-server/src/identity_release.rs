@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::holds::{Holds, Part, Unit};
 
 // ─── relations (R2f2b) ───────────────────────────────────────────────────────────────────────
 
@@ -1000,19 +1002,25 @@ fn drop_staged(c: &Connection, source: &str, a: Audience) -> Result<()> {
     Ok(())
 }
 
-/// The worker's identity-release tick: restage parked revisions from current access, release
-/// what is due, then stage each released source again so its next time bound is scheduled.
+/// The worker's identity-release tick, once, for a caller that is not the worker: a failure is its error, after every
+/// other source had its turn.
 pub fn tick(c: &Connection, now: i64) -> Result<Vec<Notice>> {
+    crate::holds::alone(now, |holds| release_due(c, now, holds))
+}
+
+/// The worker's identity-release tick: restage parked revisions from current access, release what is due, then stage
+/// each released source again so its next time bound is scheduled. A source that fails holds back only itself, and its
+/// release and the staging after it are one: nothing else would come back to a bound that was not scheduled.
+pub(crate) fn release_due(c: &Connection, now: i64, holds: &mut Holds) -> Result<Vec<Notice>> {
     let parked: BTreeSet<String> = needs_restage(c, false)?.into_iter().map(|(s, _)| s).collect();
-    for source in &parked {
-        stage_relations(c, source, now)?;
+    for source in parked {
+        let keys = [source];
+        if !holds.holds(Part::Releases, &keys, now) {
+            let unit = Unit { part: Part::Releases, account: &keys[0], keys: &keys };
+            holds.run(c, now, &unit, || stage_relations(c, &keys[0], now))?;
+        }
     }
-    let notices = process_due(c, now)?;
-    let released: BTreeSet<&str> = notices.iter().map(|n| n.source.as_str()).collect();
-    for source in released {
-        stage_relations(c, source, now)?;
-    }
-    Ok(notices)
+    release_sources(c, now, holds, |source| stage_relations(c, source, now))
 }
 
 macro_rules! purge_revision {
@@ -1316,76 +1324,96 @@ pub fn needs_restage(c: &Connection, space: bool) -> Result<Vec<(String, String)
     Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
-/// A single commit covers the snapshot, all front/layer views, selector nulls,
-/// counts and validator. Return invalidations only after commit, never pings.
+/// [`tick`] without its staging.
 pub fn process_due(c: &Connection, now: i64) -> Result<Vec<Notice>> {
-    let tx = c.unchecked_transaction()?;
-    let mut notices = Vec::new();
-    let mut damaged = 0;
+    crate::holds::alone(now, |holds| release_sources(c, now, holds, |_| Ok(())))
+}
+
+/// Release what is due, each source whole or not at all with what `then` does after it. What is held back is not read,
+/// so it takes none of the query's places.
+fn release_sources(
+    c: &Connection,
+    now: i64,
+    holds: &mut Holds,
+    then: impl Fn(&str) -> Result<()>,
+) -> Result<Vec<Notice>> {
+    let held = serde_json::to_string(&holds.keys(Part::Releases, now))?;
+    let mut due: BTreeMap<String, Vec<(bool, String)>> = BTreeMap::new();
     for space in [false, true] {
-        let audience = |id| if space { Audience::Space(id) } else { Audience::Viewer(id) };
-        let table = audience("").table();
-        let rows = tx
-            .prepare_cached(&format!(
-                "SELECT source_id,audience_id,staged,due_at,released FROM {table}
-                 WHERE due_at<=?1 AND quarantined=0 AND needs_restage=0 ORDER BY due_at LIMIT 64"
-            ))?
-            .query_map([now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (source, id, raw, due, old) in rows {
-            let a = if space { Audience::Space(&id) } else { Audience::Viewer(&id) };
-            let Ok(Checked { candidate: Some(candidate), previous }) = check(&source, a, Some(&raw), old.as_deref())
-            else {
-                tx.execute(
-                    &format!("UPDATE {table} SET quarantined=1 WHERE source_id=?1 AND audience_id=?2"),
-                    params![source, id],
-                )?;
-                damaged += 1;
-                continue;
-            };
-            let ready = evaluate(&candidate.input, a);
-            let floor = ready.as_ref().map_or(due, |(fresh, _)| due.max(*fresh));
-            let park = ready.is_none() || !candidate.current(&tx, &source, a)?;
-            if park || floor > now {
-                tx.execute(
-                    &format!("UPDATE {table} SET due_at=?3,needs_restage=?4 WHERE source_id=?1 AND audience_id=?2"),
-                    params![source, id, floor, park],
-                )?;
-                continue;
-            }
-            let (_, actions) = ready.expect("withheld revisions parked above");
-            let validator = validator(&source, a, &actions)?;
-            let unchanged = previous.is_some_and(|v| v.validator == validator);
-            let released = Released { validator: validator.clone(), actions };
-            tx.execute(
-                &format!(
-                    "UPDATE {table} SET released=?3,staged=NULL,due_at=NULL WHERE source_id=?1 AND audience_id=?2"
-                ),
-                params![source, id, serde_json::to_string(&released)?],
-            )?;
-            if !unchanged {
-                notices.push(Notice {
-                    source,
-                    viewer: (!space).then(|| id.clone()),
-                    space: space.then_some(id),
-                    validator,
-                });
-            }
+        let table = if space { Audience::Space("") } else { Audience::Viewer("") }.table();
+        let mut st = c.prepare_cached(&format!(
+            "SELECT source_id,audience_id FROM {table} WHERE due_at<=?1 AND quarantined=0 AND needs_restage=0
+             AND source_id NOT IN (SELECT value FROM json_each(?2)) ORDER BY due_at LIMIT 64"
+        ))?;
+        for row in st.query_map(params![now, held], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (source, audience) = row?;
+            due.entry(source).or_default().push((space, audience));
         }
     }
-    tx.commit()?;
-    if damaged > 0 {
-        tracing::warn!(damaged, "quarantined identity revisions");
+    let mut notices = Vec::new();
+    for (source, audiences) in due {
+        let work = || {
+            let mut released = Vec::new();
+            for (space, id) in &audiences {
+                released.extend(release_one(
+                    c,
+                    &source,
+                    if *space { Audience::Space(id) } else { Audience::Viewer(id) },
+                    now,
+                )?);
+            }
+            if !released.is_empty() {
+                then(&source)?;
+            }
+            Ok(released)
+        };
+        let unit = Unit { part: Part::Releases, account: &source, keys: std::slice::from_ref(&source) };
+        notices.extend(holds.run(c, now, &unit, work)?.into_iter().flatten());
     }
     Ok(notices)
+}
+
+/// A single commit covers the snapshot, all front/layer views, selector nulls,
+/// counts and validator. Return invalidations only after commit, never pings.
+fn release_one(c: &Connection, source: &str, a: Audience, now: i64) -> Result<Option<Notice>> {
+    let (table, id) = (a.table(), a.id());
+    let row = c
+        .prepare_cached(&format!(
+            "SELECT staged,due_at,released FROM {table}
+             WHERE source_id=?1 AND audience_id=?2 AND due_at<=?3 AND quarantined=0 AND needs_restage=0"
+        ))?
+        .query_row(params![source, id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((raw, due, old)): Option<(String, i64, Option<String>)> = row else { return Ok(None) };
+    let Ok(Checked { candidate: Some(candidate), previous }) = check(source, a, Some(&raw), old.as_deref()) else {
+        c.execute(
+            &format!("UPDATE {table} SET quarantined=1 WHERE source_id=?1 AND audience_id=?2"),
+            params![source, id],
+        )?;
+        tracing::warn!("quarantined an identity revision");
+        return Ok(None);
+    };
+    let ready = evaluate(&candidate.input, a);
+    let floor = ready.as_ref().map_or(due, |(fresh, _)| due.max(*fresh));
+    let park = ready.is_none() || !candidate.current(c, source, a)?;
+    if park || floor > now {
+        c.execute(
+            &format!("UPDATE {table} SET due_at=?3,needs_restage=?4 WHERE source_id=?1 AND audience_id=?2"),
+            params![source, id, floor, park],
+        )?;
+        return Ok(None);
+    }
+    let (_, actions) = ready.expect("withheld revisions parked above");
+    let validator = validator(source, a, &actions)?;
+    let unchanged = previous.is_some_and(|v| v.validator == validator);
+    let released = Released { validator: validator.clone(), actions };
+    c.execute(
+        &format!("UPDATE {table} SET released=?3,staged=NULL,due_at=NULL WHERE source_id=?1 AND audience_id=?2"),
+        params![source, id, serde_json::to_string(&released)?],
+    )?;
+    let to = |here: bool| here.then(|| id.to_string());
+    let space = matches!(a, Audience::Space(_));
+    Ok((!unchanged).then(|| Notice { source: source.into(), viewer: to(!space), space: to(space), validator }))
 }
 
 /// Called on the migrated backup copy, including restores of older schemas
