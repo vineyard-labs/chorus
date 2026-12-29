@@ -204,7 +204,8 @@ fn the_migration_fills_the_time_from_the_log_of_an_older_database() {
 
 /// The history rule has one answer for a damaged chat, on every path. A chat with no recorded root and a message
 /// with no channel are hidden from everybody but the author, and live delivery (`op_visible_to`), the digests, REST
-/// and the channel list say so alike.
+/// and the channel list say so alike, as does the view that keeps its answers (search, its neighbours, avatars), in
+/// whatever order it is asked.
 #[test]
 fn a_chat_with_no_recorded_root_is_hidden_the_same_way_everywhere() {
     let mut s = Shared::new();
@@ -253,6 +254,17 @@ fn a_chat_with_no_recorded_root_is_hidden_the_same_way_everywhere() {
                 };
                 assert_eq!(chats.contains(&open), rooted(&open), "{damage}: {account}'s chats");
                 assert_eq!(chats.contains(&thread), rooted(&thread), "{damage}: {account}'s threads");
+            }
+            let p = Principal::owner(account);
+            for order in [[&open, &thread], [&thread, &open]] {
+                let mut view = read::CurrentView::new_at(&s.w.c, &p, NOW).unwrap();
+                for ch in order {
+                    let live = read::channel_visible(&s.w.c, account, ch).unwrap();
+                    assert_eq!(view.channel_visible(ch).unwrap(), live, "{damage}: {account}'s view of {ch}");
+                }
+                for (m, sees) in ids.iter().zip(others) {
+                    assert_eq!(view.message(m).unwrap(), sees, "{damage}: {account}'s view of {m}");
+                }
             }
         }
         // nobody loses sight of their own words in sync

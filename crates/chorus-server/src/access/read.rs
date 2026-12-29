@@ -746,6 +746,11 @@ impl<'a> CurrentView<'a> {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         };
+        // as `chain_admits`: a chat with no recorded root shows nobody anything
+        let Some(recorded) = hops.first().and_then(|h| h.channel.recorded_root.as_deref()) else {
+            self.channels.insert(id.to_string(), false);
+            return Ok(false);
+        };
         let Some(space_kind): Option<String> = self
             .conn
             .prepare_cached(
@@ -772,14 +777,17 @@ impl<'a> CurrentView<'a> {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
-        let hist_sql = format!("SELECT {}", crate::access::item::message_history_sql("?2", "?1"));
+        // Every hop is in the one chat, so the history rule has one cutoff for them all, asked when it is first needed.
+        let mut history: Option<Option<i64>> = None;
         // Evaluate top-down (root -> leaf) iteratively so every hop memoizes into `self.channels`
         // with zero call-stack recursion.
         let mut ok = true;
         for idx in (0..hops.len()).rev() {
             let step = &hops[idx];
             let ch_id = &step.channel.id;
-            if let Some(&cached) = self.channels.get(ch_id) {
+            // a hop with no recorded root answers no when it is asked itself, and only then
+            let rooted = step.channel.recorded_root.is_some();
+            if rooted && let Some(&cached) = self.channels.get(ch_id) {
                 if !cached {
                     ok = false;
                     break;
@@ -821,12 +829,19 @@ impl<'a> CurrentView<'a> {
                     || purged_bare
                     || self.cutoff(parent_ch)?.is_some_and(|t| parent.occurred_at <= t)
                     || !self.audience(parent_owner, parent.visibility.as_deref())
-                    || !self
-                        .conn
-                        .prepare_cached(&hist_sql)?
-                        .query_row(params![&parent.id, self.p.account_id], |r| r.get::<_, bool>(0))?
                 {
                     hop_ok = false;
+                } else if parent_owner != self.p.account_id {
+                    let floor = match history {
+                        Some(floor) => floor,
+                        None => *history.insert(crate::access::item::history_cutoff(
+                            self.conn,
+                            &self.p.account_id,
+                            &space_id,
+                            recorded,
+                        )?),
+                    };
+                    hop_ok = floor.is_some_and(|from| parent.received_at.unwrap_or(0) >= from);
                 }
             } else {
                 // Search always uses the recorded current front, regardless of the chat-list toggle
@@ -840,7 +855,9 @@ impl<'a> CurrentView<'a> {
                     &self.front,
                 )?;
             }
-            self.channels.insert(ch_id.clone(), hop_ok);
+            if rooted {
+                self.channels.insert(ch_id.clone(), hop_ok);
+            }
             if !hop_ok {
                 ok = false;
                 break;

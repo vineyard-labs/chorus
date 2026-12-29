@@ -342,6 +342,7 @@ fn sql_search_agrees_with_core() {
                 },
             ));
         }
+        chorus_server::access::chain::fill_roots(&conn).unwrap();
         for _ in 0..40 {
             let mut parts: Vec<String> = Vec::new();
             for _ in 0..next(3) {
