@@ -191,9 +191,6 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let projected: bool =
         conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
-    if !projected {
-        return Ok(None);
-    }
     // `ACCESS.md` §2.3 (D-480): a send/forward into a destination channel the author may not see —
     // hidden by its space, its permissions or its thread's chain — or that the log never saw takes
     // ONE answer, before the owner's shortcut and before any reference is read: an `unknown_parent`
@@ -201,7 +198,8 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
     // channel create still on its way) instead of losing it, and the two halves cannot be told
     // apart. A device that gives up at §2.3's hold cap files the send-permission refusal this hold
     // carries, the same for both halves.
-    if matches!(o.kind.as_str(), "message.send" | "message.forward")
+    if projected
+        && matches!(o.kind.as_str(), "message.send" | "message.forward")
         && let Some(ch) = str_of(&o.payload, "channel_id")
         && destination_hidden(conn, author, space, ch)?
     {
@@ -223,7 +221,8 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
     };
     let Some(id) = target.filter(|t| !t.is_empty()) else { return Ok(None) };
     let never_seen = || -> rusqlite::Result<Option<WriteDenial>> {
-        Ok(if is_member(conn, author, space)? {
+        // where the space itself is not here yet nobody's standing is known: the op waits rather than being lost
+        Ok(if !projected || is_member(conn, author, space)? {
             let text = if o.kind == "channel.create" {
                 "the thread's message isn't here yet"
             } else {
@@ -243,16 +242,22 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
     }
     // §2.3: an id never seen takes the same answer for everyone of a standing, the space's owner
     // included (review r3 high 3: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b).
-    let Some((channel, sender)) = message_channel(conn, id)? else { return Ok(never_seen()?) };
-    // A broken chain (a parent row gone without its D-463 tombstone, a cycle, a foreign hop) is a
-    // damaged input: its answers stay with the later rules until slice 1b (ACCESS.md §6.3).
-    if !matches!(crate::access::chain::walk(conn, &channel)?, crate::access::chain::WalkOutcome::Root { .. }) {
+    let Some((channel, sender)) = message_channel(conn, id)? else {
+        // an op that came before its own space and its message waits in the log like any early op
+        return if projected { Ok(never_seen()?) } else { Ok(None) };
+    };
+    let own = sender.as_deref() == Some(author);
+    let chain = crate::access::chain::walk(conn, &channel)?;
+    if !matches!(chain, crate::access::chain::WalkOutcome::Root { .. }) {
+        // A chat that has not arrived or is damaged shows nobody a message (§2.4), whichever space the write names: a
+        // message in it answers as one never seen. Its author's own write goes on to the later rules, and so does one
+        // under a purged parent from before D-463, which closes the chat (§2.8).
+        return if own || chain.has_purged_parent() { Ok(None) } else { Ok(never_seen()?) };
+    }
+    if !projected || crate::visibility::write_target_visible(conn, author, id, fetch)? {
         return Ok(None);
     }
-    if crate::visibility::write_target_visible(conn, author, id, fetch)? {
-        return Ok(None);
-    }
-    if sender.as_deref() == Some(author) {
+    if own {
         return Ok(Some(WriteDenial::live(
             LiveSite::TargetHold,
             "forbidden",
@@ -296,12 +301,15 @@ fn stored_chat_hidden(conn: &Connection, author: &str, channel: &str) -> rusqlit
     channel_lacks_view(conn, author, &home, channel)
 }
 
-/// Whether the message `id` is another account's, in a chat `author` may not view. An unknown id is not.
+/// Whether the message `id` is another account's, in a chat `author` may not view; nobody views a damaged one (§2.4;
+/// one under a purged parent is closed instead, §2.8). An unknown id is not.
 pub(crate) fn foreign_chat_hidden(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
-    match message_channel(conn, id)? {
-        Some((channel, sender)) if sender.as_deref() != Some(author) => stored_chat_hidden(conn, author, &channel),
-        _ => Ok(false),
+    let Some((channel, sender)) = message_channel(conn, id)? else { return Ok(false) };
+    if sender.as_deref() == Some(author) {
+        return Ok(false);
     }
+    let chain = crate::access::chain::walk(conn, &channel)?;
+    Ok(!chain.is_placed() && !chain.has_purged_parent() || stored_chat_hidden(conn, author, &channel)?)
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -771,7 +779,9 @@ pub fn write_decision_at(conn: &Connection, author: &str, o: &Op, now: i64) -> a
         // channel-only `read.*` is a write target in its own right (`access/reference/gates.rs`),
         // so hidden and unknown must answer alike (`ACCESS.md` §2.3).
         let owner_here = |channel: &str| -> rusqlite::Result<bool> {
-            Ok(owner == author && crate::access::chain::channel_space(conn, channel)?.as_deref() == Some(space))
+            Ok(owner == author
+                && crate::access::chain::channel_space(conn, channel)?.as_deref() == Some(space)
+                && !crate::access::chain::leaves_its_space(conn, channel)?)
         };
         if let Some(cid) = str_of(&o.payload, "channel_id")
             && !owner_here(cid)?
@@ -952,7 +962,11 @@ pub fn write_decision_at(conn: &Connection, author: &str, o: &Op, now: i64) -> a
             // before, so a device's create-then-set/delete batch converges whenever it lands
             // (§2.3's accepted create-only oracle). A channel the server placed in *another* space
             // is not the owner's to touch: the target rules below answer it.
-            Some(id) => crate::access::chain::channel_space(conn, id)?.is_none_or(|home| home == space),
+            // Nor is a thread under another space's message anybody's to change.
+            Some(id) => {
+                crate::access::chain::channel_space(conn, id)?.is_none_or(|home| home == space)
+                    && !crate::access::chain::leaves_its_space(conn, id)?
+            }
             None => false,
         }
     } else {
@@ -1295,12 +1309,8 @@ fn foreign_space(
     let k = o.kind.as_str();
     let channel_space =
         |id: &str| -> rusqlite::Result<Option<String>> { crate::access::chain::channel_space(conn, id) };
-    let message_space = |id: &str| -> rusqlite::Result<Option<String>> {
-        match message_channel(conn, id)? {
-            Some((channel, _)) => channel_space(&channel),
-            None => Ok(None),
-        }
-    };
+    let message_space =
+        |id: &str| -> rusqlite::Result<Option<String>> { crate::access::chain::message_space(conn, id) };
     let (what, home) = if k == "channel.create" {
         // a channel is created in the op's space: `space_id` may only repeat it
         if str_of(p, "space_id").is_some_and(|s| s != space) {

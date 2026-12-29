@@ -48,8 +48,8 @@ fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<
 /// audience (`stored_public`) and join history (`message_history_sql`) at every ancestor message,
 /// matching `access::chain::chain_admits`. An unprojected starting channel or a broken/erased public
 /// post-join chain passes here so `perms::write_decision` applies root `view` first and then
-/// `forbidden` / D-271 `chat_read_only`. So does a thread whose parent message is in another space (damage; D-480): the
-/// history of that other space is not asked, because its chat is never this thread's root and the chain is refused.
+/// `forbidden` / D-271 `chat_read_only`. So does a thread whose parent message is in another space (damage; D-480):
+/// nothing is asked of that message, or the refusal would tell what it is.
 pub(crate) fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
     let outcome = crate::access::chain::walk(conn, channel_id)?;
     let hist_sql = format!("SELECT {}", crate::access::item::message_history_sql("?2", "?1"));
@@ -60,15 +60,12 @@ pub(crate) fn channel_accessible(conn: &Connection, author: &str, channel_id: &s
     };
     for (i, step) in outcome.hops().iter().enumerate() {
         let Some(parent) = step.via_parent.as_ref() else { continue };
-        if parent.account_id.as_deref() != Some(author) {
-            if !crate::access::item::stored_public(parent.visibility.as_deref(), parent.purged) {
-                return Ok(false);
-            }
-            if foreign != Some(i)
-                && !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))?
-            {
-                return Ok(false);
-            }
+        if foreign != Some(i)
+            && parent.account_id.as_deref() != Some(author)
+            && (!crate::access::item::stored_public(parent.visibility.as_deref(), parent.purged)
+                || !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))?)
+        {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -76,14 +73,13 @@ pub(crate) fn channel_accessible(conn: &Connection, author: &str, channel_id: &s
 
 /// A message (row or purged tombstone) and its entire thread ancestry the author may act on; an
 /// unknown id passes. Routes through the visibility SQL choke point so purged asides, legacy bare
-/// tombstones, and pre-join purged messages fail closed identically to live rows. A message whose channel has not
-/// arrived is judged without the history rule, which has no chat to ask yet: its delete or restore must not wait. **No root
+/// tombstones, and pre-join purged messages fail closed identically to live rows, as does another account's message
+/// whose channel has not arrived. **No root
 /// `view`**: callers that answer for a read target add it ([`crate::perms::read_target_reachable`]).
 pub(crate) fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
     let sql = format!(
         "SELECT {known}, {own_or_public},
-                {history} OR ({channel} <> '' AND NOT EXISTS (SELECT 1 FROM channel vm_c WHERE vm_c.id = {channel})),
-                {channel}",
+                {history}, {channel}",
         known = message_known_sql("?1"),
         own_or_public = message_own_or_public_sql("?2", "?1"),
         history = message_history_sql("?2", "?1"),

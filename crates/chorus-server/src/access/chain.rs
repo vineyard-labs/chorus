@@ -231,6 +231,12 @@ impl WalkOutcome {
         }
     }
 
+    /// Whether the walk reached a root and the channel has it recorded: anything else is a chat that is damaged or not
+    /// all here, which nobody reads (§2.4).
+    pub fn is_placed(&self) -> bool {
+        matches!(self, WalkOutcome::Root { hops, .. } if hops.first().is_some_and(|h| h.channel.recorded_root.is_some()))
+    }
+
     /// Whether a hop in this chain resolved through a purged message tombstone. Reads and sync may
     /// still follow the surviving structure (D-463), but the chat is read-only (D-271).
     pub fn has_purged_parent(&self) -> bool {
@@ -848,6 +854,27 @@ pub(crate) fn message_channel(conn: &Connection, message: &str) -> rusqlite::Res
         crate::access::chain::message_known_sql("?1"),
     );
     conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
+}
+
+/// Whether the thread `channel_id`, or one above it, is under a message of another space: damage (§2.4), so nobody writes
+/// on it or in it. What that message is stays out of the answer.
+pub(crate) fn leaves_its_space(conn: &Connection, channel_id: &str) -> rusqlite::Result<bool> {
+    Ok(matches!(walk(conn, channel_id)?, WalkOutcome::CrossSpace { .. }))
+}
+
+/// The space a message is in: its channel's ([`channel_space`]) or, while that channel has not arrived, the one its
+/// send was written in. `None` for an id the server never saw, and for a damaged channel with no space.
+pub(crate) fn message_space(conn: &Connection, message: &str) -> rusqlite::Result<Option<String>> {
+    let Some((channel, _)) = message_channel(conn, message)? else { return Ok(None) };
+    if !matches!(walk(conn, &channel)?, WalkOutcome::MissingChannel) {
+        return channel_space(conn, &channel);
+    }
+    conn.prepare_cached(
+        "SELECT substr(scope, 7) FROM op WHERE entity_id = ?1 AND kind IN ('message.send', 'message.forward')
+            AND scope LIKE 'space:%' AND status = 'applied' ORDER BY hlc LIMIT 1",
+    )?
+    .query_row([message], |r| r.get(0))
+    .optional()
 }
 
 // ─── the recorded root (migration 0041, `docs/ACCESS.md` §4.6) ─────────────────────────────────

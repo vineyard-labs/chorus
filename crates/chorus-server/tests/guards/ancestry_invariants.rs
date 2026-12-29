@@ -99,7 +99,7 @@ const ONE_HOP_READERS: [&str; 9] = [
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 34] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 37] = [
     "placement_probes_on_this_thread",
     "Structure",
     // the recorded root (migration 0041, ACCESS.md §4.6): placement from the parent's recorded root
@@ -122,7 +122,10 @@ const WHOLE_CHAIN_OR_VALUE: [&str; 34] = [
     "hops",
     "root_channel_id",
     "depth",
+    "is_placed",
     "has_purged_parent",
+    "leaves_its_space",
+    "message_space",
     "walk",
     "chain_admits",
     "NewThreadRefusal",
@@ -950,6 +953,7 @@ fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
                 .unwrap();
                 prev_msg = msg;
             }
+            chorus_server::access::chain::fill_roots(&tx).unwrap();
             tx.commit().unwrap();
 
             let p = Principal::owner(&alice);

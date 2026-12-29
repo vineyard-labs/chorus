@@ -297,6 +297,13 @@ Rows that depend on the target, all about the subject's own items, so they revea
 | authored by the subject's account, no longer visible to it (lost view, D-453) | `Deny(forbidden, "you don't have the <perm> permission in this channel")` at once, as today: an honest offline edit is refused with a reason, never held |
 | erased, authored by the subject's account | `Deny(forbidden, "that message was erased")` |
 | erased, authored by another account | the never-seen row |
+| authored by the subject's account, in a channel that has not arrived, in a space the subject owns | the target passes and the later gates decide: a restore may bring a delete back before the channel |
+
+A chat that is not all here or is damaged (§2.4: its channel or a parent message missing, a parent in another space,
+no recorded root) shows nobody another account's message, whichever space the write names. In a thread whose parent
+message is in **another space** nobody writes at all, its space's owner included: `channel.*` and `read.*` get the
+permission text above, a send its hold, a write on the author's own message there D-271's "This thread's chat can't
+be found". No answer depends on the foreign message.
 
 **Accepted oracles** (D-446). *Create-only*: a `message.send`/`forward` naming an existing id whose
 message is hidden from the sender, a `channel.create` naming an existing hidden channel's id, or a

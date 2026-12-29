@@ -23,6 +23,8 @@ use chorus_server::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+mod half_arrived;
+
 static DRIFT: OnceLock<Arc<DriftTracker>> = OnceLock::new();
 
 std::thread_local! {

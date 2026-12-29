@@ -85,7 +85,7 @@ pub enum Closed {
 
 /// D-271 (owner, 2026-11-22) + ACCESS.md §2.10: why a write is refused because its chat is
 /// read-only, for every account, in a DM or shared space (an internal space is the account's own
-/// and keeps its rules). Deleted spaces, deleted channels, and erased-parent threads close all
+/// and keeps its rules, but for a thread that leaves it). Deleted spaces, deleted channels, and erased-parent threads close all
 /// chat writes (`state_target`); archived channels close only speaking writes. A chain that leaves
 /// the space or loops is closed too, with its own text. An unprojected target is an early reference
 /// and is left alone, as is a target in another space (`foreign_space` refuses that). Each hop is
@@ -102,11 +102,13 @@ pub fn of(conn: &Connection, o: &Op) -> anyhow::Result<Option<Closed>> {
         .query_row([space], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((kind, space_deleted)) = row else { return Ok(None) };
-    if matches!(kind.as_deref(), None | Some("internal")) {
-        return Ok(None);
-    }
     let Some((channel, check_archived)) = state_target(conn, o)? else { return Ok(None) };
     let outcome = crate::access::chain::walk(conn, &channel)?;
+    if matches!(kind.as_deref(), None | Some("internal")) {
+        // an account's own space has no closed chats, but a thread under another space's message is damaged there too
+        let torn = matches!(outcome, crate::access::chain::WalkOutcome::CrossSpace { .. });
+        return Ok(torn.then_some(Closed::ReadOnly(GONE)));
+    }
     if matches!(outcome, crate::access::chain::WalkOutcome::MissingChannel) {
         return Ok(None);
     }

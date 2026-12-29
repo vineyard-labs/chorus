@@ -210,9 +210,21 @@ fn trash_restore_is_limited_to_creator_or_deleter() {
     let (c, a, b) = setup();
     let third = new_id(1, [3; 10]);
     c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&third]).unwrap();
-    let shared = format!("space:{}", new_id(1, [9; 10]));
+    let space = new_id(1, [9; 10]);
+    let shared = format!("space:{space}");
+    c.execute("INSERT INTO space(id, kind, owner_account_id, created_at) VALUES (?1, 'shared', ?2, 0)", [&space, &b])
+        .unwrap();
+    c.execute("INSERT INTO channel(id, space_id, kind, root_channel_id, depth, created_at) VALUES ('c', ?1, 'text', 'c', 0, 0)", [
+        &space,
+    ])
+    .unwrap();
     for account in [&a, &b, &third] {
         chorus_server::access::scope::grant(&c, account, &shared).unwrap();
+        c.execute(
+            "INSERT INTO space_member(space_id, account_id, role, joined_hlc) VALUES (?1, ?2, 'member', '1:0:1')",
+            [&space, account],
+        )
+        .unwrap();
     }
     let created =
         op(20, "message.send", &shared, json!({"channel_id":"c","authors":[],"text":"hi","entities":[]}), NOW);

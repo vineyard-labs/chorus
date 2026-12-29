@@ -1543,6 +1543,19 @@ fn g2_to_g4_write_targets(
             continue;
         }
 
+        // §2.3: the chat of the author's own message has not arrived, and the space is the author's: there is nothing
+        // to hide, and no rule of the chat's to ask yet
+        if let Object::Message(id) = &wt.obj
+            && wt.kind != TargetKind::Reference
+            && let Some(msg) = w.messages.get(id)
+            && msg.account_id.as_deref() == Some(s.account.as_str())
+            && msg.channel_id.as_ref().is_some_and(|cid| !w.channels.contains_key(cid))
+            && space_id.and_then(|sid| w.spaces.get(sid)).is_some_and(|sp| sp.owner == s.account)
+            && !op.kind.starts_with("read.")
+        {
+            continue;
+        }
+
         let ans = eval_can(w, s, check_action, &wt.obj, now);
         let dead_parent =
             wt.kind == TargetKind::ThreadParent && matches!(&resolved, ResolvedTarget::Message(m, _) if m.deleted);
@@ -2585,11 +2598,15 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
     };
     let check_ch = |cid: Option<&str>| -> bool { cid.and_then(ch_space).flatten().is_some_and(|s| s != space) };
     let check_msg = |mid: Option<&str>| -> bool {
-        mid.and_then(|id| w.messages.get(id))
-            .and_then(|m| m.channel_id.as_deref())
-            .and_then(ch_space)
-            .flatten()
-            .is_some_and(|s| s != space)
+        let Some((id, msg)) = mid.and_then(|id| Some((id, w.messages.get(id)?))) else { return false };
+        let home = match msg.channel_id.as_deref() {
+            // until its channel arrives a message is in the space its send was written in
+            Some(cid) if !w.channels.contains_key(cid) => {
+                w.first_scope("message", id).and_then(|scope| scope.strip_prefix("space:"))
+            }
+            cid => cid.and_then(ch_space).flatten(),
+        };
+        home.is_some_and(|s| s != space)
     };
     if k == "channel.create" {
         if p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space) {
