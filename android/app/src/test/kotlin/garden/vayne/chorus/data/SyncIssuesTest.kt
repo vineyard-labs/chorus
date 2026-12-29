@@ -19,7 +19,8 @@ class SyncIssuesTest {
     @Test
     fun titlesSayWhatTheChangeWas() {
         assertEquals("Edit to a message in #general", SyncIssues.title(issue("message.edit", """{"channel_id":"general","text":"hi"}"""), model))
-        assertEquals("Message", SyncIssues.title(issue("message.send", """{"channel_id":"gone","text":"hi"}"""), model))
+        assertEquals("Message not sent", SyncIssues.title(issue("message.send", """{"channel_id":"gone","text":"hi"}"""), model))
+        assertEquals("Message to #general not sent", SyncIssues.title(issue("message.forward", """{"channel_id":"general"}"""), model))
         assertEquals("Edit to “A quiet afternoon”", SyncIssues.title(issue("post.edit", """{"title":"A quiet afternoon"}"""), model))
         assertEquals("Change to Kai", SyncIssues.title(issue("member.update", "{}", entity = "kai"), model))
         assertEquals("New custom field", SyncIssues.title(issue("custom_field.create", "{}"), model))
@@ -80,6 +81,13 @@ class SyncIssuesTest {
                 assertNull(name, got.why)
             }
         }
+    }
+
+    @Test
+    fun android_sync_issues_titles_fixture_conformance() {
+        val titles = JSONObject(File(System.getProperty("chorus.fixtures"), "identity/held/sync_issues.json").readText()).rowsOf("titles")
+        assertTrue(titles.size >= 2)
+        titles.forEach { assertEquals(it.getString("title"), SyncIssues.title(issue(it.getString("kind"), "{}"), model)) }
     }
 
     @Test

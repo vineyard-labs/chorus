@@ -6,8 +6,13 @@
     "input.issues": "core's syncIssues()",
     "input.remaps": "of core's remaps(): id, plan and unpacked",
     "input.held_ops": "heldView().ops, where a remap that is not in the list is looked for next",
-    "expect.cards": "`ids`: the issues it stands for, all let go of by Dismiss, which is what every button here says. `lines` in order: the server's `message` is one if there is any; a remap's changes (up to 4, then Show all) as the remap list words them. `confirm`: asked before Dismiss. `retry`: Try again is offered. One card for a held change, whatever of it was refused: its answers, and what was to take its place"
+    "expect.cards": "`ids`: the issues it stands for, all let go of by Dismiss, which is what every button here says. `lines` in order: the server's `message` is one if there is any; a remap's changes (up to 4, then Show all) as the remap list words them. `confirm`: asked before Dismiss. `retry`: Try again is offered. One card for a held change, whatever of it was refused: its answers, and what was to take its place",
+    "titles": "a refused op of a kind that has no card of its own above, of a chat nobody here knows by name. The apps word its lines and buttons each in their own way, so only the title is here"
   },
+  "titles": [
+    { "kind": "message.send", "title": "Message not sent" },
+    { "kind": "message.forward", "title": "Message not sent" }
+  ],
   "cases": [
     {
       "name": "made before the update, nothing of it sent",

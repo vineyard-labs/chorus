@@ -5,7 +5,7 @@ import type { RecordedRemap, RemapPlan, RemapUnpackedPart } from './remap-input'
 import type { HeldOp, SyncIssue } from './sync/client';
 
 const TITLES: Record<string, string> = {
-  'message.create': 'Message not sent', 'message.edit': 'Edit not saved', 'post.create': 'Post not saved',
+  'message.send': 'Message not sent', 'message.forward': 'Message not sent', 'message.edit': 'Edit not saved', 'post.create': 'Post not saved',
   'post.edit': 'Edit not saved', 'reaction.add': 'Reaction not sent',
   'remap.create': 'Remap not recorded', 'remap.reverse': 'Remap not reversed',
   'remap.unpacked': "Some remap edits weren't made",

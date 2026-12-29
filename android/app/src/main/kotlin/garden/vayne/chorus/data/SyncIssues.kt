@@ -28,8 +28,7 @@ object SyncIssues {
         return when (issue.kind) {
             "remap.create" -> "Remap not recorded"
             "remap.reverse" -> "Remap not reversed"
-            "message.send" -> "Message$where"
-            "message.forward" -> "Forwarded message$where"
+            "message.send", "message.forward" -> "Message${where.replaceFirst(" in ", " to ")} not sent"
             "message.edit" -> "Edit to a message$where"
             "message.delete" -> "Deleting a message$where"
             "post.create" -> postName?.let { "Post $it" } ?: "Journal post"
