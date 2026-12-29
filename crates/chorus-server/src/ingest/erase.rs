@@ -8,8 +8,8 @@ use rusqlite::Connection;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
+use crate::access::write::{StandingSite, WriteDenial};
 use crate::oplog;
-use crate::perms::{StandingSite, WriteDenial};
 
 /// What the ops of one unit (D-547) erase: read once, before any of them is stored. The unit has arrived
 /// whole when this is asked (`accept_unit`), so an op that is neither here nor stored is never coming.

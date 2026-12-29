@@ -9,7 +9,7 @@ use chorus_core::poll::{self, Poll};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use crate::perms::WriteDenial;
+use crate::access::write::WriteDenial;
 
 /// A poll's parent and where its totals are published.
 struct Parent {
@@ -121,7 +121,7 @@ fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> any
 }
 
 /// Whether `account` may vote or nudge on the poll now: delegates directly to [`can_read`] /
-/// [`readable`], which enforces `visibility::channel_visible` for the author's own messages too.
+/// [`readable`], which enforces `access::read::channel_visible` for the author's own messages too.
 fn can_act(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
     can_read(conn, account, id, parent)
 }
@@ -280,8 +280,8 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
 /// account can read, each not nudged here in the last 4 hours and within the account's hourly cap.
 /// The two limits say when to come back. A member who has voted isn't refused: the nudge just
 /// doesn't ring for them (`activity.rs`). Its `unknown_parent` hold goes through
-/// [`crate::perms::WriteDenial::hold`] and its permanent refusals through
-/// [`crate::perms::WriteDenial::live_if`] (`ACCESS.md` §2.2, site `PollNudge`), which read the mode:
+/// [`crate::access::write::WriteDenial::hold`] and its permanent refusals through
+/// [`crate::access::write::WriteDenial::live_if`] (`ACCESS.md` §2.2, site `PollNudge`), which read the mode:
 /// a restored nudge was judged when first written, so a poll closed since, a member archived since
 /// or a poll its author can no longer read must not refuse it (round 9, review r8 high 1).
 pub fn nudge_denied(
@@ -294,18 +294,19 @@ pub fn nudge_denied(
     if o.kind != "poll.nudge" {
         return Ok(None);
     }
-    let refuse = |why: &str| WriteDenial::live_if(preserved, crate::perms::LiveSite::PollNudge, "forbidden", why);
+    let refuse =
+        |why: &str| WriteDenial::live_if(preserved, crate::access::write::LiveSite::PollNudge, "forbidden", why);
     let later = |code: &'static str, why: &str, wait: i64| WriteDenial::hold(preserved, code, why, wait);
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id, PollParentKind::Any)? else {
         return Ok(match missing_parent_reason(conn, author, id, PollParentKind::Any)? {
-            (why, true) => later(crate::perms::UNKNOWN_PARENT, why, 30_000),
+            (why, true) => later(crate::access::write::UNKNOWN_PARENT, why, 30_000),
             (why, false) => refuse(why),
         });
     };
     if !can_act(conn, author, id, &parent)? {
         return Ok(match unreadable(&parent, author) {
-            (why, true) => later(crate::perms::UNKNOWN_PARENT, &why, 30_000),
+            (why, true) => later(crate::access::write::UNKNOWN_PARENT, &why, 30_000),
             (why, false) => refuse(&why),
         });
     }

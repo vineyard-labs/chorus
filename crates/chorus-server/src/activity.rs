@@ -53,7 +53,7 @@ pub fn channel_level(conn: &Connection, account: &str, channel: &str, is_dm: boo
         Some(l @ ("all" | "mentions" | "none")) => l.to_string(),
         _ if is_dm => "all".into(),
         // D-132: Handover rings for every message, Notes for none
-        _ => match crate::perms::special_of(conn, channel)?.as_deref() {
+        _ => match crate::access::chain::special_of(conn, channel)?.as_deref() {
             Some("handover") => "all".into(),
             Some("notes") => "none".into(),
             _ => "mentions".into(),

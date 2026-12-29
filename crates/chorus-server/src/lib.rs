@@ -39,7 +39,6 @@ pub mod messages;
 pub mod metrics;
 pub mod notifier;
 pub mod oplog;
-pub mod perms;
 pub mod polls;
 pub mod post_alerts;
 pub mod post_history;

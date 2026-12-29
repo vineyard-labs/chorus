@@ -2267,7 +2267,7 @@ mod tests {
         ("polls.rs", "parent"),
         // the poll target rule: a poll (or any message) the caller can read now (finding 4)
         ("polls.rs", "readable"),
-        ("perms.rs", "special_denied"),
+        ("access/write/rules.rs", "special_denied"),
         ("access/read.rs", "message"),
         ("access/redact.rs", "message_author_cards"),
     ];
@@ -2583,13 +2583,13 @@ mod tests {
         let planted = vec![
             // the exact pre-fix `perms::message_channel` query (round 4 finding 4)
             (
-                "perms.rs".to_string(),
+                "access/write/rules.rs".to_string(),
                 "fn message_channel() {\n    let sql = \"SELECT channel_id, account_id FROM message WHERE id = ?1\";\n}"
                     .to_string(),
             ),
             // the same query, rustfmt-wrapped across lines
             (
-                "perms.rs".to_string(),
+                "access/write/rules.rs".to_string(),
                 "fn f() {\n    let _ = \"SELECT\n        m.channel_id\n      FROM message m WHERE m.id = ?1\";\n}"
                     .to_string(),
             ),
@@ -2613,7 +2613,7 @@ mod tests {
             ),
             // round 6 finding 4: a message's channel resolved by joining `channel` on `channel_id`
             (
-                "perms.rs".to_string(),
+                "access/write/rules.rs".to_string(),
                 "fn g() {\n    let _ = '\"';\n    let sql = \"SELECT c.id FROM message m JOIN channel c ON c.id = m.channel_id WHERE m.id = ?1\";\n}"
                     .to_string(),
             ),
@@ -2635,7 +2635,7 @@ mod tests {
         ];
         let problems = parent_channel_rule_violations(&planted);
         assert_eq!(problems.len(), 7, "{problems:?}");
-        assert_eq!(problems.iter().filter(|p| p.contains("perms.rs")).count(), 3, "{problems:?}");
+        assert_eq!(problems.iter().filter(|p| p.contains("access/write/rules.rs")).count(), 3, "{problems:?}");
         assert_eq!(problems.iter().filter(|p| p.contains("app/http.rs")).count(), 1, "{problems:?}");
         assert_eq!(problems.iter().filter(|p| p.contains("activity.rs")).count(), 1, "{problems:?}");
         assert!(problems.iter().any(|p| p.contains("access/identity.rs")), "{problems:?}");

@@ -16,6 +16,7 @@
 //!    without overflowing the stack.
 
 use crate::common;
+use chorus_core::identity::access::Kept;
 
 use std::path::Path;
 
@@ -23,7 +24,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{access::read::CurrentView, app, digests, ingest, messages, perms, polls, receipts};
+use chorus_server::{access::read::CurrentView, app, digests, ingest, messages, polls, receipts};
 use common::identity::World;
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 use serde_json::{Value, json};
@@ -99,7 +100,9 @@ const ONE_HOP_READERS: [&str; 9] = [
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 37] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 38] = [
+    // one channel's role, no hop
+    "special_of",
     "placement_probes_on_this_thread",
     "Structure",
     // the recorded root (migration 0041, ACCESS.md §4.6): placement from the parent's recorded root
@@ -860,7 +863,7 @@ fn per_site_ancestry_matrix() {
         let at = w.at();
         let pol = chorus_server::access::identity::policy(&w.c, &bob, &leaf_ch, at).unwrap();
         assert_eq!(
-            pol.kept != perms::Kept::Closed,
+            pol.kept != Kept::Closed,
             expect_open_policy,
             "{case}: chorus_server::access::identity::chat_policy"
         );

@@ -5,7 +5,7 @@ use chorus_core::hlc::{Hlc, HlcClock};
 use chorus_core::op::{self, Op};
 use chorus_core::sync::AckResult;
 use chorus_core::time::{self, ClockSample, TimeSource};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::access::scope::can_access;
 use crate::access::write::{self, Mode, WriteDenial};
@@ -170,7 +170,6 @@ fn accept_op(
     restore: bool,
     push: InPush<'_>,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    use crate::accounts::Gate;
     // A duplicate is answered with its stored stamp only to its own account (a server-made op to
     // the server), or to a restore copy of an op ordinary sync would hand this device
     // (`restore_copy_readable`): the scope is the account's, and the per-op reader decision admits

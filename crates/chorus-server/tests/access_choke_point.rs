@@ -208,7 +208,7 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/spaces.rs",
-                reason: "membership writes & `present`/`accounts_in`/`existing_dm` until Slice 1b `access/`",
+                reason: "membership writes & `present`/`accounts_in`/`existing_dm`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/access/redact.rs",
@@ -346,7 +346,7 @@ const RULES: &[Rule] = &[
         allow: &[
             AllowEntry {
                 file: "crates/chorus-server/src/access/chain.rs",
-                reason: "sole bounded thread-ancestry CTE and iterative walk until Slice 1b `access/chain.rs`",
+                reason: "sole bounded thread-ancestry CTE and iterative walk",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/digests.rs",
@@ -361,8 +361,12 @@ const RULES: &[Rule] = &[
                 reason: "`messages::channels` read DTO column/key `parent_message_id`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`channel.create` payload field extraction & `foreign_space` create-only guard until Slice 1b",
+                file: "crates/chorus-server/src/access/write/owner.rs",
+                reason: "`foreign_space`'s create-only guard: the payload field against the stored one",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/write/rules.rs",
+                reason: "a new thread's rules: the payload field that names its parent",
             },
             AllowEntry { file: "crates/chorus-server/src/project.rs", reason: "projector thread-link projection" },
             AllowEntry {
@@ -490,18 +494,12 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/access/notify.rs",
                 reason: "`notify::recipients` (the accounts holding the scope) and the delivery recheck's reach",
             },
-            AllowEntry {
-                file: "crates/chorus-server/src/access/chain.rs",
-                reason: "ancestry reader scope check until Slice 1b `access/`",
-            },
+            AllowEntry { file: "crates/chorus-server/src/access/chain.rs", reason: "ancestry reader scope check" },
             AllowEntry {
                 file: "crates/chorus-server/src/access/identity.rs",
                 reason: "`access::identity`: the loader reads the chats of the spaces in the account's scopes",
             },
-            AllowEntry {
-                file: "crates/chorus-server/src/messages.rs",
-                reason: "message/channel REST reach check until Slice 1b `access/`",
-            },
+            AllowEntry { file: "crates/chorus-server/src/messages.rs", reason: "message/channel REST reach check" },
             AllowEntry {
                 file: "crates/chorus-server/src/access/scope.rs",
                 reason: "the one `scope_access` writer (`grant`, `revoke`, `refresh`)",
@@ -510,14 +508,8 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/data_locations.rs",
                 reason: "purge r6 `Table` purge table `scope_access` erase rule (D-443 r4 f5), not a read path",
             },
-            AllowEntry {
-                file: "crates/chorus-server/src/receipts.rs",
-                reason: "read receipt candidate reader lookup until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/search.rs",
-                reason: "message search scope filter until Slice 1b `access/`",
-            },
+            AllowEntry { file: "crates/chorus-server/src/receipts.rs", reason: "read receipt candidate reader lookup" },
+            AllowEntry { file: "crates/chorus-server/src/search.rs", reason: "message search scope filter" },
             AllowEntry {
                 file: "crates/chorus-server/src/access/redact.rs",
                 reason: "author/avatar read scope check (`access::redact`, moved from `spaces.rs`)",
@@ -558,8 +550,8 @@ const RULES: &[Rule] = &[
                 reason: "`access::write::judge` asking `op::subject_mismatch` and `restore::allowed`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`write_decision` calling `restore::allowed` until slice 1b stage C (`access::write`)",
+                file: "crates/chorus-server/src/access/write/rules.rs",
+                reason: "`write_decision` asking `restore::allowed` of a message before its moderator rule",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/access/subject.rs",
@@ -669,12 +661,12 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::CodeWord("EXCLUDED_CHANNELS"), MatchKind::StringSubstr("'chat_exclude:'")],
         allow: &[],
     },
-    // ACCESS.md §2.2: a hold is live-only, and `perms::WriteDenial::hold` is the one place the mode
+    // ACCESS.md §2.2: a hold is live-only, and `access::write::WriteDenial::hold` is the one place the mode
     // is read for one. A retryable answer built anywhere else (a `later` constructor, an
     // `unknown_parent` ack) would hold a restore replay and could lose the op, so the scan fails on
     // one. `metrics.rs` only names the code in its held-reason labels; it decides nothing.
     Rule {
-        name: "a retryable `unknown_parent` hold: only `perms::WriteDenial::hold`",
+        name: "a retryable `unknown_parent` hold: only `access::write::WriteDenial::hold`",
         fn_allow: &[
             FnAllow {
                 file: "crates/chorus-core/src/access/reference/gates.rs",
@@ -690,7 +682,7 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::StringSubstr("unknown_parent"), MatchKind::CodePath("WriteDenial::later")],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
+                file: "crates/chorus-server/src/access/write/denial.rs",
                 reason: "`WriteDenial::hold` and its `UNKNOWN_PARENT` code — the one place a hold reads live/replay (§2.2)",
             },
             AllowEntry {
@@ -701,19 +693,31 @@ const RULES: &[Rule] = &[
     },
     // ACCESS.md §2.2 (review r9 medium 3): a write refusal declares its gate class **at the
     // construction site** — `WriteDenial::standing(StandingSite::…)` (G0/G1/G5, asked again in a
-    // restore replay) or `WriteDenial::live(LiveSite::…)` (a rule a replay skips). Inside `perms`
-    // the struct is sealed (a private field in `perms::denial`), so a literal does not compile there;
+    // restore replay) or `WriteDenial::live(LiveSite::…)` (a rule a replay skips). Inside `access::write`
+    // the struct is sealed (a private field in `access::write::denial`), so a literal does not compile there;
     // anywhere else this scan fails on a `WriteDenial { … }` literal or one of the old unclassified
-    // constructors. The site registry (`perms::RefusalSite::ALL`) feeds the replay table test,
+    // constructors. The site registry (`access::write::RefusalSite::ALL`) feeds the replay table test,
     // which needs a row per site, so a new site cannot be missed by a hand list (the r9 medium's
     // cause).
     Rule {
-        name: "a write refusal declares its class: only `perms::WriteDenial::standing|live`",
-        fn_allow: &[FnAllow {
-            file: "crates/chorus-server/src/access/write.rs",
-            func: "update_first",
-            reason: "returns one, built by `WriteDenial::live`",
-        }],
+        name: "a write refusal declares its class: only `access::write::WriteDenial::standing|live`",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/access/write.rs",
+                func: "update_first",
+                reason: "returns one, built by `WriteDenial::live`",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/write/rules.rs",
+                func: "closed_denial",
+                reason: "returns one, built by `WriteDenial::live`",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/write/owner.rs",
+                func: "foreign_space_denial",
+                reason: "returns one, built by `WriteDenial::standing`",
+            },
+        ],
         patterns: &[
             MatchKind::CodePath("WriteDenial::forbidden"),
             MatchKind::CodePath("WriteDenial::read_only"),
@@ -721,9 +725,38 @@ const RULES: &[Rule] = &[
             MatchKind::CodePath("WriteDenial {"),
         ],
         allow: &[AllowEntry {
-            file: "crates/chorus-server/src/perms.rs",
-            reason: "the type definition and its return types; a literal is sealed to `perms::denial`'s constructors",
+            file: "crates/chorus-server/src/access/write/denial.rs",
+            reason: "the type definition; a literal is sealed to its constructors",
         }],
+    },
+    // ACCESS.md §4.1 (D-443): one function says whether a write is accepted, and two places ask it. Its parts are asked
+    // by it alone; `import` asks `owner`'s of ops it brings in unjudged, and none of the others.
+    Rule {
+        name: "may this write be accepted: only `access::write::judge`, asked by ingest and the remap unpacker",
+        fn_allow: &[
+            FnAllow { file: "crates/chorus-server/src/ingest.rs", func: "accept_op", reason: "the one door of a push" },
+            FnAllow {
+                file: "crates/chorus-server/src/remap/plan.rs",
+                func: "judged",
+                reason: "the server's own ops of a remap's plan (D-548)",
+            },
+        ],
+        patterns: &[
+            MatchKind::CodePath("write::judge"),
+            MatchKind::CodeWord("write_decision"),
+            MatchKind::CodeWord("slow_mode"),
+            MatchKind::CodeWord("target_hold"),
+            MatchKind::CodeWord("pre_related_channel_denial"),
+            MatchKind::CodeWord("related_write_refusal"),
+            MatchKind::CodeWord("replay_refusal"),
+            MatchKind::CodeWord("unproven_blob"),
+        ],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/access/write.rs", reason: "the judge" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/owner.rs", reason: "a part of it" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/rules.rs", reason: "a part of it" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/target.rs", reason: "a part of it" },
+        ],
     },
     // A refusal ack on the write path is built from a classified denial, in one place: a bare
     // `AckResult::err` in `ingest` would be a refusal with no gate class (review r9 medium 3).
@@ -744,7 +777,7 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::CodePath("AckResult::err")],
         allow: &[AllowEntry {
             file: "crates/chorus-core/src/sync.rs",
-            reason: "the convergence simulator's `MemServer` builds its own acks from core rules, not from `perms`",
+            reason: "the convergence simulator's `MemServer` builds its own acks from core rules, not from `access::write`",
         }],
     },
     // ── E2a (ENCRYPTION §9.1, §4.8, D-443): the version gate's and the key records' one places ──
@@ -861,7 +894,7 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::CodeWord("below_level_may_push"), MatchKind::CodeWord("LevelGate")],
         allow: &[
             AllowEntry { file: "crates/chorus-server/src/accounts.rs", reason: "defines the answer" },
-            AllowEntry { file: "crates/chorus-server/src/perms.rs", reason: "declares the refusal site" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/denial.rs", reason: "declares the refusal site" },
         ],
     },
     // The key tables and the Links are written by `keys` alone (its projection, the seal-key route,
@@ -1909,6 +1942,12 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
              fn fallback_member() -> &'static str { \"SELECT EXISTS(SELECT 1 FROM space WHERE owner_account_id = ?1)
                  OR EXISTS(SELECT 1 FROM space_member WHERE account_id = ?1 AND is_present)\" }",
         ),
+        // a second place that asks whether a write is accepted, and one that asks a part of the judge
+        (
+            "crates/chorus-server/src/api_rogue_judge.rs",
+            "fn ask(c: &C, s: &S, o: &Op) -> bool { write::judge(c, s, o, m, 0).unwrap().is_none() }
+             fn part(c: &C, o: &Op) -> bool { rules::write_decision(c, \"a\", o, 0).unwrap().is_none() }",
+        ),
         // r3 medium 2: membership rebuilt from the role row, and a second roster release
         (
             "crates/chorus-server/src/api_rogue_role.rs",
@@ -2047,6 +2086,8 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
 
     let violations = audit_files(&planted, false);
     for expected_file in [
+        "only `access::write::judge`, asked by ingest and the remap unpacker] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_judge.rs` (fn `ask`)",
+        "only `access::write::judge`, asked by ingest and the remap unpacker] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_judge.rs` (fn `part`)",
         "api_rogue_perm.rs",
         "api_rogue_member.rs",
         "api_rogue_vis.rs",
@@ -2067,7 +2108,7 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
         "(the list of modes): only `access::item::message_row_shape_sql`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_shape.rs`",
         "chain: only `access::identity::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/access/identity.rs` (fn `second_exclusion`)",
         "chain: only `access::identity::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/access/identity.rs` (fn `third_exclusion`)",
-        "declares its class: only `perms::WriteDenial::standing|live`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_denial.rs`",
+        "declares its class: only `access::write::WriteDenial::standing|live`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_denial.rs`",
         "refusal ack on the write path: only `ingest::denial_ack`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_refusal.rs`",
         "api_rogue_remap.rs",
         "only `lineage::from_rows` reads them (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/remap.rs` (fn `shortcut`)",

@@ -4,6 +4,10 @@
 use chorus_core::op::{self, Op};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::denial::{StandingSite, WriteDenial};
+use super::str_of;
+use super::target::{channel_lacks_view, read_target_reachable};
+
 #[cfg(test)]
 mod tests;
 
@@ -168,7 +172,7 @@ pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: boo
         conn.prepare_cached(&foreign_scope_sql(table))?.query_row(params![id, o.scope], |r| r.get(0)).optional()?;
     let whose = if o.scope.starts_with("space:") { "is in another space" } else { "belongs to another account" };
     if table == "channel" && other.is_some() {
-        // Reach before the scope mismatch, as `perms::foreign_space` does for `read.*` and
+        // Reach before the scope mismatch, as [`foreign_space`] does for `read.*` and
         // `channel.*` (round 7): a channel in another space the author may not see answers as an id
         // the log never saw, through the later `view` rule. Only a channel it can see is named as
         // being elsewhere; otherwise "in another space" tells it that channel exists
@@ -176,7 +180,7 @@ pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: boo
         let Some(home) = crate::access::chain::channel_space(conn, id)? else { return Ok(None) };
         if home != o.scope.strip_prefix("space:").unwrap_or("")
             && !replay
-            && crate::perms::channel_lacks_view(conn, author, &home, id)?
+            && channel_lacks_view(conn, author, &home, id)?
         {
             return Ok(None);
         }
@@ -398,4 +402,161 @@ pub(crate) fn stored_target(
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?)
+}
+
+/// What `o` refers to in a space other than `space` ("channel" or "message"), if anything, that
+/// `author` may reach: a `read.*` target it may not see is not named, so it answers as unknown.
+/// Things not projected yet are left alone (their op waits in the log like any early op).
+///
+/// The reach suppressions (`channel_lacks_view`, `read_target_reachable`) are **live-only**: they
+/// hide that a target the author cannot see exists (§2.3), and a live refusal would otherwise name
+/// it. A restore replay asked the same-space rule raw — the reference's `check_foreign_space` has
+/// no suppression — so a replayed op whose target lives in a space the author may not see is
+/// refused "in another space" instead of being accepted (review r9 high 1).
+pub(super) fn foreign_space(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    space: &str,
+    replay: bool,
+) -> anyhow::Result<Option<&'static str>> {
+    let p = &o.payload;
+    let k = o.kind.as_str();
+    let channel_space =
+        |id: &str| -> rusqlite::Result<Option<String>> { crate::access::chain::channel_space(conn, id) };
+    let message_space =
+        |id: &str| -> rusqlite::Result<Option<String>> { crate::access::chain::message_space(conn, id) };
+    let (what, home) = if k == "channel.create" {
+        // a channel is created in the op's space: `space_id` may only repeat it
+        if str_of(p, "space_id").is_some_and(|s| s != space) {
+            return Ok(Some("channel"));
+        }
+        if let Some(id) = o.entity() {
+            let existing = crate::access::chain::channel_structure(conn, id)?;
+            if let Some((home, kind, parent, special)) = existing {
+                if home.as_deref().is_some_and(|home| home != space) {
+                    return Ok(Some("channel"));
+                }
+                // These are create-only fields on channel.set. Recreating the same id must
+                // not move a channel across scopes or redirect a private thread to an open
+                // parent (or turn a private channel into such a thread). Missing fields are
+                // untouched by the core's LWW fold; matching repeated creates remain valid.
+                // (D-132: nor give an existing channel a role, or take its role away)
+                for (key, before) in
+                    [("space_id", home), ("kind", kind), ("parent_message_id", parent), ("special", special)]
+                {
+                    if let Some(after) = p.get(key)
+                        && after.as_str() != before.as_deref()
+                    {
+                        return Ok(Some("channel (its structural fields are create-only)"));
+                    }
+                }
+            }
+        }
+        match str_of(p, "parent_message_id") {
+            Some(parent) => ("message", message_space(parent)?),
+            None => return Ok(None),
+        }
+    } else if k.starts_with("channel.") {
+        let home = o.entity().map(channel_space).transpose()?.flatten();
+        // Reach before the space mismatch, as for `read.*` (review r4 high 1, round 7): a channel
+        // in another space the author may not see answers as an id the log never saw, through the
+        // later `view` rule. Only a channel it can see is named as being elsewhere; otherwise
+        // "in another space" tells it that channel exists (`ACCESS.md` §2.3).
+        if let (Some(h), Some(cid)) = (home.as_deref(), o.entity())
+            && h != space
+            && !replay
+            && channel_lacks_view(conn, author, h, cid)?
+        {
+            return Ok(None);
+        }
+        ("channel", home)
+    } else if k.starts_with("read.") {
+        // Reach before the space mismatch (review r4 high 1): a `read.*` target in another space
+        // the author may not see answers exactly as an id the log never saw (`ACCESS.md` 2.3's
+        // view-first text through the read-side rule). Only a target it can see is named as
+        // being elsewhere; otherwise "in another space" tells it that message or channel exists.
+        if let Some(cid) = str_of(p, "channel_id")
+            && let Some(home) = channel_space(cid)?
+            && home != space
+        {
+            return Ok(if !replay && channel_lacks_view(conn, author, &home, cid)? { None } else { Some("channel") });
+        }
+        match crate::access::subject::of(o).map(message_space).transpose()?.flatten() {
+            Some(home) if home != space => {
+                return Ok(
+                    if replay || read_target_reachable(conn, author, crate::access::subject::of(o).unwrap_or_default())?
+                    {
+                        Some("channel")
+                    } else {
+                        None
+                    },
+                );
+            }
+            _ => return Ok(None),
+        }
+    } else if matches!(k, "message.send" | "message.forward") {
+        ("channel", str_of(p, "channel_id").map(channel_space).transpose()?.flatten())
+    } else if k.starts_with("message.")
+        || k.starts_with("reaction.")
+        || k.starts_with("read.")
+        || k.starts_with("handover.")
+        || k.starts_with("checklist.")
+    {
+        if k.starts_with("reaction.") && str_of(p, "target_type") == Some("post") {
+            return Ok(None);
+        }
+        ("message", crate::access::subject::of(o).map(message_space).transpose()?.flatten())
+    } else {
+        return Ok(None);
+    };
+    Ok(home.is_some_and(|h| h != space).then_some(what))
+}
+
+/// `ACCESS.md` §2.2's one construction of the same-space refusal (G5): both `write_decision` and
+/// `replay_refusal` answer through it, so the class is declared once.
+pub(super) fn foreign_space_denial(elsewhere: &str) -> WriteDenial {
+    WriteDenial::standing(StandingSite::ForeignSpace, format!("that {elsewhere} is in another space"))
+}
+
+/// `ACCESS.md` §2.2's restore replay: the **G5 checks a replay still asks**, and nothing else —
+/// exactly the reference's `eval_write_replay` (`g5_replay_checks`). The same-space rule
+/// (`foreign_space`: "that channel/message is in another space") and, for a send/forward, a
+/// `reply_to`/`forward_of_id` naming another account's message that is not public. Every reach
+/// check (G2–G4), a hold, authorship and G6–G8 are skipped: the op was judged when first written,
+/// and re-deciding them now would refuse an op the restore must keep (review r8 high 1). `None`
+/// live: the live path asks [`write_decision`], which contains this rule and everything else.
+pub(crate) fn replay_refusal(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    preserved: bool,
+) -> anyhow::Result<Option<WriteDenial>> {
+    if !preserved {
+        return Ok(None);
+    }
+    if let Some(space) = o.scope.strip_prefix("space:")
+        && let Some(elsewhere) = foreign_space(conn, author, o, space, true)?
+    {
+        return Ok(Some(foreign_space_denial(elsewhere)));
+    }
+    if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        // `g5_replay_checks`'s `refer_private`: the message exists now (a purged one keeps only its
+        // tombstone, and the reference's world drops it, so a tombstone is not this rule), belongs
+        // to another account and is not public. The text is §2.3's never-seen one, as in live mode
+        // (the reference words it "message is private to another account").
+        for key in chorus_core::op::REFERENCE_KEYS {
+            let Some(id) = str_of(&o.payload, key) else { continue };
+            let sql = format!(
+                "SELECT coalesce((EXISTS (SELECT 1 FROM message vm_r WHERE vm_r.id = ?1)
+                   AND {} <> ?2 AND NOT {}), 0)",
+                crate::access::chain::message_account_sql("?1"),
+                crate::access::item::message_public_sql("?1")
+            );
+            if conn.prepare_cached(&sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
+                return Ok(Some(WriteDenial::standing(StandingSite::ReferPrivate, "no such message")));
+            }
+        }
+    }
+    Ok(None)
 }

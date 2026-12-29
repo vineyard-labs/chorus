@@ -1216,7 +1216,7 @@ fn space_access(conn: &Connection, o: &Op, account: &str, present: bool) -> anyh
     let (owner, kind) = row.map_or((None, None), |(o, k)| (Some(o), k));
     let author = o.account_id.clone().unwrap_or_default();
     // D-133: an account allowed to `invite` (an admin, or as the space's overrides say) brings
-    // people in too; ingest has checked it may (perms::write_denied)
+    // people in too; ingest has checked it may (access::write::judge)
     let manages = match &owner {
         Some(ow) => {
             *ow == author

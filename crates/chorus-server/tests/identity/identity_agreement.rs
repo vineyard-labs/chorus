@@ -9,7 +9,7 @@
 //! | Resolver | Today |
 //! | --- | --- |
 //! | stage 4 `Kept` | `perms::kept_answer` (switched to stage 4 at Batch 1 Site 1; the old `listed_in`/`with_parts` path is gone) |
-//! | stage 4 `may_speak` | `perms::private_chat`, reached through `perms::write_denied` |
+//! | stage 4 `may_speak` | `perms::private_chat`, reached through `rules::write_decision` |
 //! | stage 4 `ChatAccess.visible` | `access::read::CurrentView::channel` |
 //! | stage 3 `present[authorship]` into the default speaker | `messages::default_author`, through `messages::send` with no authors |
 //! | stage 3 `present[purpose]` | `fronts::purpose_members` (its legacy fallback for an unconfigured account, through `api_data::current_front`) |
@@ -22,7 +22,7 @@
 //! unconfigured account's legacy fallback is a private query, reachable through `current_front` only
 //! at the current moment, so its past times are not compared.
 //!
-//! The comparison reaches the private functions through their public doors: `perms::write_denied`
+//! The comparison reaches the private functions through their public doors: `rules::write_decision`
 //! for `private_chat`, `messages::send` for `default_author`, `fronts::purpose_members` for
 //! `fronting`. `activity::fronting`/`fronting_at` are private and cannot be called from an
 //! integration test; their body is `purpose_members` with a legacy fallback that reads the live
@@ -46,6 +46,7 @@
 //!    REST default (core's `default_speaker`, D-074) skips a member that cannot speak.
 
 use crate::common;
+use chorus_core::identity::access::Kept;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,7 +59,7 @@ use chorus_core::op::Op;
 use chorus_core::time::TimeSource;
 use chorus_server::access::read::CurrentView;
 use chorus_server::api_data::Principal;
-use chorus_server::{fronts, messages, perms};
+use chorus_server::{fronts, messages};
 use common::identity::{World, dm, internal};
 use serde_json::{Value, json};
 
@@ -122,7 +123,7 @@ fn joined(ids: &[String]) -> String {
     ids.join(",")
 }
 
-/// A `message.send` op naming `member` as its only author, used to ask `perms::write_denied` the
+/// A `message.send` op naming `member` as its only author, used to ask `rules::write_decision` the
 /// speaker question exactly as a device's send would.
 fn send_op(space: &str, channel: &str, member: &str, at: i64) -> Op {
     Op {
@@ -171,9 +172,9 @@ fn differences_now(w: &World, viewer: &str, now: i64) -> Vec<Diff> {
         if chat.space == SpaceKind::Dm {
             let today = chorus_server::access::identity::kept(&w.c, viewer, channel, chorus_server::now_ms()).unwrap();
             let ids = match &today {
-                perms::Kept::Members(members) => members.as_slice(),
-                perms::Kept::Open => &[],
-                perms::Kept::Closed => {
+                Kept::Members(members) => members.as_slice(),
+                Kept::Open => &[],
+                Kept::Closed => {
                     assert!(!mine.visible, "closed DM {channel} is visible to {viewer}");
                     &[]
                 }
@@ -212,7 +213,7 @@ fn differences_now(w: &World, viewer: &str, now: i64) -> Vec<Diff> {
         for member in loaded.config.members.keys() {
             let mine_speaks = access::may_speak(&loaded.config, &counted, &loaded.chats, channel, member);
             let op = send_op(&space, channel, member, now);
-            let refused = perms::write_denied(&w.c, viewer, &op).unwrap();
+            let refused = crate::common::identity::chat_rules(&w.c, viewer, &op);
             // D-098's speaker refusal, or D-271's read-only one for an archived or deleted chain
             // (the same "may not speak" answer, with the reason it is closed)
             if let Some(text) = &refused {
@@ -420,8 +421,7 @@ fn d098_and_d110_recursion_through_a_subsystem_agree() {
     assert_only_known(&w, &a, &diffs);
     assert!(diffs.is_empty(), "D-110 through two levels must agree today: {diffs:?}");
     // The pool itself, both sides, so a pass cannot hide an empty comparison.
-    let perms::Kept::Members(kept) =
-        chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap()
+    let Kept::Members(kept) = chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap()
     else {
         panic!("expected a kept chat")
     };
@@ -478,8 +478,7 @@ fn inactive_parts_agree() {
 
     let diffs = differences_now(&w, &a, now);
     assert!(diffs.is_empty(), "{diffs:?}");
-    let perms::Kept::Members(kept) =
-        chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap()
+    let Kept::Members(kept) = chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap()
     else {
         panic!("expected a kept chat")
     };
@@ -513,13 +512,13 @@ fn malformed_membership_is_the_known_difference() {
     // the malformed chat is kept to nobody (UI11b) and every speaker is refused.
     assert_eq!(
         chorus_server::access::identity::kept(&w.c, &a, &general, chorus_server::now_ms()).unwrap(),
-        perms::Kept::Closed
+        Kept::Closed
     );
     let op = send_op(&space, &general, &kai, now);
-    let why = perms::write_denied(&w.c, &a, &op).unwrap();
+    let why = crate::common::identity::chat_rules(&w.c, &a, &op);
     assert_eq!(why.as_deref(), Some(KEPT), "UI11b: the switched site refuses the listed speaker");
     let op = send_op(&space, &general, &rin, now);
-    let why = perms::write_denied(&w.c, &a, &op).unwrap();
+    let why = crate::common::identity::chat_rules(&w.c, &a, &op);
     assert_eq!(why.as_deref(), Some(KEPT), "UI11b/Astra 1: an unlisted speaker is refused too");
     assert!(diffs.is_empty(), "the switch closed the difference: {diffs:?}");
     assert_only_known(&w, &a, &diffs);
@@ -558,15 +557,15 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         // refuses its speakers, as the resolver says.
         assert_eq!(
             chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap(),
-            perms::Kept::Closed
+            Kept::Closed
         );
         // D-271: read-only for everyone, with the reason
         let reason = if archived { "This channel was archived" } else { "This channel was deleted" };
         let op = send_op(&space, &chat, &kai, now);
-        let why = perms::write_denied(&w.c, &a, &op).unwrap();
+        let why = crate::common::identity::chat_rules(&w.c, &a, &op);
         assert_eq!(why.as_deref(), Some(reason), "archived={archived}: the switched site refuses the listed speaker");
         let op = send_op(&space, &chat, &rin, now);
-        let why = perms::write_denied(&w.c, &a, &op).unwrap();
+        let why = crate::common::identity::chat_rules(&w.c, &a, &op);
         assert_eq!(why.as_deref(), Some(reason), "archived={archived}: Astra 1, an unlisted speaker is refused too");
         assert!(diffs.is_empty(), "archived={archived}: the switch closed the difference: {diffs:?}");
         // The resolver: the chat is hidden, so nothing speaks into it.

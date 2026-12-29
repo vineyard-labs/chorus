@@ -6,22 +6,27 @@
 //! | --- | --- |
 //! | [`judge`] | The gates, in their order (§2.1), in both modes (§2.2) |
 //! | [`owner`] | Whose are the entity, the scope and the ids the op names (G0, G5)? |
+//! | [`rules`] | What may the author do in the chat it can see (G4 to G8)? |
+//! | [`denial`] | A refusal or a hold, and its class |
 //! | [`target`] | May the author see, and so act on or refer to, what the op names (G2 to G4)? |
 
 use chorus_core::op::{self, Op, Scope};
 use chorus_core::restore;
 use rusqlite::{Connection, OptionalExtension};
+use serde_json::Value;
 
 use crate::access::scope::{can_access, can_write};
-use crate::accounts::{self, Gate};
+use crate::accounts;
 use crate::ingest::{SERVER_DEVICE, Session};
 use crate::oplog;
-use crate::perms;
 
-pub use crate::perms::{LiveSite, RefusalSite, StandingSite, WriteDenial};
-
+mod denial;
 pub(crate) mod owner;
+pub mod rules;
 pub mod target;
+
+pub(crate) use denial::UNKNOWN_PARENT;
+pub use denial::{Gate, LiveSite, RefusalClass, RefusalSite, StandingSite, WriteDenial};
 
 /// How a push is taken (`ACCESS.md` §2.2): live, or put back by a restore.
 #[derive(Clone, Copy, Debug)]
@@ -77,14 +82,14 @@ pub fn judge(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> an
     }
     let gate = gate_of(conn, s)?;
     match gate {
-        Gate::Seal => {
+        accounts::Gate::Seal => {
             let site = StandingSite::SealGate;
             Ok(Some(WriteDenial::standing_with_code(site, "upgrade_required", gate.upgrade_text())))
         }
         // Below the level, "update first" is the only final no, whichever rule says it. A read mark can
         // name a message of this device that was refused just before: any other code would keep the mark
         // in Sync issues for good, where this one is sent again after the update, behind the message.
-        Gate::Level if !mode.preserved => {
+        accounts::Gate::Level if !mode.preserved => {
             if accounts::below_level_may_push(o, &s.device_id) {
                 let answer = gates(conn, s, o, mode, now)?;
                 if answer.as_ref().is_none_or(|d| d.retry_after_ms.is_some()) {
@@ -96,7 +101,7 @@ pub fn judge(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> an
         // Nothing that only held review understands is stored while it is off, a restore copy neither (Opus M4,
         // D-556), and no remap whose plan nothing would unpack (D-548). The device keeps the op, its place among
         // the restore copies too, and sends it again when a later Welcome lets it write (`relist_upgraded`).
-        Gate::Level | Gate::Met => {
+        accounts::Gate::Level | accounts::Gate::Met => {
             if let Some(text) = crate::held::waits_for_held_review(conn, &s.account_id, o, mode.preserved)? {
                 return Ok(Some(WriteDenial::not_on_this_server_yet(text)));
             }
@@ -109,14 +114,14 @@ pub fn judge(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> an
 /// finds ([`judge`]); `None`: the device is not below it.
 pub(crate) fn below_level(conn: &Connection, s: &Session, mode: Mode) -> anyhow::Result<Option<WriteDenial>> {
     let gate = gate_of(conn, s)?;
-    Ok((gate == Gate::Level && !mode.preserved).then(|| update_first(gate)))
+    Ok((gate == accounts::Gate::Level && !mode.preserved).then(|| update_first(gate)))
 }
 
-fn gate_of(conn: &Connection, s: &Session) -> anyhow::Result<Gate> {
-    if s.by_server() { Ok(Gate::Met) } else { accounts::gate_of(conn, &s.account_id, &s.caps) }
+fn gate_of(conn: &Connection, s: &Session) -> anyhow::Result<accounts::Gate> {
+    if s.by_server() { Ok(accounts::Gate::Met) } else { accounts::gate_of(conn, &s.account_id, &s.caps) }
 }
 
-fn update_first(gate: Gate) -> WriteDenial {
+fn update_first(gate: accounts::Gate) -> WriteDenial {
     WriteDenial::live(LiveSite::LevelGate, "upgrade_required", gate.upgrade_text())
 }
 
@@ -184,18 +189,18 @@ fn gates(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> anyhow
     // target (`view`, asides, same space, authorship, state), so no text tells them apart. The
     // hold is live-only and `target_hold` reads the mode itself (§2.2), so a restore replay passes
     // through here.
-    if let Some(denial) = perms::target_hold(conn, &author, o, preserved)? {
+    if let Some(denial) = target::target_hold(conn, &author, o, preserved)? {
         return Ok(Some(denial));
     }
     // Early channel reach (`view`, plus `send` on a referenced send) checked BEFORE the
     // related-write rule, so a caller without permission in the target chat cannot probe
     // `reply_to`/`forward_of_id` or aside existence/ownership inside a hidden channel.
-    if !preserved && let Some(why) = perms::pre_related_channel_denial(conn, &author, o)? {
+    if !preserved && let Some(why) = target::pre_related_channel_denial(conn, &author, o)? {
         return Ok(Some(WriteDenial::live(LiveSite::PreRelatedChannel, "forbidden", why)));
     }
     if let Some(refusal) = target::related_write_refusal(conn, &author, o, preserved)? {
         // the typed answer reads §2.2's mode itself: a post hold passes a restore replay
-        if let Some(denial) = perms::related_refusal_denial(conn, &author, o, refusal, preserved)? {
+        if let Some(denial) = target::related_refusal_denial(conn, &author, o, refusal, preserved)? {
             return Ok(Some(denial));
         }
     }
@@ -228,7 +233,7 @@ fn gates(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> anyhow
         return Ok(WriteDenial::hold(preserved, "blob_pending", why, 30_000));
     }
     // speaking as someone else's member (impersonation in a shared space); for space-scoped
-    // `message.send`/`message.forward` on an existing projected space, `perms::write_decision`
+    // `message.send`/`message.forward` on an existing projected space, `rules::write_decision`
     // enforces message ownership AFTER checking channel `view` so hidden channels never leak
     // message existence (D3 r8 / Opus 5).
     let defer_message_owner = o.scope.starts_with("space:")
@@ -250,18 +255,18 @@ fn gates(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> anyhow
         return Ok(Some(WriteDenial::standing_with_code(StandingSite::HandleConflict, "conflict", why)));
     }
     // channel permissions, read-only, speaker policy, and early-edit holds (D-047, D-271)
-    if !preserved && let Some(denial) = perms::write_decision_at(conn, &author, o, now)? {
+    if !preserved && let Some(denial) = rules::write_decision(conn, &author, o, now)? {
         return Ok(Some(denial));
     }
     // ACCESS.md §2.2: a restore replay asks only G5's same-space and reference checks (the
     // reference's `eval_write_replay`); every reach rule, hold and G6-G8 above/below is skipped,
     // because the op was judged when first written and re-deciding it would lose it.
-    if let Some(denial) = perms::replay_refusal(conn, &author, o, preserved)? {
+    if let Some(denial) = owner::replay_refusal(conn, &author, o, preserved)? {
         return Ok(Some(denial));
     }
     // slow mode (R22.7 default): on when the server receives it, not when it was written
     // slow mode (D-076): not refused, held: the device sends it again when the wait is over
-    if !preserved && let Some((why, wait_ms)) = perms::slow_mode(conn, &author, o, now)? {
+    if !preserved && let Some((why, wait_ms)) = rules::slow_mode(conn, &author, o, now)? {
         return Ok(WriteDenial::hold(preserved, "slow_mode", why, wait_ms));
     }
     // a vote must be one of the author's members, on a poll its account can read (D-081)
@@ -272,7 +277,7 @@ fn gates(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> anyhow
         // §2.3: a poll the server hasn't seen yet holds live and passes a restore replay (§2.2);
         // every other poll refusal is this rule's (G6–G8), so a replay does not answer it either.
         let denial = if early {
-            WriteDenial::hold(preserved, perms::UNKNOWN_PARENT, why, 30_000)
+            WriteDenial::hold(preserved, UNKNOWN_PARENT, why, 30_000)
         } else {
             WriteDenial::live_if(preserved, LiveSite::PollVote, "forbidden", why)
         };
@@ -335,7 +340,7 @@ fn emoji_name_taken(conn: &Connection, o: &Op) -> anyhow::Result<Option<WriteDen
         return Ok(None);
     }
     let id = o.entity().unwrap_or_default();
-    let candidate = if let Some(name) = o.payload.get("name").and_then(serde_json::Value::as_str) {
+    let candidate = if let Some(name) = o.payload.get("name").and_then(Value::as_str) {
         Some(name.to_string())
     } else if o.kind == "emoji.restore" {
         conn.query_row("SELECT name FROM custom_emoji WHERE id = ?1", [id], |r| r.get(0)).optional()?
@@ -350,4 +355,9 @@ fn emoji_name_taken(conn: &Connection, o: &Op) -> anyhow::Result<Option<WriteDen
     let free = chorus_core::emoji::name_available(&name, id, rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2)));
     Ok((!free)
         .then(|| WriteDenial::live(LiveSite::EmojiName, "conflict", format!("emoji name :{name}: is already in use"))))
+}
+
+/// The non-empty text under `key`.
+fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }

@@ -1539,7 +1539,7 @@ fn a_guest_override_before_its_channel_grants_the_scope_when_the_channel_arrives
 fn an_early_override_does_not_share_a_special_or_thread_channel() {
     let (c, owner, _, _) = setup();
     // A special channel only exists in a system's own internal space, and only its owner may make
-    // one (`perms::special_denied`).
+    // one (`access::write::rules::special_denied`).
     let mine = new_id(1, [15; 10]);
     let mine_scope = format!("space:{mine}");
     // Space access before the create, as the API and enrolment do theirs.
@@ -1590,7 +1590,7 @@ fn an_early_override_does_not_share_a_special_or_thread_channel() {
     );
     assert!(!granted(&c, &mine_scope), "an early override must not share a special channel");
     // A thread channel: the same shape, the same answer (a thread's visibility is its parent's).
-    // Its parent message must exist (`write_denied` refuses a thread whose message is not here yet),
+    // Its parent message must exist (the judge holds a thread whose message is not here yet),
     // so this case gets its own internal space with a normal channel and one message, and no
     // override on that channel.
     let room = new_id(1, [16; 10]);
@@ -1841,6 +1841,14 @@ fn channel_images_are_independent_lww_fields_and_survive_rebuild() {
     let mut attempt = ops[0].clone();
     attempt.payload = json!({"avatar_blob":"not-a-hash"});
     assert!(chorus_core::op::validate_new(&attempt).is_err());
-    assert!(chorus_server::perms::write_denied(&c, "stranger", &ops[0]).unwrap().is_some());
-    assert!(chorus_server::perms::write_denied(&c, &account, &ops[0]).unwrap().is_none());
+    assert!(
+        chorus_server::access::write::rules::write_decision(&c, "stranger", &ops[0], chorus_server::now_ms())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        chorus_server::access::write::rules::write_decision(&c, &account, &ops[0], chorus_server::now_ms())
+            .unwrap()
+            .is_none()
+    );
 }

@@ -45,7 +45,7 @@ use sha2::{Digest as _, Sha256};
 use crate::access::write::owner;
 use crate::config::Config;
 use crate::zip::ZipReader;
-use crate::{auth, ingest, keys, oplog, project};
+use crate::{auth, keys, oplog, project};
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -264,7 +264,7 @@ fn live_key_record(o: &Op) -> bool {
 /// A key record the old server admitted, asked again what a restore replay push is asked
 /// (`ingest.rs`): its shape, its author, and the record against what the imported records before it
 /// applied, its devices (not carried) on its own word (`records::Push::replay`).
-fn key_refusal(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<Option<crate::perms::WriteDenial>> {
+fn key_refusal(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<Option<crate::access::write::WriteDenial>> {
     let device = o.device_id.as_deref().unwrap_or_default();
     let record = match keys::shape(o) {
         Ok(Some(record)) => record,

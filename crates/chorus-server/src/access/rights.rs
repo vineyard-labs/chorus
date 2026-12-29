@@ -1,4 +1,4 @@
-//! `access::rights` (`docs/ACCESS.md` §4.1, G2 Reach, formerly the evaluator half of `perms.rs`):
+//! `access::rights` (`docs/ACCESS.md` §4.1, G2 Reach):
 //! rights on a space or a root channel. One rule, [`can_sql`], used by every path that lets an
 //! account write to, receive, search or fetch something in a channel (M5.10, D-047, SPEC §5.1).
 //!
@@ -19,11 +19,14 @@
 //!   name. Guests have no role, so only account overrides apply to them.
 //! - An unknown channel grants nothing (ops that name it wait until it arrives).
 //! - **Special channels** (D-132: Handover, Notes to ourselves) are the space owner's alone,
-//!   whatever any override or membership says (`perms::special_denied` keeps them from being shared).
+//!   whatever any override or membership says (`access::write::rules` keeps them from being shared).
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use chorus_core::perms::{IMPLIED, PERMISSIONS as PERMS, SPACE_ONLY};
+
+#[cfg(test)]
+mod tests;
 
 /// SQL: does an override at one level (`target_type`/`target_id` as SQL) allow or deny `perm`?
 /// `table`/`key`/`place` say where: a channel's (`channel_permission`, `perm_c.id`) or the whole

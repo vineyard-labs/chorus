@@ -22,6 +22,14 @@ use serde_json::{Value, json};
 /// The clock these tests write on: 2026-09-24 or so, well clear of zero.
 pub const NOW: i64 = 1_790_000_000_000;
 
+/// What the chat's own rules (`access::write::rules`) say to `op` by `account`, past validation and what the op names: a
+/// shape that no device can push any more is still in old history, and they must judge it. A write is judged whole by
+/// `ingest::accept`.
+pub fn chat_rules(c: &Connection, account: &str, op: &Op) -> Option<String> {
+    let denial = chorus_server::access::write::rules::write_decision(c, account, op, chorus_server::now_ms());
+    denial.unwrap().map(|d| d.message)
+}
+
 pub struct World {
     pub c: Connection,
     /// Scratch ids a test creates once and looks up again (a space, a channel).

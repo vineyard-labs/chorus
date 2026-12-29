@@ -4,6 +4,7 @@
 //! new site that skips the shared invariant fails a test.
 
 use crate::common;
+use chorus_core::identity::access::Kept;
 
 use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
@@ -11,9 +12,12 @@ use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::{
-    access::{read::CurrentView, write::target},
+    access::{
+        read::CurrentView,
+        write::{rules, target},
+    },
     api_data::Principal,
-    digests, ingest, messages, oplog, perms, push, receipts, reconcile,
+    digests, ingest, messages, oplog, push, receipts, reconcile,
 };
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
@@ -173,8 +177,8 @@ fn group_a_op_subject_matrix() {
             json!({"target_id": pub_msg, "text": "mod hijack", "entities": []}),
         );
         assert!(
-            !target::related_write_allowed(&w.c, &bob, &aside_attack).unwrap(),
-            "{kind} with target_id=pub_msg on Alice's aside must be denied by related_write_allowed"
+            !target::related_write_refusal(&w.c, &bob, &aside_attack, false).unwrap().is_none(),
+            "{kind} with target_id=pub_msg on Alice's aside must be refused by related_write_refusal"
         );
         let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), aside_attack, t, false).unwrap();
         assert!(accepted.is_none(), "moderator {kind} on Alice's aside must be refused: {ack:?}");
@@ -188,7 +192,7 @@ fn group_a_op_subject_matrix() {
             12,
             json!({"target_id": pub_msg, "text": "cross-space", "entities": []}),
         );
-        let denied = perms::write_denied(&w.c, &bob, &foreign_attack).unwrap();
+        let denied = crate::common::identity::chat_rules(&w.c, &bob, &foreign_attack);
         assert!(
             denied.as_deref().is_some_and(|why| why.contains("another space")),
             "{kind} with entity in other space and target_id=pub_msg must fail foreign_space: {denied:?}"
@@ -462,21 +466,21 @@ fn group_b_ancestor_walk_matrix() {
             json!({"space_id": space, "kind": "thread", "name": "t4", "parent_message_id": m3_id}),
         );
         if !matches!(case, "root_view_denied" | "cycle_chain" | "cross_space_parent") {
-            // `related_write_allowed` checks aside/history ancestry; root-permission denial,
-            // cycles, and cross-space broken chains are refused by `perms::write_decision`
+            // `related_write_refusal` checks aside/history ancestry; root-permission denial,
+            // cycles, and cross-space broken chains are refused by `rules::write_decision`
             // (preserving D-271 `chat_read_only` for broken chains, checked right below).
             assert_eq!(
-                target::related_write_allowed(&w.c, &bob, &send_t3).unwrap(),
+                target::related_write_refusal(&w.c, &bob, &send_t3, false).unwrap().is_none(),
                 expect,
                 "{case}: related_write send"
             );
             assert_eq!(
-                target::related_write_allowed(&w.c, &bob, &react_m3).unwrap(),
+                target::related_write_refusal(&w.c, &bob, &react_m3, false).unwrap().is_none(),
                 expect,
                 "{case}: related_write react"
             );
             assert_eq!(
-                target::related_write_allowed(&w.c, &bob, &thread_m3).unwrap(),
+                target::related_write_refusal(&w.c, &bob, &thread_m3, false).unwrap().is_none(),
                 expect,
                 "{case}: related_write thread"
             );
@@ -599,7 +603,7 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         st.query_map([id], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
 
-    // 1. Empty-string author IDs refused in validation AND in perms::write_denied (Hydrogen 2)
+    // 1. Empty-string author IDs refused in validation AND in rules::write_decision (Hydrogen 2)
     {
         let mut w = World::new();
         let a = w.account("system", "a");
@@ -640,14 +644,14 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
             // Defense-in-depth: even bypassing validate_new (e.g. restore path), perms refuses it as unattributed (D-272).
             let t = w.at();
             let raw = make_op(w.id(), kind, &scope, Some(&entity), t, 40, payload);
-            let denied = perms::write_denied(&w.c, &a, &raw).unwrap();
+            let denied = crate::common::identity::chat_rules(&w.c, &a, &raw);
             if inert {
                 assert_eq!(denied, None, "{kind}: the stored attribution stays June's (D-227)");
                 continue;
             }
             assert!(
                 denied.as_deref().is_some_and(|why| why.contains(EXCLUDED)),
-                "{kind} empty-string author must be refused by perms::write_denied: {denied:?}"
+                "{kind} empty-string author must be refused by rules::write_decision: {denied:?}"
             );
         }
         // Control: empty list `[]` still allowed in an open room; June allowed in excluded room.
@@ -1402,7 +1406,7 @@ fn group_e_refusal_order_matrix() {
             70,
             json!({"message_id": alice_open, "text": "hijack", "entities": []}),
         );
-        let pd = perms::write_decision(&w.c, &bob, &edit_op).unwrap().unwrap();
+        let pd = rules::write_decision(&w.c, &bob, &edit_op, t).unwrap().unwrap();
         assert_eq!(
             (pd.code, pd.message.as_str()),
             ("forbidden", "only its author can edit a message"),
@@ -1838,7 +1842,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         for ch in [&t1, &t2] {
             for acct in [&a, &b] {
                 let pol = chorus_server::access::identity::policy(&w.c, acct, ch, at).unwrap();
-                assert_ne!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept stays open on soft-deleted parent");
+                assert_ne!(pol.kept, Kept::Closed, "is_dm={is_dm}: kept stays open on soft-deleted parent");
                 assert_ne!(
                     pol.speakers,
                     chorus_core::identity::access::Speakers::Closed,
@@ -1953,7 +1957,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         for ch in [&t1, &t2] {
             for acct in [&a, &b] {
                 let pol = chorus_server::access::identity::policy(&w.c, acct, ch, at2).unwrap();
-                assert_eq!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept closed on erased parent");
+                assert_eq!(pol.kept, Kept::Closed, "is_dm={is_dm}: kept closed on erased parent");
                 assert_eq!(
                     pol.speakers,
                     chorus_core::identity::access::Speakers::Closed,
@@ -2099,8 +2103,8 @@ fn forward_of_id_requires_channel_view() {
                 }),
             );
             assert!(
-                !target::related_write_allowed(&w.c, &bob, &op).unwrap(),
-                "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
+                !target::related_write_refusal(&w.c, &bob, &op, false).unwrap().is_none(),
+                "{label} {field}: related_write_refusal must refuse hidden/cross-space/deleted target"
             );
             let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
             assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
@@ -2124,7 +2128,10 @@ fn forward_of_id_requires_channel_view() {
                     field: pub_msg
                 }),
             );
-            assert!(target::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
+            assert!(
+                target::related_write_refusal(&w.c, &bob, &op, false).unwrap().is_none(),
+                "control {field} allowed"
+            );
         }
     }
 

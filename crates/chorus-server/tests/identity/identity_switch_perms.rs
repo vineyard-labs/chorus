@@ -1,4 +1,4 @@
-//! Batch 1 Site 2 (`perms::private_chat`/`write_denied`) switched to stage 4: the four narrowed
+//! Batch 1 Site 2 (`perms::private_chat`/`rules::write_decision`) switched to stage 4: the four narrowed
 //! rows, each naming the rule it follows.
 //!
 //! | row | rule |
@@ -13,12 +13,12 @@
 //! fail on the parent commit.
 
 use crate::common;
+use chorus_core::identity::access::Kept;
 
 use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::TimeSource;
-use chorus_server::perms;
 use common::identity::{World, dm};
 use serde_json::json;
 
@@ -78,10 +78,10 @@ fn send_op(space: &str, channel: &str, member: &str, at: i64) -> Op {
     }
 }
 
-/// What the server would answer an author's send in `channel`, as `write_denied` does at ingest.
+/// What the server would answer an author's send in `channel`, as `rules::write_decision` does at ingest.
 fn denied(w: &World, viewer: &str, space: &str, channel: &str, member: &str) -> Option<String> {
     let op = send_op(space, channel, member, chorus_server::now_ms());
-    perms::write_denied(&w.c, viewer, &op).unwrap()
+    crate::common::identity::chat_rules(&w.c, viewer, &op)
 }
 
 /// A hand-written table edit stands in for an op the projector would have bumped the space's chats
@@ -224,7 +224,7 @@ fn a_dm_thread_whose_parent_is_gone_refuses_speakers() {
     }
 }
 
-/// What `write_denied` answers for `member`'s send, and how many cold resolves it paid.
+/// What `rules::write_decision` answers for `member`'s send, and how many cold resolves it paid.
 fn denied_loads(w: &World, viewer: &str, space: &str, channel: &str, member: &str) -> (Option<String>, u64) {
     let before = chorus_server::access::identity::loads_on_this_thread();
     let why = denied(w, viewer, space, channel, member);
@@ -326,17 +326,17 @@ fn empty_authors_cannot_write_into_a_closed_or_kept_dm_chat() {
     let send = |w: &World, account: &str, channel: &str| {
         let mut op = send_op(&space, channel, &kai, chorus_server::now_ms());
         op.payload["authors"] = json!([]);
-        perms::write_denied(&w.c, account, &op).unwrap()
+        crate::common::identity::chat_rules(&w.c, account, &op)
     };
     assert!(send(&w, &a, &general).is_none(), "an unrestricted DM accepts account speech");
     assert!(send(&w, &a, &chat).is_some(), "a kept DM requires a member author");
-    assert!(perms::write_denied(&w.c, &a, &edit).unwrap().is_none(), "body-only edit in a live kept DM");
+    assert!(crate::common::identity::chat_rules(&w.c, &a, &edit).is_none(), "body-only edit in a live kept DM");
     w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&chat]).unwrap();
     plant(&w);
     assert!(send(&w, &b, &chat).is_some(), "a malformed DM refuses an empty author list");
     w.op(&a, "channel.archive", &format!("space:{space}"), &chat, json!({}));
     assert!(send(&w, &b, &chat).is_some(), "an archived DM refuses an empty author list");
-    assert!(perms::write_denied(&w.c, &a, &edit).unwrap().is_some(), "an archived DM refuses a body-only edit");
+    assert!(crate::common::identity::chat_rules(&w.c, &a, &edit).is_some(), "an archived DM refuses a body-only edit");
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn closed_nested_chats_refuse_each_access_consumer() {
         w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
         let at = w.at();
         let baseline = chorus_server::access::identity::policy(&w.c, &a, &nested, at).unwrap();
-        assert!(matches!(baseline.kept, perms::Kept::Members(_)));
+        assert!(matches!(baseline.kept, Kept::Members(_)));
         assert!(baseline.speakers.allows(Some(&kai)));
         assert!(!baseline.speakers.allows(None));
         match damage {
@@ -453,7 +453,7 @@ fn closed_nested_chats_refuse_each_access_consumer() {
         for account in [&a, &b] {
             assert_eq!(
                 chorus_server::access::identity::kept(&w.c, account, &nested, chorus_server::now_ms()).unwrap(),
-                perms::Kept::Closed,
+                Kept::Closed,
                 "{damage}"
             );
             let policy = chorus_server::access::identity::policy(&w.c, account, &nested, at).unwrap();
@@ -478,7 +478,7 @@ fn closed_nested_chats_refuse_each_access_consumer() {
                 // as clients write them: an edit's or a reaction's entity is the message it changes
                 op.entity_id = Some(target.clone());
             }
-            let why = perms::write_denied(&w.c, &a, &op).unwrap();
+            let why = crate::common::identity::chat_rules(&w.c, &a, &op);
             // review r4 high 1: a raw-deleted parent row is unknown, so the send takes 2.3's text
             let expected = if damage == "missing parent" { perm_text(kind) } else { closed_reason(damage, KEPT_FULL) };
             assert_eq!(why.as_deref(), Some(expected), "{damage}: {kind} into closed chat");
@@ -499,7 +499,7 @@ fn closed_nested_chats_refuse_each_access_consumer() {
         if damage != "deleted space" {
             let mut open = send_op(&space, &general, &kai, at);
             open.payload["authors"] = json!([]);
-            assert!(perms::write_denied(&w.c, &a, &open).unwrap().is_none(), "unrestricted DM control");
+            assert!(crate::common::identity::chat_rules(&w.c, &a, &open).is_none(), "unrestricted DM control");
         }
     }
 }
@@ -594,7 +594,7 @@ fn only_the_attribution_a_projector_reads_counts_as_a_speaker() {
             op.entity_id = Some(target.clone());
         }
         op.payload = payload;
-        perms::write_denied(&w.c, &a, &op).unwrap()
+        crate::common::identity::chat_rules(&w.c, &a, &op)
     };
     let ignored = [
         ("message.send", json!({"channel_id": kept, "authors": [], "member_id": kai, "text": "x"})),
@@ -916,14 +916,14 @@ fn closed_nested_shared_chats_refuse_each_access_consumer() {
             if read_only {
                 assert_eq!(
                     chorus_server::access::identity::kept(&w.c, account, &nested, chorus_server::now_ms()).unwrap(),
-                    perms::Kept::Closed,
+                    Kept::Closed,
                     "{damage}"
                 );
                 assert_eq!(policy.speakers, chorus_core::identity::access::Speakers::Closed, "{damage}");
             } else {
                 assert_ne!(
                     chorus_server::access::identity::kept(&w.c, account, &nested, chorus_server::now_ms()).unwrap(),
-                    perms::Kept::Closed,
+                    Kept::Closed,
                     "{damage}"
                 );
             }

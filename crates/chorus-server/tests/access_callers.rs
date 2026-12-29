@@ -810,7 +810,7 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "reaction.add",
         |s, _, me, m, _| {
@@ -820,7 +820,7 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "reaction.remove",
         |s, _, me, m, _| {
@@ -829,44 +829,50 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         },
         true,
     ),
-    ("perms.rs", "target_hold", "message.pin", |s, _, _, m, _| ("message.pin", in_space(s), m.into(), json!({})), true),
     (
-        "perms.rs",
+        "access/write/target.rs",
+        "target_hold",
+        "message.pin",
+        |s, _, _, m, _| ("message.pin", in_space(s), m.into(), json!({})),
+        true,
+    ),
+    (
+        "access/write/target.rs",
         "target_hold",
         "message.unpin",
         |s, _, _, m, _| ("message.unpin", in_space(s), m.into(), json!({})),
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "message.edit",
         |s, _, _, m, _| ("message.edit", in_space(s), m.into(), json!({"text": "x", "entities": []})),
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "message.delete",
         |s, _, _, m, _| ("message.delete", in_space(s), m.into(), json!({})),
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "message.poll_close",
         |s, ch, _, m, _| ("message.poll_close", in_space(s), m.into(), json!({"channel_id": ch})),
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "message.restore",
         |s, _, _, m, _| ("message.restore", in_space(s), m.into(), json!({})),
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "checklist.set",
         |s, _, me, m, _| {
@@ -876,14 +882,14 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "handover.ack",
         |s, _, me, m, _| ("handover.ack", in_space(s), m.into(), json!({"message_id": m, "member_id": me})),
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "target_hold",
         "channel.create of a thread",
         |s, _, _, m, new| {
@@ -893,14 +899,14 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "read_target_reachable",
         "read.mark",
         |s, ch, _, m, _| ("read.mark", in_space(s), ch.into(), json!({"channel_id": ch, "message_id": m})),
         true,
     ),
     (
-        "perms.rs",
+        "access/write/target.rs",
         "read_target_reachable",
         "read.set",
         |s, _, _, m, new| ("read.set", in_space(s), new.into(), json!({"message_id": m, "reader_member_id": ""})),
@@ -1045,7 +1051,7 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
         assert_eq!(done.unwrap(), 1);
     }
     let fresh = f.w.id();
-    let mut post = |f: &mut Fixture, extra: serde_json::Value| {
+    let post = |f: &mut Fixture, extra: serde_json::Value| {
         let (id, scope) = (f.w.id(), format!("account:{alice}"));
         let mut p = json!({"kind": "entry", "text": "x", "authors": [a_member], "visibility": {"mode": "private"}});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1163,7 +1169,7 @@ fn every_lineage_consumer_agrees_across_replaced_and_ended_remaps() {
         }
         assert!(!pol.speakers.allows(Some(rejected)), "{label}: policy refuses {rejected}");
 
-        // 2. Write path (ingest::accept -> perms::write_decision_at): a member outside the kept
+        // 2. Write path (ingest::accept -> access::write::judge): a member outside the kept
         // set is refused; a write recorded as a member the active speaker took over from reads as
         // the active speaker (§4.11, I3f r2) and stands
         let bad_id = w.id();

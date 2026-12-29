@@ -6,7 +6,7 @@
 //! against [`Sql`], this module's view of what the server has applied and registered. MACs,
 //! signatures and anything that needs a private key are the devices' (§4.11), but for a root's `self`
 //! and `chain`, public statements checked with public keys (§4.8, §8.2, D-508). Each refusal becomes a
-//! `perms::WriteDenial` from a declared site (`perms::refusal_sites!`): shape `KeyShape` (G0),
+//! `access::write::WriteDenial` from a declared site (`refusal_sites!`): shape `KeyShape` (G0),
 //! author `KeyAuthor` (G1), references, `stale_key` and `conflict` `KeyReference`, `KeyStale`,
 //! `KeyConflict` (G5). All stand in a restore replay too.
 //!
@@ -23,7 +23,7 @@ use chorus_core::keys::records::{self, DeviceView, KeyState, Record, RecoveryVie
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::perms::WriteDenial;
+use crate::access::write::WriteDenial;
 
 /// The account's applied and registered key state, read from the projection tables and `device`. A
 /// read that fails answers "nothing there" and is remembered: [`against`] then fails the push, which the

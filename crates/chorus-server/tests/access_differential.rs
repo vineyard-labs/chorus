@@ -212,16 +212,6 @@ fn ref_sig(ans: &Answer) -> Sig {
     }
 }
 
-/// `ACCESS.md` §2.3's hold for a target, with its exact text and its 30 s.
-fn is_hold(sig: &Sig, text: &str) -> bool {
-    sig.0 == "unknown_parent" && sig.1 == text && sig.2 && sig.3 == Some(30_000)
-}
-
-/// §2.3's permanent never-seen refusal for anyone outside the op's space.
-fn no_such_message() -> Sig {
-    ("forbidden".to_string(), "no such message".to_string(), false, None)
-}
-
 #[derive(Clone, Debug)]
 struct InitConfig {
     seed: u64,

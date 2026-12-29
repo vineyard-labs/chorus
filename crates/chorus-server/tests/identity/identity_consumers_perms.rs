@@ -6,15 +6,15 @@
 //! | `perms::with_parts` (gone since I3f r2: the kept set is core's `kept_open`, `chat_at`'s own, asked by `ChatReader::kept_chat_rule`; the rule below is what its `see` reach answers) | every listed member who is a subsystem (pref `member_subsystem:<id>` → a live `subsystem` group) includes that group's present, live, non-archived members, to any depth, in member-id order, each once. Never upward: a listed part does not include its subsystem. |
 //! | `perms::kept_answer` | (Batch 1 Site 1) stage 4's explicit open, members, or closed notification policy. |
 //! | `perms::private_chat` | (Batch 1 Site 2) stage 4's `ChatPolicy.speakers` for each attribution the op's projector stores (a message's authors and each segment's, after an edit's fold over the stored rows; a reaction's `member_id`) in a DM chat or a chat with an exclusion (D-264); the `member_ids` editing rule stays, only in a `dm` space (D-155). |
-//! | `perms::write_denied` | answers `read_only` first (D-271: an archived or deleted chain, a deleted space, an erased thread parent), then calls `private_chat` for every non-internal space (D-264); `member_ids` in a shared space is still an ordinary channel. |
+//! | `rules::write_decision` | answers `read_only` first (D-271: an archived or deleted chain, a deleted space, an erased thread parent), then calls `private_chat` for every non-internal space (D-264); `member_ids` in a shared space is still an ordinary channel. |
 //!
 //! The rewiring (`IDENTITY.md` §2: stage 4 `ChatAccess.kept`, "lineage-read list, reached back
 //! through `see`") must not change any answer below. Every case goes through the real ingest
 //! path, so these are the refusals a device gets.
 
 use crate::common;
+use chorus_core::identity::access::Kept;
 
-use chorus_server::perms;
 use common::identity::{World, dm};
 use serde_json::json;
 
@@ -23,9 +23,9 @@ const KEPT: &str = "this private chat is kept to some of your members";
 
 fn kept(w: &World, account: &str, channel: &str) -> Vec<String> {
     match chorus_server::access::identity::kept(&w.c, account, channel, chorus_server::now_ms()).unwrap() {
-        perms::Kept::Open => Vec::new(),
-        perms::Kept::Members(members) => members.as_slice().to_vec(),
-        perms::Kept::Closed => panic!("expected a live chat"),
+        Kept::Open => Vec::new(),
+        Kept::Members(members) => members.as_slice().to_vec(),
+        Kept::Closed => panic!("expected a live chat"),
     }
 }
 
@@ -364,7 +364,7 @@ fn malformed_stored_membership_refuses_speakers() {
     w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![general, r#"{"a": 1}"#]).unwrap();
     assert_eq!(
         chorus_server::access::identity::kept(&w.c, &a, &general, chorus_server::now_ms()).unwrap(),
-        perms::Kept::Closed
+        Kept::Closed
     );
     let why = refused_speaker(&mut w, &a, &space, &general, &kai);
     assert!(why.contains(KEPT), "UI11b: {why}");

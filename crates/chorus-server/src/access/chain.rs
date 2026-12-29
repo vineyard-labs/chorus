@@ -454,7 +454,15 @@ pub fn check_new_thread_depth(
     }
 }
 
-/// Space owning `channel_id` for `perms::foreign_space`: uses [`walk`], falling back to the
+/// A channel's role (D-132), if it has one.
+pub fn special_of(conn: &Connection, channel: &str) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT special FROM channel WHERE id = ?1")?
+        .query_row([channel], |r| r.get(0))
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Space owning `channel_id` for `access::write::owner::foreign_space`: uses [`walk`], falling back to the
 /// starting channel's own `space_id` (or, for a `NULL space_id` thread, its parent message's
 /// channel's space) so broken or `NULL space_id` threads pointing into another space are still
 /// caught as foreign.
@@ -561,7 +569,7 @@ pub fn thread_parent_id(conn: &Connection, channel_id: &str) -> rusqlite::Result
 }
 
 /// A channel's create-only structural fields `(space_id, kind, parent_message_id, special)`, for
-/// `perms::foreign_space`'s check that a repeated `channel.create` changes none of them.
+/// `access::write::owner::foreign_space`'s check that a repeated `channel.create` changes none of them.
 pub type Structural = (Option<String>, Option<String>, Option<String>, Option<String>);
 
 /// [`Structural`] for `channel_id`, or `None` when the channel is not projected.
