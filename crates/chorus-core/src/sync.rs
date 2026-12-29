@@ -3693,17 +3693,11 @@ impl ClientStore for MemStore {
         self.restoring.retain(|id| !restoring.contains(id));
         self.meta_dirty = true;
         for id in restoring {
-            // a copy a restored server may not have, of a chat that was lost before its space
-            if self.ops.get(&id).is_some_and(|r| self.is_lost(r)) {
-                self.rejected.remove(&id);
-                self.hide(id, 0);
-            } else {
-                self.remove_row(id);
-            }
+            self.remove_row(id);
         }
     }
     fn evict(&mut self, scope: &str, keep: &BTreeSet<String>) {
-        self.sweep(&|r| r.scope == scope && !keep.contains(&r.id));
+        self.evict_all_but(scope, keep);
     }
     fn parent_state(&self, id: &str) -> ParentState {
         let Some(op) = self.ops.get(id) else { return ParentState::Unknown };
@@ -3906,6 +3900,7 @@ impl MemServer {
         self.epoch += 1;
         self.restore_open = true;
         self.conns.clear();
+        self.notices_restored();
     }
 
     fn catch_up(&self, account: &str, scope: &str, after: i64, window: Option<i64>) -> Vec<Frame> {

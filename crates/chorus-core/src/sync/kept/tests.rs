@@ -32,6 +32,8 @@ struct Device {
     disk: Disk,
     /// What the server sent it that it has not read yet.
     inbox: Vec<Frame>,
+    /// The files it was told to upload again: both hosts ask after every `welcome` and `caught`.
+    files: BTreeSet<String>,
 }
 
 struct World {
@@ -55,7 +57,7 @@ impl World {
             .map(|(name, node)| {
                 let mut r = Replica::new(name, node);
                 r.set_caps(vec![CAP_ACCESS1.into()]);
-                Device { name, r, disk: Disk::default(), inbox: Vec::new() }
+                Device { name, r, disk: Disk::default(), inbox: Vec::new(), files: BTreeSet::new() }
             })
             .into_iter()
             .collect();
@@ -154,7 +156,11 @@ impl World {
             enabled_caps.clear();
         }
         let frame = serde_json::to_value(&f).unwrap();
+        let asks = matches!(f, Frame::Welcome { .. } | Frame::Caught { .. });
         let out = d.r.on_frame(f, now);
+        if asks {
+            d.files.extend(d.r.restoring_blobs());
+        }
         self.step(name, || json!({"frame": frame, "now": now, "out": &out}));
         self.save(name);
         self.send(name, out);
@@ -378,7 +384,8 @@ fn no_order_of_what_can_happen_loses_a_word() {
     }
 }
 
-/// Only this device still has the words: the server was put back to before them, and the friend is gone.
+/// Only this device still has the words: the server was put back to before them, and the friend is away.
+/// Its own go back; the friend's wait, hidden, for the friend's device or the server to have them.
 #[test]
 fn a_restored_server_gets_back_what_only_a_hidden_chat_held() {
     for restart in [false, true] {
@@ -393,6 +400,10 @@ fn a_restored_server_gets_back_what_only_a_hidden_chat_held() {
             w.connect("phone");
         }
         w.regain(CHAT);
+        assert_eq!(w.shown(), ["elsewhere", "mine"]);
+        assert_eq!(w.held(), ALL);
+        w.agree();
+        w.connect("friend");
         assert_eq!(w.shown(), ALL);
         let on_server = w.server.log.iter().filter(|o| o.payload["channel_id"] == CHAT).count();
         assert_eq!(on_server, 2, "as they were written");
@@ -573,7 +584,14 @@ fn a_notice_of_a_chat_never_held_harms_nothing() {
 /// Threads at any depth go with the chat, unnamed; what other chats show stays.
 #[test]
 fn threads_reactions_and_files_go_with_the_chat() {
+    for threads_unnamed in [true, false] {
+        everything_goes_with_the_chat(threads_unnamed);
+    }
+}
+
+fn everything_goes_with_the_chat(threads_unnamed: bool) {
     let mut w = talk();
+    w.server.chats.threads_unnamed = threads_unnamed;
     let space = &SPACE[6..];
     let top = w.say("friend", CHAT, "top");
     // a thread may have the id of the message it hangs under
@@ -736,6 +754,7 @@ fn a_repair_elsewhere_ends_though_restore_copies_came_between() {
         w.dev("phone").inbox.insert(0, Frame::Caught { scope: elsewhere.into(), to: 0, digest });
         w.settle();
         assert!(w.dev("phone").r.engine.repairing().is_empty(), "at {at}");
+        w.connect("friend");
         assert_eq!(w.shown(), ALL, "at {at}");
         w.agree();
     }
@@ -844,6 +863,8 @@ fn a_windowed_device_agrees_while_hidden_and_after() {
         w.restore_server(3);
         w.connect("phone");
         w.regain(CHAT);
+        assert_eq!(w.shown(), ["mine, new"]);
+        w.connect("friend");
         assert_eq!(w.shown(), ["mine, new", "theirs, new"]);
         w.agree();
     }
@@ -870,9 +891,8 @@ fn restore_copies_of_a_lost_chat_outlive_its_space() {
     w.disconnect("phone");
     w.connect("phone");
     w.regain(CHAT);
-    for text in ["mine", "theirs"] {
-        assert!(w.server.log.iter().any(|o| o.payload["text"] == text), "{text} is on the server again");
-    }
+    assert!(w.server.log.iter().any(|o| o.payload["text"] == "mine"), "on the server again");
+    assert!(w.held().contains(&"theirs".to_string()));
     w.agree();
 }
 
@@ -946,4 +966,188 @@ fn a_receipt_stays_with_its_kept_copy() {
     let text = serde_json::to_string(&kept).unwrap();
     let read = crate::server_auth::parse_record(&text, serde_json::from_str).unwrap();
     assert_eq!(read, kept, "and is read back from the disk");
+}
+
+/// A regained chat's files are asked for when its copies go to the restored server, not only at the
+/// reconcile, and again by an app that was closed before it had them queued.
+#[test]
+fn files_that_go_back_with_a_regained_chat_are_asked_for() {
+    for restart in [false, true] {
+        let mut w = World::new();
+        let hash = "ab".repeat(32);
+        let file = json!({"blob_hash": hash, "filename": "f", "mime": "image/png", "size": 1});
+        w.write("phone", "attachment.create", &id(50), file);
+        let mut p = sent(CHAT, "look");
+        p["attachments"] = json!([id(50)]);
+        w.write("phone", "message.send", &id(51), p);
+        w.lose(CHAT);
+        w.restore_server(2);
+        w.connect("phone");
+        assert!(w.dev("phone").files.is_empty(), "nothing of a chat it can't view");
+        w.view(CHAT, true);
+        while !w.dev("phone").r.store.restore_pending() {
+            assert!(w.read("phone"), "its copies go to the server");
+        }
+        assert_eq!(w.dev("phone").files, [hash.clone()].into());
+        if restart {
+            w.restart("phone");
+            w.dev("phone").files.clear();
+            w.connect("phone");
+            assert_eq!(w.dev("phone").files, [hash.clone()].into(), "asked again");
+        }
+        w.settle();
+        assert!(w.server.log.iter().any(|o| o.payload["blob_hash"] == hash));
+        assert!(w.dev("phone").r.restoring_blobs().is_empty(), "once");
+    }
+}
+
+/// The chat comes back after the restore window closed (D-067): the server would take what it does not know
+/// as written by whoever sends it.
+#[test]
+fn a_chat_back_after_the_restore_window_makes_nobody_elses_words_mine() {
+    let mut w = talk();
+    let mine = w.server.log.iter().find(|o| o.payload["text"] == "mine").unwrap().entity_id.clone();
+    let thread = json!({"space_id": &SPACE[6..], "kind": "thread", "name": "t", "parent_message_id": mine});
+    w.write("friend", "channel.create", &id(60), thread);
+    w.lose(CHAT);
+    w.restore_server(2);
+    w.connect("phone"); // what is in view goes back at once, as its author's
+    w.server.restore_open = false;
+    w.regain(CHAT);
+    let on_server: Vec<_> =
+        w.server.log.iter().skip(2).map(|o| (o.payload["text"].as_str(), o.account_id.as_deref())).collect();
+    assert_eq!(on_server, [(Some("elsewhere"), Some("them")), (Some("mine"), Some("me"))]);
+    // not in view, and not gone
+    assert_eq!(w.shown(), ["elsewhere", "mine"]);
+    assert_eq!(w.held(), ALL);
+    w.agree();
+    // whoever wrote them still can bring them back
+    w.server.restore_open = true;
+    w.restart("phone");
+    w.connect("phone");
+    assert_eq!(w.held(), ALL);
+    w.connect("friend");
+    assert_eq!(w.shown(), ALL);
+    assert!(w.dev("phone").r.store.kept.is_empty());
+    w.agree();
+}
+
+/// The message a thread hangs under has left a windowed device, so only the server can say that the
+/// thread went with the chat: it names it.
+#[test]
+fn a_thread_under_a_message_out_of_the_window_goes_with_its_chat() {
+    for own_still_sent in [true, false] {
+        let mut w = World::new();
+        w.server.chats.own_still_sent = own_still_sent;
+        let root = w.say("friend", CHAT, "old");
+        let thread = json!({"space_id": &SPACE[6..], "kind": "thread", "name": "t", "parent_message_id": root});
+        w.write("friend", "channel.create", &root, thread);
+        w.now += 1000;
+        let window = w.now;
+        w.say("phone", &root, "mine");
+        w.say("friend", &root, "theirs");
+        w.disconnect("phone");
+        w.dev("phone").r.set_window(Some(window));
+        w.connect("phone");
+        assert_eq!(w.shown(), ["mine", "theirs"]);
+        w.lose(CHAT);
+        assert!(w.shown().is_empty());
+        assert_eq!(w.held(), ["mine", "theirs"]);
+        w.agree();
+        w.restart("phone");
+        w.connect("phone");
+        assert!(w.shown().is_empty());
+        w.regain(CHAT);
+        assert_eq!(w.shown(), ["mine", "theirs"]);
+        assert!(w.dev("phone").r.store.kept.is_empty());
+        w.agree();
+    }
+}
+
+/// A recent edit of a message that left the window: nothing on the device says which chat it is of.
+#[test]
+fn an_edit_of_a_message_it_does_not_hold_is_kept_while_a_chat_is_lost() {
+    for restored in [false, true] {
+        let mut w = World::new();
+        let old = w.say("phone", CHAT, "old");
+        w.now += 1000;
+        let window = w.now;
+        let edit = w.write("phone", "message.edit", &old, json!({"text": "new words", "entities": []}));
+        w.disconnect("phone");
+        w.dev("phone").r.set_window(Some(window));
+        w.connect("phone");
+        w.lose(CHAT);
+        w.agree();
+        let stored = |w: &mut World| w.dev("phone").disk.rows.contains_key(&edit);
+        assert!(stored(&mut w));
+        if restored {
+            w.restore_server(3);
+            w.connect("phone");
+            assert!(!w.server.log.iter().any(|o| o.id == edit));
+        }
+        // another chat goes and comes: it may still be of the first
+        w.lose(OTHER);
+        w.regain(OTHER);
+        assert!(stored(&mut w));
+        w.regain(CHAT);
+        assert!(stored(&mut w) && w.server.log.iter().any(|o| o.id == edit), "restored: {restored}");
+        assert!(w.dev("phone").r.store.kept.is_empty());
+        w.agree();
+    }
+}
+
+/// The device was away the whole time: it hears of the `back` alone, and of an erasure (D-053) not at all.
+#[test]
+fn a_chat_lost_and_back_while_away_shows_nothing_erased_meanwhile() {
+    for restart in [false, true] {
+        let mut w = talk();
+        w.disconnect("phone");
+        w.lose(CHAT);
+        let op = w.server.log.iter().find(|o| o.payload["text"] == "theirs").unwrap().id.clone();
+        w.server.purge(&op);
+        w.regain(CHAT);
+        if restart {
+            w.restart("phone");
+        }
+        w.hello("phone");
+        while w.read("phone") {
+            assert!(!w.shown().contains(&"theirs".to_string()));
+        }
+        assert_eq!(w.shown(), ["elsewhere", "mine"]);
+        assert_eq!(w.held(), ["elsewhere", "mine"]);
+        w.agree();
+    }
+}
+
+/// The app closed after it saved the reconcile and before it sent a copy; the chat went meanwhile.
+#[test]
+fn restore_copies_from_before_a_crash_do_not_go_to_a_lost_chat() {
+    for refused in [false, true] {
+        let mut w = talk();
+        w.restore_server(2);
+        w.hello("phone");
+        let now = w.now;
+        let welcome = w.dev("phone").inbox.remove(0);
+        let _ = w.dev("phone").r.on_frame(welcome, now);
+        if refused {
+            // or one was refused before, for a reason of then
+            let store = &mut w.dev("phone").r.store;
+            let copy = store.ops.values().find(|r| r.payload["text"] == "theirs").unwrap().id.clone();
+            let error =
+                AckError { code: "forbidden".into(), message: String::new(), retry: false, retry_after_ms: None };
+            store.reject(&copy, error);
+        }
+        w.save("phone");
+        w.restart("phone");
+        w.lose(CHAT);
+        w.connect("phone");
+        assert!(!w.server.log.iter().any(|o| o.payload["channel_id"] == CHAT), "refused: {refused}");
+        assert!(w.held().contains(&"mine".to_string()) && w.held().contains(&"theirs".to_string()));
+        w.agree();
+        w.regain(CHAT);
+        w.connect("friend");
+        assert_eq!(w.shown(), ALL);
+        assert!(w.dev("phone").r.sync_issues().is_empty());
+        w.agree();
+    }
 }

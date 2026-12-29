@@ -74,7 +74,20 @@ fn cases() -> Value {
             w.connect("phone");
             w.check(&without);
             w.regain(CHAT);
+            // the friend's words wait for the friend
+            w.check(&["elsewhere", "mine"]);
+            w.connect("friend");
             w.check(&ALL);
+        }),
+        case("back is all it hears, and a word was erased meanwhile", |w| {
+            w.disconnect("phone");
+            w.lose(CHAT);
+            let op = w.server.log.iter().find(|o| o.payload["text"] == "theirs").unwrap().id.clone();
+            w.server.purge(&op);
+            w.regain(CHAT);
+            w.restart("phone");
+            w.connect("phone");
+            w.check(&["elsewhere", "mine"]);
         }),
         case("erased for good while the chat was lost", |w| {
             w.lose(CHAT);

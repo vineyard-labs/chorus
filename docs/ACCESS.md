@@ -978,7 +978,9 @@ edge is settled as the earliest applicable floor (Q54, 2026-11-24).
 
   `since` is on both states: a device hears them live and again in a welcome, and the newest counts. Send
   them only to a device that stated `access1` (an older core stops at an unknown frame), `gone` before the
-  `caught` and the `scope` it leads to. A `reconcile` welcome carries **every** chat the account can't view
+  `caught` and the `scope` it leads to. Name **every thread** that goes or comes back with a chat, not only the
+  chat: a device with a window may not hold the message a thread hangs under, and then can't place the thread
+  itself. A `reconcile` welcome carries **every** chat the account can't view
   now, since the device drops what it knew. The device's side is built (SYNC §6.5 "A lost chat").
 
   Catch-up sends the notices after the device's cursor before the ops (`welcome.access`). A device

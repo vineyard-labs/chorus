@@ -66,8 +66,6 @@ struct Device {
     projector: Projector,
     /// Every confirmed op it ever held, while chats come and go.
     ever: BTreeSet<String>,
-    /// Those it let go of because it could not tell that they were of a lost chat.
-    untold: BTreeSet<String>,
 }
 
 fn first_diff(a: &Value, b: &Value, path: &str) -> String {
@@ -86,27 +84,12 @@ fn first_diff(a: &Value, b: &Value, path: &str) -> String {
 }
 
 impl Device {
-    /// It still holds every op it ever held, and shows none of a chat it knows it lost. An op may go only
-    /// while the server does not send it, and if nothing the device holds at that moment tells that it is of
-    /// a lost chat: a file whose one message was written into that chat later, for example.
-    fn check_kept(&mut self, server: &MemServer, account: &str) -> Result<(), String> {
+    /// It still holds every op it ever held, and shows none of a chat it knows it lost.
+    fn check_kept(&mut self) -> Result<(), String> {
         let (ops, kept) = (&self.store.ops, &self.store.kept);
         let missing = |id: &&String| !ops.contains_key(*id) && !kept.contains_key(*id);
-        self.untold.retain(|id| missing(&id));
-        let new: Vec<&String> = self.ever.iter().filter(missing).filter(|id| !self.untold.contains(*id)).collect();
-        if !new.is_empty() {
-            let held: Vec<Op> = ops.values().chain(kept.values()).map(|r| r.op().clone()).collect();
-            let gone =
-                self.store.access.iter().filter(|(_, since)| **since > 0).map(|(chat, _)| chat.clone()).collect();
-            for id in new {
-                let Some(o) = server.log.iter().find(|o| &o.id == id) else {
-                    return Err(format!("{}: {id} is gone from the device, and the server has none", self.name));
-                };
-                if !server.unseen(account).contains(id) || MemServer::of_hidden(&held, &gone, o) {
-                    return Err(format!("{}: {} {id} is gone from the device: {}", self.name, o.kind, o.payload));
-                }
-                self.untold.insert(id.clone());
-            }
+        if let Some(id) = self.ever.iter().find(missing) {
+            return Err(format!("{}: {id} is gone from the device", self.name));
         }
         self.ever.extend(self.store.confirmed().map(|o| o.id.clone()));
         let gone: BTreeSet<&str> =
@@ -228,7 +211,6 @@ impl World {
                 created: Vec::new(),
                 projector: Projector::new(),
                 ever: BTreeSet::new(),
-                untold: BTreeSet::new(),
             });
         }
         World {
@@ -801,7 +783,7 @@ fn run(seed: u64, steps: usize, chats: bool) -> Result<(), String> {
         }
         if chats {
             // the others lose more: a window, and spaces
-            w.devices[0].check_kept(&w.server, &w.accounts[0])?;
+            w.devices[0].check_kept()?;
         }
     }
     w.quiesce();
@@ -812,7 +794,7 @@ fn run(seed: u64, steps: usize, chats: bool) -> Result<(), String> {
             w.disconnect(d);
         }
         w.quiesce();
-        w.devices[0].check_kept(&w.server, &w.accounts[0])?;
+        w.devices[0].check_kept()?;
         for dev in &w.devices {
             let account = &w.accounts[dev.account];
             for s in &w.server.access[account] {
@@ -839,12 +821,14 @@ fn run(seed: u64, steps: usize, chats: bool) -> Result<(), String> {
         }
         w.all_chats_back();
         w.quiesce();
-        w.devices[0].check_kept(&w.server, &w.accounts[0])?;
-        if let Some(id) = w.devices[0].untold.first() {
-            return Err(format!("a-phone: {id} did not come back"));
-        }
+        w.devices[0].check_kept()?;
         for dev in &w.devices {
-            let left = dev.store.kept.values().find(|o| w.server.access[&w.accounts[dev.account]].contains(&o.scope));
+            let account = &w.accounts[dev.account];
+            // (another account's, which the restored server lacks: only its author may bring it back)
+            let waits = |o: &Op| {
+                o.seq == Some(0) && o.account_id.as_ref() != Some(account) && !w.server.log.iter().any(|x| x.id == o.id)
+            };
+            let left = dev.store.kept.values().find(|o| w.server.access[account].contains(&o.scope) && !waits(o));
             if let Some(o) = left {
                 return Err(format!("{}: {} {} is still hidden", dev.name, o.kind, o.id));
             }

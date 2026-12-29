@@ -13,7 +13,8 @@
 //!   still sends (one's own words, from a server that does not hide those yet): hidden, but counted.
 //! - **How one comes back.** Only as the server's own copy: a kept body is never put back into view by
 //!   itself, so what was erased meanwhile stays erased. Once the digests agree again, what the server
-//!   did not send is let go, as any sweep does, or, after a restore, offered to it as a restore copy.
+//!   did not send is let go, as any sweep does. After a restore the server may lack it: this account's own
+//!   goes to it as a restore copy, and another account's stays hidden here ([`MemStore::let_go_of_kept`]).
 
 use super::*;
 use serde_json::Value;
@@ -163,6 +164,40 @@ impl MemStore {
         d
     }
 
+    /// The rows this device can't tell the chat of: about a message it does not hold, or a file none of its
+    /// messages carries (a window leaves such behind). While a chat is lost they may be of that one.
+    fn unplaced(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if self.lost.channels.is_empty() {
+            return out;
+        }
+        let rows: Vec<&Record> = self.ops.values().chain(self.kept.values()).collect();
+        let held: BTreeSet<&str> = rows.iter().filter(|r| sends(r)).filter_map(|r| r.entity()).collect();
+        for r in rows.iter().filter(|r| r.scope.starts_with("space:")) {
+            let unknown = if r.kind.starts_with("attachment.") {
+                r.entity().is_some_and(|f| !self.lost.shown.contains(f) && !self.lost.items.contains(f))
+            } else {
+                op::message_subject(r).is_some_and(|m| !held.contains(m))
+            };
+            if unknown {
+                out.insert(r.id.clone());
+            }
+        }
+        out
+    }
+
+    /// [`ClientStore::evict`]: the server does not send these. One that may be of a lost chat is hidden too.
+    pub(super) fn evict_all_but(&mut self, scope: &str, keep: &BTreeSet<String>) {
+        self.look_again();
+        let gone = |r: &Record| r.scope == scope && !keep.contains(&r.id);
+        for id in self.unplaced() {
+            if self.ops.get(&id).is_some_and(|r| r.seq.is_some() && gone(r)) {
+                self.hide(id, -1);
+            }
+        }
+        self.sweep(&gone);
+    }
+
     /// The server does not count the confirmed rows `gone` picks: those in view are swept, except what is
     /// being restored, and hidden ones stay, counted no more. So does a file that a lost message carries too:
     /// the message that kept it in view may be going with it.
@@ -253,10 +288,13 @@ impl MemStore {
             }
         }
         self.renumber(&|r| if confirmed(r) && !lost.has(r) { -1 } else { 1 });
-        let gone = pick(&self.ops, &|r| r.seq.is_some() && lost.has(r));
+        let gone = pick(&self.ops, &|r| (r.seq.is_some() || self.is_restoring(&r.id)) && lost.has(r));
         lost.late = false;
         self.lost = lost;
         for id in gone {
+            // a restore copy not answered yet does not go to a chat this account can't view: it waits as `0`
+            self.restoring.remove(&id);
+            self.rejected.remove(&id);
             // what waited for the server's copy (D-488) still does
             let waits = self.awaiting_canonical.remove(&id) && factor == 1;
             self.hide(id, if waits { -1 } else { factor });
@@ -289,11 +327,17 @@ impl MemStore {
             self.renumber(&|_| 0);
         }
         let mut news = false;
+        let mut back = Vec::new();
         for n in notices {
             let since = if n.state == GONE { n.since } else { -n.since };
             let old = self.access.get(&n.channel).copied().unwrap_or(0);
             if old.abs() <= n.since && old != since {
-                self.access.insert(n.channel, since);
+                // lost first, also when only the `back` reached this device: what was erased while the chat
+                // was away is not told apart, so it too comes back only as the server's copies
+                self.access.insert(n.channel.clone(), n.since);
+                if since < 0 {
+                    back.push((n.channel, since));
+                }
                 news = true;
             }
         }
@@ -301,14 +345,29 @@ impl MemStore {
             self.meta_dirty = true;
             self.hide_lost(if restored { 0 } else { -1 });
         }
+        if !back.is_empty() {
+            for (chat, since) in back {
+                if self.access.get(&chat) == Some(&-since) {
+                    self.access.insert(chat, since);
+                }
+            }
+            self.hide_lost(-1);
+        }
         news
     }
 
-    /// [`ClientStore::settle_kept`].
+    /// [`ClientStore::settle_kept`]. What another account wrote and a restored server may lack is not offered
+    /// to it: a chat can come back long after the restore, and once the restore window closed the server takes
+    /// such a copy as this account's own words (D-067). No device can tell, so the copy stays, hidden.
     pub(super) fn let_go_of_kept(&mut self, scope: &str, window: Option<i64>) -> bool {
         self.look_again();
         let mut offered = false;
-        for id in pick(&self.kept, &|r| r.scope == scope && !confirmed(r) && !self.lost.has(r)) {
+        let ready = pick(&self.kept, &|r| {
+            let theirs = r.seq == Some(0) && r.account_id != self.account && !outside_window(r, window);
+            r.scope == scope && !confirmed(r) && !self.lost.has(r) && !theirs
+        });
+        let unplaced = if ready.is_empty() { BTreeSet::new() } else { self.unplaced() };
+        for id in ready.into_iter().filter(|id| !unplaced.contains(id)) {
             let Some(mut r) = self.kept.remove(&id) else { continue };
             if r.seq == Some(0) && !outside_window(&r, window) {
                 r.set_local_seq(None);

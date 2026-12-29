@@ -946,7 +946,11 @@ happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
   about them, the files only they carry, and every thread under them at any depth, named or not (`Lost`,
   the one answer to "is this op of a lost chat"). A message can come after what names it (an edit, a thread,
   its file), as one's own words do from a server that still sends them: what is lost is then worked out
-  again before anything is shown or swept (`look_again`).
+  again before anything is shown or swept (`look_again`). The server names every thread that goes with a chat
+  (ACCESS §4.5), because a windowed device may not hold the message a thread hangs under.
+- **What nobody can place.** An op about a message the device does not hold, or a file none of its messages
+  carries, names no chat. While any chat is lost, one the server stops sending is hidden and kept like the
+  rest instead of swept (`unplaced`), and let go of or offered once it can be placed or no chat is lost.
 - **Where it goes.** Confirmed ops of it move to `MemStore::kept`, before anything of the frame is swept or
   forgotten. Nothing that reads the stored ops meets them: not the projection, search or unread counts, not
   the digest, a sweep, a window trim or a lost space. On the disk a kept op is its ordinary row with the
@@ -961,12 +965,20 @@ happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
   difference, and the repair brings the server's copies, each of which replaces a kept one. So what was
   erased for good meanwhile never shows again, and what changed is as the server has it now. Once the
   digests agree **on a check made after the `back`**, kept rows the server did not send are let go, as every
-  sweep does. After a restore of the server, those it may lack go to it as restore copies instead (§7.3).
+  sweep does. After a restore of the server, the account's own that it may lack go to it as restore copies
+  instead (§7.3).
   That can open a restore window in the middle of a connection, while another scope is being repaired: the
   check each remembered scope gets when it closes (D-467) is made for that one too, or its repair, whose
-  answer the window put aside, would never end.
+  answer the window put aside, would never end. **Another account's copies are not offered**: a chat can come
+  back weeks after the restore, when the server takes a copy it lacks as the pusher's own (D-067), and no
+  device can tell whether the window is still open. They stay on the device, hidden, until the server has them
+  from somebody else.
+- **Back without gone.** A device that was away the whole time may hear only the `back`. It hides what it
+  holds of the chat first and shows what the server sends, as if it had heard both: a purge meanwhile (D-053)
+  changed an op under its old `seq`, which no digest shows.
 - **A restored server** (`reconcile`) sends its whole list of lost chats in the welcome, and a chat not on it
-  is not lost. Nothing of a hidden chat is pushed to it before the chat is back.
+  is not lost. Nothing of a hidden chat is pushed to it before the chat is back; a restore copy still waiting
+  in the outbox when its chat goes (saved before the app closed, say) leaves the outbox and is hidden too.
 - **Order the server owes:** `gone` before the `caught` that no longer counts the chat and before the
   `scope` that removes its space; `back` after neither. In `welcome` the list comes first by itself.
 - **Older and newer apps.** A core from before this stops at a frame type it does not know, so `access` goes
@@ -974,9 +986,7 @@ happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
   An older app that opens a newer store reads kept rows as ordinary confirmed ones: it shows them until its
   next check, which sweeps them, as it always did with a lost chat; it never sends one.
 - **Limits.** What an app deleted before it could keep is not on the device any more; only the catch-up after
-  a `back` brings it. An op whose message the device does not hold (an edit, on a windowed replica) names
-  no chat, so it is swept as before and sent again after `back`; so is a file whose only message was
-  written into the lost chat later. A purge by the operator (D-053) rewrites
+  a `back` brings it. A purge by the operator (D-053) rewrites
   an op in place under its old `seq`, which no device that already has the op is told of, hidden or not:
   a kept copy then stays on the disk, out of view, until the chat is back and the check above lets it go.
 
@@ -1186,8 +1196,10 @@ user action
    copies that only say it was deleted (its tombstone, the decision) are let go if they are refused for good,
    and the server's content replaces a tombstone that its new epoch does not confirm.
 5. Files: the restored server's blobs are as old as its backup, so a file uploaded since (for an
-   op the device restores, or one still in its outbox) is gone. After a `welcome` with
-   `reconcile: true` the device asks core which blobs those ops name (`restoring_blobs()`:
+   op the device restores, or one still in its outbox) is gone. After every `welcome` and `caught`
+   the device asks core which blobs those ops name (`restoring_blobs()`, which answers once each time
+   restore copies were added: at the reconcile, when a lost chat is back (§6.5), and after a start with
+   copies still in the saved outbox:
    `blob_hash`, `thumb_blob_hash`, `avatar_blob`, `banner_blob`) and queues an upload of each
    one it has a copy of (the web app: a blob still queued or kept in its cache; `HEAD` first, so
    one the server has is skipped). Found by the chaos test (§9.3).

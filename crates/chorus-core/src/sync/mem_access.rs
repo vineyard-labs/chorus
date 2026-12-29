@@ -7,10 +7,15 @@ use super::*;
 /// Which chats each account can't view.
 #[derive(Clone, Debug, Default)]
 pub struct Chats {
-    /// account → chat → the last notice of it.
+    /// account → the chats taken from it (the threads below them are away with them).
+    taken: BTreeMap<String, BTreeSet<String>>,
+    /// account → chat or thread → the last notice of it.
     notices: BTreeMap<String, BTreeMap<String, AccessNotice>>,
     /// The account's own words in a chat it lost still go to it, as today's server does until B4.
     pub own_still_sent: bool,
+    /// Name only the chat, not the threads that go or come with it: a device works those out as far as it
+    /// holds the messages they hang under.
+    pub threads_unnamed: bool,
 }
 
 impl MemServer {
@@ -18,13 +23,38 @@ impl MemServer {
     /// order the server owes them (the notice, then the digest it leads to).
     pub fn set_view(&mut self, account: &str, scope: &str, chat: &str, on: bool, now: i64) -> Vec<(String, Frame)> {
         let space = scope.trim_start_matches("space:").to_string();
-        let state = if on { "back" } else { GONE }.to_string();
-        let notice = AccessNotice { channel: chat.into(), space, state, since: now };
-        self.chats.notices.entry(account.into()).or_default().insert(chat.into(), notice.clone());
+        let before = self.away(account);
+        let taken = self.chats.taken.entry(account.into()).or_default();
+        if on {
+            taken.remove(chat)
+        } else {
+            taken.insert(chat.into())
+        };
+        let after = self.away(account);
+        // the chat, then every thread that went or came with it (ACCESS §4.5: the whole subtree)
+        let mut named = vec![chat.to_string()];
+        if !self.chats.threads_unnamed {
+            named.extend(
+                before
+                    .iter()
+                    .filter(|c| !after.contains(*c))
+                    .chain(after.iter().filter(|c| !before.contains(*c)))
+                    .filter(|c| *c != chat)
+                    .cloned(),
+            );
+        }
+        let notices: Vec<AccessNotice> = named
+            .into_iter()
+            .map(|channel| {
+                let state = if after.contains(&channel) { GONE } else { "back" }.to_string();
+                AccessNotice { channel, space: space.clone(), state, since: now }
+            })
+            .collect();
+        let last = self.chats.notices.entry(account.into()).or_default();
+        last.extend(notices.iter().map(|n| (n.channel.clone(), n.clone())));
         let mut out = Vec::new();
         for (device, c) in self.conns.iter().filter(|(_, c)| c.account == account) {
-            let AccessNotice { channel, space, state, since } = notice.clone();
-            if c.access {
+            for AccessNotice { channel, space, state, since } in notices.iter().filter(|_| c.access).cloned() {
                 out.push((device.clone(), Frame::Access { channel, space, state, since }));
             }
             if c.scopes.contains(scope) {
@@ -35,10 +65,19 @@ impl MemServer {
         out
     }
 
-    /// The chats an account can't view.
+    /// The chats taken from an account.
     pub fn hidden(&self, account: &str) -> BTreeSet<String> {
-        let all = self.chats.notices.get(account).into_iter().flatten();
-        all.filter(|(_, n)| n.state == GONE).map(|(chat, _)| chat.clone()).collect()
+        self.chats.taken.get(account).cloned().unwrap_or_default()
+    }
+
+    /// Every channel and thread an account can't view.
+    fn away(&self, account: &str) -> BTreeSet<String> {
+        let mut out = self.hidden(account);
+        let map = Structure::of(&self.log);
+        let made = self.log.iter().filter(|o| o.kind == "channel.create").filter_map(|o| o.entity());
+        let below: Vec<String> = made.filter(|c| map.chat_hidden(&out, c)).map(str::to_string).collect();
+        out.extend(below);
+        out
     }
 
     /// `welcome.access`: every last notice, or after a restore every chat that is lost now.
@@ -47,15 +86,21 @@ impl MemServer {
         all.filter(|n| !restored || n.state == GONE).cloned().collect()
     }
 
+    /// The log is a backup's now, and so are the notices: none is of a thread that the backup lacks, which no
+    /// `back` could ever name.
+    pub(super) fn notices_restored(&mut self) {
+        let made: BTreeSet<&str> =
+            self.log.iter().filter(|o| o.kind == "channel.create").filter_map(|o| o.entity()).collect();
+        for (account, notices) in &mut self.chats.notices {
+            let taken = self.chats.taken.get(account);
+            notices.retain(|c, _| made.contains(c.as_str()) || taken.is_some_and(|t| t.contains(c)));
+        }
+    }
+
     /// Whether `o` is about a chat `account` can't view, by the chain above it.
     pub fn about_hidden(&self, account: &str, o: &Op) -> bool {
         let hidden = self.hidden(account);
         !hidden.is_empty() && Structure::of(&self.log).above(&hidden, o)
-    }
-
-    /// Whether `o` is about one of the `hidden` chats, as far as the ops in `known` tell.
-    pub fn of_hidden(known: &[Op], hidden: &BTreeSet<String>, o: &Op) -> bool {
-        Structure::of(known).above(hidden, o)
     }
 
     /// The ids of the ops `account` is not sent.
