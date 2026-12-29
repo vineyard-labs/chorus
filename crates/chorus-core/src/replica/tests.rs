@@ -575,6 +575,8 @@ fn restoring_ops_list_their_blobs() {
         user_time: None,
     };
     r.create(new, &now(2000), [30; 10]).unwrap();
+    assert!(r.restoring_blobs().is_empty(), "the host has those already");
+    r.store.demote_for_restore(&space);
     assert_eq!(r.restoring_blobs(), vec![hash, thumb, queued]);
 }
 

@@ -1481,8 +1481,9 @@ impl JsonReplica {
         }
     }
 
-    /// Blobs to upload again after a reconcile (JSON array of hashes; SYNC.md §7.3).
-    pub fn restoring_blobs(&self) -> String {
+    /// Blobs to upload again to a restored server (JSON array of hashes; SYNC.md §7.3): asked after every
+    /// `welcome` and `caught`, and empty unless restore copies were added since the last time.
+    pub fn restoring_blobs(&mut self) -> String {
         js(&self.0.restoring_blobs())
     }
 

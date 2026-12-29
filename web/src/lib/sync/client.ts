@@ -1086,11 +1086,15 @@ export class SyncClient {
 
   /** With "keep everything" on, fetch files into the offline cache once a session (keep.ts). */
   /** The server was restored from a backup (SYNC.md §7.3): its files are as old as the backup.
-   * Upload again the files named by ops it doesn't have yet that this browser has a copy of. */
+   * Upload again the files named by ops it doesn't have yet that this browser has a copy of. Asked
+   * after every welcome and caught: such ops also come later, with a chat that is back (D-453), and
+   * the core answers once each time. */
   private async reuploadAfterRestore(): Promise<void> {
     const dev = this.device;
     if (!this.replica || !dev) return;
-    for (const hash of JSON.parse(this.replica.restoringBlobs()) as string[]) {
+    const hashes = JSON.parse(this.replica.restoringBlobs()) as string[];
+    if (!hashes.length) return;
+    for (const hash of hashes) {
       const blob = await loadBlob(hash, null); // this browser's copy only
       if (blob) await stageBlob(blob, blob.type, dev.account_id);
     }
@@ -1784,8 +1788,8 @@ export class SyncClient {
         // changed(out) refreshes the projection before notifying local readers.
         // A replacement welcome can have just removed messages from the core.
         this.acceptWelcomeCaps(frame);
-        if (frame.reconcile) void this.reuploadAfterRestore();
       }
+      if (frame.t === 'welcome' || frame.t === 'caught') void this.reuploadAfterRestore();
       if (frame.t === 'caught' && frame.scope === this.accountScope) this.caughtAccount = true;
       this.changed(out);
       if (frame.t === 'caught') this.caughtWatch?.(frame.scope);

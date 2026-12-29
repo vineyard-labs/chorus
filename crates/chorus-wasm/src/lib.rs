@@ -400,10 +400,10 @@ impl WebReplica {
         Ok(wrap(self.0.held_answer(&question))? == "true")
     }
 
-    /// After a `welcome` with `reconcile: true`: blobs (JSON array of hashes) named by the ops
-    /// being restored; upload the ones this browser has (SYNC.md §7.3).
+    /// After every `welcome` and `caught`: blobs (JSON array of hashes) named by ops that began to go back
+    /// to a restored server since the last call; upload the ones this browser has (SYNC.md §7.3).
     #[wasm_bindgen(js_name = restoringBlobs)]
-    pub fn restoring_blobs(&self) -> String {
+    pub fn restoring_blobs(&mut self) -> String {
         self.0.restoring_blobs()
     }
 

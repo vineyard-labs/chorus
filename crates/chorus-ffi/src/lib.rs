@@ -860,8 +860,8 @@ impl CoreReplica {
         Ok(wrap(self.lock().held_answer(&question))? == "true")
     }
 
-    /// After a `welcome` with `reconcile: true`: the blobs (hashes, JSON array) this device's
-    /// restoring ops name. Upload the ones it has a copy of; the restored server lost newer files.
+    /// After every `welcome` and `caught`: the blobs (hashes, JSON array) named by ops that began to go back
+    /// to a restored server since the last call. Upload the ones it has a copy of; that server lost newer files.
     pub fn restoring_blobs(&self) -> String {
         self.lock().restoring_blobs()
     }

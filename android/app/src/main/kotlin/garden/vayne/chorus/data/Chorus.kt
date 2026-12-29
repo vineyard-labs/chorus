@@ -1273,15 +1273,17 @@ class Chorus private constructor(private val ctx: Context) {
                             typingOffset = frame.getLong("server_time") - System.currentTimeMillis()
                             refreshTypingNames()
                             scheduleFileFill()
-                            if (frame.optBoolean("reconcile")) {
-                                val hashes = JSONArray(r.restoringBlobs())
-                                val localDevice = device
-                                if (localDevice != null && hashes.length() > 0) {
-                                    val names = (0 until hashes.length()).map { hashes.getString(it) }
-                                    scope.launch(Dispatchers.IO) {
-                                        if (Blobs.queueRestore(ctx, localDevice, names) > 0) UploadWork.enqueue(ctx)
-                                    }
-                                }
+                        }
+                    }
+                    // Files a restored server may lack (SYNC §7.3). Restore copies also come later, with a chat
+                    // that is back (D-453); core answers once each time some were added.
+                    if (kind == "welcome" || kind == "caught") {
+                        val hashes = JSONArray(r.restoringBlobs())
+                        val localDevice = device
+                        if (localDevice != null && hashes.length() > 0) {
+                            val names = (0 until hashes.length()).map { hashes.getString(it) }
+                            scope.launch(Dispatchers.IO) {
+                                if (Blobs.queueRestore(ctx, localDevice, names) > 0) UploadWork.enqueue(ctx)
                             }
                         }
                     }

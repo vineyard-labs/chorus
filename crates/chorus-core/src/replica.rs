@@ -91,6 +91,8 @@ pub struct Replica {
     /// is folded again. All it shows is of ops the view depends on ([`held::concerns`]), what the server made of a plan
     /// too.
     held_screen: Option<((bool, bool), String)>,
+    /// The [`MemStore::restore_version`] whose files were asked for ([`Replica::restoring_blobs`]).
+    blobs_asked: u64,
 }
 
 /// What to persist after a call.
@@ -158,6 +160,7 @@ impl Replica {
             held_view: None,
             held_dirty: false,
             held_screen: None,
+            blobs_asked: 0,
         }
     }
 
@@ -311,6 +314,7 @@ impl Replica {
             held_view: None,
             held_dirty,
             held_screen: None,
+            blobs_asked: 0,
         }
     }
 
@@ -919,7 +923,15 @@ impl Replica {
     /// restored or still waiting to be sent. The device re-uploads the ones it has (SYNC.md
     /// §7.3): the server's files are as old as its backup, and a file uploaded to it since (for
     /// an op sent since, or one still queued) is gone.
-    pub fn restoring_blobs(&self) -> Vec<String> {
+    ///
+    /// Asked after every `welcome` and `caught`: it answers once each time restore copies were added, which is
+    /// not only at a reconcile. A chat that comes back (D-453) brings its own later, and an app closed before
+    /// it had queued the files finds the copies in its saved outbox.
+    pub fn restoring_blobs(&mut self) -> Vec<String> {
+        let version = self.store.restore_version;
+        if std::mem::replace(&mut self.blobs_asked, version) == version {
+            return Vec::new();
+        }
         // every unsent record, receipt-bearing restore copies included: a parked copy still names
         // the files the restored server needs before it can take it (D-488)
         let mut v: Vec<String> = [true, false]
