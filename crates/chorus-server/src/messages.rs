@@ -123,8 +123,10 @@ fn page(
     older_than: Option<(i64, &str)>,
     newer_than: Option<(i64, &str)>,
     limit: i64,
+    // where the caller's history starts here, asked once for the request
+    history: Option<i64>,
 ) -> Result<Vec<Value>, DataError> {
-    let readable = message_in_verified_channel_sql();
+    let readable = message_in_verified_channel_sql("?7");
     let (cmp, order) = if newer_than.is_some() {
         ("(m.occurred_at, m.id) > (?4, ?5)", "ASC")
     } else {
@@ -138,7 +140,7 @@ fn page(
     );
     let mut st = conn.prepare(&sql)?;
     let mut items = st
-        .query_map(params![channel, p.account_id, !p.is_device(), t, id, limit], row)?
+        .query_map(params![channel, p.account_id, !p.is_device(), t, id, limit, history], row)?
         .collect::<Result<Vec<_>, _>>()?;
     if order == "DESC" {
         items.reverse();
@@ -153,17 +155,18 @@ pub fn list(conn: &Connection, p: &Principal, channel: &str, q: &Page) -> Result
         return Ok(None);
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 100) as i64;
+    let from = crate::access::item::channel_history_cutoff(conn, &p.account_id, channel)?;
     let items = if let Some(around) = &q.around {
         let Some(m) = one(conn, p, around)?.filter(|m| m["channel_id"] == channel) else { return Ok(None) };
         let at = m["occurred_at"].as_i64().unwrap_or(0);
-        let mut v = page(conn, p, channel, Some((at, around)), None, limit / 2)?;
+        let mut v = page(conn, p, channel, Some((at, around)), None, limit / 2, from)?;
         v.push(m);
-        v.extend(page(conn, p, channel, None, Some((at, around)), limit / 2)?);
+        v.extend(page(conn, p, channel, None, Some((at, around)), limit / 2, from)?);
         v
     } else if let Some(after) = q.after {
-        page(conn, p, channel, None, Some((after, "\u{10FFFF}")), limit)?
+        page(conn, p, channel, None, Some((after, "\u{10FFFF}")), limit, from)?
     } else {
-        page(conn, p, channel, q.before.map(|b| (b, "")), None, limit)?
+        page(conn, p, channel, q.before.map(|b| (b, "")), None, limit, from)?
     };
     let mut items = items;
     crate::access::redact::link_replies(conn, p, &mut items)?;

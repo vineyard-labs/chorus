@@ -626,12 +626,13 @@ pub fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<bool, D
 /// Row-level visibility inside a channel already verified by [`readable_channel_space`] (Hydrogen 6):
 /// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`. G0's row shape
 /// applies before the author shortcut, exactly as in [`message_sql`] (1a review r4 high 6: a page
-/// must not return a row the single-message endpoint hides).
-pub(crate) fn message_in_verified_channel_sql() -> String {
+/// must not return a row the single-message endpoint hides). `cutoff` (SQL) is the channel's
+/// `access::item::channel_history_cutoff`, asked once for the page.
+pub(crate) fn message_in_verified_channel_sql(cutoff: &str) -> String {
     format!(
         "m.deleted_at IS NULL AND {shape}
          AND (m.account_id=?2 OR ({PUBLIC_MESSAGE_SQL} AND {} AND ?3 = 0))",
-        history_sql("?2", "m"),
+        crate::access::item::history_from_sql("?2", "m", cutoff),
         shape = message_row_shape_sql("m"),
     )
 }
@@ -711,6 +712,8 @@ pub struct CurrentView<'a> {
     pub(in crate::access) neighbors: HashMap<(String, bool), Option<String>>,
     pub(in crate::access) audiences: HashMap<String, (bool, bool)>,
     pub(in crate::access) cutoffs: HashMap<String, Option<i64>>,
+    /// Where this reader's history starts in a channel (`access::item::channel_history_cutoff`).
+    pub(in crate::access) histories: HashMap<String, Option<i64>>,
     pub(in crate::access) cards: HashMap<String, Value>,
 }
 
@@ -733,6 +736,7 @@ impl<'a> CurrentView<'a> {
             neighbors: HashMap::new(),
             audiences: HashMap::new(),
             cutoffs: HashMap::new(),
+            histories: HashMap::new(),
             cards: HashMap::new(),
         })
     }
@@ -868,10 +872,10 @@ impl<'a> CurrentView<'a> {
         Ok(ok)
     }
     pub fn message(&mut self, id: &str) -> Result<bool, DataError> {
-        let Some((Some(channel), Some(owner), visibility, at)) = self
+        let Some((Some(channel), Some(owner), visibility, at, received)) = self
             .conn
             .prepare_cached(
-                "SELECT channel_id, account_id, visibility, occurred_at FROM message WHERE id=?1 AND deleted_at IS NULL",
+                "SELECT channel_id, account_id, visibility, occurred_at, received_at FROM message WHERE id=?1 AND deleted_at IS NULL",
             )?
             .query_row([id], |r| {
                 Ok((
@@ -879,6 +883,7 @@ impl<'a> CurrentView<'a> {
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
                 ))
             })
             .optional()?
@@ -898,8 +903,8 @@ impl<'a> CurrentView<'a> {
             return Ok(false);
         }
         // history from before the account joined (D-133)
-        let sql = format!("SELECT {} FROM message m WHERE m.id = ?1", crate::access::item::history_sql("?2", "m"));
-        Ok(self.conn.prepare_cached(&sql)?.query_row(params![id, self.p.account_id], |r| r.get::<_, bool>(0))?)
+        Ok(owner == self.p.account_id
+            || self.history_cutoff(&channel)?.is_some_and(|from| received.unwrap_or(0) >= from))
     }
     /// The D-098 kept-chat rule alone, for a REST read that has already applied the channel's
     /// permissions: a chat kept to some members is visible only while one of them fronts. The same
@@ -999,6 +1004,7 @@ impl<'a> CurrentView<'a> {
             return Ok(None);
         }
         let cutoff = self.cutoff(channel)?;
+        let history = self.history_cutoff(channel)?;
         // Seek on message_channel_time rather than reading the entire channel for dense hits.
         // There is no candidate LIMIT: skip arbitrarily many hidden rows before taking one
         // visible neighbor. Channel/ancestor checks above and row guards match message_inner.
@@ -1008,7 +1014,7 @@ impl<'a> CurrentView<'a> {
              WHERE m.channel_id=?1 AND (m.occurred_at,m.id){op}(?2,?3) AND m.deleted_at IS NULL
                AND (?4=0 OR m.account_id=?5) AND (?6 IS NULL OR m.occurred_at>?6) AND {history}
              ORDER BY m.occurred_at {direction},m.id {direction}",
-            history = crate::access::item::history_sql("?5", "m"),
+            history = crate::access::item::history_from_sql("?5", "m", "?7"),
         );
         let mut st = self.conn.prepare_cached(&sql)?;
         let mut rows = st.query(params![
@@ -1018,6 +1024,7 @@ impl<'a> CurrentView<'a> {
             !self.p.is_device(),
             self.p.account_id,
             cutoff,
+            history,
         ])?;
         let mut id = None;
         while let Some(row) = rows.next()? {

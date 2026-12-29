@@ -138,6 +138,8 @@ const RULES: &[Rule] = &[
             MatchKind::FnDef("message_visible_sql"),
             MatchKind::FnDef("history_sql"),
             MatchKind::FnDef("history_cutoff"),
+            MatchKind::FnDef("channel_history_cutoff"),
+            MatchKind::FnDef("history_from_sql"),
             MatchKind::FnDef("can_sql"),
             MatchKind::FnDef("can_space_sql"),
             MatchKind::FnDef("is_member"),
@@ -310,6 +312,7 @@ const RULES: &[Rule] = &[
             MatchKind::CodeWord("visible_message_sql"),
             MatchKind::CodeWord("history_sql"),
             MatchKind::CodeWord("history_cutoff_sql"),
+            MatchKind::CodeWord("history_from_sql"),
             MatchKind::CodeLineBoth("received_at", "min_at"),
         ],
         allow: &[

@@ -117,6 +117,19 @@ pub(crate) fn history_cutoff(
         .query_row(params![account, space, root], |r| r.get(0))
 }
 
+/// [`history_cutoff`] of a channel or thread, by its own space and recorded root, as [`history_sql`] takes them for a
+/// row there: a reader of many messages of one channel asks it once and gives it to [`history_from_sql`].
+pub(crate) fn channel_history_cutoff(conn: &Connection, account: &str, channel: &str) -> rusqlite::Result<Option<i64>> {
+    let (space, root) = (crate::access::chain::channel_space_sql("?2"), crate::access::chain::recorded_root_sql("?2"));
+    conn.prepare_cached(&format!("SELECT {}", history_cutoff_sql("?1", &space, &root)))?
+        .query_row(params![account, channel], |r| r.get(0))
+}
+
+/// [`history_sql`] for rows `m` of one channel whose [`channel_history_cutoff`] is `cutoff` (SQL; `NULL` fails closed).
+pub(crate) fn history_from_sql(account: &str, m: &str, cutoff: &str) -> String {
+    format!("coalesce(({m}.account_id = {account} OR coalesce({m}.received_at, 0) >= {cutoff}), 0)")
+}
+
 /// The ids among `ids` of messages `account` may not read by the history rule alone. Both known
 /// kinds count: a projected row and a purged tombstone (which still knows its channel and receive
 /// time, D-463); an unknown id is an early reference and passes.
@@ -154,6 +167,15 @@ impl crate::access::read::CurrentView<'_> {
             params![self.p.account_id,channel], |r| r.get(0)).optional()?;
         self.cutoffs.insert(channel.to_string(), cutoff);
         Ok(cutoff)
+    }
+    /// [`channel_history_cutoff`] for this reader, asked once per channel: a page of hits seeks two neighbours each.
+    pub(in crate::access) fn history_cutoff(&mut self, channel: &str) -> Result<Option<i64>, DataError> {
+        if let Some(from) = self.histories.get(channel) {
+            return Ok(*from);
+        }
+        let from = channel_history_cutoff(self.conn, &self.p.account_id, channel)?;
+        self.histories.insert(channel.to_string(), from);
+        Ok(from)
     }
     /// Every chat's `chat_hidden:` cutoff for this reader, by channel id: [`Self::cutoff`] for the
     /// SQL form (`CurrentView::selection`, then `find_message_sql`'s `cutoffs`).

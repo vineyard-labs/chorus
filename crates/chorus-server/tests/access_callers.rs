@@ -15,7 +15,7 @@ use std::path::Path;
 
 use chorus_server::access::{blob, export, notify, read, redact, scope};
 use chorus_server::api_data::Principal;
-use chorus_server::{activity, app, messages, notifier, oplog, receipts, search, spaces};
+use chorus_server::{activity, api_data, app, messages, notifier, oplog, receipts, search, spaces};
 use common::identity::{NOW, World};
 use common::source_scan::{
     block_end, collect_rs_files, is_ident, keyword_at, lex, preceded_by_path, starts_with_at, test_module_ranges,
@@ -1656,4 +1656,144 @@ fn chat_exclude_hard_space_and_thread_inheritance() {
     .unwrap();
     assert_eq!(found["items"].as_array().unwrap().len(), 1);
     i.say(&ia, &home, &chat, &[&ikai], "internal soft write accepted");
+}
+
+/// A page of messages and a search's neighbours ask once where the reader's history starts (D-133, D-454). They show
+/// what the per-message rule shows, on every page and in both directions: for a member with and without `history`, one
+/// who left and came back, a guest with and without it, an outsider and a token; for a message received the very moment
+/// its reader joined, one written early that came late, and in a thread.
+#[test]
+fn a_page_and_a_neighbor_show_what_the_message_rule_shows() {
+    let mut w = World::new();
+    let [alice, bob, carol, dave, erin] = ["alice", "bob", "carol", "dave", "erin"].map(|n| w.account("system", n));
+    let ash = w.member(&alice, "Ash");
+    let birch = w.member(&bob, "Birch");
+    w.legacy_switch(&alice, json!([World::entry("front", &ash)]));
+    let space = w.space(&alice, "shared", "Grove");
+    let scope = format!("space:{space}");
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+    w.join(&alice, &space, &bob);
+    let mut all = vec![w.say(&alice, &space, &open, &[&ash], "first")];
+    all.push(w.say(&bob, &space, &open, &[&birch], "from my first stay"));
+    w.op(&bob, "space.leave", &scope, &space, json!({"account_id": bob}));
+    let early = w.at();
+    all.push(w.say(&alice, &space, &open, &[&ash], "while Bob was away"));
+    let on_the_dot = w.say(&alice, &space, &open, &[&ash], "as they came in");
+    w.join(&alice, &space, &bob);
+    let thread = w.channel(&alice, &space, "thread", "t", json!({"parent_message_id": on_the_dot}));
+    all.push(w.say(&alice, &space, &thread, &[&ash], "in the thread, before the guests"));
+    for (who, allow) in [(&carol, json!(["view"])), (&dave, json!(["view", "history"]))] {
+        let rule = json!({"target_type": "account", "target_id": who, "allow": allow, "deny": []});
+        w.op(&alice, "channel.set_permission", &scope, &open, rule);
+    }
+    let let_in: i64 =
+        w.c.query_row("SELECT max(received_at) FROM op WHERE kind = 'channel.set_permission'", [], |r| r.get(0))
+            .unwrap();
+    let now = w.at();
+    all.push(w.say_late(&alice, &space, &open, &[&ash], "written early, here late", early, now));
+    all.push(w.say(&alice, &space, &open, &[&ash], "last"));
+    all.push(w.say(&alice, &space, &thread, &[&ash], "in the thread, last"));
+    // received the moment Bob joined, and the moment a guest was let in
+    let joined: i64 = w
+        .c
+        .query_row("SELECT joined_at FROM space_member WHERE account_id = ?1 AND space_id = ?2", [&bob, &space], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    w.c.execute("UPDATE message SET received_at = ?2 WHERE id = ?1", rusqlite::params![on_the_dot, joined]).unwrap();
+    let at_the_door = w.say(&alice, &space, &open, &[&ash], "as Dave came in");
+    w.c.execute("UPDATE message SET received_at = ?2 WHERE id = ?1", rusqlite::params![at_the_door, let_in]).unwrap();
+    all.extend([on_the_dot, at_the_door]);
+    let place: BTreeMap<&String, (String, i64)> = all
+        .iter()
+        .map(|m| {
+            let sql = "SELECT channel_id, occurred_at FROM message WHERE id = ?1";
+            (m, w.c.query_row(sql, [m], |r| Ok((r.get(0)?, r.get(1)?))).unwrap())
+        })
+        .collect();
+
+    let mut shown: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for phase in ["history", "no history", "damaged"] {
+        match phase {
+            "no history" => {
+                let rule = json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["history"]});
+                w.op(&alice, "space.set_permission", &scope, &space, rule);
+            }
+            "damaged" => {
+                w.c.execute("UPDATE channel SET root_channel_id = NULL WHERE id = ?1", [&thread]).unwrap();
+            }
+            _ => {}
+        }
+        let accounts = [("alice", &alice), ("bob", &bob), ("carol", &carol), ("dave", &dave), ("erin", &erin)];
+        for (name, who) in accounts {
+            let device = Principal::owner(who);
+            let made = api_data::create_token(&w.c, &device, "t", &["read:messages".into()], 0).unwrap();
+            let token = api_data::principal(&w.c, made["token"].as_str().unwrap(), 0, 0).unwrap();
+            for p in [&device, &token] {
+                for ch in [&open, &thread] {
+                    let case = format!("{phase}, {name}, token {}, thread {}", !p.is_device(), ch == &thread);
+                    let mut here: Vec<&String> = all.iter().filter(|m| place[*m].0 == *ch).collect();
+                    here.sort_by_key(|m| (place[*m].1, (*m).clone()));
+                    let list = |q: messages::Page| -> Vec<String> {
+                        let page = messages::list(&w.c, p, ch, &q).unwrap();
+                        let items = page.map(|v| v["items"].as_array().unwrap().clone()).unwrap_or_default();
+                        items.iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+                    };
+                    let one = |m: &str| messages::one(&w.c, p, m).unwrap().is_some();
+                    let mut view = read::CurrentView::new(&w.c, p).unwrap();
+                    if messages::list(&w.c, p, ch, &messages::Page::default()).unwrap().is_none() {
+                        // no chat to page through: search finds nothing in it, and only the author still opens their
+                        // own message by its id (D-453)
+                        assert!(here.iter().all(|m| !view.message(m).unwrap()), "{case}");
+                        assert!(name == "alice" || here.iter().all(|m| !one(m)), "{case}");
+                        continue;
+                    }
+                    let want: Vec<&String> = here.iter().copied().filter(|m| one(m)).collect();
+                    assert_eq!(list(messages::Page::default()).iter().collect::<Vec<_>>(), want, "{case}: a page");
+                    for (i, m) in want.iter().enumerate() {
+                        let at = place[*m].1;
+                        let q = |around: Option<String>, before, after, limit| messages::Page {
+                            around,
+                            before,
+                            after,
+                            limit: Some(limit),
+                        };
+                        let near = &want[i.saturating_sub(1)..want.len().min(i + 2)];
+                        assert_eq!(
+                            list(q(Some((*m).clone()), None, None, 2)).iter().collect::<Vec<_>>(),
+                            near,
+                            "{case}"
+                        );
+                        let older = &want[i.saturating_sub(1)..i];
+                        assert_eq!(list(q(None, Some(at), None, 1)).iter().collect::<Vec<_>>(), older, "{case}");
+                        let newer = &want[(i + 1).min(want.len())..want.len().min(i + 2)];
+                        assert_eq!(list(q(None, None, Some(at), 1)).iter().collect::<Vec<_>>(), newer, "{case}");
+                    }
+                    let found: Vec<&String> = here.iter().copied().filter(|m| view.message(m).unwrap()).collect();
+                    assert_eq!(found, want, "{case}: found as read");
+                    for (i, m) in found.iter().enumerate() {
+                        let card = view.card(m).unwrap().unwrap();
+                        for (after, next) in [(false, i.checked_sub(1)), (true, Some(i + 1))] {
+                            let next = next.and_then(|n| found.get(n)).map(|m| m.as_str());
+                            // a fresh view: the first one keeps the reverse edges it has found
+                            let mut view = read::CurrentView::new(&w.c, p).unwrap();
+                            let got = view.neighbor(&card, after).unwrap();
+                            let got = got.as_ref().map(|m| m["id"].as_str().unwrap());
+                            assert_eq!(got, next, "{case}: the neighbour, after {after}");
+                        }
+                    }
+                    if p.is_device() {
+                        *shown.entry((phase, name)).or_default() += want.len();
+                    }
+                }
+            }
+        }
+    }
+    // the world does tell the readers apart, or nothing above was tested
+    let count = |phase, name| shown.get(&(phase, name)).copied().unwrap_or(0);
+    let total = all.len();
+    assert_eq!([count("history", "alice"), count("history", "bob"), count("history", "dave")], [total; 3], "{shown:?}");
+    assert!(count("history", "carol") > 0 && count("history", "carol") < count("no history", "bob"), "{shown:?}");
+    assert!(count("no history", "bob") < total && count("no history", "alice") == total, "{shown:?}");
+    assert_eq!(count("history", "erin"), 0, "{shown:?}");
 }
