@@ -871,8 +871,25 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
     (
         "perms.rs",
         "target_hold",
+        "message.restore",
+        |s, _, _, m, _| ("message.restore", in_space(s), m.into(), json!({})),
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
+        "checklist.set",
+        |s, _, me, m, _| {
+            let p = json!({"message_id": m, "member_id": me, "item_id": "i1", "done": true});
+            ("checklist.set", in_space(s), m.into(), p)
+        },
+        true,
+    ),
+    (
+        "perms.rs",
+        "target_hold",
         "handover.ack",
-        |s, _, me, m, _| ("handover.ack", in_space(s), m.into(), json!({"member_id": me})),
+        |s, _, me, m, _| ("handover.ack", in_space(s), m.into(), json!({"message_id": m, "member_id": me})),
         true,
     ),
     (
@@ -893,6 +910,13 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         true,
     ),
     (
+        "perms.rs",
+        "read_target_reachable",
+        "read.set",
+        |s, _, _, m, new| ("read.set", in_space(s), new.into(), json!({"message_id": m, "reader_member_id": ""})),
+        true,
+    ),
+    (
         "polls.rs",
         "vote_denied",
         "poll.vote",
@@ -908,9 +932,52 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
     ),
 ];
 
-/// A message the writer may not see never answers as anything but hidden: public, aside, in a thread, in another
-/// space or in a damaged chat are one answer, and (but for the two exceptions of [`WRITE_ROWS`]) so is an id the
-/// server never saw. For a guest and for a member kept out of the chat.
+/// The same of a post, whose poll is voted on, nudged and closed too.
+const POST_ROWS: &[(&str, &str, &str, NamingWrite)] = &[
+    ("polls.rs", "vote_denied", "poll.vote", |_, _, me, p, _| {
+        ("poll.vote", String::new(), p.into(), json!({"member_id": me, "choices": ["y"]}))
+    }),
+    ("polls.rs", "nudge_denied", "poll.nudge", |_, _, me, p, _| {
+        ("poll.nudge", String::new(), p.into(), json!({"member_ids": [me]}))
+    }),
+    ("polls.rs", "close_denied", "post.poll_close", |_, _, _, p, _| {
+        ("post.poll_close", String::new(), p.into(), json!({}))
+    }),
+    ("visibility.rs", "post_readable", "reaction.add on a post", |s, _, me, p, new| {
+        let payload = json!({"target_type": "post", "target_id": p, "emoji": "heart", "member_id": me});
+        ("reaction.add", in_space(s), new.into(), payload)
+    }),
+    ("visibility.rs", "post_readable", "post.create reply_to", |_, _, me, p, new| {
+        let payload = json!({"kind": "entry", "text": "x", "authors": [me], "visibility": {"mode": "server"},
+                             "reply_to": p});
+        ("post.create", String::new(), new.into(), payload)
+    }),
+];
+
+/// Every kind that names a message has a row, so a new one is judged by this matrix too.
+#[test]
+fn every_kind_that_names_a_message_has_a_write_row() {
+    let rowed: BTreeSet<&str> = WRITE_ROWS.iter().map(|(.., write, _)| write("s", "c", "me", "m", "new").0).collect();
+    let mut w = World::new();
+    let mut op = vote_on(&mut w, "a", "me", "m");
+    op.payload = json!({"message_id": "m", "target_type": "message", "target_id": "m"});
+    let names = |kind: &str| {
+        let mut op = op.clone();
+        op.kind = kind.into();
+        chorus_server::access::subject::of(&op).is_some()
+    };
+    let missing: Vec<&str> = chorus_core::op::CATALOGUE
+        .iter()
+        .map(|s| s.kind)
+        // a tally is the server's own
+        .filter(|k| (names(k) || *k == "channel.create") && !k.ends_with(".poll_tally") && !rowed.contains(k))
+        .collect();
+    assert!(missing.is_empty(), "kinds that name a message without a write row: {missing:?}");
+}
+
+/// A message the writer may not see never answers as anything but hidden: public, aside, a poll, in a thread, in
+/// another space or in a damaged chat are one answer, and (but for the two exceptions of [`WRITE_ROWS`]) so is an id
+/// the server never saw. For a guest and for a member kept out of the chat. A post is judged the same way.
 #[test]
 fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
     let mut f = world();
@@ -937,11 +1004,18 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
     rule(&mut f, &space, &open, &carol, &["view", "send", "react", "pin", "thread"], &[]);
     let in_closed = id_of(&f.messages, "message in #closed");
     let closed_thread = f.w.channel(&alice, &space, "thread", "t", json!({"parent_message_id": in_closed}));
+    let options = json!({"poll": {"options": [{"id": "y", "text": "Yes"}, {"id": "n", "text": "No"}]}});
+    let poll = |f: &mut Fixture, space: &str, ch: &str| {
+        let at = f.w.at();
+        f.w.say_at(&alice, space, ch, &[&a_member], "well?", at, options.clone())
+    };
     let mut hidden = vec![
         ("public", in_closed),
         ("aside", aside(&mut f, &space, &closed)),
+        ("a poll", poll(&mut f, &space, &closed)),
         ("public, in a thread", f.w.say(&alice, &space, &closed_thread, &[&a_member], "deeper")),
         ("aside, in a thread", aside(&mut f, &space, &closed_thread)),
+        ("a poll, in a thread", poll(&mut f, &space, &closed_thread)),
     ];
     // Another space of Alice's: Bob is in it but kept out of its #back, Carol is a guest of its #front only.
     let other = f.w.space(&alice, "shared", "Elsewhere");
@@ -952,22 +1026,73 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
     rule(&mut f, &other, &back, &bob, &[], &["view"]);
     hidden.push(("public, in another space", f.w.say(&alice, &other, &back, &[&a_member], "back")));
     hidden.push(("aside, in another space", aside(&mut f, &other, &back)));
+    hidden.push(("a poll, in another space", poll(&mut f, &other, &back)));
+    // Damaged chats everybody could view if they were whole: the channel row is gone (a restore has not brought it
+    // yet), a thread's parent message is another space's, and a chat has no recorded root.
+    for (what, damage) in [
+        (["public, its channel not here", "aside, its channel not here", "a poll, its channel not here"], "gone"),
+        (["public, its thread torn", "aside, its thread torn", "a poll, its thread torn"], "torn"),
+        (["public, no recorded root", "aside, no recorded root", "a poll, no recorded root"], "unplaced"),
+    ] {
+        let mut ch = f.w.channel(&alice, &space, "text", damage, json!({}));
+        rule(&mut f, &space, &ch, &carol, &["view", "send", "react", "pin", "thread"], &[]);
+        if damage == "torn" {
+            let parent = f.w.say(&alice, &space, &ch, &[&a_member], "torn off");
+            ch = f.w.channel(&alice, &space, "thread", "t", json!({"parent_message_id": parent}));
+        }
+        let said =
+            [f.w.say(&alice, &space, &ch, &[&a_member], "x"), aside(&mut f, &space, &ch), poll(&mut f, &space, &ch)];
+        hidden.extend(what.into_iter().zip(said));
+        let foreign = hidden.iter().find(|(n, _)| *n == "public, in another space").unwrap().1.clone();
+        let done = match damage {
+            "gone" => f.w.c.execute("DELETE FROM channel WHERE id = ?1", [&ch]),
+            "torn" => f.w.c.execute(
+                "UPDATE channel SET parent_message_id = ?2, root_channel_id = NULL, depth = NULL WHERE id = ?1",
+                [&ch, &foreign],
+            ),
+            _ => f.w.c.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL WHERE id = ?1", [&ch]),
+        };
+        assert_eq!(done.unwrap(), 1);
+    }
     let fresh = f.w.id();
+    let mut post = |f: &mut Fixture, extra: serde_json::Value| {
+        let (id, scope) = (f.w.id(), format!("account:{alice}"));
+        let mut p = json!({"kind": "entry", "text": "x", "authors": [a_member], "visibility": {"mode": "private"}});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        f.w.op(&alice, "post.create", &scope, &id, p);
+        id
+    };
+    let posts = [
+        ("private", post(&mut f, json!({}))),
+        ("a private poll", post(&mut f, options.clone())),
+        ("unknown", f.w.id()),
+    ];
 
     let mut wrong = Vec::new();
     for (who, me) in [(&bob, &b_member), (&carol, &c_member)] {
         let guest = who == &carol;
-        for (file, func, surface, write, unknown_too) in WRITE_ROWS {
-            let mut answers: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
+        let of_messages = WRITE_ROWS.iter().map(|(file, func, surface, write, unknown_too)| {
             let mut targets: Vec<(&str, &String)> = hidden.iter().map(|(n, m)| (*n, m)).collect();
             if *unknown_too || (guest && *func == "referenced_message_accessible") {
                 targets.push(("unknown", &fresh));
             }
+            (file, func, surface, write, targets)
+        });
+        let of_posts = POST_ROWS.iter().map(|(file, func, surface, write)| {
+            (file, func, surface, write, posts.iter().map(|(n, p)| (*n, p)).collect::<Vec<_>>())
+        });
+        for (file, func, surface, write, targets) in of_messages.chain(of_posts) {
+            let mut answers: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
             for (name, m) in targets {
                 let new = f.w.id();
                 let (kind, scope, entity, payload) = write(&space, &open, me, m, &new);
                 let scope = if scope.is_empty() { format!("account:{who}") } else { scope };
-                answers.entry(f.w.refusal(who, kind, &scope, &entity, payload)).or_default().push(name);
+                let answer = f.w.refusal(who, kind, &scope, &entity, payload);
+                assert_ne!(
+                    answer.0, "bad_request",
+                    "{surface}: the row's op must be one a device could send: {answer:?}"
+                );
+                answers.entry(answer).or_default().push(name);
             }
             if answers.len() != 1 {
                 let who = if guest { "guest" } else { "member" };
