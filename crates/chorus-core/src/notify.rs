@@ -137,6 +137,11 @@ impl Ceiling {
             None => self.layers.iter().any(|l| l == layer),
         }
     }
+
+    /// Is `sent_today` all the alerts a day may have (§2.12)?
+    pub fn cap_reached(&self, sent_today: u32) -> bool {
+        self.max_per_day.is_some_and(|most| sent_today >= most)
+    }
 }
 
 impl Default for Ceiling {
@@ -950,7 +955,7 @@ pub fn route(r: &RouteIn) -> Route {
     // the ceiling's windows are the system's local time; the follower's own are theirs
     let follower_tz = p.tz_offset_min.unwrap_or(r.tz_offset_min);
     let daily = matches!(p.delivery, Delivery::DigestDaily) || c.digest_only;
-    let over_cap = c.max_per_day.is_some_and(|m| r.sent_today >= m);
+    let over_cap = c.cap_reached(r.sent_today);
     if daily || over_cap || matches!(p.delivery, Delivery::DigestHourly) {
         let at = next_digest(r.due_at, daily || over_cap, &p.digest_time, follower_tz, r.digest_draw);
         return Route::Digest { at };

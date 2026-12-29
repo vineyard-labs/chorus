@@ -2879,7 +2879,13 @@ fn handle(
         }
         return Ok(Vec::new());
     }
-    // held by quiet hours: its time has come
+    // held by quiet hours: its time has come. The cap is asked again, as others may have gone out since it was revealed
+    if ceiling.cap_reached(sent_today(conn, follower, &q.target_account_id, now)?) {
+        let tz = prefs.tz_offset_min.unwrap_or(q.says().1);
+        let at = notify::next_digest(now, true, &prefs.digest_time, tz, digest_draw(follower, &q.target_account_id));
+        hold(conn, id, &mut q, QueueState::Digest, at)?;
+        return Ok(Vec::new());
+    }
     deliver(conn, id, follower, &mut q, now)
 }
 

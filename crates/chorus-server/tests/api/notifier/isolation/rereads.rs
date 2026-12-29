@@ -5,7 +5,13 @@ use super::*;
 
 impl Server {
     /// A switch row of `friend` that nothing here writes.
-    fn odd_row(&self, id: &dyn rusqlite::ToSql, friend: &dyn rusqlite::ToSql, payload: &str, due: &dyn rusqlite::ToSql) {
+    fn odd_row(
+        &self,
+        id: &dyn rusqlite::ToSql,
+        friend: &dyn rusqlite::ToSql,
+        payload: &str,
+        due: &dyn rusqlite::ToSql,
+    ) {
         let sql = "INSERT INTO notification(id, recipient_account_id, kind, payload, created_at, due_at)
                    VALUES (?1, ?2, 'switch', ?3, 1, ?4)";
         self.c.execute(sql, params![id, friend, payload, due]).unwrap();
@@ -75,14 +81,13 @@ fn a_damaged_chat_alert_or_space_view_stops_nobody() {
     for _ in 0..4 {
         s.mention(&club, &b, &c, NOW);
     }
-    let ids: Vec<String> = s
-        .c
-        .prepare("SELECT id FROM notification WHERE kind = 'mention' ORDER BY id")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let ids: Vec<String> =
+        s.c.prepare("SELECT id FROM notification WHERE kind = 'mention' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
     for (set, id) in ["source_op_id = x'ff'", "id = x'ff'", "recipient_account_id = x'ff'"].iter().zip(&ids) {
         s.c.execute(&format!("UPDATE notification SET {set}, due_at = 1 WHERE id = ?1"), [id]).unwrap();
     }
@@ -147,6 +152,30 @@ fn a_success_in_between_starts_the_pause_over() {
     set("TEXT");
     assert!(s.said(&worker.pass(&s.c, due + MINUTE - 1)).is_empty());
     assert_eq!(s.said(&worker.pass(&s.c, due + MINUTE)).len(), 1);
+}
+
+/// Two alerts wait for the end of quiet hours under a cap of one a day: one goes out, the other falls into the
+/// next summary (NOTIFICATIONS.md §2.12).
+#[test]
+fn alerts_held_by_quiet_hours_keep_to_the_daily_cap() {
+    let s = Server::new();
+    let [a, v] = ["a", "v"].map(|name| s.account(name));
+    let of_day = |t: i64| {
+        let minutes = t.div_euclid(MINUTE).rem_euclid(24 * 60);
+        format!("{:02}:{:02}", minutes / 60, minutes % 60)
+    };
+    let quiet = json!({"from": of_day(FIRST - HOUR), "to": of_day(FIRST + 2 * HOUR)});
+    s.follow(&v, &a, json!({"stacking": "sequence", "max_per_day": 1, "quiet_hours": quiet}));
+    s.switch(&a, &[&a.member], NOW);
+    s.switch(&a, &[&s.member(&a.id, "next")], NOW + MINUTE);
+    let mut worker = Worker::default();
+    assert!(s.said(&worker.pass(&s.c, FIRST + 5 * MINUTE)).is_empty());
+    assert_eq!(s.reveals(&a), 2, "both are shown, and their alerts wait");
+    assert_eq!(s.said(&worker.pass(&s.c, FIRST + 2 * HOUR)), [says("v", "a is fronting")]);
+    let summary = s.due(&a);
+    assert!(summary > FIRST + 2 * HOUR);
+    assert!(s.said(&worker.pass(&s.c, summary - 1)).is_empty());
+    assert_eq!(s.said(&worker.pass(&s.c, summary)), [says("v", "next")]);
 }
 
 /// A row that is purged while the pass runs is neither sent nor written into any history again: a
