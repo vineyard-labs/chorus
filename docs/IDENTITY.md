@@ -3747,7 +3747,8 @@ every other point keeps its stated default as the settled rule.
     who joins later sees the space's current revision. Alternative: release on the space's own
     D-160 schedule, as switches are today, so a follower may see a fact in a space before their
     follower view shows it; or project the space view per viewer, at the cost of one row per
-    member.
+    member. **Answered for shared remaps (D-566, owner,
+    2026-12-29): each member of the space sees by their own right.** Other facts keep this rule.
 34. **A blend's parts through a remap**: who may see the blend and how it announces still use
     its recorded parts (their own audiences and policies never move), so a remap can neither
     widen nor narrow it; attributed time splits a part's share evenly among its heirs and

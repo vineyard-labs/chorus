@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 422 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 423 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -443,3 +443,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-563** *(Owner (the goal); Claude Opus 5.6 (the numbers))*: Tests are run by the commit, the task and the batch, and checkouts share the PC (owner…
 - **D-564** *(Owner; Claude Opus 5.6 (proposal), GPT-6.3 Astra (review))*: Merged members count once for reactions, on our own devices only; polls keep counting recorded…
 - **D-565** *(Owner; GPT-6.3 Astra (proposal), Claude Opus 5.6)*: The first version of sharing a remap with friends shares simple names only (owner, 2026-12-29…
+- **D-566** *(Owner; Claude Opus 5.6)*: Who sees a shared remap, in groups and after archiving (owner, 2026-12-29; I3x; adds to D-565…
