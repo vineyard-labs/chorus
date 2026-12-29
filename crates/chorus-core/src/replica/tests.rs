@@ -794,6 +794,7 @@ fn takeover_replays_demoted_parent_before_fresh_reaction() {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     };
     let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
     // both tabs hold M confirmed under the old epoch
@@ -927,6 +928,7 @@ fn a_takeover_never_meets_a_restore_copy() {
                 core_min: String::new(),
                 read_only: None,
                 enabled_caps: Vec::new(),
+                access: Default::default(),
             };
             let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
             let pushed = |frames: &[Frame]| -> Vec<String> {
@@ -1072,6 +1074,7 @@ fn takeover_after_giving_up(how: GiveUp) {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     };
     let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
     let send = |n: u8| NewOp {
@@ -1188,6 +1191,7 @@ fn a_takeover_preserves_dismissed_parents() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
         1000,
     );
@@ -1265,6 +1269,7 @@ fn cancel_held_records_dismissed_parent_with_table_namespace() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
         1000,
     );
@@ -1414,6 +1419,7 @@ fn r9_welcome(scopes: &[String], epoch: &str, reconcile: bool) -> Frame {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     }
 }
 

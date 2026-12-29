@@ -1,0 +1,154 @@
+//! How the reference server hides a chat from an account (D-453, ACCESS §4.5): the behaviour the real
+//! server gets with B2 and B4, for the tests of what a device keeps ([`super::kept`]). Where an op
+//! belongs is worked out here by walking up from it, on purpose apart from the device's own rule.
+
+use super::*;
+
+/// Which chats each account can't view.
+#[derive(Clone, Debug, Default)]
+pub struct Chats {
+    /// account → chat → the last notice of it.
+    notices: BTreeMap<String, BTreeMap<String, AccessNotice>>,
+    /// The account's own words in a chat it lost still go to it, as today's server does until B4.
+    pub own_still_sent: bool,
+}
+
+impl MemServer {
+    /// Take a chat from an account, or give it back: what its connected devices hear of it, in the
+    /// order the server owes them (the notice, then the digest it leads to).
+    pub fn set_view(&mut self, account: &str, scope: &str, chat: &str, on: bool, now: i64) -> Vec<(String, Frame)> {
+        let space = scope.trim_start_matches("space:").to_string();
+        let state = if on { "back" } else { GONE }.to_string();
+        let notice = AccessNotice { channel: chat.into(), space, state, since: now };
+        self.chats.notices.entry(account.into()).or_default().insert(chat.into(), notice.clone());
+        let mut out = Vec::new();
+        for (device, c) in self.conns.iter().filter(|(_, c)| c.account == account) {
+            let AccessNotice { channel, space, state, since } = notice.clone();
+            if c.access {
+                out.push((device.clone(), Frame::Access { channel, space, state, since }));
+            }
+            if c.scopes.contains(scope) {
+                let digest = self.digest_for(account, scope, c.window);
+                out.push((device.clone(), Frame::Caught { scope: scope.into(), to: self.max_seq(scope), digest }));
+            }
+        }
+        out
+    }
+
+    /// The chats an account can't view.
+    pub fn hidden(&self, account: &str) -> BTreeSet<String> {
+        let all = self.chats.notices.get(account).into_iter().flatten();
+        all.filter(|(_, n)| n.state == GONE).map(|(chat, _)| chat.clone()).collect()
+    }
+
+    /// `welcome.access`: every last notice, or after a restore every chat that is lost now.
+    pub(super) fn notices(&self, account: &str, restored: bool) -> Vec<AccessNotice> {
+        let all = self.chats.notices.get(account).into_iter().flat_map(|m| m.values());
+        all.filter(|n| !restored || n.state == GONE).cloned().collect()
+    }
+
+    /// Whether `o` is about a chat `account` can't view, by the chain above it.
+    pub fn about_hidden(&self, account: &str, o: &Op) -> bool {
+        let hidden = self.hidden(account);
+        !hidden.is_empty() && Structure::of(&self.log).above(&hidden, o)
+    }
+
+    /// Whether `o` is about one of the `hidden` chats, as far as the ops in `known` tell.
+    pub fn of_hidden(known: &[Op], hidden: &BTreeSet<String>, o: &Op) -> bool {
+        Structure::of(known).above(hidden, o)
+    }
+
+    /// The ids of the ops `account` is not sent.
+    pub fn unseen(&self, account: &str) -> BTreeSet<String> {
+        let hidden = self.hidden(account);
+        if hidden.is_empty() {
+            return BTreeSet::new();
+        }
+        let map = Structure::of(&self.log);
+        let own = |o: &Op| self.chats.own_still_sent && o.account_id.as_deref() == Some(account);
+        self.log.iter().filter(|o| !own(o) && map.above(&hidden, o)).map(|o| o.id.clone()).collect()
+    }
+
+    /// The digest one of `account`'s devices should have of a scope.
+    pub fn digest_for(&self, account: &str, scope: &str, window: Option<i64>) -> Digest {
+        let unseen = self.unseen(account);
+        let seen = self.scope_ops(scope, 0).filter(|o| !outside_window(o, window) && !unseen.contains(&o.id));
+        Digest::of(seen.map(|o| o.id.as_str()))
+    }
+
+    /// The operator erases an op for good (D-053): its id and place stay, its content goes.
+    pub fn purge(&mut self, id: &str) {
+        let Some(&at) = self.by_id.get(id) else { return };
+        let mut kept = serde_json::json!({"purged": true});
+        for key in op::TOMBSTONE_KEYS {
+            if let Some(v) = self.log[at].payload.get(*key) {
+                kept[*key] = v.clone();
+            }
+        }
+        self.log[at].payload = kept;
+    }
+}
+
+/// What the log says is where.
+#[derive(Default)]
+struct Structure<'a> {
+    chat_of: HashMap<&'a str, &'a str>,
+    parent_of: HashMap<&'a str, &'a str>,
+    carriers: HashMap<&'a str, Vec<&'a str>>,
+}
+
+fn text<'a>(o: &'a Op, key: &str) -> Option<&'a str> {
+    o.payload.get(key).and_then(serde_json::Value::as_str)
+}
+
+impl<'a> Structure<'a> {
+    fn of(log: &'a [Op]) -> Self {
+        let mut s = Structure::default();
+        for o in log {
+            let Some(id) = o.entity() else { continue };
+            match o.kind.as_str() {
+                "message.send" | "message.forward" => {
+                    s.chat_of.extend(text(o, "channel_id").map(|c| (id, c)));
+                    for file in o.payload["attachments"].as_array().into_iter().flatten().filter_map(|a| a.as_str()) {
+                        s.carriers.entry(file).or_default().push(id);
+                    }
+                }
+                "channel.create" => s.parent_of.extend(text(o, "parent_message_id").map(|m| (id, m))),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// Whether this chat, or one above it, is hidden.
+    fn chat_hidden(&self, hidden: &BTreeSet<String>, chat: &str) -> bool {
+        let mut chat = chat;
+        for _ in 0..1000 {
+            if hidden.contains(chat) {
+                return true;
+            }
+            let above = self.parent_of.get(chat).and_then(|m| self.chat_of.get(m));
+            let Some(above) = above else { return false };
+            chat = above;
+        }
+        true
+    }
+
+    fn above(&self, hidden: &BTreeSet<String>, o: &Op) -> bool {
+        if !o.scope.starts_with("space:") {
+            return false;
+        }
+        let message = |m: &str| self.chat_of.get(m).is_some_and(|c| self.chat_hidden(hidden, c));
+        if o.kind.starts_with("attachment.") {
+            // a file goes with the messages that carry it
+            let carriers = o.entity().and_then(|f| self.carriers.get(f));
+            return carriers.is_some_and(|all| all.iter().all(|m| message(m)));
+        }
+        if o.kind.starts_with("channel.") {
+            return o.entity().is_some_and(|c| self.chat_hidden(hidden, c))
+                || text(o, "parent_message_id").is_some_and(message);
+        }
+        text(o, "channel_id").is_some_and(|c| self.chat_hidden(hidden, c))
+            || op::message_subject(o).is_some_and(message)
+    }
+}

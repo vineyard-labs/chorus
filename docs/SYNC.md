@@ -302,6 +302,8 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
  "read_only":"suspended",   // optional: absent when the account may write; "upgrade_required" wins
  "enabled_caps":["ident2","ident4","seal1"]}   // optional: sorted exact names the release enables (D-536);
                                                 // absent on an older server means [] (never a release fallback)
+// and, only for a device that stated `access1` (D-453, §6.5 "A lost chat"):
+// "access":[{"channel":"…","space":"…","state":"gone","since":1789999000000}]
 
 // C→S: outbox, in creation order, ≤ 500 ops (BATCH_OPS) or 1 MiB of encoded ops (BATCH_BYTES) per
 // batch; a unit (§6.5) heavier than that goes alone; nothing over MESSAGE_MAX_BYTES (8 MiB) is read
@@ -329,6 +331,10 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
 
 // S→C when membership changes
 {"t":"scope","add":["space:…"],"remove":["space:…"]}
+
+// S→C, only to a device that stated `access1` (D-453, §6.5 "A lost chat"): the account may no longer
+// view this channel or thread ("gone"), or may again ("back")
+{"t":"access","channel":"…","space":"…","state":"gone","since":1790000000000}
 
 // C→S: ephemeral composer activity; null = unsigned/account speaker
 {"t":"typing","channel":"…","member":null,"audience":"all","state":"start"}
@@ -932,6 +938,53 @@ may read, and an account resumed later gets its queued writes accepted on the ne
 answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspended`; exporting stays
 possible (D-167: read and export, no writes).
 
+**A lost chat (D-453, ACCESS §4.5).** A chat this account can no longer view is hidden on the device and
+kept, never deleted. *Today no server sends the notice and no app states `access1`, so nothing of this
+happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
+- **What is lost.** The newest `since` of a chat counts, in whatever order the notices come; the last one of
+  each chat is saved with the metadata (`MemStore::access`). Lost with a chat are its messages, everything
+  about them, the files only they carry, and every thread under them at any depth, named or not (`Lost`,
+  the one answer to "is this op of a lost chat"). A message can come after what names it (an edit, a thread,
+  its file), as one's own words do from a server that still sends them: what is lost is then worked out
+  again before anything is shown or swept (`look_again`).
+- **Where it goes.** Confirmed ops of it move to `MemStore::kept`, before anything of the frame is swept or
+  forgotten. Nothing that reads the stored ops meets them: not the projection, search or unread counts, not
+  the digest, a sweep, a window trim or a lost space. On the disk a kept op is its ordinary row with the
+  `seq` negated, saved in the transaction every change is saved in, so neither host's storage changed and
+  sign-out and erasing clear it with the rest. `seq` 0 says that the server was restored since, so it may
+  not have the op. A kept row whose `seq` is still positive is one the server goes on sending (the account's
+  own words, until the server hides those too): hidden, and counted in the digest as the server counts it.
+  After a `back` it is counted no more, so the repair brings its copy too.
+- **Unsent words stay in the outbox**, out of view with the chat, and the server answers them like any
+  other. A copy accepted just as the chat went is kept with it.
+- **How it comes back.** `back` puts nothing into view: it asks for one digest check, the check finds the
+  difference, and the repair brings the server's copies, each of which replaces a kept one. So what was
+  erased for good meanwhile never shows again, and what changed is as the server has it now. Once the
+  digests agree **on a check made after the `back`**, kept rows the server did not send are let go, as every
+  sweep does. After a restore of the server, those it may lack go to it as restore copies instead (§7.3).
+  That can open a restore window in the middle of a connection, while another scope is being repaired: the
+  check each remembered scope gets when it closes (D-467) is made for that one too, or its repair, whose
+  answer the window put aside, would never end.
+- **A restored server** (`reconcile`) sends its whole list of lost chats in the welcome, and a chat not on it
+  is not lost. Nothing of a hidden chat is pushed to it before the chat is back.
+- **Order the server owes:** `gone` before the `caught` that no longer counts the chat and before the
+  `scope` that removes its space; `back` after neither. In `welcome` the list comes first by itself.
+- **Older and newer apps.** A core from before this stops at a frame type it does not know, so `access` goes
+  only to a device that stated `access1`; it ignores `welcome.access`. A store from before opens as it was.
+  An older app that opens a newer store reads kept rows as ordinary confirmed ones: it shows them until its
+  next check, which sweeps them, as it always did with a lost chat; it never sends one.
+- **Limits.** What an app deleted before it could keep is not on the device any more; only the catch-up after
+  a `back` brings it. An op whose message the device does not hold (an edit, on a windowed replica) names
+  no chat, so it is swept as before and sent again after `back`; so is a file whose only message was
+  written into the lost chat later. A purge by the operator (D-053) rewrites
+  an op in place under its old `seq`, which no device that already has the op is told of, hidden or not:
+  a kept copy then stays on the disk, out of view, until the chat is back and the check above lets it go.
+
+Tests: `sync/kept/tests.rs` (`no_order_of_what_can_happen_loses_a_word`,
+`what_was_erased_never_comes_back_into_view`, `lost_and_back_at_any_moment_of_a_repair`), the simulator
+(§9.2, `replicas_converge_with_lost_chats`), and `fixtures/sync/access.json` over each host's own storage
+(`web/src/lib/sync/access.test.ts`, Android's `LostChatTest`).
+
 **After an update (`upgrade_required`, IDENTITY §11.2, D-185, D-528).** A `welcome` without
 `read_only` says this device states everything its account needs. The engine then drops the refusals
 whose code is `upgrade_required`, and only those, puts their ops back in the outbox in `(HLC, id)`
@@ -1246,7 +1299,7 @@ closes the window with `reconcile-close` or `POST /admin/reconcile/close`.
 ```
 
 Areas: `hlc`, `time`, `lww`, `set`, `groups_cycle`, `front`, `review`, `text_entities` (`fixtures/text/`, headings: `headings_*`, D-134),
-`speaker_parse`, `feed_query`, `visibility`, `digest`, `poll` (D-081/D-086; test-only helper
+`speaker_parse`, `feed_query`, `visibility`, `digest`, `sync` (D-453: what a server sends around a lost chat, step by step, what the device answers, shows and stores; `fixtures/sync/README.md`), `poll` (D-081/D-086; test-only helper
 adapters documented in `fixtures/poll/README.md`), `search` (message search: the web's word
 index runs these too, `web/src/lib/search.test.ts`). `ticks` (D-131: `ticks_for` and `ticks_upto`; the web and Android clients call the same core). `member_state` (D-138/D-159/D-527: reading a member's state, clear on leave, the shared part, and `validate_op` for its pref; test-only adapters in `fixtures/member_state/README.md`; the web and Android state readers run the `parse_*` and `clear_on_leave_*` vectors, and the `last_leaves_*` ones through a replica). `perms` (D-133: `space_perms`, the permission rule with channel and space levels; the clients call the same core through wasm/UniFFI). `welcome_caps` (D-536: the welcome `enabled_caps` acknowledgement and the exact-name writer gate; `fixtures/welcome_caps/README.md`). `handover` (D-132: `handover_view`, delivery at the next switch, unread, checklist and "last fronted"; `fixtures/handover/README.md`), and `text/hashtags.json` (`note_tags`, Notes' tag chips); the clients call the same core through wasm/UniFFI. Rust runs all of them in CI. Any non-Rust
 reimplementation must run them too.
@@ -1263,6 +1316,10 @@ A deterministic, seeded simulator in `chorus-core` tests (proptest):
   `scope` frame): the second account joins and leaves the shared space and gains and loses the
   first account's internal space (like a guest). `MemServer` has no channel permissions; the
   end-to-end chaos test (§9.3) covers those against the real rule.
+- In a second run of the same seeds, channels and threads lost and given back at any moment
+  (`MemServer::set_view`, D-453), with and without the account's own words still sent: the phone must hold
+  at every step every op it ever held and show none of a chat it knows it lost, digests agree while
+  chats are hidden, and once all are back nothing is hidden and everything above holds.
 - Random network: partitions, drops mid-batch, duplicated and reordered delivery, server restarts,
   one "restore from backup" event.
 - At quiescence assert: every device's projection for each scope it holds == server projection

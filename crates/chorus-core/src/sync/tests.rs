@@ -80,6 +80,7 @@ fn live(store: &mut MemStore) -> ClientEngine {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
     );
     engine
@@ -1029,6 +1030,7 @@ fn welcome_over(store: &mut MemStore) -> (ClientEngine, Vec<Frame>) {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
     );
     (engine, out)
@@ -1193,6 +1195,7 @@ fn welcome(store: &mut MemStore) -> Frame {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     }
 }
 
@@ -1825,6 +1828,7 @@ fn a_welcome_says_when_the_account_may_not_write() {
         core_min: "0.1.0".into(),
         read_only: read_only.map(str::to_string),
         enabled_caps: Vec::new(),
+        access: Default::default(),
     };
     let json = serde_json::to_value(welcome(None)).unwrap();
     assert!(json.get("read_only").is_none(), "absent when writes are allowed: {json}");
@@ -2586,6 +2590,7 @@ fn a_mismatch_that_never_settles_stops_repairing_on_this_connection() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
     );
     let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: other });
@@ -2664,6 +2669,7 @@ fn a_lost_scope_takes_its_restoring_copies_along() {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     };
     let out = engine.on_frame(&mut store, welcome(true));
     let pushed: Vec<(String, Vec<Op>)> = out
@@ -2760,6 +2766,7 @@ fn recheck_asks_for_every_scope_from_its_cursor_once_live() {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     };
     engine.on_frame(&mut store, welcome);
     assert!(engine.recheck(&store).is_empty(), "not beside the catch-up the welcome promised");
@@ -2799,6 +2806,7 @@ fn unknown_parent_stops_retrying_once_creating_op_was_rejected() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
     );
     let entity = crate::id::new_id(10, [9; 10]);
@@ -2867,6 +2875,7 @@ fn live_engine(store: &mut MemStore) -> ClientEngine {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
     );
     engine
@@ -2986,6 +2995,7 @@ fn unknown_parent_stops_after_hold_cap_and_after_parent_dismissed() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
     );
     // 1. Orphan edit whose parent never arrives must move to `rejected` (Sync issues) after hold cap.
@@ -3039,6 +3049,7 @@ fn unknown_parent_stops_after_hold_cap_and_after_parent_dismissed() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
         1000,
     );

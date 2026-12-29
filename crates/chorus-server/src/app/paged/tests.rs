@@ -232,6 +232,7 @@ fn check(s: &AppState, scopes: Vec<String>, frames: Vec<Frame>, window: Option<i
             core_min: "0.1.0".into(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
     );
     let mut cursors = BTreeMap::new();

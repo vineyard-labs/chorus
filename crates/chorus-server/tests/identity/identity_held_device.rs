@@ -70,6 +70,7 @@ fn welcome(account: &str, epoch: &str, reconcile: bool) -> Frame {
         core_min: "0".into(),
         read_only: None,
         enabled_caps: vec![CAP_IDENT3.into()],
+        access: Default::default(),
     }
 }
 

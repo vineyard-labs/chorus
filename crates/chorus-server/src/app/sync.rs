@@ -1366,6 +1366,7 @@ fn hello_start(
                 core_min: "0.1.0".into(),
                 read_only: read_only.clone(),
                 enabled_caps: enabled_caps.clone(),
+                access: Default::default(),
             },
         );
         send_held_evidence(queue, &conn, &who.account_id, &server_epoch, &h.caps)?;
@@ -1391,6 +1392,7 @@ fn hello_start(
             core_min: "0.1.0".into(),
             read_only: read_only.clone(),
             enabled_caps: enabled_caps.clone(),
+            access: Default::default(),
         },
     );
     send_held_evidence(queue, &conn, &who.account_id, &server_epoch, &h.caps)?;

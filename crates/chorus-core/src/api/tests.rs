@@ -320,6 +320,7 @@ fn raw_ops_retention_keeps_canonical_bytes_after_demotion() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
         10_001,
     );
@@ -914,6 +915,7 @@ fn reconcile_welcome(scope: &str) -> Frame {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     }
 }
 

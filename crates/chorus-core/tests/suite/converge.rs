@@ -6,6 +6,9 @@
 //! ops of every merge kind, including invalid and forbidden ones. At quiescence every replica
 //! must hold exactly the server's ops and project to exactly the server's state.
 //!
+//! [`replicas_converge_with_lost_chats`] is the same with chats taken from an account and given back at
+//! any moment (D-453): a device keeps and hides what it holds of one, and never stops holding it.
+//!
 //! `CHORUS_SIM_SEEDS=10000 cargo test -p chorus-core --test converge --release` for a long run.
 //! A failing seed is printed; rerun it alone with `CHORUS_SIM_SEED=<n>`.
 
@@ -16,7 +19,9 @@ use chorus_core::id::new_id;
 use chorus_core::model;
 use chorus_core::op::Op;
 use chorus_core::projector::Projector;
-use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemServer, MemStore, outside_window};
+use chorus_core::sync::{
+    CAP_ACCESS1, ClientEngine, ClientStore, ClockReading, Frame, MemServer, MemStore, outside_window,
+};
 use chorus_core::time::TimeSource;
 use serde_json::{Value, json};
 
@@ -59,6 +64,10 @@ struct Device {
     created: Vec<(String, String)>,
     /// Follows the store only through `touched` ids, like the apps (projector.rs).
     projector: Projector,
+    /// Every confirmed op it ever held, while chats come and go.
+    ever: BTreeSet<String>,
+    /// Those it let go of because it could not tell that they were of a lost chat.
+    untold: BTreeSet<String>,
 }
 
 fn first_diff(a: &Value, b: &Value, path: &str) -> String {
@@ -77,6 +86,38 @@ fn first_diff(a: &Value, b: &Value, path: &str) -> String {
 }
 
 impl Device {
+    /// It still holds every op it ever held, and shows none of a chat it knows it lost. An op may go only
+    /// while the server does not send it, and if nothing the device holds at that moment tells that it is of
+    /// a lost chat: a file whose one message was written into that chat later, for example.
+    fn check_kept(&mut self, server: &MemServer, account: &str) -> Result<(), String> {
+        let (ops, kept) = (&self.store.ops, &self.store.kept);
+        let missing = |id: &&String| !ops.contains_key(*id) && !kept.contains_key(*id);
+        self.untold.retain(|id| missing(&id));
+        let new: Vec<&String> = self.ever.iter().filter(missing).filter(|id| !self.untold.contains(*id)).collect();
+        if !new.is_empty() {
+            let held: Vec<Op> = ops.values().chain(kept.values()).map(|r| r.op().clone()).collect();
+            let gone =
+                self.store.access.iter().filter(|(_, since)| **since > 0).map(|(chat, _)| chat.clone()).collect();
+            for id in new {
+                let Some(o) = server.log.iter().find(|o| &o.id == id) else {
+                    return Err(format!("{}: {id} is gone from the device, and the server has none", self.name));
+                };
+                if !server.unseen(account).contains(id) || MemServer::of_hidden(&held, &gone, o) {
+                    return Err(format!("{}: {} {id} is gone from the device: {}", self.name, o.kind, o.payload));
+                }
+                self.untold.insert(id.clone());
+            }
+        }
+        self.ever.extend(self.store.confirmed().map(|o| o.id.clone()));
+        let gone: BTreeSet<&str> =
+            self.store.access.iter().filter(|(_, since)| **since > 0).map(|(chat, _)| chat.as_str()).collect();
+        let of_lost = |o: &&Op| o.payload["channel_id"].as_str().is_some_and(|c| gone.contains(c));
+        match self.store.visible().find(of_lost) {
+            Some(o) => Err(format!("{}: {} {} shows, and its chat is lost", self.name, o.kind, o.id)),
+            None => Ok(()),
+        }
+    }
+
     /// Update the incremental projection from touched ids and, when asked, check it against
     /// the reference projection of the same visible ops.
     fn check_projector(&mut self, compare: bool) -> Result<(), String> {
@@ -128,6 +169,8 @@ struct World {
     scope_changes: usize,
     /// (account index, scope) pairs taken away at some point
     revoked: BTreeSet<(usize, String)>,
+    /// Chats come and go too (D-453).
+    chats: bool,
 }
 
 fn scope_for(o: &Op) -> String {
@@ -135,7 +178,7 @@ fn scope_for(o: &Op) -> String {
 }
 
 impl World {
-    fn new(seed: u64) -> World {
+    fn new(seed: u64, chats: bool) -> World {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let id = |rng: &mut Rng| new_id(1_700_000_000_000, rng.bytes10());
         let acct_a = id(&mut rng);
@@ -168,6 +211,9 @@ impl World {
             if name == "a-desk" {
                 engine.window = Some(1_790_000_000_000 + 20 * 60_000);
             }
+            if chats {
+                engine.caps = vec![CAP_ACCESS1.into()];
+            }
             devices.push(Device {
                 name: name.into(),
                 account,
@@ -181,6 +227,8 @@ impl World {
                 to_device: VecDeque::new(),
                 created: Vec::new(),
                 projector: Projector::new(),
+                ever: BTreeSet::new(),
+                untold: BTreeSet::new(),
             });
         }
         World {
@@ -200,6 +248,7 @@ impl World {
             accounts: vec![acct_a, acct_b],
             scope_changes: 0,
             revoked: BTreeSet::new(),
+            chats,
         }
     }
 
@@ -617,7 +666,8 @@ impl World {
         self.now += self.rng.below(5_000) as i64;
         let n = self.devices.len() as u64;
         let d = self.rng.below(n) as usize;
-        match self.rng.below(103) {
+        match self.rng.below(if self.chats { 109 } else { 103 }) {
+            103.. => self.change_view(),
             100..=102 => self.change_access(),
             0..=29 => {
                 let op = self.make_op(d);
@@ -661,6 +711,12 @@ impl World {
                     }
                     let keep = self.rng.below(self.server.log.len() as u64) as usize;
                     self.server.restore(keep);
+                    if self.chats && self.rng.chance(50) {
+                        // the backup is from before any chat was lost
+                        let own_still_sent = self.server.chats.own_still_sent;
+                        self.server.chats = Default::default();
+                        self.server.chats.own_still_sent = own_still_sent;
+                    }
                     self.restored = true;
                 }
             }
@@ -677,7 +733,34 @@ impl World {
         if !on {
             self.revoked.insert((1, scope.clone()));
         }
-        for (dest, frame) in self.server.set_access(&b, &scope, on) {
+        let out = self.server.set_access(&b, &scope, on);
+        self.send(out);
+    }
+
+    /// An account loses a chat or a thread, or gets one back, while its devices may be connected.
+    fn change_view(&mut self) {
+        let account = self.rng.below(2) as usize;
+        let scope = self.scopes[account][1 + self.rng.below(2) as usize].clone();
+        let account = self.accounts[account].clone();
+        let chat = self.channel_in(&scope);
+        let on = self.server.hidden(&account).contains(&chat);
+        let out = self.server.set_view(&account, &scope, &chat, on, self.now);
+        self.send(out);
+    }
+
+    fn all_chats_back(&mut self) {
+        for account in self.accounts.clone() {
+            for chat in self.server.hidden(&account) {
+                let scope = self.pools.channels.iter().find(|(_, c)| c.contains(&chat)).map(|(s, _)| s.clone());
+                self.now += 1;
+                let out = self.server.set_view(&account, &scope.unwrap_or_default(), &chat, true, self.now);
+                self.send(out);
+            }
+        }
+    }
+
+    fn send(&mut self, out: Vec<(String, Frame)>) {
+        for (dest, frame) in out {
             if let Some(dd) = self.devices.iter_mut().find(|x| x.engine.device_id == dest)
                 && dd.connected
             {
@@ -708,15 +791,65 @@ impl World {
     }
 }
 
-fn run(seed: u64, steps: usize) -> Result<(), String> {
-    let mut w = World::new(seed);
+fn run(seed: u64, steps: usize, chats: bool) -> Result<(), String> {
+    let mut w = World::new(seed, chats);
+    w.server.chats.own_still_sent = chats && seed.is_multiple_of(2);
     for i in 0..steps {
         w.step();
         for dev in &mut w.devices {
             dev.check_projector(i % 7 == 0)?;
         }
+        if chats {
+            // the others lose more: a window, and spaces
+            w.devices[0].check_kept(&w.server, &w.accounts[0])?;
+        }
     }
     w.quiesce();
+    if chats {
+        // a write may change which ops an account sees (a file's only message goes to a lost chat); the next
+        // check finds that, here the one of a new connection
+        for d in 0..w.devices.len() {
+            w.disconnect(d);
+        }
+        w.quiesce();
+        w.devices[0].check_kept(&w.server, &w.accounts[0])?;
+        for dev in &w.devices {
+            let account = &w.accounts[dev.account];
+            for s in &w.server.access[account] {
+                if dev.store.digest(s) != w.server.digest_for(account, s, dev.engine.window) {
+                    let unseen = w.server.unseen(account);
+                    let log = w.server.log.iter().filter(|o| &o.scope == s && !unseen.contains(&o.id));
+                    let theirs: BTreeSet<&str> =
+                        log.filter(|o| !outside_window(o, dev.engine.window)).map(|o| o.id.as_str()).collect();
+                    let held = dev.store.ops.values().chain(dev.store.kept.values());
+                    let counted = held.filter(|o| &o.scope == s && o.seq.is_some_and(|n| n > 0));
+                    let mine: BTreeSet<&str> = counted.map(|o| o.id.as_str()).collect();
+                    let kind = |id: &&str| {
+                        w.server.log.iter().find(|o| o.id == *id).map(|o| (o.kind.clone(), o.payload.clone()))
+                    };
+                    let missing: Vec<_> = theirs.difference(&mine).take(3).map(kind).collect();
+                    let extra: Vec<_> = mine.difference(&theirs).take(3).map(kind).collect();
+                    return Err(format!(
+                        "{}: digest differs for {s} with chats lost: missing {missing:?} extra {extra:?} repairing {:?}",
+                        dev.name,
+                        dev.engine.repairing()
+                    ));
+                }
+            }
+        }
+        w.all_chats_back();
+        w.quiesce();
+        w.devices[0].check_kept(&w.server, &w.accounts[0])?;
+        if let Some(id) = w.devices[0].untold.first() {
+            return Err(format!("a-phone: {id} did not come back"));
+        }
+        for dev in &w.devices {
+            let left = dev.store.kept.values().find(|o| w.server.access[&w.accounts[dev.account]].contains(&o.scope));
+            if let Some(o) = left {
+                return Err(format!("{}: {} {} is still hidden", dev.name, o.kind, o.id));
+            }
+        }
+    }
     for dev in &mut w.devices {
         dev.check_projector(true)?;
     }
@@ -842,9 +975,23 @@ fn run(seed: u64, steps: usize) -> Result<(), String> {
 
 #[test]
 fn replicas_converge() {
+    seeds(false);
+}
+
+#[test]
+fn replicas_converge_with_lost_chats() {
+    seeds(true);
+}
+
+/// How long a seed runs: the same alone as among the others.
+fn steps(seed: u64) -> usize {
+    200 + (seed as usize * 37) % 900
+}
+
+fn seeds(chats: bool) {
     if let Ok(seed) = std::env::var("CHORUS_SIM_SEED") {
         let seed: u64 = seed.parse().unwrap_or(1);
-        if let Err(e) = run(seed, 800) {
+        if let Err(e) = run(seed, steps(seed), chats) {
             panic!("seed {seed}: {e}");
         }
         return;
@@ -867,8 +1014,7 @@ fn replicas_converge() {
                     if seed > seeds {
                         break;
                     }
-                    let steps = 200 + (seed as usize * 37) % 900;
-                    if let Err(e) = run(seed, steps) {
+                    if let Err(e) = run(seed, steps(seed), chats) {
                         let mut guard = failures.lock().unwrap_or_else(|p| p.into_inner());
                         if guard.len() < 5 {
                             guard.push((seed, format!("seed {seed}: {e}")));

@@ -1,0 +1,338 @@
+//! Chats this account lost sight of (D-453, SYNC §6.5 "A lost chat"): what the device holds of one is
+//! kept and hidden, never deleted, until the server says the chat is back and sends it again.
+//!
+//! - **Which chats.** The server's notices ([`AccessNotice`], in `welcome` and live), saved with the
+//!   metadata ([`MemStore::access`]). The newest `since` of a chat counts, in whatever order they come.
+//! - **Which ops.** [`Lost`]: everything about a lost chat, its messages and their files, and every
+//!   thread under them at any depth.
+//! - **Where.** [`MemStore::kept`], apart from [`MemStore::ops`], so no reader of stored ops (the
+//!   projection, search, unread counts, digests, a sweep, a lost scope) can meet one. On the disk a
+//!   kept row is an ordinary row with its `seq` negated: rows and metadata go in the save they always
+//!   went in, and nothing is added to either host's storage. `0` says that the server was restored
+//!   meanwhile, so it may not have the op any more. A kept row with a real `seq` is one the server
+//!   still sends (one's own words, from a server that does not hide those yet): hidden, but counted.
+//! - **How one comes back.** Only as the server's own copy: a kept body is never put back into view by
+//!   itself, so what was erased meanwhile stays erased. Once the digests agree again, what the server
+//!   did not send is let go, as any sweep does, or, after a restore, offered to it as a restore copy.
+
+use super::*;
+use serde_json::Value;
+
+/// The capability of a device that keeps and hides a chat it lost, and says so (D-453): the server
+/// sends `access` notices only to a device that stated it. No host states it before it shows them.
+pub const CAP_ACCESS1: &str = "access1";
+
+/// [`AccessNotice::state`]: the account may no longer view the chat.
+pub const GONE: &str = "gone";
+
+/// "This account can (no longer) view this chat, since then" (ACCESS §4.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessNotice {
+    /// A channel or a thread. Threads under a lost chat are lost with it, named or not.
+    pub channel: String,
+    pub space: String,
+    /// `gone` or `back`.
+    pub state: String,
+    pub since: i64,
+}
+
+/// `welcome.access`, as it came: read when it is used. (Read and written as a [`Value`], whose code every
+/// client has already: a derive of the list cost the web core more than all the rules below.)
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccessNotices(Value);
+
+impl From<Vec<AccessNotice>> for AccessNotices {
+    fn from(list: Vec<AccessNotice>) -> Self {
+        let one = |n: AccessNotice| serde_json::json!({"channel": n.channel, "space": n.space, "state": n.state, "since": n.since});
+        AccessNotices(if list.is_empty() { Value::Null } else { list.into_iter().map(one).collect() })
+    }
+}
+
+impl AccessNotices {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_null()
+    }
+
+    /// The notices that say everything one must; any other is not one.
+    pub fn list(&self) -> Vec<AccessNotice> {
+        let mut out = Vec::new();
+        for n in self.0.as_array().into_iter().flatten() {
+            let text = |key: &str| n.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+            let since = n.get("since").and_then(Value::as_i64).unwrap_or(0);
+            let n = AccessNotice { channel: text("channel"), space: text("space"), state: text("state"), since };
+            if since > 0 && !n.channel.is_empty() && !n.state.is_empty() {
+                out.push(n);
+            }
+        }
+        out
+    }
+}
+
+/// What belongs to the lost chats, to place an op without walking the log.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lost {
+    /// Channels and threads. Apart from `items`: a thread may have its parent message's id.
+    channels: BTreeSet<String>,
+    /// Their messages, and the files those carry.
+    items: BTreeSet<String>,
+    /// The files that messages in view carry: never lost, whatever else carries them.
+    shown: BTreeSet<String>,
+    /// It changed since the view was last brought up to date ([`MemStore::touch_unsent`]).
+    changed: bool,
+    /// An op came that changes whether others, held already, are lost ([`MemStore::look_again`]).
+    late: bool,
+}
+
+fn sends(o: &Op) -> bool {
+    matches!(o.kind.as_str(), "message.send" | "message.forward")
+}
+
+fn confirmed(r: &Record) -> bool {
+    r.seq.is_some_and(|s| s > 0)
+}
+
+/// The ids of the rows `want` picks. (One walk for every caller, and `dyn`: each its own cost the web core
+/// 300 bytes.)
+pub(super) fn pick(rows: &BTreeMap<String, Record>, want: &dyn Fn(&Record) -> bool) -> Vec<String> {
+    rows.values().filter(|r| want(r)).map(|r| r.id.clone()).collect()
+}
+
+impl Lost {
+    /// Whether `o` is about a lost chat.
+    pub(crate) fn has(&self, o: &Op) -> bool {
+        if self.channels.is_empty() || !o.scope.starts_with("space:") {
+            return false;
+        }
+        let named = |set: &BTreeSet<String>, id: Option<&str>| id.is_some_and(|id| set.contains(id));
+        let key = |key: &str| o.payload.get(key).and_then(Value::as_str);
+        if o.kind.starts_with("channel.") {
+            return named(&self.channels, o.entity()) || named(&self.items, key("parent_message_id"));
+        }
+        if o.kind.starts_with("attachment.") {
+            return self.carried(o) && !named(&self.shown, o.entity());
+        }
+        named(&self.channels, key("channel_id")) || named(&self.items, op::message_subject(o))
+    }
+
+    /// Whether `o` is of a file that a lost message carries, whatever else does.
+    fn carried(&self, o: &Op) -> bool {
+        o.kind.starts_with("attachment.") && o.entity().is_some_and(|id| self.items.contains(id))
+    }
+
+    /// Remember what a lost op makes, so that what names it is lost too. Whether that was news.
+    fn grow(&mut self, o: &Op) -> bool {
+        let set = match o.kind.as_str() {
+            "channel.create" => &mut self.channels,
+            _ if sends(o) => &mut self.items,
+            _ => return false,
+        };
+        let news = o.entity().is_some_and(|id| set.insert(id.into()));
+        self.late |= news;
+        news
+    }
+
+    /// Remember the files of a message, by whether it is lost or in view.
+    fn files(&mut self, o: &Op) {
+        if !sends(o) {
+            return;
+        }
+        let lost = self.has(o);
+        let ids = o.payload.get("attachments").and_then(Value::as_array);
+        for id in ids.into_iter().flatten().filter_map(Value::as_str) {
+            let news = if lost { self.items.insert(id.into()) } else { self.shown.insert(id.into()) };
+            self.changed |= news;
+            // (one that is shown now may be hidden with a lost message)
+            self.late |= news && (lost || self.items.contains(id));
+        }
+    }
+}
+
+impl MemStore {
+    /// The digest of the rows the server counts for this device, hidden ones it still sends included; of
+    /// those in `keep` only, if given.
+    pub(super) fn fold(&self, scope: &str, keep: Option<&BTreeSet<String>>) -> Digest {
+        let mut d = Digest::default();
+        for rows in [&self.ops, &self.kept] {
+            for r in rows.values() {
+                if confirmed(r) && r.scope == scope && keep.is_none_or(|k| k.contains(&r.id)) {
+                    d.add(&r.id);
+                }
+            }
+        }
+        d
+    }
+
+    /// The server does not count the confirmed rows `gone` picks: those in view are swept, except what is
+    /// being restored, and hidden ones stay, counted no more. So does a file that a lost message carries too:
+    /// the message that kept it in view may be going with it.
+    pub(super) fn sweep(&mut self, gone: &dyn Fn(&Record) -> bool) {
+        self.look_again();
+        for id in pick(&self.ops, &|r| r.seq.is_some() && gone(r) && !self.is_restoring(&r.id)) {
+            if self.ops.get(&id).is_some_and(|r| self.lost.carried(r)) {
+                self.hide(id, -1);
+            } else {
+                self.remove_row(id);
+            }
+            self.lost.late = !self.lost.channels.is_empty();
+        }
+        self.renumber(&|r| if confirmed(r) && gone(r) { -1 } else { 1 });
+    }
+
+    /// Multiply the `seq` of the kept rows (see the module's head).
+    pub(super) fn renumber(&mut self, factor: &dyn Fn(&Record) -> i64) {
+        for r in self.kept.values_mut() {
+            let seq = r.seq.map(|s| s * factor(r));
+            if r.seq != seq {
+                r.set_local_seq(seq);
+                self.dirty.insert(r.id.clone());
+            }
+        }
+    }
+
+    /// Where a row goes that comes in: a kept one from the disk, or a confirmed one of a lost chat,
+    /// is hidden (`None`); any other is handed back to go into [`MemStore::ops`].
+    pub(super) fn keep_if_lost(&mut self, record: Record) -> Option<Record> {
+        let lost = self.lost.has(&record);
+        if lost {
+            self.lost.grow(&record);
+        }
+        if !self.lost.channels.is_empty() {
+            self.lost.files(&record);
+        }
+        if record.seq.is_none_or(|s| s > 0 && !lost) {
+            self.kept.remove(&record.id);
+            return Some(record);
+        }
+        self.ops.remove(&record.id);
+        self.kept.insert(record.id.clone(), record);
+        None
+    }
+
+    /// Hide a row that is in view, with its `seq` multiplied.
+    pub(super) fn hide(&mut self, id: String, factor: i64) {
+        let Some(mut r) = self.ops.remove(&id) else { return };
+        r.set_local_seq(Some(r.seq.unwrap_or(0) * factor));
+        self.put_row(r);
+        self.dirty.insert(id.clone());
+        self.touched.insert(id);
+        self.meta_dirty = true;
+    }
+
+    /// Find again what is lost, and take it out of `ops`. `factor` is what the `seq` of one that goes
+    /// becomes: `1` the server still counts it (a start), `-1` it does not, `0` it may not have it. A row
+    /// that is not lost any more stays hidden until the server sends its copy, one it counted all along
+    /// too: it may have been erased meanwhile. Only a file that a message in view carries now shows at once,
+    /// if the server counted it all along (`1`: no check need follow).
+    pub(crate) fn hide_lost(&mut self, factor: i64) {
+        let mut lost = Lost { changed: true, ..Lost::default() };
+        for (chat, since) in &self.access {
+            if *since > 0 {
+                lost.channels.insert(chat.clone());
+            }
+        }
+        if lost.channels.is_empty() && self.lost.channels.is_empty() {
+            return;
+        }
+        let rows: Vec<&Record> = self.ops.values().chain(self.kept.values()).collect();
+        // one more round for every level of threads
+        let mut news = true;
+        while news {
+            news = false;
+            for r in &rows {
+                news |= lost.has(r) && lost.grow(r);
+            }
+        }
+        for r in &rows {
+            lost.files(r);
+        }
+        if factor == 1 {
+            for id in pick(&self.kept, &|r| confirmed(r) && !lost.has(r)) {
+                self.ops.extend(self.kept.remove_entry(&id));
+                self.touched.insert(id);
+            }
+        }
+        self.renumber(&|r| if confirmed(r) && !lost.has(r) { -1 } else { 1 });
+        let gone = pick(&self.ops, &|r| r.seq.is_some() && lost.has(r));
+        lost.late = false;
+        self.lost = lost;
+        for id in gone {
+            // what waited for the server's copy (D-488) still does
+            let waits = self.awaiting_canonical.remove(&id) && factor == 1;
+            self.hide(id, if waits { -1 } else { factor });
+        }
+    }
+
+    /// A message of a lost chat came after what names it (an edit, a thread, its file), as one's own words
+    /// do from a server that still sends them: that is hidden too, before it is shown or swept. Or one in
+    /// view carries a file that was hidden. The digest stays as it is.
+    fn look_again(&mut self) {
+        if self.lost.late {
+            self.hide_lost(1);
+        }
+    }
+
+    /// This device's unsent ops stay in the outbox whatever is lost: only whether they show changes, so
+    /// they are looked at again when what is lost did.
+    pub(super) fn touch_unsent(&mut self) {
+        self.look_again();
+        if std::mem::take(&mut self.lost.changed) {
+            self.touched.extend(pick(&self.ops, &|r| r.seq.is_none()));
+        }
+    }
+
+    /// [`ClientStore::take_access`].
+    pub(super) fn access_said(&mut self, notices: Vec<AccessNotice>, restored: bool) -> bool {
+        if restored {
+            // the list is everything the restored server knows: what it does not name is not lost
+            self.access.clear();
+            self.renumber(&|_| 0);
+        }
+        let mut news = false;
+        for n in notices {
+            let since = if n.state == GONE { n.since } else { -n.since };
+            let old = self.access.get(&n.channel).copied().unwrap_or(0);
+            if old.abs() <= n.since && old != since {
+                self.access.insert(n.channel, since);
+                news = true;
+            }
+        }
+        if news || restored {
+            self.meta_dirty = true;
+            self.hide_lost(if restored { 0 } else { -1 });
+        }
+        news
+    }
+
+    /// [`ClientStore::settle_kept`].
+    pub(super) fn let_go_of_kept(&mut self, scope: &str, window: Option<i64>) -> bool {
+        self.look_again();
+        let mut offered = false;
+        for id in pick(&self.kept, &|r| r.scope == scope && !confirmed(r) && !self.lost.has(r)) {
+            let Some(mut r) = self.kept.remove(&id) else { continue };
+            if r.seq == Some(0) && !outside_window(&r, window) {
+                r.set_local_seq(None);
+                self.put_row(r);
+                self.dirty.insert(id.clone());
+                self.touched.insert(id.clone());
+                self.restoring.push(id);
+                offered = true;
+            } else {
+                self.remove_row(id);
+            }
+        }
+        if offered {
+            self.restore_version += 1;
+            self.meta_dirty = true;
+        }
+        offered
+    }
+
+    /// Whether `o` is about a chat this account can't view now.
+    pub(super) fn is_lost(&self, o: &Op) -> bool {
+        self.lost.has(o)
+    }
+}
+
+#[cfg(test)]
+mod tests;
