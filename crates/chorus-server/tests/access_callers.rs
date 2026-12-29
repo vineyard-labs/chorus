@@ -776,8 +776,8 @@ fn in_space(space: &str) -> String {
     format!("space:{space}")
 }
 
-/// The two exceptions of `docs/ACCESS.md` say `false`: a send with a fresh id is a new message (§2.3, the accepted
-/// create-only oracle), and a member's reference to an id still on its way passes (§6.3; a guest's does not).
+/// The one exception of `docs/ACCESS.md` says `false`: a send with a fresh id is a new message (§2.3, the accepted
+/// create-only oracle).
 const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
     (
         "visibility.rs",
@@ -808,7 +808,7 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
             let p = json!({"channel_id": ch, "authors": [me], "text": "x", "entities": [], "reply_to": m});
             ("message.send", in_space(s), new.into(), p)
         },
-        false,
+        true,
     ),
     (
         "visibility.rs",
@@ -817,7 +817,7 @@ const WRITE_ROWS: &[(&str, &str, &str, NamingWrite, bool)] = &[
         |s, ch, me, m, new| {
             ("message.forward", in_space(s), new.into(), json!({"channel_id": ch, "authors": [me], "forward_of_id": m}))
         },
-        false,
+        true,
     ),
     (
         "perms.rs",
@@ -976,7 +976,7 @@ fn every_kind_that_names_a_message_has_a_write_row() {
 }
 
 /// A message the writer may not see never answers as anything but hidden: public, aside, a poll, in a thread, in
-/// another space or in a damaged chat are one answer, and (but for the two exceptions of [`WRITE_ROWS`]) so is an id
+/// another space or in a damaged chat are one answer, and (but for the exception of [`WRITE_ROWS`]) so is an id
 /// the server never saw. For a guest and for a member kept out of the chat. A post is judged the same way.
 #[test]
 fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
@@ -1073,7 +1073,7 @@ fn a_write_naming_a_message_never_tells_hidden_ones_apart() {
         let guest = who == &carol;
         let of_messages = WRITE_ROWS.iter().map(|(file, func, surface, write, unknown_too)| {
             let mut targets: Vec<(&str, &String)> = hidden.iter().map(|(n, m)| (*n, m)).collect();
-            if *unknown_too || (guest && *func == "referenced_message_accessible") {
+            if *unknown_too {
                 targets.push(("unknown", &fresh));
             }
             (file, func, surface, write, targets)

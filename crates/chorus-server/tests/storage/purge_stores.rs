@@ -2819,7 +2819,7 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
             "0192f8c2-0000-7000-8000-000000000876",
             json!({"channel_id": GENERAL, "authors": [JUNE], "text": "zqxcr", "entities": [], "reply_to": m_aside}),
         ),
-        ("forbidden".into(), "no such message".into()),
+        ("unknown_parent".into(), "that message isn't here yet".into()),
     );
     assert_eq!(
         reject(B, "message.delete", m_aside, json!({})),

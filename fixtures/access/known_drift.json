@@ -16,23 +16,5 @@
     "kind": "over_denial",
     "rule": "ingest scope_writable (G1) runs before unproven_blob hold (G0) pre-1b",
     "summary": "Before Slice 1b reorders write gates strictly G0->G8, ingest rejects unwritable scope (`forbidden`, retry=false) before checking unproven blob holds (`blob_pending`, retry=true)."
-  },
-  {
-    "id": "pre1b_reply_or_forward_hidden_denied_not_held",
-    "suite": "differential",
-    "area": "write_hold",
-    "tracking": "D-446",
-    "kind": "changed_answer",
-    "rule": "pre-1b visibility::related_write_allowed returns forbidden on hidden reply_to_id/forward_of_id instead of Pending(unknown_parent)",
-    "summary": "After 1a closes the view leak in related_write_allowed, hidden cross-channel/aside/deleted targets are denied immediately (forbidden) before 1b unifies them with Pending(unknown_parent, 30s)."
-  },
-  {
-    "id": "pre1b_reply_or_forward_unknown_parent",
-    "suite": "differential",
-    "area": "write_hold",
-    "tracking": "D-446",
-    "kind": "changed_answer",
-    "rule": "pre-1b visibility::referenced_message_accessible passes unknown reply_to/forward_of_id instead of Pending(unknown_parent, 30s) (ACCESS.md §6.3)",
-    "summary": "Before Slice 1b holds cross-message references naming an unarrived parent with Pending(unknown_parent, 30s) alongside ACCESS-core-deps, pre-1b visibility.rs lets unknown reply_to/forward_of_id pass ingest for offline-first ordering."
   }
 ]

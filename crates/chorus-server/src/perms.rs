@@ -102,8 +102,8 @@ pub(crate) fn perm_label(o: &Op) -> &'static str {
 /// kind and which target failed only (`ACCESS.md` §2.3; review r3 high 1): `read.*` (never
 /// hold-eligible) and a write into a channel whose chain the author may not see take the
 /// permission text a never-seen target gets, and so does a hidden `reply_to`/`forward_of_id` of the
-/// author's own (§2.3's own-target row); another account's is "no such message"; anything else
-/// the author may not see stays "that item is private".
+/// author's own (§2.3's own-target row); another account's is "no such message" (for a member of the space
+/// [`related_refusal_denial`] holds it instead); anything else the author may not see stays "that item is private".
 pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRefusal) -> String {
     use crate::visibility::RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
     match refusal {
@@ -115,10 +115,9 @@ pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRe
     }
 }
 
-/// The typed answer for a [`crate::visibility::related_write_refusal`]: a post reference the
-/// author may not read or that the server has not seen is an account-scoped `unknown_parent` hold
-/// (`ACCESS.md` §2.3, round 7; live only, §2.2 — a restore replay passes it), every other refusal
-/// stays the permanent text.
+/// The typed answer for a [`crate::visibility::related_write_refusal`]: a post, or a `reply_to`/`forward_of_id`
+/// message, that the author may not read or that the server has not seen is an `unknown_parent` hold
+/// (`ACCESS.md` §2.3; live only, §2.2 — a restore replay passes it), every other refusal stays the permanent text.
 pub(crate) fn related_refusal_denial(
     conn: &Connection,
     author: &str,
@@ -126,17 +125,20 @@ pub(crate) fn related_refusal_denial(
     refusal: crate::visibility::RelatedRefusal,
     preserved: bool,
 ) -> anyhow::Result<Option<WriteDenial>> {
-    if refusal == crate::visibility::RelatedRefusal::Post {
+    use crate::visibility::RelatedRefusal::{Post, Reference};
+    if matches!(refusal, Post | Reference) {
         // §2.3's two rows for a post target: an `account:`-scoped op holds for anyone (a quote, a
         // repost, a highlight, a post reaction); a space-scoped one (a post reaction sent in a
         // channel) holds for the space's owner or a present member and is "no such message" for
-        // anyone else — the same pair `target_hold` answers for a message.
+        // anyone else — the same pair `target_hold` answers for a message, and a reply or forward for the message
+        // it names.
         let member = match o.scope.strip_prefix("space:") {
             Some(space) => is_member(conn, author, space)?,
             None => true,
         };
+        let text = if refusal == Post { "that post isn't here yet" } else { "that message isn't here yet" };
         return Ok(if member {
-            WriteDenial::hold(preserved, "unknown_parent", "that post isn't here yet", 30_000)
+            WriteDenial::hold(preserved, "unknown_parent", text, 30_000)
         } else {
             Some(WriteDenial::live(LiveSite::RelatedReach, "forbidden", "no such message"))
         });
@@ -241,7 +243,7 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
         });
     }
     // §2.3: an id never seen takes the same answer for everyone of a standing, the space's owner
-    // included (review r3 high 3: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b).
+    // included (review r3 high 3).
     let Some((channel, sender)) = message_channel(conn, id)? else {
         // an op that came before its own space and its message waits in the log like any early op
         return if projected { Ok(never_seen()?) } else { Ok(None) };

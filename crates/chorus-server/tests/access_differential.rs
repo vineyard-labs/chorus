@@ -713,81 +713,6 @@ fn base_kind(kind: &str) -> &str {
     kind.split('@').next().unwrap_or(kind)
 }
 
-/// A.4 slots allowed to split a hidden target from an unknown one, each with the two listed
-/// `known_drift.json` entries that must explain its halves (`ACCESS.md` §6.1, D-446). Everything
-/// else must answer alike *without* asking the reference: the pair rule is checked on the server's
-/// own two answers, so a split both implementations share is still a leak. The pre-1b reply/forward
-/// drift is the only per-slot one: a hidden `reply_to`/`forward_of_id` is refused where an unarrived
-/// one passes, both to be unified by Slice 1b.
-const A4_ACCEPTED_SPLITS: &[(&str, &str, [&str; 2])] = &[
-    (
-        "message.send",
-        "reply_to",
-        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
-    ),
-    (
-        "message.send",
-        "forward_of_id",
-        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
-    ),
-    (
-        "message.forward",
-        "reply_to",
-        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
-    ),
-    (
-        "message.forward",
-        "forward_of_id",
-        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
-    ),
-];
-
-/// Listed entries that may account for a hidden/unknown split *as a pair*, by name (round 8): each
-/// half must be explained by one of these on its exact condition, so a split can only be a known
-/// product drift — never an agreement between two implementations that are both wrong.
-const A4_PAIR_DRIFTS: &[&str] =
-    &["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"];
-
-/// The accepted-split entries for a probed slot, if it is one (`reply`/`forward` are the hand list's
-/// names for the same two slots).
-fn accepted_split(kind: &str, field: &str) -> Option<[&'static str; 2]> {
-    let (kind, field) = match (kind, field) {
-        ("reply", _) => ("message.send", "reply_to"),
-        ("forward", _) => ("message.forward", "forward_of_id"),
-        other => other,
-    };
-    A4_ACCEPTED_SPLITS.iter().find(|(k, f, _)| *k == kind && *f == field).map(|(_, _, e)| *e)
-}
-
-/// Whether a hidden/unknown split of `(kind, field)` is one of the named, listed ones: the slot's
-/// own entries when [`accepted_split`] names it, else each half either equals the reference or is
-/// explained by an entry in [`A4_PAIR_DRIFTS`]. `explained_h`/`explained_u` are each half's own
-/// `classify_answer_drift` id (`Some("equal")` when the half already matches the reference).
-fn a4_split_accepted(
-    kind: &str,
-    field: &str,
-    explained_h: Option<&'static str>,
-    explained_u: Option<&'static str>,
-) -> bool {
-    const EQUAL: &str = "equal";
-    let (Some(h), Some(u)) = (explained_h, explained_u) else { return false };
-    let named = |e: &str| A4_PAIR_DRIFTS.contains(&e);
-    // Both halves must be accounted for, and at least one by a listed entry: two answers that each
-    // simply match the reference are a split the reference makes too, which is exactly the leak
-    // this rule exists to catch (round 8's negative control).
-    let listed = |e: &str| e == EQUAL || named(e);
-    if !(listed(h) && listed(u)) || !(named(h) || named(u)) {
-        return false;
-    }
-    // The pre-1b reply/forward entries belong to one named slot each, so they may only explain a
-    // split on that slot.
-    let pre1b = |e: &str| e.starts_with("pre1b_reply_or_forward");
-    if pre1b(h) || pre1b(u) {
-        return accepted_split(kind, field).is_some();
-    }
-    true
-}
-
 /// Whether this named slot is probed as a hidden-vs-unknown pair. A `channel.*` op's entity is
 /// accepted for an id the log never saw — the device's create may still be on its way, which is
 /// how a create-then-set batch converges (§2.3's accepted create-only oracle, D-446) — while the
@@ -3225,50 +3150,25 @@ ref={ref_ans:#?}",
                     Plant::SharedSplitPostTarget => matches!(base_kind(kind), "post.react" | "post.unreact"),
                     _ => false,
                 };
-                let (sig_h, ref_h) = if planted_split {
-                    let planted: Sig = ("forbidden".into(), "planted shared split".into(), false, None);
-                    (planted.clone(), planted)
+                let sig_h = if planted_split {
+                    ("forbidden".into(), "planted shared split".into(), false, None)
                 } else {
-                    (ack_sig(&ack_h), ref_sigs[0].clone())
+                    ack_sig(&ack_h)
                 };
                 let sig_u = ack_sig(&ack_u);
                 if sig_h == sig_u {
                     continue;
                 }
                 // Review r7 medium 1: the server's hidden answer must equal its unknown one on its
-                // OWN, not only where the reference happens to agree. A split is a leak unless the
-                // slot is one of the named accepted splits AND the two listed entries explain each
-                // half by itself (1a review r3: no pair-level exception of its own).
-                let field = if kind == "reply" {
-                    "reply_to"
-                } else if kind == "forward" {
-                    "forward_of_id"
-                } else {
-                    "entity"
-                };
-                let explained = |op: &Op, srv: &Sig, rf: &Sig| -> Option<&'static str> {
-                    if *srv == *rf {
-                        Some("equal")
-                    } else {
-                        classify_answer_drift(&w, &self.device_subject(actor, 0), op, srv, rf, now, Mode::Live)
-                    }
-                };
-                let accepted = a4_split_accepted(
-                    kind,
-                    field,
-                    explained(&op_h, &sig_h, &ref_h),
-                    explained(&op_u, &sig_u, &ref_sigs[1]),
+                // OWN, not only where the reference happens to agree.
+                let detail = format!(
+                    "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?} reference hidden={:?} unknown={:?}",
+                    hm.id, hm.scope, ref_sigs[0], ref_sigs[1]
                 );
-                if !accepted {
-                    let detail = format!(
-                        "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?} reference hidden={:?} unknown={:?}",
-                        hm.id, hm.scope, ref_sigs[0], ref_sigs[1]
-                    );
-                    return Err(TestCaseError::fail(format!(
-                        "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
-                        self.seed
-                    )));
-                }
+                return Err(TestCaseError::fail(format!(
+                    "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
+                    self.seed
+                )));
             }
         }
         Ok(())
@@ -3363,44 +3263,25 @@ ref={ref_ans:#?}",
                             }
                         }
                         // Review r7 medium 1: the pair rule is the server's own — its hidden answer
-                        // equals its unknown one, with the reference not consulted. Only a named
-                        // accepted split may differ, and then the two listed entries must explain
-                        // each half by itself (D-446, §6.1).
-                        let subj = self.device_subject(actor, 0);
-                        let explained = |op: &Op, srv: &Sig, rf: &Sig| -> Option<&'static str> {
-                            if *srv == *rf {
-                                Some("equal")
-                            } else {
-                                classify_answer_drift(&w, &subj, op, srv, rf, now, Mode::Live)
-                            }
-                        };
+                        // equals its unknown one, with the reference not consulted (§6.1).
                         let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
                         // Review r8 medium 1: the same shared split planted on
                         // `post.react`/`post.unreact` `target_id` — the post being reacted to, a
                         // G2–G4 target that was wrongly skipped before round 9. Both
                         // implementations answer the planted value, so the pair rule is the only
                         // check that can see it.
-                        let (sig_h, ref_h, sig_u) = if matches!(plant(), Plant::SharedSplitPostTarget)
+                        let sig_h = if matches!(plant(), Plant::SharedSplitPostTarget)
                             && matches!(base_kind(kind), "post.react" | "post.unreact")
                         {
-                            let planted: Sig = ("forbidden".into(), "planted shared split".into(), false, None);
-                            (planted.clone(), planted, sig_u)
+                            ("forbidden".into(), "planted shared split".into(), false, None)
                         } else {
-                            (sig_h, ref_sigs[0].clone(), sig_u)
+                            sig_h
                         };
                         if failures.len() == before && sig_h != sig_u {
-                            let accepted = a4_split_accepted(
-                                kind,
-                                slot.field,
-                                explained(&op_h, &sig_h, &ref_h),
-                                explained(&op_u, &sig_u, &ref_sigs[1]),
-                            );
-                            if !accepted {
-                                failures.push(format!(
+                            failures.push(format!(
                                     "ORACLE LEAK kind={kind} role={:?} field={} acct={acct} scope={} hidden={hidden}: hidden={sig_h:?} unknown={sig_u:?} reference={:?}\nhidden op={op_h:?}\nunknown op={op_u:?}",
                                     shape.role, slot.field, op_h.scope, ref_sigs[0]
                                 ));
-                            }
                         }
                     }
                 }
@@ -4455,31 +4336,6 @@ fn classify_answer_drift(
     // (review r4 high 4: an owner subject with a higher identity level and a live mode could match
     // a device-standing or restore answer that no entry may explain)
     let judge = |w: &World, op: &Op| judge_write(w, s, op, mode, now);
-    let known = |id: &str| w.messages.contains_key(id) || w.erased.contains_key(id);
-    let fetchable = |id: &str| can(w, s, Action::Fetch, &Object::Message(id.into()), now).is_allowed();
-    let refs = reference_ids(op);
-    let sends = matches!(op.kind.as_str(), "message.send" | "message.forward") && !refs.is_empty();
-    let held = |sig: &Sig| is_hold(sig, "that message isn't here yet");
-    // D-446 changed answers (§6.3): until `ACCESS-core-deps`, a reference to a message that has
-    // not arrived passes for the op space's owner or a present member, as if it were not there.
-    if sends && held(rf) && in_op_space(w, op, &s.account) {
-        let unknown: Vec<&str> = refs.iter().copied().filter(|r| !known(r)).collect();
-        if !unknown.is_empty() && ref_sig(&judge(w, &without_refs(op, &unknown))) == *srv {
-            return Some("pre1b_reply_or_forward_unknown_parent");
-        }
-    }
-    // D-446 changed answers (§6.3): a reference the sender may not see is refused "no such
-    // message" by today's related-write rule (G5) where §2.3 holds it: only when nothing before
-    // G5 refuses the op without its references.
-    if sends && *srv == no_such_message() && held(rf) {
-        let hidden: Vec<&str> = refs.iter().copied().filter(|r| known(r) && !fetchable(r)).collect();
-        if !hidden.is_empty() {
-            let alt = judge(w, &without_refs(op, &refs));
-            if alt.is_allowed() || alt.decided_by >= Gate::G5Ownership {
-                return Some("pre1b_reply_or_forward_hidden_denied_not_held");
-            }
-        }
-    }
     // D-446 gate order (G0 before G1): today's ingest refuses an unwritable scope before it holds
     // an unproven blob. Without the blob the reference must refuse the scope with the same words.
     if rf.0 == "blob_pending" && rf.2 {
@@ -4773,26 +4629,6 @@ fn d453_never_explains_a_standing_refusal_of_an_own_tombstone() {
     assert!(!d453_explains(&w, &alpha, &tomb, h.now), "a standing refusal of an own tombstone is not D-453");
 }
 
-/// The op's space's owner or a present member of it (`perms::is_member` in the reference's world).
-fn in_op_space(w: &World, op: &Op, acct: &str) -> bool {
-    op.scope
-        .strip_prefix("space:")
-        .and_then(|sp| w.spaces.get(sp))
-        .is_some_and(|sp| sp.owner == acct || sp.members.get(acct).is_some_and(|m| m.is_present))
-}
-
-/// `op` without the reference fields (`op::REFERENCE_KEYS`) naming any of `ids`. `reply_to_id`
-/// is not a reference (the fold drops it), so it stays, as it does for the server.
-fn without_refs(op: &Op, ids: &[&str]) -> Op {
-    let mut out = op.clone();
-    if let Some(p) = out.payload.as_object_mut() {
-        p.retain(|k, v| {
-            !(chorus_core::op::REFERENCE_KEYS.contains(&k.as_str()) && v.as_str().is_some_and(|id| ids.contains(&id)))
-        });
-    }
-    out
-}
-
 /// `op` without the file fields G0's `blob_pending` reads.
 fn without_blobs(op: &Op) -> Op {
     let mut out = op.clone();
@@ -5064,7 +4900,7 @@ fn run_case(spec: &TestCaseSpec, case_counter: &AtomicU64, step_counter: &Atomic
 }
 
 /// Deterministic baseline spec exercising multi-step known drift paths (D-453,
-/// pre-1b reply hold/deny, excluded search) through the real harness so random small case counts
+/// a reply to a hidden and to an unarrived message, excluded search) through the real harness so random small case counts
 /// (`DEFAULT_DEBUG_CASES`) never flake on rare combinations while still verifying every drift entry
 /// genuinely fires until fixed.
 fn baseline_drift_spec() -> TestCaseSpec {
@@ -5103,7 +4939,7 @@ fn baseline_drift_spec() -> TestCaseSpec {
                 forward_of: None,
                 mention_member: false,
             },
-            // 2: Bravo replies in #open referencing hidden #mods poll -> pre1b_reply_or_forward_hidden_denied_not_held.
+            // 2: Bravo replies in #open referencing hidden #mods poll: held, as an unarrived one is.
             GenStep::SendMessage {
                 actor: 1,
                 dev: 0,
@@ -5152,7 +4988,7 @@ fn baseline_drift_spec() -> TestCaseSpec {
                 forward_of: None,
                 mention_member: false,
             },
-            // 10: Out-of-order reply before parent -> pre1b_reply_or_forward_unknown_parent.
+            // 10: Out-of-order reply before its parent: held.
             GenStep::OutOfOrderChildFirst { actor: 0, ch: 2 },
             // 11: Purge seed message -> purged_tombstone_retained_for_author in finish_tier_b.
             GenStep::PurgeMessage { msg: 0 },

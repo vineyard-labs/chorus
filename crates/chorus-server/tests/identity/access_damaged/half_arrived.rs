@@ -154,9 +154,7 @@ fn a_message_whose_channel_has_not_arrived_answers_as_one_never_seen() {
                         (name, answer)
                     })
                     .collect();
-                // a member's reference to an id that is still on its way passes (§6.3)
-                let judged = if kind == "message.send" { &answers[..2] } else { &answers[..] };
-                if judged.iter().any(|(_, x)| x.0 == "ok" || *x != judged[0].1) {
+                if answers.iter().any(|(_, x)| x.0 == "ok" || *x != answers[0].1) {
                     wrong.push(format!("{who} in {scope}: {kind}: {answers:?}"));
                 }
             }

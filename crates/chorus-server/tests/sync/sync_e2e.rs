@@ -3340,6 +3340,50 @@ async fn reg_id3c_reply_to_own_uploading_message() {
     assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
 }
 
+/// A reply and a forward written offline to a message that the server lost (it was restored from an older backup): they
+/// wait until the device has put the message back, then land. Nothing goes to Sync issues.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_waits_for_a_message_the_restored_server_lost() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 233, "lostandfound").await;
+    let mut phone = Device::new(&owner, 233);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (space, channel) = internal_space(&phone);
+    let message = new_id(1, [211; 10]);
+    let send = phone
+        .create(
+            "message.send",
+            &space,
+            &message,
+            json!({"channel_id": channel, "text": "before the backup was put back"}),
+        )
+        .await;
+    phone.drain(Q).await;
+    assert!(phone.store.confirmed().any(|o| o.id == send));
+    phone.disconnect();
+    let answers =
+        [("message.send", "reply_to", 212), ("message.forward", "forward_of_id", 213)].map(|(kind, key, n)| {
+            let mut payload = json!({"channel_id": channel, "text": "about it"});
+            payload[key] = json!(message);
+            phone.queue(kind, &space, &new_id(2, [n; 10]), payload)
+        });
+    {
+        let mut conn = s.state.db.lock().unwrap();
+        assert_eq!(conn.execute("DELETE FROM op WHERE id = ?1", [&send]).unwrap(), 1);
+        chorus_server::project::rebuild(&mut conn).unwrap();
+        chorus_server::reconcile::start(&conn, chorus_server::now_ms()).unwrap();
+    }
+    phone.store.demote_for_restore(&space);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+    assert!(phone.store.restoring.is_empty(), "every restore copy was answered");
+    for id in &answers {
+        assert!(phone.store.confirmed().any(|o| o.id == *id), "stored after the message it names");
+    }
+}
+
 /// `reg_id3c_thread_and_reply_on_slow_mode_message` (ACCESS §3.1, §7; R3-2): a member's message is
 /// held by slow mode (D-076), and the thread started on it plus the reply inside that thread are
 /// held the same way in the same batch instead of being refused for naming a channel the log does

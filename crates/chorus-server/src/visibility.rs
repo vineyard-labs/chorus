@@ -101,27 +101,18 @@ pub(crate) fn message_accessible(conn: &Connection, author: &str, id: &str) -> r
     }
 }
 
-fn in_op_space(conn: &Connection, author: &str, scope: &str) -> rusqlite::Result<bool> {
-    let Some(space) = scope.strip_prefix("space:") else { return Ok(false) };
-    let projected: bool =
-        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
-    // Unprojected spaces have no member/guest split yet (e.g. scrambled replay / pre-space tests);
-    // `ingest::accept` already verified `scope_access`.
-    if !projected {
-        return Ok(true);
-    }
-    // one answer to "is this account a member of the space" (D-443, review r2 finding 3)
-    crate::access::rights::is_member(conn, author, space)
-}
-
 /// A cross-message reference (`reply_to_id` / `reply_to` / `forward_of_id`) requires a readable
 /// destination channel (`channel_visible`), live message (`deleted_at IS NULL`), and ancestry.
-/// Unknown ids pass pre-1b only for owners/present space members (ACCESS.md §2.3, §6.3);
-/// non-members (guests) are denied immediately just like hidden references.
+/// An id the server never saw answers as a hidden one (`ACCESS.md` §2.3): held for a member of the op's space, refused
+/// for anybody else ([`crate::perms::related_refusal_denial`]). Where that space has not arrived it passes, as every
+/// early op does.
 ///
 /// Live mode only: [`related_write_refusal`] returns before this in a restore replay, whose one
 /// reference rule is [`crate::perms::replay_refusal`] (`ACCESS.md` §2.2).
 fn referenced_message_accessible(conn: &Connection, author: &str, scope: &str, id: &str) -> rusqlite::Result<bool> {
+    let space = scope.strip_prefix("space:").unwrap_or("");
+    let space_projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
     let row: Option<(Option<String>, Option<i64>)> = conn
         .prepare_cached("SELECT channel_id, deleted_at FROM message WHERE id = ?1")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -130,16 +121,13 @@ fn referenced_message_accessible(conn: &Connection, author: &str, scope: &str, i
         // An id the log has seen and purge erased keeps its structural tombstone (D-463). The
         // caller's own erased message passes here so `perms::write_decision` can say exactly
         // "that message was erased" (`ACCESS.md` §2.3); another account's erased reference takes
-        // the never-seen answer now instead of the pre-1b pass for genuinely unknown ids.
+        // the never-seen answer.
         if message_erased(conn, id)? {
             return Ok(erased_target_told(conn, author, id)? == Some(true));
         }
-        return in_op_space(conn, author, scope);
+        return Ok(!space_projected);
     };
     let Some(ch) = channel_id else { return Ok(false) };
-    let space = scope.strip_prefix("space:").unwrap_or("");
-    let space_projected: bool =
-        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
     let channel_projected: bool =
         conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM channel WHERE id = ?1)")?.query_row([&ch], |r| r.get(0))?;
     // Scrambled-arrival / projection tests without space or channel DDL still run own_or_public &
