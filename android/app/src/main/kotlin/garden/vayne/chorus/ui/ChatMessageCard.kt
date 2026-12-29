@@ -60,8 +60,10 @@ import garden.vayne.chorus.data.ChatActions
 import garden.vayne.chorus.data.ChatAside
 import garden.vayne.chorus.data.ChatMessage
 import garden.vayne.chorus.data.ChatPresentation
-import garden.vayne.chorus.data.ChatReaction
 import garden.vayne.chorus.data.ChatReactions
+import garden.vayne.chorus.data.Chip
+import garden.vayne.chorus.data.Counted
+import garden.vayne.chorus.data.ReactionCounts
 import garden.vayne.chorus.data.ChatSpeaker
 import garden.vayne.chorus.data.ChatThreads
 import garden.vayne.chorus.data.Chorus
@@ -108,10 +110,12 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     aligned: Set<String>? = null,
     audienceReader: String? = null,
     onReplyPrivately: (() -> Unit)?, onEdit: (() -> Unit)?,
-    reactions: List<ChatReaction> = emptyList(), onReact: ((String, Boolean) -> Unit)? = null,
+    /** Its reactions as they count ([ReactionCounts.chips]). */
+    chips: List<Chip> = emptyList(),
+    /** Who to add and take back with an emoji; true: one tap, so one change. */
+    onReact: ((String, ManyMembers.Change, Boolean) -> Unit)? = null,
     /** D-142: our members who may react here; with two or more, holding a reaction chooses who. */
     reactors: List<Member> = emptyList(), here: Set<String> = emptySet(),
-    onReactAs: ((String, ManyMembers.Change) -> Unit)? = null,
     /** The poll's default voter: the acting speaker only when it may act here (R2c H1 M2). */
     voterId: String? = actingMemberId,
     onForward: (() -> Unit)? = null, onDelete: (() -> Unit)? = null, onPin: (() -> Unit)? = null,
@@ -173,15 +177,24 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     val settled = interactive && held == null
     val swipe = rememberReplySwipe(settled) { onReply() }
     var hearts by remember(message.id) { mutableStateOf(0) }
-    val heart: (() -> Unit)? = if (settled && onReact != null && actingMemberId != null) ({
-        val add = !ChatReactions.chosen(reactions, "❤️", actingMemberId)
+    // everything about a reaction here reads this one list
+    fun counts(emoji: String): List<Counted> = ReactionCounts.countsOf(chips, emoji)
+    fun chosen(emoji: String) = ReactionCounts.countOf(counts(emoji), actingMemberId) != null
+    val mayReact = settled && onReact != null
+    // our count there goes whoever it was recorded with, or the acting member's is added; true: added
+    fun tap(emoji: String): Boolean {
+        val change = ReactionCounts.tap(counts(emoji), actingMemberId ?: return false)
+        if (!mayReact) return false
+        onReact?.invoke(emoji, change, true)
+        return change.add.isNotEmpty()
+    }
+    val heart: (() -> Unit)? = if (mayReact && actingMemberId != null) ({
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        onReact("❤️", add)
-        if (add) hearts++
+        if (tap("❤️")) hearts++
     }) else null
     val openActions = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); menuOpen = true }
     var manyEmoji by remember(message.id) { mutableStateOf<String?>(null) }
-    val holdReaction: ((String) -> Unit)? = if (settled && onReactAs != null && reactors.size > 1) ({ emoji ->
+    val holdReaction: ((String) -> Unit)? = if (mayReact && reactors.size > 1) ({ emoji ->
         haptic.performHapticFeedback(HapticFeedbackType.LongPress); menuOpen = false; manyEmoji = emoji
     }) else null
     Box(Modifier.fillMaxWidth().swipeToReply(swipe)) {
@@ -209,7 +222,7 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             topStart = if (!own && !showSender) 6.dp else 16.dp, topEnd = if (own && !showSender) 6.dp else 16.dp,
             bottomEnd = if (own && showAvatar) 6.dp else 16.dp, bottomStart = if (!own && showAvatar) 6.dp else 16.dp)
         Column(Modifier.widthIn(min = 64.dp, max = 360.dp)
-            .then(if (reactions.isNotEmpty()) Modifier.width(IntrinsicSize.Max) else Modifier).heightIn(min = 48.dp)
+            .then(if (chips.isNotEmpty()) Modifier.width(IntrinsicSize.Max) else Modifier).heightIn(min = 48.dp)
             // an aside (F5.4): only our system sees it, so it is drawn apart, a dashed accent outline
             .then(if (aside) Modifier.background(p.accent.copy(alpha = .06f), bubble).dashedBorder(1.dp, p.accent.copy(alpha = .7f), bubble)
                 else Modifier.background(if (own) p.accentSoft else p.surface2, bubble))
@@ -334,10 +347,11 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             Text(ChatThreads.repliesLabel(thread.replies), color = p.accent, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
         }
         val shownTick = tick.takeIf { own && held == null }
-        if (reactions.isNotEmpty() || message.pinned || held != null || shownTick != null) Row(Modifier.then(if (reactions.isNotEmpty()) Modifier.fillMaxWidth() else Modifier.align(Alignment.End)),
+        if (chips.isNotEmpty() || message.pinned || held != null || shownTick != null) Row(Modifier.then(if (chips.isNotEmpty()) Modifier.fillMaxWidth() else Modifier.align(Alignment.End)),
             horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (reactions.isNotEmpty()) ReactionChips(reactions, actingMemberId, Modifier.weight(1f),
-                { id -> model.member(id)?.shownName ?: foreignAuthors[id]?.name ?: "Someone" }, onReact.takeIf { held == null }, holdReaction)
+            if (chips.isNotEmpty()) ReactionChips(chips, ::chosen, Modifier.weight(1f),
+                { id -> model.member(id)?.shownName ?: foreignAuthors[id]?.name ?: "Someone" },
+                { emoji: String -> tap(emoji); Unit }.takeIf { mayReact && actingMemberId != null }, holdReaction)
             if (message.pinned) androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_pin), "Pinned",
                 Modifier.size(14.dp), tint = p.ink3)
             if (held != null) ChatIcon(R.drawable.ic_history, "Message held for slow mode")
@@ -354,9 +368,9 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     }
     manyEmoji?.let { emoji ->
         val ids = reactors.mapTo(HashSet()) { it.id }
-        val all = reactions.find { it.emoji == emoji }?.memberIds.orEmpty()
+        val all = ReactionCounts.recordedIn(counts(emoji))
         ManyMembersDrawer("React $emoji as…", null, reactors, all.filterTo(HashSet()) { it in ids }, here, { manyEmoji = null },
-            { change -> manyEmoji = null; onReactAs?.invoke(emoji, change) }) {
+            { change -> manyEmoji = null; if (mayReact) onReact?.invoke(emoji, change, false) }) {
             val others = all.filter { it !in ids }
             if (others.isNotEmpty()) Text("Also reacted: " + others.joinToString(", ") { model.member(it)?.shownName ?: foreignAuthors[it]?.name ?: "Someone" },
                 color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 4.dp))
@@ -417,8 +431,8 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
         }
         Column(Modifier.fillMaxWidth().semantics { contentDescription = "Message actions" },
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (held == null && onReact != null) ReactionPicker(reactions, actingMemberId, allEmoji, { allEmoji = !allEmoji }, holdReaction) { emoji, on ->
-                menuOpen = false; onReact(emoji, on)
+            if (mayReact) ReactionPicker(::chosen, actingMemberId, allEmoji, { allEmoji = !allEmoji }, holdReaction) { emoji ->
+                menuOpen = false; tap(emoji)
             }
             // the message itself is on screen above: only when it was written (D-105)
             Text(ChatPresentation.dateLabel(message.occurredAt) + ", " +
@@ -472,13 +486,13 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
  * chevron. Holding one chooses which members react with it (D-142). */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun ReactionPicker(reactions: List<ChatReaction>, member: String?, expanded: Boolean,
-    onExpand: () -> Unit, onHold: ((String) -> Unit)?, onPick: (String, Boolean) -> Unit) {
+private fun ReactionPicker(isChosen: (String) -> Boolean, member: String?, expanded: Boolean,
+    onExpand: () -> Unit, onHold: ((String) -> Unit)?, onPick: (String) -> Unit) {
     val p = LocalChorusPalette.current
     @Composable fun EmojiButton(emoji: String) {
-        val chosen = ChatReactions.chosen(reactions, emoji, member)
+        val chosen = isChosen(emoji)
         Box(Modifier.size(44.dp).clip(CircleShape).background(if (chosen) p.accentSoft else Color.Transparent)
-            .combinedClickable(enabled = member != null || onHold != null, onClick = { if (member != null) onPick(emoji, !chosen) },
+            .combinedClickable(enabled = member != null || onHold != null, onClick = { if (member != null) onPick(emoji) },
                 onLongClick = onHold?.let { { it(emoji) } }, onLongClickLabel = "React as several members")
             .alpha(if (member != null) 1f else .4f)
             .semantics { contentDescription = if (chosen) "Remove $emoji" else "React $emoji"; selected = chosen },
@@ -500,31 +514,32 @@ private fun ReactionPicker(reactions: List<ChatReaction>, member: String?, expan
     }
 }
 
-/** "❤️ 2" under a message: tap adds or removes the acting member's reaction; hold chooses which
+/** "❤️ 2" under a message, each emoji with its counts: tap adds or removes the acting member's
+ * ([onToggle]; without it, shows who reacted); hold chooses which
  * of our members react with it ([onHold], D-142), or else shows who did. */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun ReactionChips(reactions: List<ChatReaction>, member: String?, modifier: Modifier,
-    nameOf: (String) -> String, onToggle: ((String, Boolean) -> Unit)?, onHold: ((String) -> Unit)? = null) {
+private fun ReactionChips(chips: List<Chip>, isMine: (String) -> Boolean, modifier: Modifier,
+    nameOf: (String) -> String, onToggle: ((String) -> Unit)?, onHold: ((String) -> Unit)? = null) {
     val p = LocalChorusPalette.current
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        for (r in reactions) {
-            val mine = member != null && member in r.memberIds
-            var who by remember(r.emoji) { mutableStateOf(false) }
-            val names = r.memberIds.joinToString(", ", transform = nameOf)
+        for ((emoji, counts) in chips) {
+            val mine = isMine(emoji)
+            var who by remember(emoji) { mutableStateOf(false) }
+            val names = counts.map { ReactionCounts.name(it, nameOf) }
             Box(Modifier.heightIn(min = 48.dp).combinedClickable(
                 onClickLabel = if (mine) "Remove your reaction" else "Add this reaction",
-                onClick = { if (onToggle != null && member != null) onToggle(r.emoji, !mine) else who = true },
-                onLongClick = { if (onHold != null) onHold(r.emoji) else who = true },
+                onClick = { if (onToggle != null) onToggle(emoji) else who = true },
+                onLongClick = { if (onHold != null) onHold(emoji) else who = true },
                 onLongClickLabel = if (onHold != null) "React as several members" else "Who reacted")
-                .semantics { contentDescription = "${r.emoji} ${r.memberIds.size}: $names"; selected = mine },
+                .semantics { contentDescription = "$emoji ${counts.size}: ${names.joinToString(", ")}"; selected = mine },
                 contentAlignment = Alignment.Center) {
-                Text("${r.emoji} ${r.memberIds.size}", color = if (mine) p.accent else p.ink2, fontSize = 13.sp, lineHeight = 18.sp,
+                Text("$emoji ${counts.size}", color = if (mine) p.accent else p.ink2, fontSize = 13.sp, lineHeight = 18.sp,
                     modifier = Modifier.background(if (mine) p.accentSoft else p.surface3, RoundedCornerShape(12.dp))
                         .then(if (mine) Modifier.border(1.dp, p.accent, RoundedCornerShape(12.dp)) else Modifier)
                         .padding(horizontal = 8.dp, vertical = 2.dp))
-                MenuDrawer(who, { who = false }, "Reacted with ${r.emoji}", "${r.memberIds.size} ${if (r.memberIds.size == 1) "reaction" else "reactions"}") {
-                    for (id in r.memberIds) Text(nameOf(id), color = p.ink, fontSize = 16.sp, lineHeight = 22.sp,
+                MenuDrawer(who, { who = false }, "Reacted with $emoji", "${counts.size} ${if (counts.size == 1) "reaction" else "reactions"}") {
+                    for (name in names) Text(name, color = p.ink, fontSize = 16.sp, lineHeight = 22.sp,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp))
                 }
             }

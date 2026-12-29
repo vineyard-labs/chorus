@@ -6,10 +6,10 @@ import org.junit.Test
 
 class ManyMembersTest {
     @Test fun changeAddsAndTakesBackInListOrder() {
-        val c = ManyMembers.change(listOf("a", "b", "c", "d"), had = setOf("b", "d"), chosen = setOf("d", "c", "a"))
+        val c = ManyMembers.change(listOf("a", "b", "c", "d"), had = setOf("b", "d"), touched = mapOf("c" to true, "b" to false, "a" to true, "d" to true))
         assertEquals(listOf("a", "c"), c.add)
         assertEquals(listOf("b"), c.remove)
-        assertTrue(ManyMembers.change(listOf("a"), setOf("a"), setOf("a")).empty)
+        assertTrue(ManyMembers.change(listOf("a"), setOf("a"), mapOf("a" to true)).empty)
     }
 
     @Test fun singleChoiceMovesEachVoteAndLeavingOutTakesItBack() {

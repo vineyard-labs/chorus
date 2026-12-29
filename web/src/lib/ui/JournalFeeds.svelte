@@ -5,9 +5,11 @@
   import { validBucketAudience } from '../bucket-controls';
   import { buckets } from '../data';
   import { core } from '../core';
-  import { members, reactions, type MemberRow } from '../data';
+  import { members, type MemberRow } from '../data';
   import { feedCandidates, feedContext, filterFeed, savedFeeds } from '../feeds';
-  import { canWriteAs, postReaction, posts, type PostRow } from '../posts';
+  import { posts } from '../posts';
+  import { postSpeaker } from '../many-members';
+  import { journalUi } from '../journal-ui.svelte';
   import { sync, type Projection } from '../sync/client';
   import { apiBase } from '../sync/device';
   import { apiFetch } from '../http';
@@ -36,8 +38,7 @@
   const postById = $derived(new Map(posts(projection).map((p) => [p.id, p])));
   const memberName = (m: string) => people.get(m)?.display_name ?? people.get(m)?.name ?? 'Someone';
   const people = $derived(new Map(members(projection).map((m) => [m.id, m] as [string, MemberRow])));
-  const reacts = $derived(reactions(projection));
-  const speaker = $derived(members(projection).find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
+  const speaker = $derived(journalUi.as || postSpeaker(projection, sync.accountId));
   const tabIds = $derived(pinnedTabs(storedPins(projection, sync.accountId), new Set(feeds.map((f) => f.id))));
   const pinnedRows = $derived(tabIds.map((id) => ({ id, name: BUILT_IN_NAMES[id] ?? feeds.find((f) => f.id === id)?.name ?? 'Feed',
     line: BUILT_IN_NAMES[id] ? '' : feeds.find((f) => f.id === id)?.description ?? '', builtIn: !!BUILT_IN_NAMES[id] })));
@@ -127,9 +128,6 @@
       clear();
     } catch (cause) { saveError = cause instanceof Error ? cause.message : String(cause); }
   }
-  function react(post: PostRow, emoji: string, add: boolean, as = speaker) {
-    if (as) sync.create(add ? 'post.react' : 'post.unreact', sync.accountScope, post.id, postReaction(post.id, emoji, as));
-  }
   async function copyQuery() {
     try { await navigator.clipboard.writeText(query); copied = true; } catch { copied = false; }
   }
@@ -202,7 +200,7 @@
     <div class="preview"><h2>Preview · newest {preview.rows.length} matches</h2>
       {#each preview.rows as result (`${result.item.kind}:${result.id}`)}
         {#if result.post}
-          <PostCard {projection} post={result.post} quote={quoteView(result.post.quote_post_id, postById, memberName)} {people} {dark} reactions={reacts.get(result.post.id) ?? new Map()} {speaker} {social} {saved} replyCount={social.replies.get(result.post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(result.post!.id)}`)} onreact={(emoji, add, as) => react(result.post!, emoji, add, as)} />
+          <PostCard {projection} post={result.post} quote={quoteView(result.post.quote_post_id, postById, memberName)} {people} {dark} {speaker} {social} {saved} replyCount={social.replies.get(result.post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(result.post!.id)}`)} />
         {:else if result.message}
           <article class="message"><p class="muted">#{result.channelName} · {new Date(result.occurred_at).toLocaleString()}</p>
             {#if result.message.cw}<details><summary>Content warning: {result.message.cw}</summary><p><RichText text={result.message.text} entities={result.message.entities} /></p>{#each result.message.attachments as attachment (attachment.id)}<AttachmentView {attachment} />{/each}</details>

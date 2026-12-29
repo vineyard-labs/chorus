@@ -14,8 +14,8 @@
 //!   caller passes what `Config` does not hold ([`Inputs`]). Post-alert subscribers are I3f's.
 //! - `dangling` (§4.5): a chat whose listed members all read as nobody is "no longer present", or kept by a
 //!   maintainer, and a relation row an `ended` member leaves is inactive.
-//! - `converging` counts open polls and reactions the caller passes; step 1 keeps recorded counts
-//!   everywhere (I3g), the choice is only stored.
+//! - `converging` counts open polls and reactions the caller passes; polls keep recorded
+//!   counts, reactions count as one on our own devices (`counting`, D-564).
 //! - `past_switches` (§4.11): the switches recorded at or after `effective_at` that name a `from`
 //!   member, so a past date can offer "Read them as …" or "Move them to Trash".
 //!

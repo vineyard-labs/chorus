@@ -217,7 +217,7 @@ const REMAP_READERS: Record<string, string> = {
   'ui/RemapList.svelte': 'the remap list itself',
   'ui/RemapSheet.svelte': 'hands the recorded remaps to the preview and its words',
 };
-const READS = /\bremaps\(|\brows\.remap|[[(]['"`]remap(_entry|_member)?['"`][\])]|\bremap_entry\b|\bremap_member\b|\blineageResolve(Many)?\(/;
+const READS = /\bremaps\(|\brows\.remap|[[(]['"`]remap(_entry|_member)?['"`][\])]|\bremap_entry\b|\bremap_member\b|\blineageResolve(Many)?\(|\bcountGroups\(/;
 it('only the listed modules read remap rows (D-443)', () => {
   const root = fileURLToPath(new URL('./', import.meta.url));
   const files: string[] = [];
@@ -231,5 +231,5 @@ it('only the listed modules read remap rows (D-443)', () => {
   walk(root);
   const readers = files.filter((f) => READS.test(readFileSync(f, 'utf8'))).map((f) => f.slice(root.length).replaceAll('\\', '/'));
   expect(readers.sort()).toEqual(Object.keys(REMAP_READERS).sort());
-  for (const bad of ['p.rows.remap', "table('remap_entry')", "p.rows['remap']", 'sync.remaps()', 'core.lineageResolveMany(x)']) expect(READS.test(bad), bad).toBe(true);
+  for (const bad of ['p.rows.remap', "table('remap_entry')", "p.rows['remap']", 'sync.remaps()', 'core.lineageResolveMany(x)', 'core.countGroups(x)']) expect(READS.test(bad), bad).toBe(true);
 });

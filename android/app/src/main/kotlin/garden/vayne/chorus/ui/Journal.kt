@@ -72,8 +72,8 @@ import garden.vayne.chorus.data.NamedHistory
 import garden.vayne.chorus.data.Entry
 import garden.vayne.chorus.data.PostCompose
 import garden.vayne.chorus.data.PostDetail
-import garden.vayne.chorus.data.PostReaction
 import garden.vayne.chorus.data.PostReactions
+import garden.vayne.chorus.data.ReactionCounts
 import garden.vayne.chorus.data.PostThreads
 import garden.vayne.chorus.data.Reply
 import garden.vayne.chorus.SharedDraft
@@ -741,10 +741,12 @@ internal fun JournalPostCard(post: JournalPost, model: Model, chorus: Chorus, on
     showActions: Boolean = true, repostedBy: String? = null, onQuote: ((JournalPost) -> Unit)? = null,
     onOpenPost: ((String) -> Unit)? = null, extraMenu: List<Pair<String, () -> Unit>> = emptyList(),
     lineAbove: Boolean = false, inThread: Boolean = false, quoted: ThreadReply? = null,
-    lineBelow: Boolean = false, wide: Boolean = false, divider: Boolean = !full) {
+    lineBelow: Boolean = false, wide: Boolean = false, divider: Boolean = !full,
+    /** The thread it is shown in, whose lists its reactions are read from. */
+    thread: PostDetail? = null) {
     Column(Modifier.fillMaxWidth()) {
         JournalPostCardBody(post, model, chorus, onReply, onThread, onProfile, full, showActions, repostedBy, onQuote, onOpenPost, extraMenu,
-            lineAbove, inThread, quoted, lineBelow, wide, divider)
+            lineAbove, inThread, quoted, lineBelow, wide, divider, thread)
     }
 }
 
@@ -754,7 +756,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
     showActions: Boolean, repostedBy: String?, onQuote: ((JournalPost) -> Unit)?,
     onOpenPost: ((String) -> Unit)?, extraMenu: List<Pair<String, () -> Unit>> = emptyList(),
     lineAbove: Boolean = false, inThread: Boolean = false, quoted: ThreadReply? = null,
-    lineBelow: Boolean = false, wide: Boolean = false, divider: Boolean = !full) {
+    lineBelow: Boolean = false, wide: Boolean = false, divider: Boolean = !full, thread: PostDetail? = null) {
     val p = LocalChorusPalette.current
     // A repost has no text: show the original (one level only) under "X reposted", or say it's gone.
     if (post.repostOf != null && repostedBy == null) {
@@ -762,7 +764,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
         val original = model.posts.find { it.id == post.repostOf }?.takeIf { it.repostOf == null }
         if (original == null) RepostUnavailable(by)
         else JournalPostCardBody(original, model, chorus, onReply, onThread, onProfile, full, showActions, by, onQuote, onOpenPost, extraMenu,
-            lineAbove, inThread)
+            lineAbove, inThread, thread = thread)
         return
     }
     if (repostedBy != null) RepostHeader(repostedBy)
@@ -847,7 +849,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
                 style = MaterialTheme.typography.bodySmall)
         }
         // a content warning hides what it warns about, not the row
-        if (showActions) JournalPostActions(post, model, chorus, onReply = { (onThread ?: onReply)(post) }, onQuote = onQuote)
+        if (showActions) JournalPostActions(post, model, chorus, onReply = { (onThread ?: onReply)(post) }, onQuote = onQuote, thread = thread)
     }
     if (audienceOpen) JournalAudienceDialog(post, model, chorus, onDismiss = { audienceOpen = false })
     if (postEditing) PostEditDialog(post, chorus) { postEditing = false }
@@ -899,8 +901,9 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
     val localAncestors = PostThreads.localAncestors(model, postId)
     // the server's chain reaches other accounts' posts; offline, own parents still give context
     val ancestors = remote?.ancestors?.takeIf { it.isNotEmpty() } ?: localAncestors
-    val reactions = PostReactions.merge(model.postReactions[postId].orEmpty(), remote?.reactions.orEmpty())
     val rootPost = model.posts.find { it.id == postId }
+    // the numbers above the actions and the actions themselves
+    val chips = postChips(postId, model, chorus, remote, foreign = rootPost == null)
     val foreignRoot = remote?.root?.takeIf { rootPost == null }
     val liveBuckets = model.sharingBuckets.map { it.first }.toSet()
     // null until the parent has loaded: the reply starts from its audience (D-440)
@@ -911,9 +914,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
     val open: (String) -> Unit = { id -> if (id != postId) onOpenPost?.invoke(id) }
     val sticky = rootPost?.kind == "entry"
     @Composable fun actionRow(post: JournalPost) = JournalPostActions(post, model, chorus, onReply = { startReply() }, onQuote = onQuote, large = true,
-        reactions = reactions, foreign = rootPost == null, onReacted = { member ->
-            remote = remote?.copy(reactions = PostReactions.toggle(remote?.reactions.orEmpty(), member.id, member.shownName))
-        })
+        foreign = rootPost == null, chips = chips)
     // opens on the focused post, its context above; parents arriving later keep it in place (keyed)
     val scroll = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = localAncestors.size)
     Column(Modifier.fillMaxSize().background(p.bg).imePadding()) {
@@ -938,7 +939,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                     // own parents keep every action, as own replies do
                     val own = model.posts.find { it.id == parent.id }
                     if (own != null) JournalPostCard(own, model, chorus, onReply = { open(it.id) }, onThread = { open(it.id) },
-                        onQuote = onQuote, onOpenPost = open, lineAbove = i > 0, inThread = true, quoted = parent.quoted,
+                        onQuote = onQuote, onOpenPost = open, lineAbove = i > 0, inThread = true, quoted = parent.quoted, thread = remote,
                         lineBelow = true, wide = true, divider = false)
                     else ThreadReplyCard(parent, chorus, model, replyAuthor?.id, onOpen = { open(parent.id) },
                         lineAbove = i > 0, lineBelow = true, wide = true, divider = false, onOpenPost = open, onProfile = onProfile,
@@ -953,7 +954,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                     onOpenPost = open, onProfile = onProfile)
             }
             if (focused != null) item(key = "detail:$postId") {
-                val hearts = reactions.count { it.emoji == PostReactions.HEART }
+                val hearts = ReactionCounts.countsOf(chips, PostReactions.HEART).size
                 val reposts = JournalSocial.reposts(model.posts, postId).size
                 val at = Date(focused.occurredAt)
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
@@ -1005,7 +1006,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                     // own replies keep the whole action row; others' open as their own thread
                     val own = model.posts.find { it.id == reply.id }
                     if (own != null) JournalPostCard(own, model, chorus, onReply = { open(it.id) }, onThread = { open(it.id) },
-                        onQuote = onQuote, onOpenPost = open, inThread = listed === replies, quoted = reply.quoted)
+                        onQuote = onQuote, onOpenPost = open, inThread = listed === replies, quoted = reply.quoted, thread = remote)
                     else ThreadReplyCard(reply, chorus, model, replyAuthor?.id, onOpen = { open(reply.id) }, onOpenPost = open,
                         onProfile = onProfile, onQuote = onQuote)
                 }
@@ -1112,8 +1113,6 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var revealed by rememberSaveable(reply.id) { mutableStateOf(false) }
     var historyOpen by remember(reply.id) { mutableStateOf(false) }
-    // the server's hearts; ours answer at once, before the next read
-    var reactions by remember(reply.id, reply.reactions) { mutableStateOf(reply.reactions) }
     // one of our own replies reads as whoever it belongs to now, also when the server sent it
     val recorded = model.lineage?.byline(reply.accountId, reply.authorIds, reply.occurredAt)
     val authorIds = recorded?.ids ?: reply.authorIds
@@ -1159,8 +1158,7 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
         }
         if (!full) JournalPostActions(PostThreads.foreignPost(reply.id, "note", reply.title, reply.text, reply.occurredAt, reply.cw),
             model, chorus, onReply = { onOpen?.invoke() }, onQuote = onQuote, foreign = true, replies = reply.replyCount,
-            reactions = PostReactions.merge(model.postReactions[reply.id].orEmpty(), reactions),
-            onReacted = { who -> reactions = PostReactions.toggle(reactions, who.id, who.shownName) })
+            chips = postChips(reply.id, model, reply.reactions))
     }
     if (historyOpen) PostHistoryDialog(reply.id, chorus) { historyOpen = false }
     if (divider) HorizontalDivider(color = p.line, thickness = .5.dp)

@@ -52,9 +52,3 @@ export function friendsFeed(sources: readonly FriendPosts[]): { account: string;
   }
   return out.sort((a, b) => b.post.occurred_at - a.post.occurred_at || b.post.id.localeCompare(a.post.id));
 }
-
-/** Toggle one member's 💜 in a server copy, so the card answers before the next read. */
-export function withHeart<T extends ThreadPost>(post: T, memberId: string, memberName: string, on: boolean): T {
-  const rest = (post.reactions ?? []).filter((r) => !(r.emoji === '💜' && r.member_id === memberId));
-  return { ...post, reactions: on ? [...rest, { emoji: '💜', member_id: memberId, member_name: memberName }] : rest };
-}

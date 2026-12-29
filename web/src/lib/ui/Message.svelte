@@ -32,6 +32,7 @@
   import type { MemberChange } from '../many-members';
   import { layout as menuLayout, type Action } from '../chat-actions';
   import { tag as asideTag } from '../chat-aside';
+  import { countedName, countOf, countsOf, recordedIn, tapChange, type Chip } from '../reaction-count';
   import { authorIds, authorText, mentionReads, type Lineage, type Written } from '../lineage';
   import RecordedAs from './RecordedAs.svelte';
 
@@ -63,12 +64,12 @@
     selected,
     thread,
     onthread,
-    reacts,
+    chips = [],
+    reactable = true,
     speaker,
     onreact,
     reactors = [],
     fronting = new Set(),
-    onreactas,
     emojiById,
     cwAutoExpand,
     heldUntil,
@@ -138,13 +139,16 @@
     selected: boolean;
     thread?: ThreadSummary;
     onthread: () => void;
-    reacts: Map<string, string[]> | undefined;
+    /** Its reactions as they count (reaction-count.ts). */
+    chips?: Chip[];
+    /** Reactions may change in this chat (chat-visible.ts `reactionsOpen`). */
+    reactable?: boolean;
     speaker: string | null;
-    onreact: (emoji: string, on: boolean) => void;
+    /** `together`: a tap, all of it or nothing; else each member's own change (D-142). */
+    onreact: (emoji: string, change: MemberChange, together: boolean) => void;
     /** D-142: our members who may react here; with two or more, holding a reaction chooses who. */
     reactors?: MemberRow[];
     fronting?: Set<string>;
-    onreactas?: (emoji: string, change: MemberChange) => void;
     emojiById: Map<string, EmojiRow>;
     cwAutoExpand: boolean;
   } = $props();
@@ -233,7 +237,22 @@
   // media keep the browser's own, and Shift + right click always does
   const OWN_MENU = 'a, img, video, audio, input, textarea';
   // D-142: a held (or right-clicked) reaction chooses which of our members react with it
-  const canMany = $derived(!readOnly && !heldUntil && !!onreactas && reactors.length > 1);
+  // a message still held isn't sent: nobody can react to it, not even through a chip it already has
+  const open = $derived(!readOnly && !heldUntil && reactable);
+  /** A tap needs somebody speaking; a hold chooses who. */
+  const canReact = $derived(open && !!speaker);
+  /** A tap on a chip: our count there goes whoever it was recorded with, or the speaker's is added. */
+  function tapReaction(emoji: string) {
+    if (canReact && speaker) onreact(emoji, tapChange(countsOf(chips, emoji), speaker), true);
+  }
+  /** Chosen from the palette: it adds the speaker's, but a count that is several of ours as one answers like its chip. */
+  function pick(emoji: string) {
+    if (!canReact || !speaker) return;
+    palette = false;
+    if (countOf(countsOf(chips, emoji), speaker)?.heirs.length) tapReaction(emoji);
+    else onreact(emoji, { add: [speaker], remove: [] }, true);
+  }
+  const canMany = $derived(open && reactors.length > 1);
   let manyEmoji = $state<string | null>(null);
   function holdReaction(emoji: string, e?: Event) {
     if (!canMany) return;
@@ -403,16 +422,16 @@
           {/each}
         </ol>
       {/if}
-      {#if reacts?.size}
+      {#if chips.length}
         <div class="reacts">
-          {#each [...reacts] as [emoji, who] (emoji)}
-            {@const mine = !!speaker && who.includes(speaker)}
-            <button class="react" class:mine disabled={readOnly || !speaker} onclick={() => onreact(emoji, !mine)} title={who.map(nameOf).join(', ')}
+          {#each chips as { emoji, counts } (emoji)}
+            {@const mine = !!countOf(counts, speaker)}
+            <button class="react" class:mine disabled={!canReact && !canMany} aria-disabled={!canReact} onclick={() => tapReaction(emoji)} title={counts.map((c) => countedName(c, nameOf)).join(', ')}
               oncontextmenu={(e) => holdReaction(emoji, e)} use:longPress={{ enabled: canMany, onpress: () => holdReaction(emoji) }}>
               {#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}
                 {@const custom = emojiById.get(emoji.slice(7))!}
                 <EmojiImage hash={custom.blob_hash} name={custom.name} />
-              {:else}{emoji}{/if} <span>{who.length}</span>
+              {:else}{emoji}{/if} <span>{counts.length}</span>
             </button>
           {/each}
         </div>
@@ -434,14 +453,14 @@
         {#if shownTick}<span class="sent" class:pending={shownTick === 'pending'} class:saved={shownTick === 'saved'} title={TICK_TITLE[shownTick]}><Icon name={TICK_ICON[shownTick]} size={14} /></span>{/if}
       </div>
     {/if}
-    {#if palette}
+    {#if palette && (canReact || canMany)}
       <div class="palette" role="listbox" aria-label="React">
         {#each PALETTE as e (e)}
-          <button onclick={() => { onreact(e, true); palette = false; }} oncontextmenu={(ev) => holdReaction(e, ev)}
+          <button aria-disabled={!canReact} onclick={() => pick(e)} oncontextmenu={(ev) => holdReaction(e, ev)}
             use:longPress={{ enabled: canMany, onpress: () => holdReaction(e) }}>{e}</button>
         {/each}
         {#each [...emojiById.values()].filter((e) => !e.deleted) as e (e.id)}
-          <button onclick={() => { onreact(`custom:${e.id}`, true); palette = false; }} title={`:${e.name}:`}
+          <button aria-disabled={!canReact} onclick={() => pick(`custom:${e.id}`)} title={`:${e.name}:`}
             oncontextmenu={(ev) => holdReaction(`custom:${e.id}`, ev)} use:longPress={{ enabled: canMany, onpress: () => holdReaction(`custom:${e.id}`) }}><EmojiImage hash={e.blob_hash} name={e.name} /></button>
         {/each}
       </div>
@@ -475,19 +494,19 @@
   </div>
 {/if}
 
-{#if manyEmoji}
+{#if manyEmoji && canMany}
   {@const emoji = manyEmoji}
-  {@const all = reacts?.get(emoji) ?? []}
+  {@const all = recordedIn(countsOf(chips, emoji))}
   {@const others = all.filter((id) => !reactors.some((r) => r.id === id))}
   <ManyMembersSheet title="React {emoji.startsWith('custom:') ? `:${emojiById.get(emoji.slice(7))?.name ?? 'emoji'}:` : emoji} as…" members={reactors}
     had={new Set(all.filter((id) => reactors.some((r) => r.id === id)))} {fronting}
-    onclose={() => (manyEmoji = null)} onapply={(change) => { const picked = emoji; manyEmoji = null; onreactas?.(picked, change); }}>
+    onclose={() => (manyEmoji = null)} onapply={(change) => { const picked = emoji; manyEmoji = null; onreact(picked, change, false); }}>
     {#snippet extra()}{#if others.length}<p class="also">Also reacted: {others.map(nameOf).join(', ')}</p>{/if}{/snippet}
   </ManyMembersSheet>
 {/if}
 
 {#snippet row(id: Action)}
-  {#if id === 'react'}<button onclick={() => runAction(() => (palette = !palette))} title="React" disabled={!speaker}><Icon name="smile" size={20} />React</button>
+  {#if id === 'react'}<button onclick={() => runAction(() => (palette = !palette))} title="React" disabled={!canReact && !canMany}><Icon name="smile" size={20} />React</button>
   {:else if id === 'reply'}<button onclick={() => runAction(onreply)} title="Reply"><Icon name="action-reply" size={20} />Reply</button>
   {:else if id === 'thread'}<button onclick={() => runAction(onthread)} title={thread ? 'Open thread' : 'Reply in thread'} aria-label={thread ? 'Open thread' : 'Reply in thread'}><Icon name="action-thread" size={20} />{thread ? 'Open thread' : 'Reply in thread'}</button>
   {:else if id === 'copy'}<button onclick={() => runAction(copyText)} title="Copy the selected words, or the whole message"><Icon name="copy" size={20} />Copy text</button>

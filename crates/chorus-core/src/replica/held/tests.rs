@@ -211,7 +211,7 @@ fn with_the_cap_off_frames_saved_data_and_projection_are_as_before() {
     }
     // and no held work at all: not one view is folded, so the cost is today's
     assert_eq!(views(), before, "a device without the cap never folds a held view");
-    assert_eq!(plain.3.version, 16);
+    assert_eq!(plain.3.version, 17);
     // with both on, the same device holds evidence and shows less
     let on = run(true, true, true);
     assert!(on.4 && on.1.contains("held_sync") && on.2 != plain.2);

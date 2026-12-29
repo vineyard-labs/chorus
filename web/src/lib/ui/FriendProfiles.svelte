@@ -16,13 +16,12 @@
   import FriendPostCard from './FriendPostCard.svelte';
   import type { FriendPost } from '../friends-feed';
   import { members } from '../data';
-  import { canWriteAs } from '../posts';
-  import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
   import type { Projection } from '../sync/client';
 
   let { accountId, memberId, dark, projection }: { accountId: string; memberId?: string; dark: boolean; projection: Projection } = $props();
   // who reacts and replies from here: as in the Journal, whoever fronts, else the first who may write
-  const speaker = $derived(bodyAuthors(projection, sync.accountId)[0] ?? members(projection).find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
+  const speaker = $derived(postSpeaker(projection, sync.accountId));
   const speakerName = $derived.by(() => { const m = members(projection).find((x) => x.id === speaker); return m?.display_name ?? m?.name ?? ''; });
   let tab = $state<'posts' | 'about'>('posts');
   // their posts and entries we may read, through the same audience check as everywhere (posts::readable_sql)

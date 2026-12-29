@@ -5,16 +5,17 @@
   // back returns here. Own posts and replies come from this device (so they work offline); other
   // accounts' come from `GET /posts/{id}`, read through the server's audience check.
   import { core } from '../core';
-  import { buckets, members, reactions as allReactions, type MemberRow } from '../data';
-  import { canWriteAs, postReaction, posts } from '../posts';
+  import { buckets, members, type MemberRow } from '../data';
+  import { posts } from '../posts';
   import { authorText, lineageOf } from '../lineage';
   import { replyAudience } from '../profile-audience';
-  import { authorProfileHref, mergedReactions, opensPost, quoteRead, quoteView, remoteNames, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
+  import { authorProfileHref, opensPost, quoteRead, quoteView, remoteNames, servedReactions, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
   import QuoteEmbed from './QuoteEmbed.svelte';
   import { apiFetch } from '../http';
   import { apiBase } from '../sync/device';
   import { sync, type Projection } from '../sync/client';
-  import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
+  import { inbox } from '../inbox-state.svelte';
   import { router } from '../router.svelte';
   import PostMedia from './PostMedia.svelte';
   import { savedPosts, socialIndex } from '../journal-social';
@@ -35,17 +36,15 @@
   let { projection, id, dark }: { projection: Projection; id: string; dark: boolean } = $props();
   const people = $derived(new Map(members(projection).map((m) => [m.id, m] as [string, MemberRow])));
   const rows = $derived(posts(projection));
-  const reacts = $derived(allReactions(projection));
   const social = $derived(socialIndex(rows));
   const saved = $derived(savedPosts(projection.rows.pref ?? {}, sync.accountId));
-  const active = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId)));
-  const speaker = $derived(bodyAuthors(projection, sync.accountId)[0] || active[0]?.id || null);
+  const speaker = $derived(postSpeaker(projection, sync.accountId));
   const own = $derived(rows.find((post) => post.id === id && !post.deleted));
   const ownPoll = $derived(own ? pollOf(projection, own.id) : null);
 
   let detail = $state<PostDetail | null>(null);
-  // own posts read their reactions from the replica, which has only ours: friends' come with the server read
-  const merged = $derived(mergedReactions(detail, (pid) => reacts.get(pid)));
+  // the replica has only our reactions to our posts: friends' come with the server read
+  const served = $derived(servedReactions(detail, inbox.account === sync.accountId ? inbox.activity?.reactions : null));
   let error = $state('');
   let menu = $state(false);
   let historyOpen = $state(false);
@@ -103,10 +102,6 @@
   function back() {
     if (history.length > 1) history.back();
     else router.go('/journal');
-  }
-  function react(postId: string, emoji: string, add: boolean, as = speaker) {
-    if (!as) return;
-    sync.create(add ? 'post.react' : 'post.unreact', sync.accountScope, postId, postReaction(postId, emoji, as));
   }
   // a click anywhere on a row opens it, except on its own links and controls
   function rowClick(event: MouseEvent, next: string) {
@@ -184,8 +179,8 @@
       {#each ancestors as parent (parent.id)}
         <!-- own parents keep every action, as own replies do -->
         {#if parent.local}
-          <div class="own-parent"><PostCard {projection} post={parent.local} {people} {dark} reactions={merged.reactions(parent.id)} reactorNames={merged.names} {speaker} {social} {saved} inThread
-            quote={quoteFor(parent)} replyCount={parent.replyCount} onreply={() => open(parent.id)} onreact={(emoji, add, as) => react(parent.id, emoji, add, as)} /></div>
+          <div class="own-parent"><PostCard {projection} post={parent.local} {people} {dark} served={served(parent.id)} {speaker} {social} {saved} inThread
+            quote={quoteFor(parent)} replyCount={parent.replyCount} onreply={() => open(parent.id)} /></div>
         {:else}{@render row(parent, true, true)}{/if}
       {/each}
     </div>
@@ -193,11 +188,10 @@
 
   {#if own}
     <div class="focus" class:joined={ancestors.length > 0}>
-      <PostCard {projection} post={own} {people} {dark} reactions={merged.reactions(own.id)} reactorNames={merged.names} {speaker} {social} {saved} inThread full
+      <PostCard {projection} post={own} {people} {dark} served={served(own.id)} {speaker} {social} {saved} inThread full
         quoteCount={quotes.length} onquotes={() => (showQuotes = true)}
         quote={quoteView(own.quote_post_id, postById, name, detail?.quoted ?? (own.quote_post_id && !postById.has(own.quote_post_id) ? remotePost(own.quote_post_id) : null))}
-        replyCount={replies.length} onreply={focusReply}
-        onreact={(emoji, add, as) => react(own.id, emoji, add, as)} />
+        replyCount={replies.length} onreply={focusReply} />
       {#if ownPoll}<PollVotes {projection} parentId={own.id} poll={ownPoll} voter={speaker} />{/if}
     </div>
   {:else if detail}
@@ -229,9 +223,9 @@
     {#each listed as reply (reply.id)}
       <div class="reply">
         {#if reply.local}
-          <PostCard {projection} post={reply.local} {people} {dark} reactions={merged.reactions(reply.id)} reactorNames={merged.names} {speaker} {social} {saved} inThread={listed === replies}
+          <PostCard {projection} post={reply.local} {people} {dark} served={served(reply.id)} {speaker} {social} {saved} inThread={listed === replies}
             quote={quoteFor(reply)}
-            replyCount={reply.replyCount} onreply={() => open(reply.id)} onreact={(emoji, add, as) => react(reply.id, emoji, add, as)} />
+            replyCount={reply.replyCount} onreply={() => open(reply.id)} />
         {:else}
           {@render row(reply, false, false)}
         {/if}

@@ -38,9 +38,9 @@ class PostThreadsTest {
     }
 
     @Test fun detailKeepsReactionsFromTheServer() {
-        val detail = PostThreads.parseDetail(JSONObject("""{"replies":[],"reactions":[{"emoji":"💜","member_id":"june","member_name":"June"}]}"""))
+        val detail = PostThreads.parseDetail(JSONObject("""{"id":"root","text":"Hi","occurred_at":5,"replies":[],"reactions":[{"emoji":"💜","member_id":"june","member_name":"June"}]}"""))
         assertEquals(emptyList<ThreadReply>(), detail.replies)
-        assertEquals(listOf(PostReaction("💜", "june", "June")), detail.reactions)
+        assertEquals(listOf(PostReaction("💜", "june", "June")), detail.root?.reactions)
     }
 
     @Test fun detailCarriesWhatItAnswersAndHowManyRepliesEachHas() {
@@ -102,8 +102,8 @@ class PostThreadsTest {
             "ancestors":[{"id":"up","text":"Up","occurred_at":1,"reactions":[{"emoji":"💜","member_id":"b","member_name":"Bo"}]}],
             "replies":[{"id":"down","text":"Down","occurred_at":9,"reactions":[{"emoji":"💜","member_id":"c","member_name":"Cy"}]},
               {"id":"quiet","text":"Quiet","occurred_at":10}],"quotes":[]}"""))
-        assertEquals(listOf("b"), detail.ancestors.single().reactions.map { it.memberId })
-        assertEquals(listOf("c"), detail.replies.first().reactions.map { it.memberId })
-        assertEquals(emptyList<PostReaction>(), detail.replies.last().reactions)
+        assertEquals(listOf("b"), detail.ancestors.single().reactions?.map { it.memberId })
+        assertEquals(listOf("c"), detail.replies.first().reactions?.map { it.memberId })
+        assertEquals("no list is not an empty one", null, detail.replies.last().reactions)
     }
 }

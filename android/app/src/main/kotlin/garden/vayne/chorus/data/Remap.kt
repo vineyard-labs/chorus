@@ -53,11 +53,9 @@ internal class RemapContext(val account: String, val lineage: JSONObject,
             val poll = model.polls.polls[id]
             votes.isNotEmpty() && poll != null && (model.polls.closedAt(id, poll) ?: Long.MAX_VALUE) > now
         }.keys.groupingBy { it.substringAfter('|') }.eachCount()
-        val reactions = model.messageReactions.values.flatten().flatMap { it.memberIds } +
-            model.postReactions.values.flatten().mapNotNull { it.memberId }
         val inputs = JSONObject()
             .put("switches", JSONObject(byMember.mapValues { (_, rows) -> rows.map { it.at } }))
-            .put("polls", JSONObject(polls)).put("reactions", JSONObject(reactions.groupingBy { it }.eachCount()))
+            .put("polls", JSONObject(polls)).put("reactions", JSONObject(model.reactionCounts.recorded.groupingBy { it }.eachCount()))
             .put("notify_rules", extra.optJSONObject("notify_rules"))
             .put("archive", JSONObject(draft.archive))
             .put("lists", JSONObject(model.memberLists.associate { it.id to it.memberIds.toList() }))

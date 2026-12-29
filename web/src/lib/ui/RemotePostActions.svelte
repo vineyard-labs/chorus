@@ -3,27 +3,26 @@
   // our own (D-127): reply, repost/quote, heart, save, share. The post isn't in this replica, so it
   // can't be reposted or saved (shown disabled); it can be quoted, and the quote borrows its audience.
   import Button from './kit/Button.svelte';
-  import { postReaction } from '../posts';
   import { sync, type Projection } from '../sync/client';
   import { longPress } from '../long-press';
-  import { actors, frontingIds, type MemberChange } from '../many-members';
+  import { frontingIds } from '../many-members';
   import ManyMembersSheet from './ManyMembersSheet.svelte';
   import { router } from '../router.svelte';
   import { shareText } from '../journal-social';
-  import { withHeart } from '../friends-feed';
   import { openComposer } from '../journal-compose.svelte';
   import { keepRemote } from '../remote-posts.svelte';
   import type { ThreadPost } from '../post-threads';
+  import { members } from '../data';
+  import { PostHearts } from '../post-hearts.svelte';
   import Icon from './Icon.svelte';
 
   let { post, speaker, speakerName, onreply, projection }: {
     post: ThreadPost; speaker: string | null; speakerName: string;
-    /** Our members, for hearting as several at once (D-142). */
-    projection?: Projection;
+    /** Our members and what they reacted with here. */
+    projection: Projection;
     /** What Reply does; it opens the post by default. */
     onreply?: () => void;
   } = $props();
-  const NAME_NOTICE = 'chorus.journal.name-notice';
   let notice = $state('');
   let repostMenu = $state(false);
   // a pointer or Escape outside the menu closes it
@@ -40,49 +39,14 @@
     openComposer({ quote: post.id });
   }
   let disclose = $state<HTMLDialogElement | undefined>();
-  // our heart answers at once, before the next read
-  let answered = $state<ThreadPost | null>(null);
-  $effect(() => { void post; answered = null; });
-  const shown = $derived(answered ?? post);
-  const hearts = $derived((shown.reactions ?? []).filter((r) => r.emoji === '💜'));
-  const hearted = $derived(!!speaker && hearts.some((r) => r.member_id === speaker));
+  const people = $derived(new Map(members(projection).map((m) => [m.id, m])));
+  const nameOf = (id: string) => people.get(id)?.display_name ?? people.get(id)?.name ?? 'Someone';
+  // another account's readers see who reacted
+  const hearts = new PostHearts(() => ({ projection, post: post.id, speaker, served: post.reactions, shared: true, name: nameOf }), () => disclose);
+  const count = $derived(hearts.counts.length);
+  const reactedBy = $derived(hearts.who.find(([emoji]) => emoji === '💜')?.[1].join(' · ') ?? '');
   const share = $derived(shareText(post.title ?? undefined, post.cw ?? undefined, post.text));
 
-  function heart() {
-    if (!speaker) return;
-    // another account's readers see who reacted: say so once per device, as for shared own posts
-    if (!hearted && !localStorage.getItem(NAME_NOTICE)) { disclose?.showModal(); return; }
-    react(!hearted);
-  }
-  function react(on: boolean, as = speaker, asName = speakerName) {
-    if (!as) return;
-    sync.create(on ? 'post.react' : 'post.unreact', sync.accountScope, post.id, postReaction(post.id, '💜', as));
-    answered = withHeart(answered ?? post, as, asName, on);
-  }
-  // D-142: hold (or right-click) the heart to heart as several of our members at once
-  const writers = $derived(projection && speaker ? actors(projection, sync.accountId) : []);
-  let many = $state(false);
-  let pendingMany = $state<MemberChange | null>(null);
-  function applyMany(change: MemberChange) {
-    many = false;
-    if (change.add.length && !localStorage.getItem(NAME_NOTICE)) { pendingMany = change; disclose?.showModal(); return; }
-    const nameOf = (id: string) => { const m = writers.find((w) => w.id === id); return m?.display_name ?? m?.name ?? 'Someone'; };
-    for (const id of change.add) react(true, id, nameOf(id));
-    for (const id of change.remove) react(false, id, nameOf(id));
-  }
-  function holdHeart(e?: Event) {
-    if (writers.length < 2) return;
-    e?.preventDefault();
-    many = true;
-  }
-  function confirmHeart() {
-    const change = pendingMany;
-    pendingMany = null;
-    localStorage.setItem(NAME_NOTICE, '1');
-    disclose?.close();
-    if (change) applyMany(change);
-    else react(true);
-  }
   async function shareOut() {
     if (!share) return;
     try {
@@ -99,27 +63,27 @@
     <button class="act" aria-haspopup="menu" aria-expanded={repostMenu} aria-label="Repost or quote" onclick={() => (repostMenu = !repostMenu)}><Icon name="repost" size={18} /></button>
     {#if repostMenu}<div class="menu" role="menu" use:outside><button role="menuitem" disabled title="Only your own system’s posts can be reposted"><Icon name="repost" size={18} />Repost</button><button role="menuitem" onclick={quote}><Icon name="edit" size={18} />Quote</button></div>{/if}
   </span>
-  <button class="act heart" class:on={hearted} disabled={!speaker} title={hearts.map((r) => r.member_name ?? 'Someone').join(' · ') || undefined}
-    oncontextmenu={holdHeart} use:longPress={{ enabled: writers.length > 1, onpress: () => holdHeart() }}
-    aria-label={speaker ? `${hearted ? 'Remove heart' : 'Heart'} as ${speakerName}${hearts.length ? ` (${hearts.length})` : ''}` : `${hearts.length} hearts`}
-    onclick={heart}><Icon name={hearted ? 'heart-filled' : 'heart'} size={18} />{#if hearts.length}<span>{hearts.length}</span>{/if}</button>
+  <button class="act heart" class:on={hearts.on} disabled={!speaker} title={reactedBy || undefined}
+    oncontextmenu={hearts.hold} use:longPress={{ enabled: hearts.writers.length > 1, onpress: () => hearts.hold() }}
+    aria-label={speaker ? `${hearts.on ? 'Remove heart' : 'Heart'} as ${speakerName}${count ? ` (${count})` : ''}` : `${count} hearts`}
+    onclick={hearts.tap}><Icon name={hearts.on ? 'heart-filled' : 'heart'} size={18} />{#if count}<span>{count}</span>{/if}</button>
   <button class="act" aria-label="Save (only your system’s posts)" disabled><Icon name="bookmark" size={18} /></button>
   <button class="act last" aria-label={share ? 'Share' : 'Share (nothing to share)'} disabled={!share} onclick={shareOut}><Icon name="share" size={18} /></button>
-  {#if notice}<span class="notice" role="status">{notice}</span>{/if}
+  {#if hearts.notice || notice}<span class="notice" role="status">{hearts.notice || notice}</span>{/if}
 </div>
 
-{#if many && projection}
-  <ManyMembersSheet title="Heart as…" subtitle="Post readers see each name" members={writers}
-    had={new Set(hearts.map((r) => r.member_id).filter((id): id is string => !!id && writers.some((m) => m.id === id)))} fronting={frontingIds(projection, sync.accountId)}
-    onclose={() => (many = false)} onapply={applyMany}>
-    {#snippet extra()}{#if hearts.length}<p class="also">{hearts.map((r) => r.member_name ?? 'Someone').join(' · ')}</p>{/if}{/snippet}
+{#if hearts.many}
+  <ManyMembersSheet title="Heart as…" subtitle="Post readers see each name" members={hearts.writers}
+    had={hearts.had} fronting={frontingIds(projection, sync.accountId)}
+    onclose={() => (hearts.many = false)} onapply={hearts.several}>
+    {#snippet extra()}{#if reactedBy}<p class="also">{reactedBy}</p>{/if}{/snippet}
   </ManyMembersSheet>
 {/if}
 
-<dialog bind:this={disclose} class="disclose" aria-labelledby="heart-disclose-{post.id}" onclose={() => (pendingMany = null)}>
-  <h2 id="heart-disclose-{post.id}">React as {pendingMany ? `${pendingMany.add.length} ${pendingMany.add.length === 1 ? 'member' : 'members'}` : speakerName}?</h2>
-  <p>Post readers can see {pendingMany ? 'each member’s' : 'this member’s'} name with the reaction. You’ll only be asked once on this device.</p>
-  <div class="dialog-actions"><Button size="sm" variant="quiet" onclick={() => disclose?.close()}>Cancel</Button><Button size="sm" variant="primary" onclick={confirmHeart}>Heart</Button></div>
+<dialog bind:this={disclose} class="disclose" aria-labelledby="heart-disclose-{post.id}" onclose={hearts.cancel}>
+  <h2 id="heart-disclose-{post.id}">React as {hearts.asked?.tap ? nameOf(hearts.asked.change.add[0]) : hearts.asked ? `${hearts.asked.change.add.length} ${hearts.asked.change.add.length === 1 ? 'member' : 'members'}` : speakerName}?</h2>
+  <p>Post readers can see {hearts.asked && !hearts.asked.tap ? 'each member’s' : 'this member’s'} name with the reaction. You’ll only be asked once on this device.</p>
+  <div class="dialog-actions"><Button size="sm" variant="quiet" onclick={() => disclose?.close()}>Cancel</Button><Button size="sm" variant="primary" onclick={hearts.confirm}>Heart</Button></div>
 </dialog>
 
 <style>

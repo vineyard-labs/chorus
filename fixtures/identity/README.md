@@ -22,6 +22,7 @@ entry onto the optional `moment.query` fields, with unrequested query results nu
 | `worked/r05.json` | §12.4's worked example (a subsystem inside a subsystem) |
 | `lineage/current_and_reversed.json` | §4.2 Current through stage 3: a relation end reads as its heir; a reversed remap applies nowhere |
 | `lineage/*.json` (call cases) | §4.2's fold through `lineage_resolve` / `lineage_resolve_many`: D-270's bounded example, chains and `recorded_as`, `past: both`, swaps, ended |
+| `lineage/count_groups.json` (call cases) | §4.9: which of our reactions under one emoji count as one, and whose tap takes them away (`identity::counting`). `fixtures/reaction_counts.json` pins the rest, from ops to the chip's label and a tap, in Rust, web and Android |
 | `remap_preview/*.json` | §4.6's preview, step 1's subset (§4.11): one entry per mode, a past date with switches after it, a bounded remap, a swap, a local remap inside a shared subsystem group, conflicts, a maintainer (§4.5) |
 | `held/ledger.json` | §8's ledger, op by op (`tests/suite/identity_held.rs`) |
 | `held/ui_cards.json`, `place_trash.json`, `sync_issues.json` | what the held-changes screens say and write, for both apps; each file says its own format; every view in them is core's answer to the log beside it |
@@ -35,7 +36,7 @@ A case with `call` is JSON in, JSON out through the `chorus_core::api` function 
 {
   "name": "what it is",
   "why": "the rule it pins",
-  "call": "lineage_resolve",       // or lineage_resolve_many, remap_preview
+  "call": "lineage_resolve",       // or lineage_resolve_many, count_groups, remap_preview
   "input": { ... },                // the call's arguments, below
   "expect": { ... }                // the parsed answer
 }
@@ -46,6 +47,9 @@ A case with `call` is JSON in, JSON out through the `chorus_core::api` function 
   `remap_member` rows (§3.3; `identity::lineage::from_rows`). `reading` is `record` or `current`.
 - `lineage_resolve_many`: `{rows, items: [{id, written_at?}], at, reading}` → one answer per item.
   `written_at` is optional and defaults to 0, a record from before every remap (`Current` ignores it).
+- `count_groups`: `{rows, chips, at}` → per chip its groups, `[{votes, heirs, taps}]`. A chip is a list of
+  `[member, written_at]`; `votes` are places in it, `heirs` is empty for a vote that counts as recorded,
+  `taps` are the members whose tap takes the group away.
 - `remap_preview`: `{config, at, presence, chats, inputs, remap}` → the preview
   (`identity::remap::Preview`): `settled`, `rounds`, `members`, `swapped`, `gains`, `losses`, `dangling`,
   `converging`, `handles`, `conflicts`, `bounded`, `fronting`, `past_switches`, `export_first`.

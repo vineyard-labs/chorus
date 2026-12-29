@@ -39,7 +39,7 @@ types and adds Advanced effects, priority, row conditions and plain-sentence sit
 per-subsystem switches (`ident1`, keeping D-441 1-level own-device and D-452 external profile posts),
 external `others`-scope release (§10.2), I2 held changes (§8, with a pure op-log turn-on watermark
 and frozen `front.change` v2 for replacements while I6 takes v3 and keeps `hold_late`), and the
-maintainer (§4.5, own capability `ident4m`). Merged tallies (I3g) and sharing a remap with friends
+maintainer (§4.5, own capability `ident4m`). Merged reaction counts are built (I3g, D-564). Merged poll tallies and sharing a remap with friends
 (I3x) follow right after step 2.
 
 Words used below:
@@ -855,7 +855,7 @@ their columns (or `HANDLED` entries: `ends` → `relation_end`, `entries` → `r
 
 ### 3.4 `PROJECTION_VERSION` and caches
 
-`projector::PROJECTION_VERSION` (now 14; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
+`projector::PROJECTION_VERSION` (now 17, which added `reaction_at`, §4.9; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
 §7.3; 11 is I3a remaps; 12 is D1a relations v2 and Dual groups; 13 is I2a1's explicit event versions; 14 is R2a1's v3 `"inherit"` overrides and relation provenance) goes up once in each slice that changes what core
 recognizes: I1 (relationship and type v2), I2 (the held set inside `front_systems`, review v2), I3
 (remaps), I4 (general effects and time_rules), I5 (compositions), I6 (v3 front changes, locks, layer following), I7 (view rules). Saved
@@ -1211,6 +1211,46 @@ member, in effect, without an end. The rest of this section is the later design.
 keep their recorded totals for everybody, and other accounts see recorded counts. The rest of this section is
 the later design; its poll part needs one absolute result per reader, held by the server.
 
+- **Whose a reaction is comes first**, by the account of the member who reacted (never the message's author). Only our own
+  go to core. Another account's, named or "Someone" (D-154), is always a count of its own, and nothing about it (its
+  time neither) can change how ours count.
+- **One function decides**: core's `identity::counting::groups`, for web and Android alike (`countGroups`;
+  `fixtures/identity/lineage/count_groups.json`): which reactions count together, and whose tap takes a count away. It is
+  asked per message or post and emoji, so hearts on two messages never become one. Each app asks for all its chips in one call when a
+  reaction or a remap changed, not at all without remaps, and makes **one list of chips** from the answer
+  (`reaction-count.ts`, `ReactionCounts.kt`): every number, name, button, sheet and tap reads that list.
+- **When a reaction was written** is the `Op::time()` of the add that wins, projected as
+  `reaction_at` (`{at}`, under the key of the `reaction` set). Removed and added again: the later add's.
+- **Whose policy**: each reaction goes by the entries that apply to it. It reads as its heirs under Record at its own time; for
+  each heir H, the last entry in canonical order that lists H in `to`, among the remaps applicable to **that reaction**,
+  says merged or split. No such entry (H's own reaction, usually): it joins those that count as one on H and
+  decides nothing. Reactions that share such an heir are one count, directly or through others. This holds for a chain,
+  a swap, a bounded remap that has ended (D-270: it still decides for what was written in it) and an heir who has since moved on with `past: keep`.
+- **Where this differs from the later design below.** Below, H has one policy for the whole partition, from the entries whose
+  `to` *resolves* Current to H. Here it is asked per reaction, so none decides for another and taking one count away can't
+  split or join the rest. And `to` must *list* H: a swap is one simultaneous substitution, so in A → B merged with B → A split,
+  A's old reaction reads B and is merged there; resolving the destination again would wrongly ask B → A. Whoever builds the poll part chooses one of the two
+  for both, or says why they differ.
+- **Decided here beats the server's list.** A post read from the server lists our reactions too, perhaps from before a tap. If this
+  device holds a decision about a member's reaction, given or taken back, that stands; what only the server lists is added once.
+  In a thread every post of ours (the post, what it answers, replies, quotes) uses the list read with it, an empty one too; only
+  without one the activity on our posts.
+- **Who reacted** reads `Ember (from Wren and Kai)`; a single reaction that counts as somebody else reads `Ember (from Wren)`.
+- **A tap** on a count that holds the speaker's own reaction, or that a reaction of theirs written now would
+  join, takes away every reaction in it, and the chip goes down by one. Any other tap adds the speaker's own, and the chip goes up by one. (Taking away
+  only one of Wren's and Kai's would leave the count where it was, as if the tap had failed.)
+  - *Ambiguous*: a speaker who became both H and J would join H's count and J's, and adding theirs would make one of the two.
+    The tap takes away one of them: the one with the fewest reactions, then the one with the smallest member id. The
+    order they arrive in changes nothing.
+  - *One change*: several removals by one tap are one sync unit (SYNC §6.5): saved, sent and refused together. This
+    assumes a server that knows units (D-547); an older one ignores the field and could take one removal and refuse another. The sheet
+    for several members (D-142) lists each recorded member and writes what the person changed in it, over who has reacted by then, one op each.
+  - *Who may*: taking back is judged as the server does, by who the recorded members read as (core's `recorded` query), so what
+    Wren and Kai left in a private chat of theirs is Ember's to take back though neither can write there. An heir who is
+    kept out of the chat stays out. Adding still needs a member who may speak there. If one of them may not,
+    nothing changes and the person is told. Held messages and archived chats take no reactions.
+- **Nothing is written, sent or stored on the server** beyond those ordinary ops; REST and exports keep recorded reactions.
+
 - `polls::after_op` also runs for `remap.create`, `remap.reverse` and their held resolutions:
   every **open** poll with a vote by a member of a converging group is recounted. A closed poll's
   last tally stays final (D-136).
@@ -1337,9 +1377,9 @@ judged again.
   name members inside. When the group is shared (D-521), the preview adds "Also inside San Tiago"
   for each entry whose member another container holds.
 - **Converging groups**: the preview asks "Count as one in polls and reactions?" (default yes,
-  §4.9) and stores it, but step 1 keeps recorded counts everywhere; the line under the choice
-  says "Counts change when Chorus learns to count by lineage." (I3g).
-- **Not in step 1:** merged tallies and reaction counts (§4.9, I3g), the maintainer (§4.5; built in step 2,
+  §4.9) and stores it. While it is on, the line under it says "Reactions count as one on your devices. Polls
+  still count each vote, and friends see separate counts." (D-564); while it is off there is no line.
+- **Not in step 1:** merged poll tallies (§4.9), the maintainer (§4.5; built in step 2,
   I3m: until a remap names one, an `ended` member's D-098 chats follow "no longer present" on our side, I3f), sharing a remap with
   other accounts (§4.8, I3x), remap notes (E3).
 
@@ -3144,6 +3184,8 @@ entry point each, both one-line wrappers over `chorus_core::api` (no logic in th
   malformed `listed` fails closed. The answer has exactly the 13 keys `{counted, chatAccess,
   maySpeak, side, profilePosts, audience, listed, shown, hiddenLists, hiddenFronts, dualGroups,
   closedCycles, nextExpiryMs}`, with `counted` unchanged from §1.3's `Counted` JSON.
+  Asked with `recorded: [member…]` (D-564) it also says `recordedAllowed`: whether what those members recorded in
+  the chat may be changed, by the server's rule for records and with this device's exclusions; false for anybody not ours.
   `listed` is the ordered direct `Counted.edges[listed]` array, each a serialized `Edge` including
   `relation` and `reltype` (empty when absent; no transitive closure or external `others`).
   `dualGroups` is the Dual groups from the same `display_rules` pass as `hiddenLists`/`hiddenFronts`
@@ -3501,8 +3543,8 @@ exact owner-facing copy (web and Android), and the wasm budget baseline live in
 4. **Deploy #4 (`ident4m`):** `I3m` server + Web + Android stating `CAP_IDENT4M` together (or bundled into Deploy #1).
 
 **Left for after step 2:** **I3x** (sharing a remap with friends: plain dated selectors, external
-closure notices, §4.8, §10.2, reusing `R2f2a`/`R2f2b`'s `identity_release` journal), **I3g** (merged poll
-tallies and reaction counts, §4.9, D-199), **I5** (blends), **I6** (multi-layer fronts as
+closure notices, §4.8, §10.2, reusing `R2f2a`/`R2f2b`'s `identity_release` journal), **I3g**'s poll half (merged
+tallies, §4.9, D-199; reactions are built, D-564), **I5** (blends), **I6** (multi-layer fronts as
 `front.change` v3, locks, frontstuck, layer following, `identity.hold_late`, blend-state relation
 ends, widget cycling, layered follower views D-267), **I7** (view conditions), and
 **`remap.create.note`** (waits for E3).

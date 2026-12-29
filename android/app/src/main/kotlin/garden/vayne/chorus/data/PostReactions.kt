@@ -2,18 +2,37 @@ package garden.vayne.chorus.data
 
 import org.json.JSONObject
 
+/** Said when a tap on a reaction changes nothing because it may not. */
+class ReactionRefused : IllegalStateException("Nothing changed: not everyone in this reaction may react here now.")
+
 object PostReactions {
+    /** Said when it could not be saved. */
+    const val NOT_SAVED = "Nothing changed: this reaction couldn’t be saved."
     const val HEART = "💜"
+
+    /** Who may be picked to react to a post (D-142): every active member of ours, also who somebody else became. */
+    fun writers(model: Model, accountId: String): List<Member> = model.active.filter { ownMember(it.createdByAccountId, accountId) }
+
+    /** Who a tap on a post acts as (web's postSpeaker): whoever fronts, as who they are now; nobody fronts: the
+     * first of ours by the name shown. Never somebody who is another member now. */
+    fun speaker(model: Model, accountId: String): Member? = ChatCompose.members(model, accountId).let { live ->
+        Reply.speaker(model)?.let { front -> live.firstOrNull { it.id == front.id } } ?: live.firstOrNull()
+    }
 
     /** Exact set element shared by add and remove, as required by the core projection. */
     fun payload(postId: String, memberId: String, emoji: String = HEART): JSONObject = JSONObject()
         .put("target_type", "post").put("target_id", postId).put("emoji", emoji).put("member_id", memberId)
 
-    fun toggle(reactions: List<PostReaction>, memberId: String, memberName: String,
-        emoji: String = HEART): List<PostReaction> =
-        if (reactions.any { it.emoji == emoji && it.memberId == memberId })
-            reactions.filterNot { it.emoji == emoji && it.memberId == memberId }
-        else reactions + PostReaction(emoji, memberId, memberName)
+    /** Our members' reactions to a post, checked against the latest model. Whoever adds must be able to
+     * write now; a reaction of somebody archived may still be taken back, one of somebody in Trash may
+     * not (the server's rule). Null: not everyone may, and nothing is to change. */
+    fun opsNow(model: Model, accountId: String, postId: String, emoji: String, change: ManyMembers.Change): List<ChatManage.QueuedOp>? {
+        val own = model.members.filter { ownMember(it.createdByAccountId, accountId) }.mapTo(HashSet()) { it.id }
+        val writers = writers(model, accountId).mapTo(HashSet()) { it.id }
+        if (accountId.isBlank() || !change.add.all { it in writers } || !change.remove.all { it in own }) return null
+        return change.add.map { ChatManage.QueuedOp("post.react", postId, payload(postId, it, emoji), "account:$accountId") } +
+            change.remove.map { ChatManage.QueuedOp("post.unreact", postId, payload(postId, it, emoji), "account:$accountId") }
+    }
 
     /** A post's reactions as the server lists them; one by a member this account may not see comes
      * with no member and no name (D-154) and still counts, as "Someone". */
@@ -26,25 +45,4 @@ object PostReactions {
             PostReaction(emoji, memberId, memberId?.let { row.text("member_name") } ?: "Someone")
         } }
     }
-
-    /** Only present, well-formed reaction set elements can become local reaction badges. */
-    fun fromProjection(sets: JSONObject?, names: Map<String, String>): Map<String, List<PostReaction>> {
-        val rows = sets?.optJSONObject("reaction") ?: return emptyMap()
-        val result = HashMap<String, MutableList<PostReaction>>()
-        for (key in rows.keys()) {
-            if (!rows.optBoolean(key)) continue
-            val bar = key.indexOf('|')
-            if (bar < 0) continue
-            val postId = key.substring(0, bar)
-            val payload = runCatching { JSONObject(key.substring(bar + 1)) }.getOrNull() ?: continue
-            if (payload.optString("target_type") != "post" || payload.optString("target_id") != postId) continue
-            val emoji = payload.optString("emoji").takeIf { it.isNotBlank() && it != "null" } ?: continue
-            val memberId = payload.optString("member_id").takeIf { it.isNotBlank() && it != "null" } ?: continue
-            result.getOrPut(postId) { ArrayList() }.add(PostReaction(emoji, memberId, names[memberId] ?: "Someone"))
-        }
-        return result.mapValues { (_, reactions) -> reactions.sortedWith(compareBy<PostReaction> { it.emoji }.thenBy { it.memberId }) }
-    }
-
-    fun merge(local: List<PostReaction>, remote: List<PostReaction>): List<PostReaction> =
-        remote + local.filter { own -> remote.none { it.emoji == own.emoji && it.memberId == own.memberId } }
 }

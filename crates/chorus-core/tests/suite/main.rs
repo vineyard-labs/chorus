@@ -21,6 +21,7 @@ mod payload_fuzz;
 mod perf;
 mod projector_props;
 mod purity;
+mod reaction_counts;
 mod remap_batch;
 mod remap_records;
 #[cfg(feature = "seal")]

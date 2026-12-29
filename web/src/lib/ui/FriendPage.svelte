@@ -20,7 +20,7 @@
     presetName, sinceLine, timeNote, waiting,
   } from '../friends-screens';
   import type { FriendPost } from '../friends-feed';
-  import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
   import { sharedStateLine } from '../fronting-display';
   import { canWriteAs } from '../posts';
   import { listSpaces, openDm, type SpaceInfo } from '../spaces';
@@ -49,7 +49,7 @@
   let confirm = $state<'unfollow' | 'remove' | null>(null);
   let notice = $state('');
   const own = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId)));
-  const speaker = $derived(bodyAuthors(projection, sync.accountId)[0] ?? own[0]?.id ?? null);
+  const speaker = $derived(postSpeaker(projection, sync.accountId));
   const speakerName = $derived.by(() => { const m = own.find((x) => x.id === speaker); return m?.display_name ?? m?.name ?? ''; });
   const theirBuckets = $derived(buckets(projection).filter((b) => bucketAssignments(projection).get(b.id)?.has(accountId)));
   const shownMember = (m: Card) => m.display_name || m.name || 'Someone';

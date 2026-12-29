@@ -96,6 +96,8 @@ export interface DeviceIdentity {
   composer(channel: string, now?: number): IdentityResolution;
   /** Ask the §5.7 device view for one channel (and optionally one member's composer). */
   resolution(channel: string | null, member?: string | null, now?: number): IdentityResolution;
+  /** May what these members recorded in the channel be changed? */
+  recorded(channel: string, members: readonly string[], now?: number): IdentityResolution;
   /** Additional stage-4 questions (audience, side and profile posts). */
   query(query: IdentityQuery, now?: number): IdentityResolution;
   /** The full counted answer, including the editor's inseparable notes. */
@@ -215,6 +217,9 @@ export function deviceIdentity(
   resolver = {
     composer(channel, now = Date.now()) {
       return this.query({ channel, deviceView: true, deviceSpeakers: true }, now);
+    },
+    recorded(channel, members, now = Date.now()) {
+      return this.query({ channel, deviceView: true, recorded: [...members] }, now);
     },
     resolution(channel, member = null, now = Date.now()) {
       resumeSub();

@@ -168,7 +168,7 @@ Core answers everything (`remapPreview`); the sheet only words it. Preview again
    While Trash is chosen: "You can bring them back in Front history, under Saved entries. A switch that names several people moves as a whole."
 8. **Counting**, per row of `converging`: "Wren and Kai both read as Ember now." (three or more: "Wren, Kai and Moss all read as Ember now.";
    the heir themself among them: "Ember and Wren both read as Ember now.") Question **Count as one in polls and reactions?** (a switch, on by default),
-   and under it "Counts change when Chorus learns to count by lineage." Off writes `counts: split` on every change
+   and under it, only while it is on, "Reactions count as one on your devices. Polls still count each vote, and friends see separate counts." Off writes `counts: split` on every change
    that shares a member with it.
 9. **Ends on** (`bounded`), one line per member whose reading changes: "After 1 Mar 2027, history written between 1 Dec 2026 and 1 Mar 2027 still reads as Ember; access goes back to Wren."
 10. **Fronting now** (`fronting`): "Wren is fronting now. Friends see no change in the front." ("Wren and Kai are fronting now. …")
@@ -315,6 +315,24 @@ device's own locale and zone.
 - Several recorded names changed: `recorded as Wren and Kai`.
 - The recorded name in the note opens that member's profile (heir's name opens the heir's).
 - Grouped messages: a new author line starts when the names or the note differ from the message above.
+
+### Reactions (messages, posts), on our own devices (D-564, IDENTITY §4.9)
+- Wren and Kai both reacted with a heart, and both count as Ember: the chip shows 1. Who reacted: `Ember (from Wren and Kai)`.
+  One of them alone: `Ember (from Wren)`. With "count as one" off, or without a remap: as recorded, `Wren, Kai`.
+- Other accounts' reactors each count by themselves, named or `Someone`.
+- The chip is marked as ours when the person speaking is in that count, or a reaction of theirs would join it.
+- Tap on a marked chip: the whole count goes, everyone's reaction in it, and the chip drops by one. Any other chip: adds the speaker's own.
+  The emoji palette does the same on a count that is several of ours as one. On any other, the palette adds the speaker's own on
+  the web (also when they have it: nothing to see) and answers like the chip on Android. If one of them may not react here now, nothing goes, and it says so:
+  `Nothing changed: not everyone in this reaction may react here now.`
+- "React as Ember?" (asked once, where others see the name) adds Ember's or does nothing, whatever arrived while it was open.
+- The sheet for several members lists everyone as recorded, so one of them can still be taken away alone. For a post: every
+  active member of ours, also somebody who is another member now. A hold opens it with nobody picked to speak too. Save writes
+  what the person changed in it and nothing else: somebody else's reaction that came or went meanwhile stays as it is.
+- A tap on a post acts as whoever fronts, as who they are now; nobody fronts: the first of ours by the name shown, never somebody
+  who is another member now.
+- Order, on both apps, whatever arrived first: emoji by the emoji; under one emoji the counts, and the names in one, by the
+  recorded member's id; `Someone` last.
 
 ### Private chats of someone who ended
 - Core's `closed_for_us` decides, never the app's own reading of the lineage, wherever stored rows make core answer for chats

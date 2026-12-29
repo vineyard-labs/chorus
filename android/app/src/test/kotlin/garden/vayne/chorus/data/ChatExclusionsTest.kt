@@ -1035,6 +1035,7 @@ class ChatExclusionsTest {
         val allowed = mapOf(
             "data/ChatManage.kt" to setOf("checkedMessageOp", "attachmentOp"),
             "data/ChatExclusions.kt" to setOf("editOpNow", "reactionOpsNow"),
+            "data/PostReactions.kt" to setOf("opsNow"),
         )
         fun violations(files: Map<String, String>) = files.filter { (path, source) ->
             constructor.findAll(source).any { match ->
@@ -1051,12 +1052,14 @@ class ChatExclusionsTest {
         val files = sourceFiles()
         assertEquals(emptySet<String>(), violations(files))
         val chat = chatPane()
-        for (name in listOf("react", "reactAs")) {
-            val callback = chat.substringAfter("fun $name(").substringBefore("\n    }")
-            assertTrue(name, callback.contains("sendValidated(expectedEditorOwner = owner)"))
-            assertTrue(name, callback.contains("ChatExclusions.reactionOpsNow("))
-            assertTrue(name, callback.contains("turn = this"))
-        }
+        val react = chat.substringAfter("fun react(").substringBefore("\n    }")
+        for (part in listOf("sendValidated(expectedEditorOwner = owner, unit = together)", "ChatExclusions.reactionOpsNow(", "turn = this", "throw ReactionRefused()"))
+            assertTrue(part, react.contains(part))
+        assertEquals("one way to react", 1, Regex("""reactionOpsNow\(""").findAll(chat).count())
+        // a tap is one change: the store takes its ops as a unit
+        val store = files.getValue("data/Chorus.kt")
+        assertTrue(store.contains("if (unit && ops.size > 1) return@commit commitBatch(ops.map { it.json(newId()) }, unit = true)"))
+        assertTrue(store.contains("sendValidated(expectedEditorOwner = owner, unit = together) { latest, account ->"))
         assertEquals(4, Regex("""ChatManage\.checkedMessageOp\(""").findAll(chat).count())
         assertTrue(files.getValue("data/Reply.kt").contains("ChatManage.checkedMessageOp("))
     }
@@ -1353,7 +1356,7 @@ class ChatExclusionsTest {
         assertTrue(chat.contains("ChatExclusions.reactionOpsNow"))
         assertTrue(chat.contains("exclusionGuard.canSpeak"))
         assertTrue(chat.contains("rememberDeviceChatRevision(model)"))
-        assertTrue(chat.contains("sendValidated(expectedEditorOwner = owner)"))
+        assertTrue(chat.contains("sendValidated(expectedEditorOwner = owner"))
         assertTrue(chat.contains("exclusionGuard.canSpeak(channel, message.authors + message.segments.flatMap { it.authors })"))
         val edit = files.getValue("ui/MessageEditDialog.kt")
         assertTrue(edit.contains("ChatExclusions.editOpNow"))

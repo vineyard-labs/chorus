@@ -902,6 +902,8 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
 
 /// R2r device resolver's optional stage-4 query answers, one DTO field each.
 pub struct QueryAnswers {
+    /// Only with [`Query::recorded`].
+    pub recorded_allowed: Option<bool>,
     pub device_speakers: Option<Vec<String>>,
     pub device_excluded: Vec<String>,
     pub chat: Option<ChatAccess>,
@@ -923,6 +925,10 @@ pub struct Query<'a> {
     pub member: Option<&'a str>,
     pub speakers: Option<&'a [String]>,
     pub listed: Option<Option<&'a [String]>>,
+    /// Members a record in `channel` names, and the moment: may that record be changed, taking back a
+    /// reaction, say? The server's rule for what is recorded ([`Speakers::allows_recorded`]), where a new one
+    /// asks for a live choice (`member`).
+    pub recorded: Option<(&'a [String], i64)>,
 }
 
 /// The five optional stage-4 queries for one resolved account (R2r). Each answer is computed
@@ -951,7 +957,10 @@ pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<
         answer.access
     });
     let batch = q.device_view && q.device_speakers;
-    let policy = q.channel.filter(|_| batch || q.member.is_some()).map(|ch| speaker_policy(cfg, c, chats, ch));
+    let policy = q
+        .channel
+        .filter(|_| batch || q.member.is_some() || q.recorded.is_some())
+        .map(|ch| speaker_policy(cfg, c, chats, ch));
     let allows = |m: &str| {
         composer_open
             && !m.is_empty()
@@ -961,12 +970,25 @@ pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<
     };
     let speak_answer = q.channel.and(q.member).map(allows);
     let device_speakers = batch.then(|| cfg.members.keys().filter(|m| allows(m)).cloned().collect());
+    // whoever is kept out here stays out, also as who a recorded member is now
+    let recorded_allowed = q.recorded.map(|(ids, at)| {
+        let kept_out = |m: &String| device_excluded.contains(m);
+        composer_open
+            && !ids.is_empty()
+            && ids.iter().all(|m| {
+                cfg.members.contains_key(m)
+                    && !kept_out(m)
+                    && !lineage::resolve(&cfg.lineage, m, 0, at, Reading::Current).ids.iter().any(kept_out)
+            })
+            && policy.as_ref().is_some_and(|p| p.allows_recorded(&cfg.lineage, &[ids.to_vec()], at))
+    });
     let side_answer = q.speakers.map(|speakers| side(cfg, c, speakers));
     let posts_answer = q
         .member
         .map(|m| if m.is_empty() || !cfg.members.contains_key(m) { Vec::new() } else { profile_posts(cfg, c, m) });
     let audience_answer = q.listed.map(|listed| audience(cfg, c, listed));
     QueryAnswers {
+        recorded_allowed,
         device_speakers,
         device_excluded,
         chat: chat_answer,

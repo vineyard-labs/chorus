@@ -46,24 +46,27 @@ internal fun ManyMembersDrawer(title: String, subtitle: String?, members: List<M
     leading: (@Composable () -> Unit)? = null, extra: (@Composable ColumnScope.() -> Unit)? = null) {
     val p = LocalChorusPalette.current
     val order = remember(members) { members.map { it.id } }
-    var chosen by remember(had) { mutableStateOf(had.filterTo(HashSet()) { it in order }.toSet()) }
-    val change = ManyMembers.change(order, had, chosen)
+    // what the person changed: the rest shows, and stays, as it is now, also when it changes under the open drawer
+    var touched by remember { mutableStateOf(emptyMap<String, Boolean>()) }
+    val chosen = order.filterTo(LinkedHashSet()) { ManyMembers.ticked(touched, had, it) }
+    fun only(ids: Set<String>) { touched = ManyMembers.touch(touched, had, order, ids) }
+    val change = ManyMembers.change(order, had, touched)
     val fronting = order.filter { it in here }.toSet()
     Drawer(onDismiss, title, subtitle, leading, footer = {
         DrawerButton(if (change.empty) "Save" else "Save · ${change.add.size + change.remove.size} ${if (change.add.size + change.remove.size == 1) "change" else "changes"}",
             { onApply(change) }, enabled = !change.empty)
     }) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            QuickPick("Everyone", chosen.size == order.size) { chosen = order.toSet() }
-            if (fronting.isNotEmpty() && fronting.size < order.size) QuickPick("Fronting", chosen == fronting) { chosen = fronting }
-            QuickPick("Nobody", chosen.isEmpty()) { chosen = emptySet() }
+            QuickPick("Everyone", chosen.size == order.size) { only(order.toSet()) }
+            if (fronting.isNotEmpty() && fronting.size < order.size) QuickPick("Fronting", chosen == fronting) { only(fronting) }
+            QuickPick("Nobody", chosen.isEmpty()) { only(emptySet()) }
         }
         FormCard {
             members.forEachIndexed { i, m ->
                 if (i > 0) FormDivider()
                 val on = m.id in chosen
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                    .toggleable(on, role = Role.Checkbox) { chosen = if (it) chosen + m.id else chosen - m.id }
+                    .toggleable(on, role = Role.Checkbox) { touched = ManyMembers.touch(touched, had, listOf(m.id), if (it) setOf(m.id) else emptySet()) }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     ChatAvatar(m, 36.dp)

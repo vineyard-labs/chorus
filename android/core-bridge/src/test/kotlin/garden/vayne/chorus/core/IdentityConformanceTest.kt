@@ -11,6 +11,7 @@ import uniffi.chorus_ffi.identityResolve
 import uniffi.chorus_ffi.identityPreviewType
 import uniffi.chorus_ffi.identityPreviewRelation
 import uniffi.chorus_ffi.lineageResolve
+import uniffi.chorus_ffi.countGroups
 import uniffi.chorus_ffi.lineageResolveMany
 import uniffi.chorus_ffi.remapPreview
 
@@ -63,13 +64,14 @@ class IdentityConformanceTest {
     @Test
     fun deviceChatVectors() {
         val cases = JSONArray(File(root.parentFile, "device_chat/cases.json").readText())
-        assertTrue(cases.length() >= 18)
+        assertTrue(cases.length() >= 26)
         for (i in 0 until cases.length()) {
             val c = cases.getJSONObject(i)
             val name = c.getString("name")
             val dto = JSONObject(identityResolve(c.getJSONObject("cfg").toString(), c.getJSONObject("moment").toString()))
             assertEquals(name, c.getBoolean("visible"), dto.getJSONObject("chatAccess").getBoolean("visible"))
             assertEquals(name, c.getBoolean("speak"), dto.getBoolean("maySpeak"))
+            assertEquals(name, c.opt("recorded"), dto.opt("recordedAllowed"))
         }
     }
 
@@ -109,6 +111,7 @@ class IdentityConformanceTest {
                     "lineage_resolve_many" -> lineageResolveMany(
                         text("rows"), text("items"), input.getLong("at"), input.getString("reading"),
                     )
+                    "count_groups" -> countGroups(text("rows"), text("chips"), input.getLong("at"))
                     "remap_preview" -> remapPreview(input.toString())
                     else -> error("Unsupported identity call: $call")
                 }
@@ -119,7 +122,7 @@ class IdentityConformanceTest {
                 )
             }
         }
-        for (call in listOf("lineage_resolve", "lineage_resolve_many", "remap_preview")) {
+        for (call in listOf("lineage_resolve", "lineage_resolve_many", "count_groups", "remap_preview")) {
             assertTrue("No $call cases found under $root", (calls[call] ?: 0) > 0)
         }
     }

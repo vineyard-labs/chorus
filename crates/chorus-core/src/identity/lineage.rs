@@ -155,7 +155,7 @@ impl Heirs {
 }
 
 /// §4.2, with D-270's bounded-epoch clause for `Record`.
-fn applicable(r: &Remap, written_at: i64, at: i64, reading: Reading) -> bool {
+pub(super) fn applicable(r: &Remap, written_at: i64, at: i64, reading: Reading) -> bool {
     if r.reversed {
         return false;
     }
@@ -340,7 +340,7 @@ pub fn ancestors(l: &Lineage, member: &str, at: i64) -> Vec<String> {
 type Paths = Vec<(String, Vec<Reason>)>;
 
 /// §4.2's total order.
-fn in_order(a: &Remap, b: &Remap) -> std::cmp::Ordering {
+pub(super) fn in_order(a: &Remap, b: &Remap) -> std::cmp::Ordering {
     a.effective_at.cmp(&b.effective_at).then_with(|| a.hlc.cmp(&b.hlc)).then_with(|| a.id.cmp(&b.id))
 }
 

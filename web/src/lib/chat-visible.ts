@@ -2,7 +2,9 @@ import { chatMembers } from './subsystems';
 // Which chats this account may look at right now (D-097 members' private chats, D-098 private
 // chats in DMs), for every place that lists chats or their messages: the chat list, pickers and
 // search. One rule, chat-list.ts `privateVisible`; this binds it to a projection.
-import { channels, members, messageById, spaces, type ChannelRow } from './data';
+import { channels, members, messageById, ownMemberIds, spaces, type ChannelRow } from './data';
+import type { MemberChange } from './many-members';
+import { REACTION_REFUSED, writeReactions, type ReactionStore } from './reaction-write';
 import { canWriteAs } from './posts';
 import { chatExclusions, chatPrefs, privateVisible } from './chat-list';
 import { useResolver } from './duals';
@@ -49,23 +51,13 @@ export function privacyChannel(p: Projection, channel: ChannelRow | undefined, b
   return chain?.[chain.length - 1];
 }
 
-/** The account's own members (a friend's card can be in the same table). */
-function ownMemberIds(p: Projection, accountId: string): Set<string> {
-  const ids = new Set<string>();
-  for (const [id, row] of Object.entries(p.rows.member ?? {})) {
-    if (!row?.exists) continue;
-    const owner = row.fields.account_id;
-    const by = row.fields.created_by_account_id;
-    if ((!owner || owner === accountId) && (!by || by === accountId)) ids.add(id);
-  }
-  return ids;
-}
-
 export interface DeviceChatGuard {
   readonly acting: boolean;
   readonly hasExclusions: boolean;
   visible(channel: ChannelRow | undefined): boolean;
   maySpeak(channel: ChannelRow | undefined, memberId: string): boolean;
+  /** What these members recorded here may be taken back: the server's rule, each id as it reads now. */
+  mayTakeBack(channel: ChannelRow | undefined, memberIds: readonly string[]): boolean;
 }
 
 /** The one client adapter for §5.7 list/composer visibility. Without acting rows or an active exclusion
@@ -90,11 +82,21 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
   const affected = new Set<string>();
   for (const [channel, ids] of exclusions) if (ids && ids.length) affected.add(channel);
   const acting = useResolver(p, accountId);
+  /** Whose a private chat in a DM is on our side (D-098) decides who may take back what was recorded in it, or in a
+   *  thread of it: core is asked there whatever else is set. A chain that can't be read counts as private. */
+  const kept = (channel: ChannelRow) => {
+    if (p.rows.space?.[channel.space_id]?.fields.kind !== 'dm') return false;
+    const chain = threadChain(p, channel, undefined, ancestors);
+    return !chain || !!chain[chain.length - 1].member_ids?.some(isOwnMember);
+  };
+  const recorded = (channel: ChannelRow, memberIds: readonly string[]) =>
+    deviceIdentity(p, accountId, { reader: viewingAs, ancestors }).recorded(channel.id, memberIds, now ?? Date.now()).recordedAllowed === true;
   if (!affected.size && !acting) return {
     acting,
     hasExclusions: false,
     visible: (channel) => knownChannel(channel),
     maySpeak: (channel, memberId) => knownChannel(channel) && isOwnMember(memberId),
+    mayTakeBack: (channel, memberIds) => knownChannel(channel) && memberIds.every(isOwnMember) && (!kept(channel) || recorded(channel, memberIds)),
   };
   const identity = deviceIdentity(p, accountId, { reader: viewingAs, ancestors });
   const at = () => now ?? Date.now();
@@ -122,6 +124,10 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
       if (!mayBeAffected(channel)) return true;
       if (acting) return identity.composer(channel.id, at()).deviceSpeakers?.includes(memberId) === true;
       return identity.resolution(channel.id, memberId, at()).maySpeak === true;
+    },
+    mayTakeBack(channel, memberIds) {
+      if (!knownChannel(channel) || !memberIds.every(isOwnMember)) return false;
+      return (!mayBeAffected(channel) && !kept(channel)) || recorded(channel, memberIds);
     },
   };
 }
@@ -338,40 +344,35 @@ export function queueEditNow(
   return true;
 }
 
-export interface ReactionChange {
-  add?: readonly string[];
-  remove?: readonly string[];
+/** Whether reactions may change in this chat at all: neither it nor a chat its thread hangs from is archived. */
+export function reactionsOpen(p: Projection, channel: ChannelRow | undefined): boolean {
+  if (!channel || channel.archived) return false;
+  return channel.kind !== 'thread' || !(threadChain(p, channel) ?? []).some((c) => c.archived);
 }
 
-/** The one action-time gate for single and multi-member reactions: every id in both add and remove
- *  sets must be an own member allowed to speak in that chat; otherwise nothing is queued. */
+/** The one action-time gate for reactions to a message, by a tap (`together`) or by several members at
+ *  once: whoever adds must be able to speak there now, and what is taken back must be ours to take back.
+ *  Either everything is queued or nothing. Null, or why nothing changed. */
 export function queueReactionNow(
-  create: OpCreate,
+  store: ReactionStore,
   p: Projection,
   accountId: string,
   channelId: string,
   scope: string,
   messageId: string,
   emoji: string,
-  change: ReactionChange,
-  opts: { viewingAs?: string | null; now?: number } = {},
-): boolean {
-  if (!channelId || !scope || !messageId || typeof emoji !== 'string' || !emoji) return false;
-  if (!change || typeof change !== 'object') return false;
-  const add = change.add === undefined ? [] : change.add;
-  const remove = change.remove === undefined ? [] : change.remove;
-  if (!Array.isArray(add) || !Array.isArray(remove)) return false;
-  const ids: string[] = [];
-  for (const list of [add, remove]) {
-    for (const id of list) {
-      if (typeof id !== 'string' || !id) return false;
-      ids.push(id);
-    }
-  }
-  if (!ids.length || !canSpeakAllInChat(p, accountId, channelId, ids, opts)) return false;
-  for (const id of add) create('reaction.add', scope, messageId, { target_type: 'message', target_id: messageId, emoji, member_id: id });
-  for (const id of remove) create('reaction.remove', scope, messageId, { target_type: 'message', target_id: messageId, emoji, member_id: id });
-  return true;
+  change: MemberChange,
+  opts: { together?: boolean; viewingAs?: string | null; now?: number } = {},
+): string | null {
+  const { add, remove } = change;
+  const fine = (ids: unknown): ids is string[] => Array.isArray(ids) && ids.every((id) => typeof id === 'string' && !!id);
+  if (!channelId || !scope || !messageId || typeof emoji !== 'string' || !emoji || !fine(add) || !fine(remove) || !(add.length + remove.length)) return REACTION_REFUSED;
+  const channel = channels(p, undefined, true).find((c) => c.id === channelId);
+  if (!reactionsOpen(p, channel)) return REACTION_REFUSED;
+  if (add.length && !canSpeakAllInChat(p, accountId, channelId, add, opts)) return REACTION_REFUSED;
+  if (remove.length && !deviceChatGuard(p, accountId, opts.viewingAs ?? null, opts.now).mayTakeBack(channel, remove)) return REACTION_REFUSED;
+  return writeReactions(store, ['reaction.add', 'reaction.remove'], scope, messageId, change,
+    (id) => ({ target_type: 'message', target_id: messageId, emoji, member_id: id }), !!opts.together);
 }
 
 /** Last message in the view whose authors' current membership can still speak now (used for ArrowUp edit). */

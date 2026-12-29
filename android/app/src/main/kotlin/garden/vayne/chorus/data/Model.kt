@@ -116,7 +116,7 @@ data class ChannelWindow(val messages: List<ChatMessage>, val hasOlder: Boolean)
 data class JournalPost(
     val id: String, val kind: String, val authors: List<String>, val title: String?, val text: String,
     val occurredAt: Long, val cw: String?, val visibility: String, val replyTo: String?,
-    val mood: String?, val tags: List<String>, val reactions: List<PostReaction> = emptyList(),
+    val mood: String?, val tags: List<String>,
     val attachments: List<ChatAttachment> = emptyList(), val entities: String = "[]",
     /** `post.create` `repost_of`: a repost has no text of its own and shows the original. */
     val repostOf: String? = null,
@@ -152,7 +152,6 @@ class Model(
     /** Own account's per-follower ceiling overrides; absent means inherit the account default. */
     val followCeilings: Map<String, JSONObject> = emptyMap(),
     val posts: List<JournalPost> = emptyList(),
-    val postReactions: Map<String, List<PostReaction>> = emptyMap(),
     val memberLists: List<MemberList> = emptyList(),
     val savedFeeds: List<SavedFeed> = emptyList(),
     val highlights: Map<String, Set<String>> = emptyMap(),
@@ -178,8 +177,8 @@ class Model(
     val typingNames: TypingNames = TypingNames(),
     /** channel id → its pinned messages, oldest first, wherever they are in history. */
     val pinnedMessages: Map<String, List<ChatMessage>> = emptyMap(),
-    /** message id → reactions (DATA_MODEL `reaction` set). */
-    val messageReactions: Map<String, List<ChatReaction>> = emptyMap(),
+    /** The reactions of every message and post, as they count (D-564). */
+    val reactionCounts: ReactionCounts = ReactionCounts.NONE,
     val profileDetails: ProfileDetails = ProfileDetails(),
     /** "space id|account id" → that account's role in a shared space (`space.set_role`; D-099). */
     val spaceRoles: Map<String, String> = emptyMap(),
@@ -581,12 +580,11 @@ class Model(
                 .map { (id, f) -> chatMessage(id, f, attachments, (messageTable?.optJSONObject(id)?.optInt("edits") ?: 0) > 0) }
                 .sortedWith(compareBy<ChatMessage> { it.occurredAt }.thenBy { it.id }).groupBy { it.channelId }
             val followCeilings = rows(p, "follow").associate { (id, f) -> id to (f.optJSONObject("ceiling") ?: JSONObject()) }
-            val postReactions = PostReactions.fromProjection(p.optJSONObject("sets"), members.associate { it.id to it.shownName })
             val posts = rows(p, "post").filter { (_, f) -> !f.present("deleted_at") }
                 .map { (id, f) -> JournalPost(id, f.str("kind") ?: "note", strings(f.optJSONArray("authors")),
                     f.str("title"), f.str("text").orEmpty(), f.optLong("occurred_at"), f.str("cw"),
                     f.optJSONObject("visibility")?.str("mode") ?: "private", f.str("reply_to"),
-                    f.str("mood"), strings(f.optJSONArray("tags")), postReactions[id].orEmpty(),
+                    f.str("mood"), strings(f.optJSONArray("tags")),
                     files(f.optJSONArray("attachments"), attachments), f.optJSONArray("entities")?.toString() ?: "[]",
                     f.str("repost_of"), (f.opt("quote") as? JSONObject)?.str("post_id"), ProfileAudience.of(f.opt("visibility")), f.str("account_id")) }
                 .sortedWith(compareByDescending<JournalPost> { it.occurredAt }.thenByDescending { it.id })
@@ -615,7 +613,10 @@ class Model(
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
             val accountPrefs = AccountPrefs.fromProjection(p, accountId)
-            val chats = useResolver(p, accountId, read) || accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() }
+            // whose a private chat in a DM (or a thread there) is, core answers when a reaction is taken back
+            val dms = spaces.filter { it.kind == "dm" }.mapTo(HashSet()) { it.id }
+            val chats = useResolver(p, accountId, read) || accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() } ||
+                channels.any { it.spaceId in dms && (it.kind == "thread" || it.memberIds.isNotEmpty()) }
             val key = identityInputs(p, accountId, chats)
             val inputs = previous?.takeIf { it.identityKey == key }?.authorshipProjection
                 ?.takeIf { !chats || sameParents(p, it) } ?: identitySnapshot(p, accountId, chats)
@@ -623,12 +624,12 @@ class Model(
                 previous.authorshipProjection === inputs && now >= it.at && now < it.until
             } ?: Duals.of(p, accountId, now, read, duals)
             return Model(members, groups, membership, current, since.takeIf { namedFronts == null }, switches, spaces, channels, chatMessages,
-                followCeilings, posts, postReactions, memberLists, savedFeeds, highlights, frontSpans, systemZone,
+                followCeilings, posts, memberLists, savedFeeds, highlights, frontSpans, systemZone,
                 messageCounts, LocalProfileFields.fromProjection(p), LocalRelationships.types(p),
                 LocalRelationships.links(p), accountPrefs, searchMessages, savedStages,
                 ChatSpeaker.preferences(p, accountId, channels), lastAuthorsByChannel,
                 ReadTracking.marks(p, accountId), frontIntervals, fold != null, namedFronts, Polls.fromProjection(p), typingNames,
-                messageReactions = ChatReactions.fromProjection(p.optJSONObject("sets")), pinnedMessages = pinnedMessages,
+                reactionCounts = ReactionCounts.of(p, read, accountId), pinnedMessages = pinnedMessages,
                 profileDetails = ProfileDetails.parse(p),
                 spaceRoles = rows(p, "space_member").mapNotNull { (key, f) -> f.str("role")?.let { key to it } }.toMap(),
                 channelPermissionState = ChannelPermissions.snapshot(p), memberList = MemberListPrefs.parse(p, accountId),

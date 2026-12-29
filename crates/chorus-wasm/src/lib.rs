@@ -131,21 +131,6 @@ pub fn emoji_valid_name(name: &str) -> bool {
     api::emoji_valid_name(name)
 }
 
-#[wasm_bindgen(js_name = defaultSpeaker)]
-pub fn default_speaker(context_json: &str) -> Result<String, JsError> {
-    wrap(api::default_speaker(context_json))
-}
-
-#[wasm_bindgen(js_name = defaultSpeakerForFront)]
-pub fn default_speaker_for_front(
-    context_json: &str,
-    system_json: &str,
-    body_id: &str,
-    front_id: &str,
-) -> Result<String, JsError> {
-    wrap(api::default_speaker_for_front(context_json, system_json, body_id, front_id))
-}
-
 #[wasm_bindgen(js_name = defaultSpeakerForFrontWithLineage)]
 pub fn default_speaker_for_front_with_lineage(
     context_json: &str,
@@ -205,6 +190,13 @@ pub fn lineage_resolve(rows_json: &str, id: &str, written_at: f64, at: f64, read
 #[wasm_bindgen(js_name = lineageResolveMany)]
 pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: f64, reading: &str) -> Result<String, JsError> {
     wrap(api::lineage_resolve_many(rows_json, items_json, at as i64, reading))
+}
+
+/// IDENTITY §4.9: which reactions count as one, for a screen of chips in one call
+/// (see `chorus_core::api::count_groups`).
+#[wasm_bindgen(js_name = countGroups)]
+pub fn count_groups(rows_json: &str, chips_json: &str, at: f64) -> Result<String, JsError> {
+    wrap(api::count_groups(rows_json, chips_json, at as i64))
 }
 
 /// IDENTITY §4.6: what a remap would change, before anything is written
@@ -331,12 +323,6 @@ impl WebReplica {
 
     pub fn create(&mut self, new_op_json: &str, device_now_json: &str, random: &[u8]) -> Result<String, JsError> {
         wrap(self.0.create(new_op_json, device_now_json, random))
-    }
-
-    /// Ops another tab of this browser made (JSON array) → frames to send (SYNC §6.1).
-    #[wasm_bindgen(js_name = adoptLocal)]
-    pub fn adopt_local(&mut self, ops_json: &str, now: f64) -> Result<String, JsError> {
-        wrap(self.0.adopt_local(ops_json, now as i64))
     }
 
     /// The syncing tab's saved op copies and evicted ids (JSON arrays), as it broadcast them: this
@@ -768,20 +754,6 @@ pub fn notify_preset(name: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = planPluralkit)]
 pub fn plan_pluralkit(export_json: &str, scope: &str) -> Result<String, JsError> {
     wrap(api::JsonReplica::plan_pluralkit(export_json, scope))
-}
-
-#[wasm_bindgen]
-impl WebReplica {
-    /// Import a PluralKit export into `scope`: `{"added", "frames"}`. Safe to repeat.
-    #[wasm_bindgen(js_name = importPluralkit)]
-    pub fn import_pluralkit(
-        &mut self,
-        export_json: &str,
-        scope: &str,
-        device_now_json: &str,
-    ) -> Result<String, JsError> {
-        wrap(self.0.import_pluralkit(export_json, scope, device_now_json))
-    }
 }
 
 /// The record-aware contract (D-488 phase 2C, `JsonReplica::*_records`; SYNC §7.3). A tab keeps to

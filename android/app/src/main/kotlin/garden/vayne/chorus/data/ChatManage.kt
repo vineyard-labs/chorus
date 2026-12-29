@@ -14,7 +14,11 @@ object ChatManage {
     data class Sides(val mine: List<String>, val theirs: List<String>)
     data class ClosedChatState(val text: String, val composerLine: String?, val remapId: String?, val isDm: Boolean)
     data class SendCheck(val ok: Boolean, val reason: String? = null, val authors: List<String> = emptyList())
-    data class QueuedOp(val kind: String, val entityId: String?, val payload: JSONObject, val scope: String)
+    data class QueuedOp(val kind: String, val entityId: String?, val payload: JSONObject, val scope: String) {
+        /** As core takes one op of a batch. */
+        fun json(id: String): JSONObject = JSONObject().put("id", id).put("kind", kind).put("scope", scope)
+            .put("entity_id", entityId ?: JSONObject.NULL).put("payload", payload)
+    }
     data class ClosedAnnouncementState(val channelId: String? = null, val closedKey: String? = null)
 
     /** What one send turn reads on the store thread: the latest model, and the projection it came from. */

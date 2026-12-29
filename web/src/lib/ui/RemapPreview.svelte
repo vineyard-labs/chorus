@@ -121,7 +121,7 @@
         <div class="tick">
           <p class="first">{countLine(c, words)}</p>
           <Switch label="Count as one in polls and reactions?" checked={c.counts === 'merged'} onchange={(on) => oncounts(c.heir, on)} />
-          <p>Counts change when Chorus learns to count by lineage.</p>
+          {#if c.counts === 'merged'}<p>Reactions count as one on your devices. Polls still count each vote, and friends see separate counts.</p>{/if}
         </div>
       {/each}
     </FormCard>

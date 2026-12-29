@@ -30,21 +30,22 @@
   import { router } from '../router.svelte';
   import { memberHandles, shownHandle } from '../handles';
   import { longPress } from '../long-press';
-  import { actors, frontingIds, type MemberChange } from '../many-members';
+  import { frontingIds } from '../many-members';
   import ManyMembersSheet from './ManyMembersSheet.svelte';
   import { authorIds, authorText, lineageOf, mentionReads } from '../lineage';
   import { quoteRead } from '../post-threads';
   import RecordedAs from './RecordedAs.svelte';
+  import { PostHearts } from '../post-hearts.svelte';
+  import type { Served } from '../reaction-count';
 
-  let { post, people, dark, reactions, speaker, compactEntry = false, onreply, onreact, projection, replyCount = 0, replyToNames, inThread = false, quote = null, social, saved, repostedBy, full = false, quoteCount = 0, onquotes, reactorNames }: {
+  let { post, people, dark, served, speaker, compactEntry = false, onreply, projection, replyCount = 0, replyToNames, inThread = false, quote = null, social, saved, repostedBy, full = false, quoteCount = 0, onquotes }: {
     post: PostRow; people: Map<string, MemberRow>; dark: boolean;
-    reactions: Map<string, string[]>; speaker: string | null;
-    /** Names for reactors from other accounts, from the server's read of the post. */
-    reactorNames?: Map<string, string>;
+    speaker: string | null;
+    /** What the server lists for it: other accounts' reactions, which are not on this device. */
+    served?: Served | null;
     /** In a feed: stop at 300 characters with Show more (an entry opens its thread). */
     compactEntry?: boolean;
-    /** `member`: one of ours other than the speaker (D-142: held, several at once). */
-    onreply: () => void; onreact: (emoji: string, add: boolean, member?: string) => void;
+    onreply: () => void;
     /** Replies to this post, shown on its Reply button. */
     replyCount?: number;
     /** Who the post it answers is by, when that post is on this device. */
@@ -67,8 +68,6 @@
     quoteCount?: number;
     onquotes?: () => void;
   } = $props();
-  const HEART = '💜';
-  const NAME_NOTICE = 'chorus.journal.name-notice';
   const poll = $derived(projection ? pollOf(projection, post.id) : null);
   let expanded = $state(false);
   let bodyExpanded = $state(false);
@@ -84,7 +83,7 @@
   const preview = $derived(postPreview(post.text, post.entities));
   const whole = $derived(full || inThread);
   const previewing = $derived(!whole && !bodyExpanded && preview.truncated);
-  const name = (id: string) => people.get(id)?.display_name ?? people.get(id)?.name ?? reactorNames?.get(id) ?? 'Someone';
+  const name = (id: string) => people.get(id)?.display_name ?? people.get(id)?.name ?? 'Someone';
   // whose it is (IDENTITY §4.2): the heirs' names and face, with who was recorded under them
   const lineage = $derived(projection ? lineageOf(projection) : null);
   const by = $derived(lineage?.byline(post) ?? null);
@@ -96,9 +95,9 @@
   // one author's handle beside their name, as Figma F6.3 (D-126); joint posts show only names
   const handle = $derived(authors.length === 1 ? shownHandle(lead, projection ? memberHandles(projection, sync.accountId) : new Map()) : undefined);
   const color = $derived(core.adaptColor(lead?.color ?? '#A09184', dark));
-  const hearts = $derived(reactions.get(HEART) ?? []);
-  const hearted = $derived(!!speaker && hearts.includes(speaker));
-  const reactedBy = $derived([...reactions].flatMap(([emoji, ids]) => ids.map((id) => `${emoji} ${name(id)}`)).join(' · '));
+  const hearts = new PostHearts(() => ({ projection, post: post.id, speaker, served, shared: post.visibility.mode !== 'private', name }), () => disclose);
+  const heartCount = $derived(hearts.counts.length);
+  const reactedBy = $derived(hearts.who.flatMap(([emoji, whom]) => whom.map((w) => `${emoji} ${w}`)).join(' · '));
   const reposts = $derived(social?.reposts.get(post.id)?.length ?? 0);
   const ownRepost = $derived(social && speaker ? repostBy(social, post.id, speaker) : undefined);
   const isSaved = $derived(saved?.has(post.id) ?? false);
@@ -110,35 +109,6 @@
   const audienceLabel = $derived(post.visibility.mode === 'private' ? 'Only your system' : post.visibility.mode === 'friends' ? 'Friends' : post.visibility.mode === 'followers' ? 'Followers' : post.visibility.mode === 'following' ? 'Following'
     : post.visibility.mode === 'buckets' ? projection ? bucketAudience(audienceOf(post.visibility), buckets(projection)) : 'Selected buckets' : 'Everyone on this server');
 
-  // D-142: hold (or right-click) the heart to heart as several of our members at once
-  const writers = $derived(projection && speaker ? actors(projection, sync.accountId) : []);
-  let many = $state(false);
-  let pendingMany = $state<MemberChange | null>(null);
-  function applyMany(change: MemberChange) {
-    many = false;
-    if (change.add.length && post.visibility.mode !== 'private' && !localStorage.getItem(NAME_NOTICE)) { pendingMany = change; disclose?.showModal(); return; }
-    for (const id of change.add) onreact(HEART, true, id);
-    for (const id of change.remove) onreact(HEART, false, id);
-  }
-  function holdHeart(e?: Event) {
-    if (writers.length < 2) return;
-    e?.preventDefault();
-    many = true;
-  }
-  function heart() {
-    if (!speaker) return;
-    // readers of a shared post see the member's name with the reaction: say so once per device
-    if (!hearted && post.visibility.mode !== 'private' && !localStorage.getItem(NAME_NOTICE)) { disclose?.showModal(); return; }
-    onreact(HEART, !hearted);
-  }
-  function confirmHeart() {
-    const change = pendingMany;
-    pendingMany = null;
-    localStorage.setItem(NAME_NOTICE, '1');
-    disclose?.close();
-    if (change) applyMany(change);
-    else onreact(HEART, true);
-  }
   function repost() {
     repostMenu = false;
     if (!speaker) return;
@@ -218,12 +188,12 @@
         {#if quoted}<QuoteEmbed quote={quoted} />{/if}
         {#if full}
           <p class="detail-time">{detailTime}</p>
-          {#if replyCount || reposts || quoteCount || hearts.length}
+          {#if replyCount || reposts || quoteCount || heartCount}
             <p class="stats">
               {#if replyCount}<span><strong>{replyCount}</strong> {replyCount === 1 ? 'reply' : 'replies'}</span>{/if}
               {#if reposts}<span><strong>{reposts}</strong> {reposts === 1 ? 'repost' : 'reposts'}</span>{/if}
               {#if quoteCount}<button class="stat" onclick={onquotes}><strong>{quoteCount}</strong> {quoteCount === 1 ? 'quote' : 'quotes'}</button>{/if}
-              {#if hearts.length}<span title={reactedBy || undefined}><strong>{hearts.length}</strong> {hearts.length === 1 ? 'like' : 'likes'}</span>{/if}
+              {#if heartCount}<span title={reactedBy || undefined}><strong>{heartCount}</strong> {heartCount === 1 ? 'like' : 'likes'}</span>{/if}
             </p>
           {/if}
         {/if}
@@ -235,13 +205,13 @@
             <button class="act" class:on={!!ownRepost} disabled={!speaker} aria-haspopup="menu" aria-expanded={repostMenu} aria-label={ownRepost ? 'Reposted; open repost options' : 'Repost or quote'} onclick={() => (repostMenu = !repostMenu)}><Icon name="repost" size={iconSize} />{#if reposts && !full}<span>{reposts}</span>{/if}</button>
             {#if repostMenu}<div class="menu" role="menu" use:outside={() => (repostMenu = false)}><button role="menuitem" disabled={!social} onclick={repost}><Icon name="repost" size={18} />{ownRepost ? 'Undo repost' : 'Repost'}</button><button role="menuitem" onclick={quotePost}><Icon name="edit" size={18} />Quote</button></div>{/if}
           </span>
-          <button class="act heart" class:on={hearted} disabled={!speaker} title={reactedBy || undefined}
-            oncontextmenu={holdHeart} use:longPress={{ enabled: writers.length > 1, onpress: () => holdHeart() }}
-            aria-label={speaker ? `${hearted ? 'Remove heart' : 'Heart'} as ${name(speaker)}${hearts.length ? ` (${hearts.length})` : ''}` : `${hearts.length} hearts`}
-            onclick={heart}><Icon name={hearted ? 'heart-filled' : 'heart'} size={iconSize} />{#if hearts.length && !full}<span>{hearts.length}</span>{/if}</button>
+          <button class="act heart" class:on={hearts.on} disabled={!speaker} title={reactedBy || undefined}
+            oncontextmenu={hearts.hold} use:longPress={{ enabled: hearts.writers.length > 1, onpress: () => hearts.hold() }}
+            aria-label={speaker ? `${hearts.on ? 'Remove heart' : 'Heart'} as ${name(speaker)}${heartCount ? ` (${heartCount})` : ''}` : `${heartCount} hearts`}
+            onclick={hearts.tap}><Icon name={hearts.on ? 'heart-filled' : 'heart'} size={iconSize} />{#if heartCount && !full}<span>{heartCount}</span>{/if}</button>
           <button class="act" class:on={isSaved} aria-pressed={isSaved} disabled={!saved} aria-label={!saved ? 'Save (not available here)' : isSaved ? 'Remove from saved' : 'Save'} onclick={toggleSave}><Icon name={isSaved ? 'bookmark-filled' : 'bookmark'} size={iconSize} /></button>
           <button class="act last" aria-label={share ? 'Share' : 'Share (nothing to share)'} disabled={!share} onclick={shareOut}><Icon name="share" size={iconSize} /></button>
-          {#if notice}<span class="notice" role="status">{notice}</span>{/if}
+          {#if hearts.notice || notice}<span class="notice" role="status">{hearts.notice || notice}</span>{/if}
       </div>
     </div>
     <span class="pop-anchor overflow">
@@ -264,18 +234,18 @@
 {#if editing}<PostEdit {post} onclose={() => (editing = false)} />{/if}
 {#if changingAudience && projection}<PostAudienceDialog {projection} postId={post.id} current={audienceOf(post.visibility)} onclose={() => (changingAudience = false)} />{/if}
 
-{#if many}
-  <ManyMembersSheet title="Heart as…" subtitle={post.visibility.mode !== 'private' ? 'Post readers see each name' : null} members={writers}
-    had={new Set(hearts.filter((id) => writers.some((m) => m.id === id)))} fronting={frontingIds(projection!, sync.accountId)}
-    onclose={() => (many = false)} onapply={applyMany}>
+{#if hearts.many}
+  <ManyMembersSheet title="Heart as…" subtitle={post.visibility.mode !== 'private' ? 'Post readers see each name' : null} members={hearts.writers}
+    had={hearts.had} fronting={frontingIds(projection!, sync.accountId)}
+    onclose={() => (hearts.many = false)} onapply={hearts.several}>
     {#snippet extra()}{#if reactedBy}<p class="also">{reactedBy}</p>{/if}{/snippet}
   </ManyMembersSheet>
 {/if}
 
-<dialog bind:this={disclose} class="disclose" aria-labelledby="disclose-{post.id}" onclose={() => (pendingMany = null)}>
-  <h2 id="disclose-{post.id}">React as {pendingMany ? `${pendingMany.add.length} ${pendingMany.add.length === 1 ? 'member' : 'members'}` : speaker ? name(speaker) : 'this member'}?</h2>
-  <p>Post readers can see {pendingMany ? 'each member’s' : 'this member’s'} name with the reaction. You’ll only be asked once on this device.</p>
-  <div class="dialog-actions"><Button size="sm" variant="quiet" onclick={() => disclose?.close()}>Cancel</Button><Button size="sm" variant="primary" onclick={confirmHeart}>Heart</Button></div>
+<dialog bind:this={disclose} class="disclose" aria-labelledby="disclose-{post.id}" onclose={hearts.cancel}>
+  <h2 id="disclose-{post.id}">React as {hearts.asked?.tap ? name(hearts.asked.change.add[0]) : hearts.asked ? `${hearts.asked.change.add.length} ${hearts.asked.change.add.length === 1 ? 'member' : 'members'}` : 'this member'}?</h2>
+  <p>Post readers can see {hearts.asked && !hearts.asked.tap ? 'each member’s' : 'this member’s'} name with the reaction. You’ll only be asked once on this device.</p>
+  <div class="dialog-actions"><Button size="sm" variant="quiet" onclick={() => disclose?.close()}>Cancel</Button><Button size="sm" variant="primary" onclick={hearts.confirm}>Heart</Button></div>
 </dialog>
 
 <style>

@@ -22,7 +22,7 @@ it('renders a forward with the author hidden as “Forwarded”', () => {
     forward_snapshot: [{ message_id: 'o1', text: 'the original', authors: [], entities: [], occurred_at: 0 }] } as unknown as MessageRow;
   const props = { m, cont: false, people: new Map(), dark: true, lookup: () => undefined, mine: false, onreply: noop, onreplyin: noop, onquote: noop,
     onedit: noop, ondelete: noop, onrestore: noop, onpin: noop, onforward: noop, onselect: noop, selecting: false, selected: false, onthread: noop,
-    reacts: undefined, speaker: null, onreact: noop, emojiById: new Map(), cwAutoExpand: false, readOnly: true };
+    speaker: null, onreact: noop, emojiById: new Map(), cwAutoExpand: false, readOnly: true };
   const html = render(Message, { props }).body;
   expect(html).toContain('the original');
   expect(html).toMatch(/class="fwd[^"]*">Forwarded</);

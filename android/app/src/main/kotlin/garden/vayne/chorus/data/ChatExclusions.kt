@@ -301,8 +301,9 @@ object ChatExclusions {
     }
 
     /**
-     * The one action-time gate for single and multi-member reactions: every id in both add and
-     * remove sets must be an own member allowed to speak in the message's currently visible chat;
+     * The one action-time gate for reactions to a message, by a tap or by several members at once:
+     * everyone in [add] must be an own member allowed to speak in the message's currently visible
+     * chat, and what [remove] takes back must be ours to take back (core's rule for records);
      * otherwise no op is built (all-or-nothing preflight).
      */
     fun reactionOpsNow(
@@ -323,15 +324,12 @@ object ChatExclusions {
         val additions = add.toList()
         val removals = remove.toList()
         if (additions.isEmpty() && removals.isEmpty()) return null
-        val actors = LinkedHashSet<String>()
-        for (id in additions + removals) {
-            if (id.isBlank()) return null
-            actors.add(id)
-        }
+        if ((additions + removals).any { it.isBlank() }) return null
         val message = ChatOrganize.actionMessage(model, messageId, viewingAs, accountId, turn) ?: return null
         if (message.channelId != channelId) return null
         val channel = model.channels.firstOrNull { it.id == channelId } ?: return null
-        if (!canSpeakNow(model, channelId, accountId, actors, viewingAs, now, ancestors, resolver)) return null
+        if (additions.isNotEmpty() && !canSpeakNow(model, channelId, accountId, additions, viewingAs, now, ancestors, resolver)) return null
+        if (removals.isNotEmpty() && !deviceChatGuard(model, accountId, viewingAs, now, ancestors, resolver).mayTakeBack(channel, removals)) return null
         val scope = "space:${channel.spaceId}"
         val ops = ArrayList<ChatManage.QueuedOp>(additions.size + removals.size)
         for (id in additions) ops.add(ChatManage.QueuedOp("reaction.add", messageId,

@@ -39,7 +39,7 @@ fn parse_ops(s: &str) -> Result<Vec<Op>, String> {
     serde_json::from_str(s).map_err(|e| format!("bad ops JSON: {e}"))
 }
 
-/// The legacy facade's saved and handoff rows (`restore`, `add_ops`, `absorb`, `adopt_local`) are
+/// The legacy facade's saved and handoff rows (`restore`, `add_ops`, `absorb`) are
 /// unsigned ops. `Op` ignores unknown keys, so a row carrying a receipt would be stored without it
 /// and could later be sent again as unsigned history: refuse the whole list before any of it is
 /// applied (D-488). Only text that could name the key, even escaped, is scanned row by row.
@@ -512,6 +512,18 @@ pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: i64, reading_
     let r = reading(reading_s)?;
     let out: Vec<_> = items.iter().map(|i| crate::identity::lineage::resolve(&l, &i.id, i.written_at, at, r)).collect();
     Ok(js(&out))
+}
+
+/// §4.9: which votes count as one, for a screen of chips in one call. A chip is one emoji on one
+/// message or post, `[[member, written_at], …]`; each gives its groups `[{votes, heirs, taps}, …]`
+/// (`identity::counting::groups`).
+pub fn count_groups(rows_json: &str, chips_json: &str, at: i64) -> Result<String, String> {
+    let l = lineage_rows(rows_json)?;
+    let chips = parse_value("chips", chips_json)?;
+    let vote = |v: &Value| Some((v[0].as_str()?.to_owned(), v[1].as_i64()?));
+    let votes = |chip: &Value| chip.as_array()?.iter().map(vote).collect::<Option<Vec<_>>>();
+    let chips: Option<Vec<_>> = chips.as_array().and_then(|all| all.iter().map(votes).collect());
+    chips.map(|c| js(&crate::identity::counting::groups(&l, &c, at))).ok_or_else(|| "bad chips JSON".to_owned())
 }
 
 /// §4.6: `{config, at, presence?, chats?, inputs?, remap}` → the preview (`identity::remap::Preview`).
@@ -1282,9 +1294,9 @@ impl JsonReplica {
         Ok(js(&serde_json::json!({"added": added, "frames": wire_list(&out)})))
     }
 
-    /// [`JsonReplica::adopt_local`] for a record-aware host: rows another tab of this browser wrote
-    /// (the `local_ids` rows of its packets, as saved rows) → frames as wire strings. A row with a
-    /// receipt or a server stamp is never a local write and is skipped, as is one already held.
+    /// Rows another tab of this browser wrote, SYNC §6.1 (the `local_ids` rows of its packets, as saved
+    /// rows) → frames as wire strings. A row with a receipt or a server stamp is never a local write
+    /// and is skipped, as is one already held.
     pub fn adopt_local_records(&mut self, rows_json: &str, now: i64) -> Result<String, String> {
         let ops = parse_saved_records(rows_json)?
             .into_iter()
@@ -1331,12 +1343,6 @@ impl JsonReplica {
         let d: crate::replica::DeviceNow = parse("device now", device_now_json)?;
         let (o, frames) = self.0.create(n, &d, rand10(random)?).map_err(|e| e.to_string())?;
         Ok(js(&serde_json::json!({"op": o, "frames": frames})))
-    }
-
-    /// Ops another tab of this browser made (JSON array) → frames to send (SYNC §6.1).
-    pub fn adopt_local(&mut self, ops_json: &str, now: i64) -> Result<String, String> {
-        let ops = parse_unsigned_rows(ops_json)?;
-        Ok(js(&self.0.adopt_local(ops, now)))
     }
 
     /// The syncing tab's saved op copies (JSON array) and evicted ids (JSON array), as it broadcast
@@ -3029,6 +3035,8 @@ struct IdentityQueryIn {
     /// = an explicit list (`[]` = restricted to nobody). Plain `Option<Option<T>>` loses absent vs null.
     #[serde(default, deserialize_with = "identity_query_listed")]
     listed: Option<Option<Vec<String>>>,
+    #[serde(default)]
+    recorded: Option<Vec<String>>,
 }
 
 fn identity_query_listed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Vec<String>>>, D::Error> {
@@ -3096,6 +3104,8 @@ struct IdentityResolutionOut<'a> {
     authorship: Option<crate::speaker::SpeakerContext>,
     #[serde(rename = "deviceExcluded", skip_serializing_if = "Vec::is_empty")]
     device_excluded: Vec<String>,
+    #[serde(rename = "recordedAllowed", skip_serializing_if = "Option::is_none")]
+    recorded_allowed: Option<bool>,
     #[serde(rename = "deviceList", skip_serializing_if = "Option::is_none")]
     device_list: Option<crate::map::Map<&'a str, bool>>,
     counted: &'a crate::identity::expand::Counted,
@@ -3138,7 +3148,10 @@ pub fn maybe_renew_time_rules(input: &str) -> Result<String, String> {
 /// `member`, `speakers` and `listed`. A missing `query` or key leaves those results null; an
 /// explicit `listed: null` is `"any"`, `[]` is `{"only":[]}`, and only a present key is answered.
 ///
-/// Optional query results include `deviceSpeakers`, `authorship`, `deviceExcluded` and `deviceList`.
+/// `recorded` (member ids) asks whether what they recorded in `channel` may be changed.
+///
+/// Optional query results include `deviceSpeakers`, `authorship`, `deviceExcluded`, `deviceList` and
+/// `recordedAllowed`.
 /// The base fields are `{counted, chatAccess, maySpeak, side, profilePosts, audience, listed,
 /// shown, hiddenLists, hiddenFronts, dualGroups, closedCycles, nextExpiryMs}`. `listed` is the
 /// ordered direct `Counted.edges[listed]` array (empty if absent); `dualGroups` is from the same
@@ -3177,12 +3190,14 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
             speakers,
             listed,
             device_view: m.query.as_ref().is_some_and(|q| q.device_view),
+            recorded: m.query.as_ref().and_then(|q| q.recorded.as_deref()).map(|ids| (ids, m.at)),
         },
     );
     let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
     let out = IdentityResolutionOut {
         device_excluded: if answers.device_speakers.is_some() { answers.device_excluded } else { Vec::new() },
         device_speakers: answers.device_speakers,
+        recorded_allowed: answers.recorded_allowed,
         authorship: m
             .query
             .as_ref()

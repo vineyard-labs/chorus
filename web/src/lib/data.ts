@@ -818,6 +818,23 @@ export function pinnedMessages(p: Projection, channelId: string): MessageRow[] {
 }
 const pinnedIds = new WeakMap<string[], string[]>();
 
+const ownIds = new WeakMap<object, { account: string; ids: Set<string> }>();
+/** THE answer to "is this member ours?": this account's, archived and in Trash too. A friend's card can be in the
+ *  same table; somebody without a row is not ours. */
+export function ownMemberIds(p: Projection, account: string): Set<string> {
+  const table = p.rows.member;
+  if (!table) return new Set();
+  const last = ownIds.get(table);
+  if (last?.account === account) return last.ids;
+  const ids = new Set<string>();
+  for (const [id, row] of Object.entries(table)) {
+    const { account_id: owner, created_by_account_id: by } = row?.fields ?? {};
+    if (row?.exists && (!owner || owner === account) && (!by || by === account)) ids.add(id);
+  }
+  ownIds.set(table, { account, ids });
+  return ids;
+}
+
 /** message id → emoji → member ids (LWW element set, DATA_MODEL `reaction`). */
 export function reactions(p: Projection): Map<string, Map<string, string[]>> {
   const out = new Map<string, Map<string, string[]>>();

@@ -53,7 +53,6 @@ import garden.vayne.chorus.data.ChatAttachment
 import garden.vayne.chorus.data.ChatChannel
 import garden.vayne.chorus.data.ChatMessage
 import garden.vayne.chorus.data.ChatPresentation
-import garden.vayne.chorus.data.ChatReaction
 import garden.vayne.chorus.data.ChatThreads
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.ForeignAuthor
@@ -182,7 +181,7 @@ internal fun ChatStage(chorus: Chorus, channel: ChatChannel, messages: List<Chat
                             Box(Modifier.weight(1f)) {
                                 StageMessage(chorus, message, row, plan, s, authorById,
                                     ChatPresentation.own(message, account, aligned), byId[message.replyTo],
-                                    model.messageReactions[message.id].orEmpty(), threads[message.id]?.replies ?: 0,
+                                    model.reactionCounts.chips(message.id).map { it.emoji to it.counts.size }, threads[message.id]?.replies ?: 0,
                                     editingText = !capturing && tab == StageTab.Redact,
                                     onBlackout = { ranges -> s = s.copy(blackout = if (ranges.isEmpty()) s.blackout - message.id else s.blackout + (message.id to ranges)) },
                                     onTime = if (!capturing && s.timeMode == "manual") { at -> timing = message.id to at } else null)
@@ -285,7 +284,8 @@ internal fun ChatStage(chorus: Chorus, channel: ChatChannel, messages: List<Chat
 @Composable
 private fun StageMessage(chorus: Chorus, message: ChatMessage, row: StagePlan.Row, plan: StagePlan.Result,
     s: StagePlan.Settings, authors: Map<String, StageAuthor>, mine: Boolean, parent: ChatMessage?,
-    reactions: List<ChatReaction>, replies: Int, editingText: Boolean, onBlackout: (List<IntRange>) -> Unit,
+    /** Each emoji and how many it counts. */
+    reactions: List<Pair<String, Int>>, replies: Int, editingText: Boolean, onBlackout: (List<IntRange>) -> Unit,
     onTime: ((Long) -> Unit)?) {
     val p = LocalChorusPalette.current
     var revealed by rememberSaveable(message.id) { mutableStateOf(false) }
@@ -316,7 +316,7 @@ private fun StageMessage(chorus: Chorus, message: ChatMessage, row: StagePlan.Ro
         if (replies > 0 && !s.hideThreadPreviews) Text(ChatThreads.repliesLabel(replies), color = p.accent, fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold)
         if (reactions.isNotEmpty() && !s.hideReactions) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (r in reactions) Text("${r.emoji} ${r.memberIds.size}", color = p.ink2, fontSize = 12.sp,
+            for ((emoji, n) in reactions) Text("$emoji $n", color = p.ink2, fontSize = 12.sp,
                 modifier = Modifier.background(p.surface3, RoundedCornerShape(10.dp)).padding(horizontal = 8.dp, vertical = 2.dp))
         }
     }

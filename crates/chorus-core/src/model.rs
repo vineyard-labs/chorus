@@ -412,6 +412,10 @@ pub(crate) fn apply_op<'a>(
                 elem.remove(o.hlc);
             }
             let present = elem.is_present();
+            // when it was written (D-564): the time of the add that wins, whatever came in between
+            if spec.table == "reaction" && spec.action == Action::SetAdd {
+                set_fields(p, "reaction_at", &key, o.hlc, &one("at", json!(o.time()))).exists = true;
+            }
             p.sets.entry(spec.table.to_string()).or_default().insert(key, present);
         }
         Action::Front => {

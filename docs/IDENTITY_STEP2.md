@@ -63,7 +63,7 @@ routing.
 | --- | --- | --- |
 | **Per-subsystem switches (`S1a`, `ident1`)** | **Step 2** | D-533 makes subsystems templates over the one engine; Contains overrides must work alongside custom row overrides. Includes D-260 `identity.fronting_layers` and keeps 1-level own-device `posts` (D-441, D-452). Built 2026-12-28 as D-559 has it: 0 migrations, no row before a switch is turned, no effect preview beside the switches. |
 | **Maintainer for ended remaps (`I3m`, `ident4m`)** | **Step 2** | Zero migrations (`remap.maintainer_id` exists in 0042), zero external release work; distinct frozen capability `ident4m` deploys independently without mutating `ident4`. Built 2026-12-28 with the narrow meaning of D-560 (private chats that would close, nothing else). |
-| **Merged tallies & reaction counts (`I3g`, §4.9)** | **After step 2** | Needs server-derived per-viewer open-poll tally views, closed-poll external partition freezing (D-136) and `merged_heirs` in the release journal; orthogonal to D-533..D-535. |
+| **Merged tallies & reaction counts (`I3g`, §4.9)** | **After step 2** (reactions on our own devices are built, D-564; the rest is about polls) | Needs server-derived per-viewer open-poll tally views, closed-poll external partition freezing (D-136) and `merged_heirs` in the release journal; orthogonal to D-533..D-535. |
 | **Sharing a remap with friends (`I3x`, §4.8)** | **After step 2** | Reuses `R2f2a`/`R2f2b`'s `identity_release` journal to add dated `(read × written)` plain selectors on external surfaces and closure notices. |
 
 ---

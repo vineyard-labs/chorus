@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import { channels, groups, members, reactions, selfMember, type MemberRow } from '../data';
-  import { canWriteAs, postReaction, posts, type PostRow } from '../posts';
+  import { channels, groups, members, selfMember, type MemberRow } from '../data';
+  import { posts, type PostRow } from '../posts';
   import { sync, type Projection } from '../sync/client';
-  import { bodyAuthors } from '../front-view';
+  import { postSpeaker } from '../many-members';
   import PostCard from './PostCard.svelte';
   import Lazy from './Lazy.svelte';
   import { screens } from '../lazy-screens';
@@ -44,7 +44,6 @@
   const saved = $derived(savedPosts(projection.rows.pref ?? {}, sync.accountId));
   const byId = $derived(new Map(entries.map((p) => [p.id, p])));
   const postById = $derived(new Map(posts(projection).map((p) => [p.id, p])));
-  const reacts = $derived(reactions(projection));
   const channelById = $derived(new Map(channels(projection).map((c) => [c.id, c.name])));
   const pinned = $derived(Object.entries(projection.rows.message ?? {}).filter(([, row]) => row.exists && row.fields.deleted_at == null && typeof row.fields.pinned_at === 'number')
     .map(([id, row]) => ({ id, at: row.fields.pinned_at as number, text: String(row.fields.text ?? ''), channelId: String(row.fields.channel_id ?? '') })));
@@ -59,9 +58,7 @@
     ...switchRows.map((sw) => ({ kind: 'switch' as const, id: sw.id, at: sw.occurred_at, sw })),
     ...pinned.map((pin) => ({ kind: 'pin' as const, id: pin.id, at: pin.at, pin })),
   ].sort((a, b) => b.at - a.at || b.id.localeCompare(a.id)));
-  const active = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId)));
-  const frontSpeaker = $derived(bodyAuthors(projection, sync.accountId)[0]);
-  const speaker = $derived(journalUi.as || frontSpeaker || active[0]?.id || null);
+  const speaker = $derived(journalUi.as || postSpeaker(projection, sync.accountId));
   // Android's tabs (Our system, Friends, Journals), then what Android keeps in its menu
   // the tabs are the pinned feeds (F6.8): the built-ins, then saved feeds, as the Feeds screen arranges them
   const feedRows = $derived(savedFeeds(projection));
@@ -81,14 +78,6 @@
   const theirs = $derived(inbox.account === sync.accountId ? inbox.activity : null);
   const theirNames = $derived(new Map(Object.values(theirs?.reactions ?? {}).flat().map((r) => [r.member_id, r.member_name] as [string, string])));
   const repliesTo = (id: string) => (social.replies.get(id) ?? 0) + (theirs?.reply_counts[id] ?? 0);
-  function reactionsOf(id: string): Map<string, string[]> {
-    const own = reacts.get(id) ?? new Map<string, string[]>();
-    const other = theirs?.reactions[id];
-    if (!other?.length) return own;
-    const out = new Map([...own].map(([e, ids]) => [e, [...ids]] as [string, string[]]));
-    for (const r of other) { const ids = out.get(r.emoji) ?? []; if (!ids.includes(r.member_id)) out.set(r.emoji, [...ids, r.member_id]); }
-    return out;
-  }
   const quoteOf = (post: PostRow) => quoteView(post.quote_post_id, postById, memberName,
     post.quote_post_id && !postById.has(post.quote_post_id) ? remotePost(post.quote_post_id) : null);
   const memberName = name;
@@ -101,10 +90,6 @@
   };
   const writers = (id: string | undefined) => { const post = id ? byId.get(id) : undefined; return post && authorText(lineage, post, name); };
   const frontName = (e: { subject_id: string }) => subjectNames.get(e.subject_id) ?? 'Someone';
-  function react(post: PostRow, emoji: string, add: boolean, as = speaker) {
-    if (!as) return;
-    sync.create(add ? 'post.react' : 'post.unreact', sync.accountScope, post.id, postReaction(post.id, emoji, as));
-  }
 
   // posts that arrive while the reader is scrolled down raise a pill instead of moving the page (Android's rule)
   const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -142,9 +127,9 @@
   {:else if section === 'saved'}
   <div class="timeline">
     {#each savedPostsList as post (post.id)}
-      <PostCard {projection} {post} quote={quoteOf(post)} {people} {dark} reactions={reactionsOf(post.id)} reactorNames={theirNames} {speaker} compactEntry
+      <PostCard {projection} {post} quote={quoteOf(post)} {people} {dark} served={theirs?.reactions[post.id]} {speaker} compactEntry
         {social} {saved} replyCount={repliesTo(post.id)} replyToNames={writers(post.reply_to)}
-        onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} onreact={(emoji, add, as) => react(post, emoji, add, as)} />
+        onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} />
     {:else}<EmptyState icon="bookmark" label="Nothing saved" />{/each}
   </div>
   {:else}
@@ -158,9 +143,9 @@
         {:else}
         <div use:arrives>
         <!-- replying opens the post's thread, where the reply box shows what it answers -->
-        <PostCard {projection} post={original} quote={quoteOf(original)} {people} {dark} reactions={reactionsOf(original.id)} reactorNames={theirNames} {speaker} compactEntry
+        <PostCard {projection} post={original} quote={quoteOf(original)} {people} {dark} served={theirs?.reactions[original.id]} {speaker} compactEntry
           {social} {saved} repostedBy={by} replyCount={repliesTo(original.id)} replyToNames={writers(original.reply_to)}
-          onreply={() => router.go(`/journal/post/${encodeURIComponent(original.id)}`)} onreact={(emoji, add, as) => react(original, emoji, add, as)} />
+          onreply={() => router.go(`/journal/post/${encodeURIComponent(original.id)}`)} />
         </div>
         {/if}
       {:else if item.kind === 'switch'}

@@ -5,7 +5,7 @@
   import type { Snippet } from 'svelte';
   import '../design/friends.css';
   import type { MemberRow } from '../data';
-  import { faceOf, memberChange, type MemberChange } from '../many-members';
+  import { faceOf, memberChange, ticked, touch, type MemberChange, type Touched } from '../many-members';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
@@ -20,26 +20,23 @@
   // the page's theme (appearance.svelte.ts sets it), read here so tests can render without a window
   const dark = typeof document === 'undefined' || document.documentElement.dataset.theme !== 'light';
   const order = $derived(members.map((m) => m.id));
-  // the sheet is opened fresh each time, so the first ticks are read once
-  // svelte-ignore state_referenced_locally
-  let chosen = $state(new Set(had));
-  const change = $derived(memberChange(order, had, chosen));
+  /** What the person changed: the rest shows, and stays, as it is now, also when it changes under the open sheet. */
+  let touched = $state.raw<Touched>(new Map());
+  const chosen = $derived(new Set(order.filter((id) => ticked(touched, had, id))));
+  const change = $derived(memberChange(order, had, touched));
   const count = $derived(change.add.length + change.remove.length);
   const here = $derived(order.filter((id) => fronting.has(id)));
   const same = (ids: string[]) => ids.length === chosen.size && ids.every((id) => chosen.has(id));
-  function toggle(id: string) {
-    const next = new Set(chosen);
-    if (!next.delete(id)) next.add(id);
-    chosen = next;
-  }
+  const only = (ids: string[]) => (touched = touch(touched, had, order, new Set(ids)));
+  const toggle = (id: string) => (touched = touch(touched, had, [id], new Set(chosen.has(id) ? [] : [id])));
   const who = faceOf;
 </script>
 
 <Sheet {title} {subtitle} {onclose}>
   <div class="picks">
-    <button class:on={same(order)} onclick={() => (chosen = new Set(order))}>Everyone</button>
-    {#if here.length && here.length < order.length}<button class:on={same(here)} onclick={() => (chosen = new Set(here))}>Fronting</button>{/if}
-    <button class:on={chosen.size === 0} onclick={() => (chosen = new Set())}>Nobody</button>
+    <button class:on={same(order)} onclick={() => only(order)}>Everyone</button>
+    {#if here.length && here.length < order.length}<button class:on={same(here)} onclick={() => only(here)}>Fronting</button>{/if}
+    <button class:on={chosen.size === 0} onclick={() => only([])}>Nobody</button>
   </div>
   <ul>
     {#each members as m (m.id)}

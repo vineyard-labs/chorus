@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { feedFrontier, friendsFeed, olderToLoad, withHeart, type FriendPost } from './friends-feed';
+import { feedFrontier, friendsFeed, olderToLoad, type FriendPost } from './friends-feed';
 
 const post = (id: string, at: number, extra: Partial<FriendPost> = {}): FriendPost => ({ id, text: id, occurred_at: at, ...extra });
 
@@ -27,12 +27,5 @@ describe('friends feed', () => {
     const done = [{ ...sources[0], posts: [...sources[0].posts, post('b3', 30)], more: false }, sources[1]];
     expect(friendsFeed(done).map((i) => i.post.id)).toEqual(['b1', 'q1', 'b2', 'b3', 'q2']);
     expect(olderToLoad(done)).toEqual([]);
-  });
-
-  it('toggles only this member’s heart', () => {
-    const p = post('a', 1, { reactions: [{ emoji: '💜', member_id: 'rin', member_name: 'Rin' }, { emoji: '👍', member_id: 'kai', member_name: 'Kai' }] });
-    const on = withHeart(p, 'kai', 'Kai', true);
-    expect(on.reactions?.filter((r) => r.emoji === '💜').map((r) => r.member_id)).toEqual(['rin', 'kai']);
-    expect(withHeart(on, 'kai', 'Kai', false).reactions).toEqual(p.reactions);
   });
 });
