@@ -5540,20 +5540,17 @@ async fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
     friend.engine.now += 60_000;
     phone.flush().await;
     friend.flush().await;
-    let released = acks(next_ack(&mut phone).await);
-    assert!(released.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released:?}");
-    let released_friend = acks(next_ack(&mut friend).await);
-    assert!(released_friend.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released_friend:?}");
-    phone.drain(Q).await;
-    friend.drain(Q).await;
+    // The dependents come in as many batches as the engine makes of them: read acks until the last one is in, not
+    // until a 250 ms quiet gap that a loaded host can have between two of them. `next_ack` fails after 10 s of silence.
+    let phone_ops = [&att_op, &m1_op, &t1_op, &ch_set, &ch_perm, &react, &pin, &edit, &vote, &att_set, &m2_op, &pin_m2];
+    for (device, ops) in [(&mut phone, &phone_ops[..]), (&mut friend, &[&fm1_op, &pin_fm1][..])] {
+        while !ops.iter().all(|id| device.store.confirmed().any(|o| o.id == **id)) {
+            let released = acks(next_ack(device).await);
+            assert!(released.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released:?}");
+        }
+    }
     assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
     assert!(friend.store.rejected.is_empty(), "{:?}", friend.store.rejected);
-    for op_id in [&att_op, &m1_op, &t1_op, &ch_set, &ch_perm, &react, &pin, &edit, &vote, &att_set, &m2_op, &pin_m2] {
-        assert!(phone.store.confirmed().any(|o| o.id == *op_id), "op {op_id} should confirm");
-    }
-    for op_id in [&fm1_op, &pin_fm1] {
-        assert!(friend.store.confirmed().any(|o| o.id == *op_id), "friend op {op_id} should confirm");
-    }
 }
 
 /// Group 3 / Neon r2 #1 (ACCESS §3.1, D-443): a `post.react` and a `relationship.set` naming a
