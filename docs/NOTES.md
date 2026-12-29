@@ -805,6 +805,13 @@ reached the same size as seven here. Binaryen's `--merge-similar-functions` shra
 file by 49 KB but added 1,644 bytes gzip-9 at 585ac72d. LLVM's `--ir-outliner` produced
 a `CallIndirect` that wasm-bindgen-cli 0.2.129 could not interpret.
 
+**Structs from arrays (2026-12-29).** serde can read a struct from an object or from an array of its fields in
+order, and `serde_json::Value` compiles both. Nobody sends us the second, yet its readers were 98 KB of the raw core
+(`visit_array` in the name section). `api::parse` now reads through `tagged::Input`, which takes a struct from an
+object only: 5,695 bytes gzip-9 less for what the hosts pass in. The structs **inside** those, and the payloads read with
+`from_value`, still carry both; the same wrapper carried down to nested values is the next saving of this kind.
+A new field of `MemStore` is about 1.4 KB raw; a map or list type that is there already costs nothing more.
+
 ## `verify.py --perf` silently skipped core's ignored benches (2026-12-15, Claude Opus 5.5)
 
 - Core's speed benches (`identity::tests::resolve_500_members`, `front_history`/`front_effective`

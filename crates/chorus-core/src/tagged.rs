@@ -68,6 +68,54 @@ impl<'de> de::Deserializer<'de> for De {
     }
 }
 
+/// A JSON value read into a host's input. As `Value` itself, except that a struct is read from an object only:
+/// serde also reads one from an array of its fields in order, which nobody sends, and that second reader
+/// cost the web core as much as the first (NOTES.md, "Wasm size").
+pub struct Input(pub Value);
+
+impl<'de> de::Deserializer<'de> for Input {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_enum(name, variants, visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_option(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_newtype_struct(name, visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct seq tuple tuple_struct map identifier ignored_any
+    }
+}
+
 fn unexpected(v: &Value) -> de::Unexpected<'_> {
     match v {
         Value::Null => de::Unexpected::Unit,
@@ -339,5 +387,25 @@ mod tests {
         }
         assert!(serde_json::from_str::<Entity>(r#"{"type":"bold","offset":1}"#).is_err());
         assert!(serde_json::from_str::<Entity>(r#"{"type":"bold","offset":-1,"length":1}"#).is_err());
+    }
+
+    #[test]
+    fn a_host_gives_a_struct_as_an_object() {
+        use super::Input;
+        use crate::sync::ClockReading;
+        use serde::Deserialize;
+        use serde_json::{Value, json};
+        let good = json!({"wall": 5, "mono": null, "boot_id": "b"});
+        let read = ClockReading::deserialize(Input(good.clone())).unwrap();
+        assert_eq!((read.wall, read.mono, read.boot_id.as_deref()), (5, None, Some("b")));
+        // one in place of its fields in order is not read: serde would, and nobody sends it
+        let fields = json!([5, null, "b"]);
+        assert!(ClockReading::deserialize(fields.clone()).is_ok() && ClockReading::deserialize(Input(fields)).is_err());
+        // everything else as it was
+        assert_eq!(Option::<ClockReading>::deserialize(Input(Value::Null)).unwrap().map(|c| c.wall), None);
+        assert_eq!(Option::<ClockReading>::deserialize(Input(good)).unwrap().map(|c| c.wall), Some(5));
+        assert_eq!(Vec::<i64>::deserialize(Input(json!([1, 2]))).unwrap(), [1, 2]);
+        let ping = json!({"t": "ping", "clock": {"wall": 3}});
+        assert!(matches!(<Frame as Deserialize>::deserialize(Input(ping)), Ok(Frame::Ping { .. })));
     }
 }

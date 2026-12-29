@@ -27,7 +27,7 @@ fn js<T: serde::Serialize>(v: &T) -> String {
 /// halves the serde code in the web core (R25, NOTES.md). Bulk op lists use [`parse_ops`].
 fn parse<T: for<'de> Deserialize<'de>>(what: &str, s: &str) -> Result<T, String> {
     let v = parse_value(what, s)?;
-    serde_json::from_value(v).map_err(|e| format!("bad {what} JSON: {e}"))
+    T::deserialize(crate::tagged::Input(v)).map_err(|e| format!("bad {what} JSON: {e}"))
 }
 
 fn parse_value(what: &str, s: &str) -> Result<Value, String> {
