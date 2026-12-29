@@ -59,19 +59,22 @@ pub(super) fn run_webhooks(state: AppState, mut rx: mpsc::UnboundedReceiver<crat
 }
 
 /// Reveal and deliver due follower notifications every few seconds (notifier.rs).
-fn run_notifier(state: AppState) {
+fn run_notifier(state: AppState, every: std::time::Duration) {
     let mut stop = state.stop.subscribe();
     let weak = Arc::downgrade(&state);
     drop(state);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-        let mut started = false;
+        let mut tick = tokio::time::interval(every);
+        // What it knows goes into each pass and comes back out of it. After a pass that panicked it is a new
+        // one, which repairs every account again before it reveals anything (D-531).
+        let mut worker = crate::notifier::Worker::default();
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 _ = stop.wait_for(|stopped| *stopped) => break,
             }
             let Some(state) = weak.upgrade() else { break };
+            let mut before = std::mem::take(&mut worker);
             let pushes = match state
                 .db_task(Class::Notifier, WorkLane::Write, move |state| {
                     let conn = state.db.write(Class::Notifier);
@@ -98,18 +101,17 @@ fn run_notifier(state: AppState) {
                             tracing::error!(error = %e, "upload expiry failed");
                         }
                     }
-                    // nothing is revealed before this pass has succeeded (D-531)
-                    if !started {
-                        crate::notifier::on_start(&conn, now)?;
-                    }
-                    crate::notifier::process_due(&conn, now).map(|p| p.pushes)
+                    let pass = before.pass(&conn, now);
+                    (before, pass)
                 })
                 .await
-                .and_then(|r| r)
             {
-                Ok(pushes) => {
-                    started = true;
-                    pushes
+                Ok((after, pass)) => {
+                    worker = after;
+                    if let Some(e) = pass.failed {
+                        tracing::error!(error=%e,"notifier failed");
+                    }
+                    pass.pushes
                 }
                 Err(e) => {
                     tracing::error!(error=%e,"notifier failed");
@@ -182,7 +184,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     tracing::info!(%addr, "chorus-server listening");
     watch_own_binary();
     crate::fcm::init(state.cfg.push.fcm_service_account.as_deref());
-    run_notifier(state.clone());
+    run_notifier(state.clone(), std::time::Duration::from_secs(5));
     crate::backup::start_nightly(state.cfg.clone())?;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let shared = state.clone();
@@ -227,3 +229,6 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
