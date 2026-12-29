@@ -403,7 +403,7 @@ fn enrolment_ops_are_readable_through_the_log() {
         1000,
     )
     .unwrap();
-    let scopes = ingest::scopes_of(&c, &e.account_id).unwrap();
+    let scopes = chorus_server::access::scope::scopes_of(&c, &e.account_id).unwrap();
     let space = scopes.iter().find(|s| s.starts_with("space:")).unwrap();
     // space, join, general, and Handover and Notes (D-132)
     assert_eq!(oplog::scope_after(&c, space, 0, 100).unwrap().len(), 5);

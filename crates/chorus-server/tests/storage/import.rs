@@ -246,11 +246,14 @@ fn an_account_moves_with_its_history_tables_and_files() {
     }
     // her own space is hers; Bob's isn't readable until Bob comes too
     let shared = format!("space:{}", id(10));
-    assert!(ingest::can_access(&b.conn, ALICE, &format!("space:{}", id(1))).unwrap());
-    assert!(!ingest::can_access(&b.conn, ALICE, &shared).unwrap());
+    assert!(chorus_server::access::scope::can_access(&b.conn, ALICE, &format!("space:{}", id(1))).unwrap());
+    assert!(!chorus_server::access::scope::can_access(&b.conn, ALICE, &shared).unwrap());
     let bob = export(&a, BOB, "bob");
     import::import_account(&b.cfg, &mut b.conn, &bob, &import::Options::default(), now).unwrap();
-    assert!(ingest::can_access(&b.conn, ALICE, &shared).unwrap(), "Bob's space.join lets her back in");
+    assert!(
+        chorus_server::access::scope::can_access(&b.conn, ALICE, &shared).unwrap(),
+        "Bob's space.join lets her back in"
+    );
 
     // again: refused, and nothing changes
     let ops: i64 = b.conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();

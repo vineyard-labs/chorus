@@ -499,10 +499,6 @@ const RULES: &[Rule] = &[
                 reason: "`access::identity`: the loader reads the chats of the spaces in the account's scopes",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/ingest.rs",
-                reason: "`can_access` / `scopes_of` / `grant` until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
                 file: "crates/chorus-server/src/messages.rs",
                 reason: "message/channel REST reach check until Slice 1b `access/`",
             },
@@ -558,8 +554,8 @@ const RULES: &[Rule] = &[
                 reason: "reference `subject_object` / `op_receive_object` calling `op::message_subject`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/ingest.rs",
-                reason: "write gate calling `op::subject_mismatch` & `restore::allowed` until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/write.rs",
+                reason: "`access::write::judge` asking `op::subject_mismatch` and `restore::allowed`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/perms.rs",
@@ -713,7 +709,11 @@ const RULES: &[Rule] = &[
     // cause).
     Rule {
         name: "a write refusal declares its class: only `perms::WriteDenial::standing|live`",
-        fn_allow: &[],
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/access/write.rs",
+            func: "update_first",
+            reason: "returns one, built by `WriteDenial::live`",
+        }],
         patterns: &[
             MatchKind::CodePath("WriteDenial::forbidden"),
             MatchKind::CodePath("WriteDenial::read_only"),
@@ -845,12 +845,19 @@ const RULES: &[Rule] = &[
     },
     // IDENTITY §11.2 (I3u): what a device below its account's identity level may still push.
     Rule {
-        name: "what a device below its level may push: `accounts::below_level_may_push`, asked by ingest",
-        fn_allow: &[FnAllow {
-            file: "crates/chorus-server/src/ingest.rs",
-            func: "accept_op",
-            reason: "the one place that asks it: no REST write is a read mark or an own-device pref",
-        }],
+        name: "what a device below its level may push: `accounts::below_level_may_push`, asked by the judge",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/access/write.rs",
+                func: "judge",
+                reason: "the one place that asks it: no REST write is a read mark or an own-device pref",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/write.rs",
+                func: "update_first",
+                reason: "the one answer of the level gate, also for an op that can't be stored",
+            },
+        ],
         patterns: &[MatchKind::CodeWord("below_level_may_push"), MatchKind::CodeWord("LevelGate")],
         allow: &[
             AllowEntry { file: "crates/chorus-server/src/accounts.rs", reason: "defines the answer" },
@@ -1161,7 +1168,7 @@ const RULES: &[Rule] = &[
                 reason: "accounts to restage for member or membership changes at a relation end (R2f2b)",
             },
             FnAllow {
-                file: "crates/chorus-server/src/ingest.rs",
+                file: "crates/chorus-server/src/access/write/owner.rs",
                 func: "stored_target",
                 reason: "a sparse write's stored v1 target",
             },
@@ -1171,7 +1178,7 @@ const RULES: &[Rule] = &[
                 reason: "replace the projected relationship ends",
             },
             FnAllow {
-                file: "crates/chorus-server/src/ingest.rs",
+                file: "crates/chorus-server/src/access/write/owner.rs",
                 func: "foreign_reference",
                 reason: "validate sparse relationship writes against the stored row and type",
             },
@@ -1259,7 +1266,7 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/identity_release.rs",
                 reason: "the one external relation reader and its staging",
             },
-            AllowEntry { file: "crates/chorus-server/src/ingest.rs", reason: "write validation" },
+            AllowEntry { file: "crates/chorus-server/src/access/write/owner.rs", reason: "write validation" },
             AllowEntry { file: "crates/chorus-server/src/project.rs", reason: "the projection" },
         ],
         fn_allow: &[],

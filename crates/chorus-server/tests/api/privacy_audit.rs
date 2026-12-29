@@ -803,7 +803,10 @@ fn a27_a_member_without_invite_brings_no_one_in_and_permissions_gate_sends() {
     let forged = w.push_in(&w.mallory, &scope, "space.join", &space, json!({"account_id": stranger}));
     assert!(w.refused(forged), "invite still only reaches people the inviter is connected to");
     assert!(chorus_server::spaces::add(&w.c, &w.mallory, &space, std::slice::from_ref(&w.bob), NOW).is_ok());
-    assert!(ingest::can_access(&w.c, &w.bob, &scope).unwrap(), "an invited account gets the space");
+    assert!(
+        chorus_server::access::scope::can_access(&w.c, &w.bob, &scope).unwrap(),
+        "an invited account gets the space"
+    );
     // files, polls and asides refused one by one
     let deny = json!({"target_type": "role", "target_id": "everyone", "deny": ["attach", "poll", "aside"]});
     assert_eq!(w.push_in(&w.alice, &scope, "space.set_permission", &space, deny), None);
@@ -1593,8 +1596,8 @@ fn a55_chat_exclude_never_leaks() {
     assert!(oplog::scope_after(&w.c, &alice_scope, 0, 100_000).unwrap().iter().any(|o| o.id == pref_id));
     assert!(oplog::scope_after(&w.c, &scope, 0, 100_000).unwrap().iter().all(|o| o.id != pref_id));
     assert!(oplog::scope_after(&w.c, &bob_scope, 0, 100_000).unwrap().iter().all(|o| o.id != pref_id));
-    assert!(!ingest::can_access(&w.c, &w.bob, &alice_scope).unwrap());
-    assert!(!ingest::can_access(&w.c, &w.mallory, &alice_scope).unwrap());
+    assert!(!chorus_server::access::scope::can_access(&w.c, &w.bob, &alice_scope).unwrap());
+    assert!(!chorus_server::access::scope::can_access(&w.c, &w.mallory, &alice_scope).unwrap());
     assert!(!chorus_server::access::export::op_ids(&w.c, &w.bob).unwrap().contains(&pref_id));
     assert!(chorus_server::access::export::op_ids(&w.c, &w.alice).unwrap().contains(&pref_id));
     let bob_pref: i64 =

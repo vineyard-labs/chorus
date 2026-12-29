@@ -148,7 +148,7 @@ fn surfaces(w: &World, viewer: &str, at: i64) -> Vec<(String, String)> {
     add("revealed", format!("{revealed:?}"));
     add("export", String::from_utf8(exports::ops_jsonl(c, viewer).unwrap()).unwrap());
     // what syncs to a device of theirs
-    for scope in ingest::scopes_of(c, viewer).unwrap() {
+    for scope in chorus_server::access::scope::scopes_of(c, viewer).unwrap() {
         add("scope", scope.clone());
         let ops = oplog::scope_after(c, &scope, 0, 10_000).unwrap();
         let reader = access::read::Reader::capable(viewer);

@@ -101,7 +101,7 @@ pub fn fan_out_op_ids(
     let mut rx = Vec::new();
     for (account, device) in devices {
         let (queue, receiver) = queue::Queue::new(0, 0);
-        let scopes = ingest::scopes_of(&conn, account)?;
+        let scopes = crate::access::scope::scopes_of(&conn, account)?;
         let gone = std::sync::atomic::AtomicBool::new(false);
         sync::register(s, &conn, &queue, account, device, scopes, None, Vec::new(), &gone);
         rx.push((device.to_string(), queue, receiver));

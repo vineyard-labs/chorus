@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use access_common::{
-    BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, collect_exported_op_ids, db_op, det_id, http_blob_get,
-    http_blob_head, key_admission_line, make_op, make_session, seed_account, with_savepoint,
+    BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, accept_judged, collect_exported_op_ids, db_op, det_id,
+    http_blob_get, http_blob_head, key_admission_line, make_op, make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
     AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NamedObject, NotifyPayload, Object,
@@ -975,7 +975,7 @@ impl WorldHarness {
         let now = self.now;
         let s = self.session(&acct, &dev, now);
         let accepted = db_op(&self.env, |conn| {
-            let (ack, acc) = ingest::accept(conn, &s, op, now, false).unwrap();
+            let (ack, acc) = accept_judged(conn, &s, op, now, false);
             assert!(ack.error.is_none(), "seed op `{kind}` failed: {:?}", ack.error);
             acc.unwrap()
         });
@@ -2555,7 +2555,7 @@ impl WorldHarness {
         let before = self.below_level_answers(&w, &subj, &op, mode);
         let s = self.session(&acct, &dev_id, now);
         let (ack, accepted) = db_op(&self.env, |conn| {
-            let (ack, accepted) = ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap();
+            let (ack, accepted) = accept_judged(conn, &s, op.clone(), now, restore_flag);
             (planted_ack(conn, &op, ack), accepted)
         });
         self.compare_answers(&w, &subj, &op, &ack, &ref_ans, "write", mode, step_idx)?;
@@ -2617,7 +2617,7 @@ impl WorldHarness {
                             }
                             let mut s = make_session(acct, device_id, now, 0);
                             s.caps = caps.iter().map(|c| c.to_string()).collect();
-                            ingest::accept(conn, &s, op.clone(), now, mode == Mode::Replay).unwrap().0
+                            accept_judged(conn, &s, op.clone(), now, mode == Mode::Replay).0
                         })
                     };
                     (ask(&[]), ask(&[chorus_core::sync::CAP_IDENT2]))
@@ -2896,7 +2896,7 @@ ref={ref_ans:#?}",
                     let s = self.session(&acct, &dev, now);
                     let srv_ack = db_op(&self.env, |conn| {
                         with_savepoint(conn, "probe_sp", || {
-                            planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
+                            planted_ack(conn, &probe, accept_judged(conn, &s, probe.clone(), now, false).0)
                         })
                     });
                     self.compare_answers(&w, &subj, &probe, &srv_ack, &ref_ans, "probe", Mode::Live, step_idx)?;
@@ -2921,7 +2921,7 @@ ref={ref_ans:#?}",
                 let s = self.session(&acct, &dev, now);
                 let srv_ack = db_op(&self.env, |conn| {
                     with_savepoint(conn, "probe_send_sp", || {
-                        planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
+                        planted_ack(conn, &probe, accept_judged(conn, &s, probe.clone(), now, false).0)
                     })
                 });
                 self.compare_answers(&w, &subj, &probe, &srv_ack, &ref_ans, "send probe", Mode::Live, step_idx)?;
@@ -3118,10 +3118,10 @@ ref={ref_ans:#?}",
                 let s = self.session(&acct, &dev, now);
                 let (ack_h, ack_u) = db_op(&self.env, |conn| {
                     let h = with_savepoint(conn, "oracle_h", || {
-                        planted_ack(conn, &op_h, ingest::accept(conn, &s, op_h.clone(), now, false).unwrap().0)
+                        planted_ack(conn, &op_h, accept_judged(conn, &s, op_h.clone(), now, false).0)
                     });
                     let u = with_savepoint(conn, "oracle_u", || {
-                        planted_ack(conn, &op_u, ingest::accept(conn, &s, op_u.clone(), now, false).unwrap().0)
+                        planted_ack(conn, &op_u, accept_judged(conn, &s, op_u.clone(), now, false).0)
                     });
                     (h, u)
                 });
@@ -3232,10 +3232,10 @@ ref={ref_ans:#?}",
                         let s = self.session(&acct, &dev, now);
                         let (ack_h, ack_u) = db_op(&self.env, |conn| {
                             let h = with_savepoint(conn, "named_h", || {
-                                planted_ack(conn, &op_h, ingest::accept(conn, &s, op_h.clone(), now, false).unwrap().0)
+                                planted_ack(conn, &op_h, accept_judged(conn, &s, op_h.clone(), now, false).0)
                             });
                             let u = with_savepoint(conn, "named_u", || {
-                                planted_ack(conn, &op_u, ingest::accept(conn, &s, op_u.clone(), now, false).unwrap().0)
+                                planted_ack(conn, &op_u, accept_judged(conn, &s, op_u.clone(), now, false).0)
                             });
                             (h, u)
                         });
@@ -4159,7 +4159,7 @@ ref={ref_ans:#?}",
             _ => {
                 // scope_access table & visible_digest_in stability
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
-                    let scopes = ingest::scopes_of(c, acct).unwrap();
+                    let scopes = chorus_server::access::scope::scopes_of(c, acct).unwrap();
                     let sc_shared = format!("space:{}", self.sp_shared);
                     let _ = chorus_server::access::read::visible_digest_in(c, acct, &sc_shared, None).unwrap();
                     for sc in scopes {
@@ -4736,7 +4736,7 @@ fn target_facts(w: &World, s: &Subject, op: &Op, now: i64) -> String {
 /// The server's sync answer for `acct` and `op` (scope access, then `op_visible_to`), as the
 /// planted regression would have answered it.
 fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> bool {
-    if !ingest::can_access(c, acct, &op.scope).unwrap() {
+    if !chorus_server::access::scope::can_access(c, acct, &op.scope).unwrap() {
         return false;
     }
     if plant() == Plant::SyncErasedToAll && subject_id(op).is_some_and(|id| w.erased.contains_key(&id)) {
@@ -4816,7 +4816,7 @@ fn equal_clock_space_roles_match_the_projector_and_send_access() {
             for op in assignments {
                 let accepted = db_op(&h.env, |conn| {
                     let session = make_session(&owner, &owner_device, h.now, 0);
-                    let (ack, accepted) = ingest::accept(conn, &session, op, h.now, false).unwrap();
+                    let (ack, accepted) = accept_judged(conn, &session, op, h.now, false);
                     assert!(ack.error.is_none(), "{context}: pre-join assignment: {:?}", ack.error);
                     accepted.unwrap()
                 });
@@ -4867,7 +4867,7 @@ fn equal_clock_space_roles_match_the_projector_and_send_access() {
             let reference = judge_write(&w, &h.device_subject(2, 0), &send, Mode::Live, h.now);
             let (ack, accepted) = db_op(&h.env, |conn| {
                 let session = make_session(&account, &device, h.now, 0);
-                ingest::accept(conn, &session, send, h.now, false).unwrap()
+                accept_judged(conn, &session, send, h.now, false)
             });
             let allow = small_role == "member";
             assert_eq!(accepted.is_some(), allow, "{context}: ingest: {:?}", ack.error);
@@ -5912,7 +5912,7 @@ fn access_differential_condition_ids_and_time_rules() {
         let subject = h.device_subject(actor, 0);
         let reference = judge_write(&world, &subject, &op, Mode::Live, h.now);
         let session = h.session(&account, &h.accounts[actor].devices[0].0, h.now);
-        let (ack, accepted) = db_op(&h.env, |conn| ingest::accept(conn, &session, op, h.now, false).unwrap());
+        let (ack, accepted) = db_op(&h.env, |conn| accept_judged(conn, &session, op, h.now, false));
         assert_eq!(reference.is_allowed(), expected, "reference case {i}: {reference:?}");
         assert_eq!(ack.error.is_none(), expected, "server case {i}: {ack:?}");
         if let Some(accepted) = accepted {
@@ -5939,7 +5939,7 @@ fn access_differential_condition_ids_and_time_rules() {
         let world = h.world_snapshot();
         let reference = judge_write(&world, &h.owner_subject(0), &op, Mode::Live, h.now);
         let session = h.session(&a, &h.accounts[0].devices[0].0, h.now);
-        let (ack, accepted) = db_op(&h.env, |conn| ingest::accept(conn, &session, op, h.now, false).unwrap());
+        let (ack, accepted) = db_op(&h.env, |conn| accept_judged(conn, &session, op, h.now, false));
         assert_eq!(reference.is_allowed(), expected, "collision reference case {i}: {reference:?}");
         assert_eq!(ack.error.is_none(), expected, "collision server case {i}: {ack:?}");
         if let Some(accepted) = accepted {
@@ -5961,7 +5961,7 @@ fn access_differential_condition_ids_and_time_rules() {
         let world = h.world_snapshot();
         let reference = judge_write(&world, &h.owner_subject(0), &op, Mode::Live, h.now);
         let session = h.session(&a, &h.accounts[0].devices[0].0, h.now);
-        let (ack, accepted) = db_op(&h.env, |conn| ingest::accept(conn, &session, op, h.now, false).unwrap());
+        let (ack, accepted) = db_op(&h.env, |conn| accept_judged(conn, &session, op, h.now, false));
         assert!(reference.is_allowed(), "{reference:?}");
         assert!(ack.error.is_none(), "{ack:?}");
         h.record_accepted(&accepted.unwrap());
@@ -6012,7 +6012,7 @@ fn access_differential_held_evidence_matches_reference() {
             s0.caps.push(c.to_string());
         }
     }
-    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s0, on, h.now, false).unwrap());
+    let (ack, acc) = db_op(&h.env, |conn| accept_judged(conn, &s0, on, h.now, false));
     assert!(ack.error.is_none(), "{ack:?}");
     h.record_accepted(&acc.unwrap());
 
@@ -6024,7 +6024,7 @@ fn access_differential_held_evidence_matches_reference() {
         Some(&a),
         json!({"entries": [{"subject_type": "member", "subject_id": kit, "level": "front"}]}),
     );
-    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s0, sw, h.now, false).unwrap());
+    let (ack, acc) = db_op(&h.env, |conn| accept_judged(conn, &s0, sw, h.now, false));
     assert!(ack.error.is_none(), "{ack:?}");
     h.record_accepted(&acc.unwrap());
 
@@ -6049,7 +6049,7 @@ fn access_differential_held_evidence_matches_reference() {
             s1.caps.push(c.to_string());
         }
     }
-    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s1, rm, h.now, false).unwrap());
+    let (ack, acc) = db_op(&h.env, |conn| accept_judged(conn, &s1, rm, h.now, false));
     assert!(ack.error.is_none(), "{ack:?}");
     let rm_acc = acc.unwrap();
     h.record_accepted(&rm_acc);
@@ -6101,7 +6101,7 @@ fn access_differential_held_evidence_matches_reference() {
         }),
     );
     apply.v = 2;
-    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s0, apply, h.now, false).unwrap());
+    let (ack, acc) = db_op(&h.env, |conn| accept_judged(conn, &s0, apply, h.now, false));
     assert!(ack.error.is_none(), "{ack:?}");
     h.record_accepted(&acc.unwrap());
     check_agree(&h, "after apply", true);

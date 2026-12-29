@@ -734,7 +734,7 @@ fn post_window_restore_push_sets_unproven_and_duplicate_retry_keeps_pins() {
 
     // Ensure restore window is CLOSED.
     chorus_server::reconcile::close(&conn).unwrap();
-    assert!(!ingest::restore_open(&conn, now + 5000).unwrap());
+    assert!(!chorus_server::reconcile::open(&conn, now + 5000).unwrap());
 
     // Unseen push with `restore: true` AFTER window closes sets op.unproven = 1, op.restored = 0,
     // quarantines the remap as Reason::Restored, and skips follower/space/own-switch/handover hooks!

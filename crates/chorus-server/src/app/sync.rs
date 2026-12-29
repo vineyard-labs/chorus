@@ -1323,7 +1323,7 @@ fn hello_start(
         "UPDATE device SET clock_offset_ms = ?2, caps = ?3 WHERE id = ?1",
         rusqlite::params![who.device_id, offset, serde_json::to_string(&h.caps).map_err(anyhow::Error::from)?],
     )?;
-    let scopes = ingest::scopes_of(&conn, &who.account_id)?;
+    let scopes = crate::access::scope::scopes_of(&conn, &who.account_id)?;
     let max_seq: BTreeMap<String, i64> =
         scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
     let server_epoch = s.epoch(&conn);
@@ -1507,7 +1507,7 @@ fn pull_start(
         send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
         return Ok(None);
     }
-    if !ingest::can_access(&conn, &sess.account_id, scope)? {
+    if !crate::access::scope::can_access(&conn, &sess.account_id, scope)? {
         return Ok(None);
     }
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -2012,7 +2012,7 @@ pub(crate) fn fan_out(
             let now_scopes = match scopes_by_account.entry(p.account.as_str()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(ingest::scopes_of(conn, &p.account)?.into_iter().collect())
+                    entry.insert(crate::access::scope::scopes_of(conn, &p.account)?.into_iter().collect())
                 }
             };
             if *now_scopes != p.scopes {
@@ -2254,7 +2254,7 @@ fn fan_out_reference(
         let now_scopes = match scopes_by_account.entry(p.account.as_str()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(ingest::scopes_of(conn, &p.account)?.into_iter().collect())
+                entry.insert(crate::access::scope::scopes_of(conn, &p.account)?.into_iter().collect())
             }
         };
         if *now_scopes != p.scopes {

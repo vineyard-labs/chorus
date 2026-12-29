@@ -15,7 +15,7 @@
 //! re-send after the restore is missing. And no
 //! device ever received an op its account wasn't allowed to see when it was sent: every `ops`
 //! frame is recorded with its arrival time, then the server's op log is replayed through the
-//! server's own projection and the rule (`ingest::can_access` + `chorus_server::access::read::op_visible_to`) is
+//! server's own projection and the rule (`chorus_server::access::scope::can_access` + `chorus_server::access::read::op_visible_to`) is
 //! asked at each state the frame may have been sent from (see [`leaks`]).
 //!
 //! b-phone is a windowed browser tab (D-075): it keeps only the message-family ops received in
@@ -37,7 +37,7 @@ use chorus_core::op::Op;
 use chorus_core::projector::Projector;
 use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore, outside_window};
 use chorus_core::time::TimeSource;
-use chorus_server::{db, ingest, oplog, project};
+use chorus_server::{db, oplog, project};
 use common::{Rng, ServerProc, pubkey, toml_path};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OpenFlags};
@@ -1277,7 +1277,7 @@ fn leaks(log: &Path, deliveries: &[&Delivery], account_of: &dyn Fn(usize) -> Str
         active.retain_mut(|(hi, i, unseen)| {
             let d = deliveries[*i];
             let account = account_of(d.dev);
-            let access = scope == "server" || ingest::can_access(&tx, &account, scope).unwrap();
+            let access = scope == "server" || chorus_server::access::scope::can_access(&tx, &account, scope).unwrap();
             unseen.retain(|op_id| {
                 let visible = access
                     && oplog::by_id(&tx, op_id)
@@ -1334,7 +1334,7 @@ fn converged(w: &World) -> Vec<String> {
         let account = &w.accounts[dev.account].id;
         let name = &dev.name;
         let window = dev.engine.window;
-        let scopes = ingest::scopes_of(&conn, account).unwrap();
+        let scopes = chorus_server::access::scope::scopes_of(&conn, account).unwrap();
         let mine: BTreeSet<&String> = dev.store.scopes.iter().collect();
         let theirs: BTreeSet<&String> = scopes.iter().collect();
         if mine != theirs {

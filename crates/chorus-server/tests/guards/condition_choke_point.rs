@@ -9,7 +9,7 @@ fn allowed_reader(path: &str) -> bool {
         "crates/chorus-core/src/identity/condition.rs"
             | "crates/chorus-core/src/op.rs"
             | "crates/chorus-server/src/project.rs"
-            | "crates/chorus-server/src/ingest.rs"
+            | "crates/chorus-server/src/access/write/owner.rs"
             | "crates/chorus-core/src/identity/preview.rs"
     )
 }
@@ -245,14 +245,14 @@ fn guard_catches_planted_condition_and_timezone_bypasses() {
         "crates/chorus-core/src/identity/condition.rs",
         "crates/chorus-core/src/op.rs",
         "crates/chorus-server/src/project.rs",
-        "crates/chorus-server/src/ingest.rs",
+        "crates/chorus-server/src/access/write/owner.rs",
         "crates/chorus-core/src/identity/preview.rs",
     ] {
         assert!(scan(allowed, "row.condition;").is_empty(), "{allowed} is the allow-listed path");
     }
     for nested in [
         "crates/chorus-core/src/nested/project.rs",
-        "crates/chorus-server/src/nested/ingest.rs",
+        "crates/chorus-server/src/nested/owner.rs",
         "crates/chorus-core/src/identity/nested/op.rs",
         "crates/chorus-core/src/nested/preview.rs",
         "crates/chorus-core/src/identity/nested/condition.rs",

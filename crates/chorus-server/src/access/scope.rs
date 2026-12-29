@@ -2,9 +2,10 @@
 //! `scope_access`. An account holds a scope's ops exactly while it may reach it: its own `account:*`
 //! scope and every space it owns or is present in ([`grant`], [`revoke`]), and a space it is a guest
 //! of while some channel there has an account override allowing it `view` ([`refresh`]). Formerly
-//! `ingest::grant`, `access::scope::refresh` and the delete in `project::space_access`.
+//! `ingest::grant`, `perms::refresh_guest` and the delete in `project::space_access`. Its readers are
+//! [`can_access`], [`can_write`] and [`scopes_of`].
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::access::rights::is_member;
 
@@ -20,6 +21,38 @@ pub fn revoke(conn: &Connection, account: &str, scope: &str) -> rusqlite::Result
     conn.prepare_cached("DELETE FROM scope_access WHERE account_id = ?1 AND scope = ?2")?
         .execute(params![account, scope])?;
     Ok(())
+}
+
+/// Whether the account holds `scope`: it may read what is in it, op by op ([`crate::access::read`]).
+pub fn can_access(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<bool> {
+    if scope == "server" {
+        return Ok(true); // everyone reads the server scope (custom emoji)
+    }
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = ?2")?
+        .query_row(params![account, scope], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Whether the account may write into `scope` at all: one it holds, or the server's as an admin.
+pub(crate) fn can_write(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<bool> {
+    if scope == "server" {
+        let admin: bool = conn
+            .query_row("SELECT is_admin FROM account WHERE id = ?1", [account], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        return Ok(admin);
+    }
+    can_access(conn, account, scope)
+}
+
+/// Every scope the account holds, the server's last.
+pub fn scopes_of(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>> {
+    let mut st = conn.prepare_cached("SELECT scope FROM scope_access WHERE account_id = ?1 ORDER BY scope")?;
+    let mut v: Vec<String> = st.query_map([account], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    v.push("server".into());
+    Ok(v)
 }
 
 /// What a purge erases for an erased account (`data_locations`' `scope_access` rule, D-443 r4 f5):

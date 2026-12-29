@@ -15,7 +15,7 @@ use std::path::Path;
 
 use chorus_server::access::{blob, export, notify, read, redact, scope};
 use chorus_server::api_data::Principal;
-use chorus_server::{activity, app, ingest, messages, notifier, oplog, receipts, search, spaces};
+use chorus_server::{activity, app, messages, notifier, oplog, receipts, search, spaces};
 use common::identity::{NOW, World};
 use common::source_scan::{
     block_end, collect_rs_files, is_ident, keyword_at, lex, preceded_by_path, starts_with_at, test_module_ranges,
@@ -321,7 +321,7 @@ const SPACE_ROWS: &[(&str, &str, &str, SpaceRow, [bool; 4])] = &[
         "the space's scope, asked again",
         |f, v| {
             scope::refresh(&f.w.c, v, &f.space).unwrap();
-            ingest::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
+            chorus_server::access::scope::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
         },
         [true, true, true, false],
     ),
@@ -514,7 +514,7 @@ fn a_caller_that_drops_its_check_fails_its_row() {
         }),
         ("app/sync.rs", "fan_out", "a fan-out to every device holding the scope", |_, _, _| true),
         ("activity.rs", "on_op_scoped", "a notification to every account holding the scope", |f, v, _| {
-            ingest::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
+            chorus_server::access::scope::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
         }),
     ];
     let wrong = disagreements(&f, dropped_channel, dropped_message);

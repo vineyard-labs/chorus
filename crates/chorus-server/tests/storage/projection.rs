@@ -1082,7 +1082,7 @@ fn a_role_change_survives_a_rebuild() {
                 |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
             )
             .unwrap();
-        (present, role, ingest::can_access(db, &friend, &scope).unwrap())
+        (present, role, chorus_server::access::scope::can_access(db, &friend, &scope).unwrap())
     };
     assert_eq!(state(&c), (true, "read_only".into(), true));
     project::rebuild(&mut c).unwrap();
@@ -1462,7 +1462,10 @@ fn out_of_order_add(kind: &str, write_first: bool) -> String {
             )
             .unwrap();
         assert!(joined_at.is_some(), "{case}: the join records when this stretch began");
-        assert!(ingest::can_access(&c, &friend, &space_scope).unwrap(), "{case}: the join granted access");
+        assert!(
+            chorus_server::access::scope::can_access(&c, &friend, &space_scope).unwrap(),
+            "{case}: the join granted access"
+        );
     }
     project::rebuild(&mut c).unwrap();
     assert_eq!(row(&c), live, "{case}: a rebuild gives the same row");
@@ -1522,7 +1525,10 @@ fn a_guest_override_before_its_channel_grants_the_scope_when_the_channel_arrives
         T + 2,
     );
     assert!(granted(&c), "the created channel grants the override that named it");
-    assert!(ingest::can_access(&c, &guest, &space_scope).unwrap(), "and the guest can reach the space");
+    assert!(
+        chorus_server::access::scope::can_access(&c, &guest, &space_scope).unwrap(),
+        "and the guest can reach the space"
+    );
 }
 
 /// Hydrogen's follow-up on the early override: `special_denied` refuses an override on a special

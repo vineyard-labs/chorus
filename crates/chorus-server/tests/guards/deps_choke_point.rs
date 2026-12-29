@@ -19,12 +19,12 @@
 //!    `created_dep`, `written_dep` must call `stored_dep` for its created half, and neither may read
 //!    a spec's table itself.
 //! 6. `fn home_table` is defined only in `crates/chorus-core/src/op.rs`, and all first-scope table
-//!    consumers (`ingest.rs::kinds_writing`, `ingest.rs::foreign_scope`,
+//!    consumers (`access/write/owner.rs::kinds_writing`, `::foreign_scope`,
 //!    `gates.rs::check_foreign_scope`, `world.rs::record_first_scope`) route through `op::home_table`.
 //! 7. The reference world's private first-scope index is accessed only by its lookup, writer,
 //!    and fixed custom-state enumerator (Wave 11 r14 review).
 //! 8. `fn follow_prefs_scope_ok` is defined only in `crates/chorus-core/src/op.rs`, and both
-//!    `ingest.rs::foreign_scope` and `gates.rs::check_foreign_scope` call `op::follow_prefs_scope_ok`
+//!    `access/write/owner.rs::foreign_scope` and `gates.rs::check_foreign_scope` call `op::follow_prefs_scope_ok`
 //!    for `follow.set_prefs` scope matching (Wave 11 Opus p5 H1/L1).
 
 use crate::common;
@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 const ALLOWED_ACTION_CREATE_APPEND: &[&str] = &["crates/chorus-core/src/op.rs", "crates/chorus-core/src/model.rs"];
 const SERVER_SYNC: &str = "crates/chorus-server/src/app/sync.rs";
+const OWNER: &str = "crates/chorus-server/src/access/write/owner.rs";
 const LOAD_TEST: &str = "crates/chorus-server/tests/sync/load.rs";
 const CORE_OP: &str = "crates/chorus-core/src/op.rs";
 const CORE_SYNC: &str = "crates/chorus-core/src/sync.rs";
@@ -46,18 +47,16 @@ const REFERENCE_WORLD: &str = "crates/chorus-core/src/access/reference/world.rs"
 /// Functions that answer the first-scope table rule (SYNC.md §3, D-443): every one must call
 /// `chorus_core::op::home_table` rather than open-coding a table map or reading `spec.table`.
 const HOME_TABLE_CALLERS: &[(&str, &str)] = &[
-    ("crates/chorus-server/src/ingest.rs", "kinds_writing"),
-    ("crates/chorus-server/src/ingest.rs", "foreign_scope"),
+    (OWNER, "kinds_writing"),
+    (OWNER, "foreign_scope"),
     ("crates/chorus-core/src/access/reference/gates.rs", "check_foreign_scope"),
     (REFERENCE_WORLD, "record_first_scope"),
 ];
 
 /// Functions that answer `follow.set_prefs` scope matching (D-066, D-443): both server and
 /// reference must call `chorus_core::op::follow_prefs_scope_ok`.
-const FOLLOW_PREFS_SCOPE_CALLERS: &[(&str, &str)] = &[
-    ("crates/chorus-server/src/ingest.rs", "foreign_scope"),
-    ("crates/chorus-core/src/access/reference/gates.rs", "check_foreign_scope"),
-];
+const FOLLOW_PREFS_SCOPE_CALLERS: &[(&str, &str)] =
+    &[(OWNER, "foreign_scope"), ("crates/chorus-core/src/access/reference/gates.rs", "check_foreign_scope")];
 
 /// All raw first-scope index accesses, including an iterator or a borrow, live in these methods.
 const FIRST_SCOPE_INDEX_METHODS: &[&str] = &["first_scope", "record_first_scope", "state_ids_in_account"];
@@ -83,7 +82,7 @@ const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
     // the row an op writes as its own (created, edited or deleted); its created half is `stored_dep`
     (CORE_SYNC, "written_dep", "which row does this op write as its own"),
     // the row an op writes into, for the ownership check
-    ("crates/chorus-server/src/ingest.rs", "foreign_item", "does another account own the row"),
+    (OWNER, "foreign_item", "does another account own the row"),
     // the reference oracle's own copy of that ownership check (same question, same answer)
     (
         "crates/chorus-core/src/access/reference/gates.rs",
@@ -92,7 +91,7 @@ const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
     ),
     // the reference oracle's per-row op index: builds `entity_ops` keyed by `spec.table` for
     // `effects.rs` / `restore` readers while keying `entity_first_scope` via `op::home_table`
-    // (enforced by [`HOME_TABLE_CALLERS`]). `ingest::foreign_scope` and `gates::check_foreign_scope`
+    // (enforced by [`HOME_TABLE_CALLERS`]). `owner::foreign_scope` and `gates::check_foreign_scope`
     // route solely through `op::home_table` and no longer read `spec.table`, so neither is listed.
     (
         "crates/chorus-core/src/access/reference/world.rs",
@@ -761,12 +760,12 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
         ),
         // And every first-scope consumer must call `op::home_table`, not read `spec.table` by hand.
         (
-            "crates/chorus-server/src/ingest.rs",
+            OWNER,
             "fn kinds_writing(table: &str) -> &'static str { let _ = table; \"''\" }",
             "`kinds_writing` must call `op::home_table`",
         ),
         (
-            "crates/chorus-server/src/ingest.rs",
+            OWNER,
             "pub(crate) fn foreign_scope(o: &Op) -> Option<String> { let s = op::spec(&o.kind)?; let _ = (s.table, o.entity()); None }",
             "`foreign_scope` must call `op::home_table`",
         ),
@@ -802,7 +801,7 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
             "`fn follow_prefs_scope_ok` must be defined only in `crates/chorus-core/src/op.rs`",
         ),
         (
-            "crates/chorus-server/src/ingest.rs",
+            OWNER,
             "pub(crate) fn foreign_scope(o: &Op) -> Option<String> { let s = op::spec(&o.kind)?; let _ = op::home_table(s); None }",
             "`foreign_scope` must call `op::follow_prefs_scope_ok`",
         ),

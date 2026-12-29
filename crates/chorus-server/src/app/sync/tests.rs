@@ -60,7 +60,7 @@ impl Fixture {
                     rusqlite::params![id(*device), id(*account)],
                 )
                 .unwrap();
-                let scopes = ingest::scopes_of(&conn, &id(*account)).unwrap();
+                let scopes = crate::access::scope::scopes_of(&conn, &id(*account)).unwrap();
                 let (queue, rx) = queue::Queue::new(0, 0);
                 register(
                     &fixture.s,
@@ -1076,7 +1076,7 @@ fn a_device_signed_out_during_its_pages_receives_no_later_ops() {
             };
             op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
         }
-        let scopes = ingest::scopes_of(&conn, &id(1)).unwrap();
+        let scopes = crate::access::scope::scopes_of(&conn, &id(1)).unwrap();
         register(
             &s,
             &conn,
@@ -1426,7 +1426,7 @@ fn a_registration_for_a_socket_that_is_gone_leaves_no_peer() {
     let fixture = Fixture::new(&[1], &[(1, 2)]);
     let s = &fixture.s;
     let conn = s.db.write(Class::Ingest);
-    let scopes = ingest::scopes_of(&conn, &id(1)).unwrap();
+    let scopes = crate::access::scope::scopes_of(&conn, &id(1)).unwrap();
     let (queue, _rx) = queue::Queue::new(0, 0);
     let gone = std::sync::atomic::AtomicBool::new(true);
     register(s, &conn, &queue, &id(1), &id(3), scopes.clone(), None, Vec::new(), &gone);
@@ -2201,7 +2201,7 @@ fn spool_server(spools: usize) -> (AppState, crate::app::TestDir) {
 fn spool_session(s: &AppState, device: u8) -> SocketSession {
     let scopes = {
         let c = s.db.read(Class::Other);
-        ingest::scopes_of(&c, &id(1)).unwrap()
+        crate::access::scope::scopes_of(&c, &id(1)).unwrap()
     };
     let epoch = {
         let c = s.db.read(Class::Other);
@@ -2363,7 +2363,7 @@ async fn a_slow_device_waits_before_its_next_catch_up() {
     };
     let space = {
         let conn = s.db.read(Class::Other);
-        ingest::scopes_of(&conn, &account)
+        crate::access::scope::scopes_of(&conn, &account)
             .unwrap()
             .into_iter()
             .find(|sc| sc.starts_with("space:"))

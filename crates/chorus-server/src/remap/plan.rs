@@ -16,7 +16,7 @@
 //!   server's node, so that anything the person wrote after confirming wins (a handle move's op goes above
 //!   its member's last edit of the list instead, below).
 //! - **Each entry stands alone** ([`Unpack::edit`], [`Unpack::trash`]): judged by the checks a pushed op
-//!   gets (`ingest::refusal_of`) and stored in its own savepoint, one after the other. An entry that can't
+//!   gets (`access::write::judge`) and stored in its own savepoint, one after the other. An entry that can't
 //!   be made is recorded by code and nothing else is lost; only a failure that says nothing about the entry
 //!   (a full disk, a lock) fails the push, which is then sent again. Handle moves of one remap are judged
 //!   together on their end state (D-552, [`Unpack::move_handles`]): each entry is judged alone first, net
@@ -45,7 +45,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::ingest::{self, Replay, SERVER_DEVICE, SERVER_NODE, Session};
+use crate::access::write::{self, Mode};
+use crate::ingest::{self, SERVER_DEVICE, SERVER_NODE, Session};
 use crate::{db, handles, held, oplog};
 
 /// The two parts of a plan, by the names their entries, records and ids go by.
@@ -454,7 +455,7 @@ impl Unpack<'_> {
     /// 2. Compute each member's net handle count; while any member exceeds [`MAX_CLAIMS`], drop the last
     ///    entry in plan order adding to an over-limit member (`unprocessable`) and recount.
     /// 3. In one savepoint write all removals, then all additions, in plan order; each addition is still
-    ///    judged by `ingest::refusal_of`, and each op is stamped strictly above its member's fresh
+    ///    judged by `access::write::judge`, and each op is stamped strictly above its member's fresh
     ///    `handles` clock and never below `at`.
     /// 4. If a write is refused or fails, roll back, record that entry's code, and restart without it
     ///    (transient errors still fail the push).
@@ -742,10 +743,10 @@ impl Unpack<'_> {
             received_at: Some(self.now),
             unit: Vec::new(),
         };
-        let live = Replay::of(self.conn, &o, self.now, false)?;
-        if let Some(ack) = ingest::refusal_of(self.conn, &self.session, &o, self.now, live)? {
-            let code = ack.error.map(|e| e.code).unwrap_or_default();
-            return Err(match code.as_str() {
+        let live = Mode::of(self.conn, &o, self.now, false)?;
+        if let Some(denial) = write::judge(self.conn, &self.session, &o, live, self.now)? {
+            let code = denial.code;
+            return Err(match code {
                 "conflict" => NotMade::TAKEN,
                 _ => {
                     tracing::warn!(header = %h.id, kind, code, "a remap's planned change is refused");

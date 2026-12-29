@@ -197,7 +197,7 @@ fn finish_cards(conn: &Connection, me: &str, members: &mut [Value]) -> anyhow::R
 /// `tests/authors_scale.rs` (which asserts the rewritten queries return its rows, in its order, for
 /// every viewer). Not used by any route.
 pub fn authors_reference(conn: &Connection, me: &str, space: &str) -> Result<Value, SpaceError> {
-    if !crate::ingest::can_access(conn, me, &format!("space:{space}"))? {
+    if !crate::access::scope::can_access(conn, me, &format!("space:{space}"))? {
         return Err(SpaceError::NotFound);
     }
     let mut st = conn.prepare_cached(&format!(
@@ -273,7 +273,7 @@ pub fn author_avatar_visible_reference(conn: &Connection, viewer: &str, hash: &s
 }
 
 pub fn authors(conn: &Connection, me: &str, space: &str) -> Result<Value, SpaceError> {
-    if !crate::ingest::can_access(conn, me, &format!("space:{space}"))? {
+    if !crate::access::scope::can_access(conn, me, &format!("space:{space}"))? {
         return Err(SpaceError::NotFound);
     }
     let mut st = conn.prepare_cached(&format!(

@@ -30,7 +30,7 @@ const DEVICE: &str = "crates/chorus-core/src/replica/held.rs";
 type Rule = (&'static str, &'static [(&'static str, &'static str)]);
 
 const RULES: &[Rule] = &[
-    ("pause_denial", &[(ERASE, "pause_denial"), (INGEST, "judge")]),
+    ("pause_denial", &[(ERASE, "pause_denial"), (INGEST, "admit")]),
     (
         "PAUSE_KEY",
         &[
@@ -67,13 +67,13 @@ const RULES: &[Rule] = &[
         "load_frontier_to_erase",
         &[(SERVER_HELD, "load_frontier_to_erase"), (ERASE, "read_ahead"), (ERASE, "admit_erase_group")],
     ),
-    ("admit_erase_group", &[(ERASE, "admit_erase_group"), (INGEST, ""), (INGEST, "judge")]),
+    ("admit_erase_group", &[(ERASE, "admit_erase_group"), (INGEST, ""), (INGEST, "admit")]),
     (
         "erase_never_applied_held_op",
         &[
             (PURGE, "erase_never_applied_held_op"),
             (PURGES, ""), // the re-export
-            (INGEST, "judge"),
+            (INGEST, "admit"),
             // a restore, of what is on record
             (RECORD, ""),
             (RECORD, "again"),
@@ -263,8 +263,8 @@ fn a_held_erase_is_admitted_in_one_place() {
         }
     }
     for word in ["pause_denial", "admit_erase_group", "erase_never_applied_held_op"] {
-        let calls = seen.iter().filter(|(w, r, f)| *w == word && r == INGEST && f == "judge").count();
-        assert_eq!(calls, 1, "`judge` asks `{word}` once");
+        let calls = seen.iter().filter(|(w, r, f)| *w == word && r == INGEST && f == "admit").count();
+        assert_eq!(calls, 1, "`admit` asks `{word}` once");
     }
 }
 
@@ -303,7 +303,7 @@ fn planted_bypass() {
         ("crates/chorus-server/src/purge.rs", "fn may(l: &Ledger, op: &str) -> bool { l.never_applied.contains(op) }"),
         (
             "crates/chorus-server/src/ingest.rs",
-            "fn judge(l: &Ledger) -> bool { l\n    .never_applied\n    .is_empty() }",
+            "fn admit(l: &Ledger) -> bool { l\n    .never_applied\n    .is_empty() }",
         ),
         (ERASE, "fn other(l: &Ledger) -> bool { l.never_applied.is_empty() }"),
         ("crates/chorus-core/src/api.rs", "fn f(l: Ledger) { let Ledger { never_applied, .. } = l; }"),
@@ -323,8 +323,8 @@ fn planted_bypass() {
         ),
         ("crates/chorus-server/src/app/http.rs", "fn erase(c: &Connection) { data_locations::select_held(c, op, a); }"),
         // what the record says, asked or answered elsewhere
-        (INGEST, "fn judge(c: &Connection) { if purge::deleted_on_record(c, &o.scope, &o.id)? { return ok(o); } }"),
-        (INGEST, "fn judge(c: &Connection) { purge::as_recorded(c, &mut o)?; }"),
+        (INGEST, "fn admit(c: &Connection) { if purge::deleted_on_record(c, &o.scope, &o.id)? { return ok(o); } }"),
+        (INGEST, "fn admit(c: &Connection) { purge::as_recorded(c, &mut o)?; }"),
         ("crates/chorus-server/src/app/http.rs", "fn f(c: &Connection) { purge::as_recorded(c, &mut o)?; }"),
         ("crates/chorus-server/src/ingest.rs", "fn accept_op() { crate::ingest::admit_on_record(c, a, &o, &p)?; }"),
         (

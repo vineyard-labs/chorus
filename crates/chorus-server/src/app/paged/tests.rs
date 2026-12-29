@@ -168,7 +168,7 @@ fn new_catchup(
     let conn = s.db.read(Class::Other);
     let welcome = match only {
         Some(scope) => vec![scope.to_string()],
-        None => ingest::scopes_of(&conn, account).unwrap(),
+        None => crate::access::scope::scopes_of(&conn, account).unwrap(),
     };
     let epoch = s.epoch(&conn);
     Catchup::new(account, window, only, cursors, welcome, &epoch)
@@ -518,7 +518,7 @@ fn a_pull_pause_suppresses_only_that_scope_and_only_that_device() {
     let s = &fixture.s;
     let conn = s.db.write(Class::Ingest);
     apply(&conn, 11, "space.join", id(11), json!({"account_id":id(2)}));
-    let scopes = ingest::scopes_of(&conn, &id(2)).unwrap();
+    let scopes = crate::access::scope::scopes_of(&conn, &id(2)).unwrap();
     let (paused, mut paused_rx) = super::queue::Queue::new(0, 0);
     let (live, mut live_rx) = super::queue::Queue::new(0, 0);
     super::super::sync::register(s, &conn, &paused, &id(2), &id(200), scopes.clone(), None, Vec::new(), &false.into());

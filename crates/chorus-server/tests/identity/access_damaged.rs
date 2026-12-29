@@ -1770,7 +1770,7 @@ struct RefusalRow {
     device: Option<&'static str>,
 }
 
-/// One op that two refusal sites both answer, for `refusal_of_answers_as_judge_did`: `first` is the
+/// One op that two refusal sites both answer, for `judge_answers_as_accept_does`: `first` is the
 /// earlier site's answer, which the op must get; `later` is the same op without the earlier fault,
 /// and `later_answer` the later site's, so the row proves that both rules apply and only the order
 /// decides.
@@ -1784,10 +1784,10 @@ struct OrderRow {
 }
 
 /// Every classified site's rows (`row_for`), the order rows, and the world they run in. Shared by
-/// `every_refusal_site_answers_like_the_reference_in_replay` and `refusal_of_answers_as_judge_did`.
+/// `every_refusal_site_answers_like_the_reference_in_replay` and `judge_answers_as_accept_does`.
 struct RefusalTable {
     w: FixtureWorld,
-    rows: Vec<(chorus_server::perms::RefusalSite, RefusalRow)>,
+    rows: Vec<(chorus_server::access::write::RefusalSite, RefusalRow)>,
     order: Vec<OrderRow>,
     echo: String,
     now: i64,
@@ -1810,7 +1810,7 @@ impl RefusalTable {
 /// a thread, key records, a sealed account, an account below its identity level, and the open
 /// restore window both sides judge `preserved` by.
 fn refusal_table(label: &str) -> RefusalTable {
-    use chorus_server::perms::RefusalSite;
+    use chorus_server::access::write::RefusalSite;
 
     let mut w = FixtureWorld::new(label);
     let a = w.alpha.clone();
@@ -2701,14 +2701,14 @@ fn refusal_table(label: &str) -> RefusalTable {
 
 /// Held review on, for the rows whose op means something only there: with it off they are refused before their
 /// site is asked (`held::waits_for_held_review`, D-556).
-fn held_review_for(site: chorus_server::perms::RefusalSite) -> Option<impl Drop> {
-    use chorus_server::perms::RefusalSite::{HeldErase, ReplacesErased};
+fn held_review_for(site: chorus_server::access::write::RefusalSite) -> Option<impl Drop> {
+    use chorus_server::access::write::RefusalSite::{HeldErase, ReplacesErased};
     matches!(site, HeldErase | ReplacesErased).then(chorus_server::held::enable_ident3_for_test)
 }
 
 /// Review r8 (Kimi) high 1 widened, review r9 (Kimi) medium 3, `ACCESS.md` §2.2: every **classified
 /// refusal site** answers in a restore replay exactly what the reference's `Mode::Replay` answers.
-/// The rows are not a hand list: the loop iterates `perms::RefusalSite::ALL` (the registry the
+/// The rows are not a hand list: the loop iterates `access::write::RefusalSite::ALL` (the registry the
 /// constructors name), and `row_for` is a `match` over every variant, so a new site without a row
 /// does not compile. A live-only site passes (its rule was applied when the op was first written); a
 /// standing site refuses in both modes. Each row proves its live answer first, so a row that stops
@@ -2778,51 +2778,41 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     }
 }
 
-/// `ingest::refusal_of`'s answer for `op` pushed by `who`'s `dev`: what `judge` refuses or holds
-/// before it stores anything, `"ok"` when nothing does. Nothing is written.
-fn refusal_of_answer(
-    w: &FixtureWorld,
-    who: &str,
-    dev: &str,
-    op: &Op,
-    now: i64,
-    restore: bool,
-) -> (String, String, bool) {
-    let ack = db_op(&w.env, |conn| {
+/// `access::write::judge`'s answer for `op` pushed by `who`'s `dev`, `"ok"` when it lets it in. Nothing is written.
+fn judge_answer(w: &FixtureWorld, who: &str, dev: &str, op: &Op, now: i64, restore: bool) -> (String, String, bool) {
+    use chorus_server::access::write;
+    let judged = db_op(&w.env, |conn| {
         let s = make_session(who, dev, now, 0);
-        with_savepoint(conn, "refusal_of", || {
-            let mode = ingest::Replay::of(conn, op, now, restore).unwrap();
-            ingest::refusal_of(conn, &s, op, now, mode).unwrap()
+        with_savepoint(conn, "judge", || {
+            let mode = write::Mode::of(conn, op, now, restore).unwrap();
+            write::judge(conn, &s, op, mode, now).unwrap()
         })
     });
-    ack.and_then(|a| a.error).map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false))
+    judged.map(|d| (d.code.to_string(), d.message, d.retry_after_ms.is_some())).unwrap_or((
+        "ok".into(),
+        String::new(),
+        false,
+    ))
 }
 
-/// D-548 (I2a2b step 1, plan §1 M2): the unpack judges each entry with the checks a pushed op
-/// gets, so `judge`'s checks became one function, `ingest::refusal_of`, with no change in what is
-/// answered. Every classified refusal row `judge` reaches gives the same answer through
-/// `refusal_of` as through `accept`, live and in a restore replay, and the pinned live answer of
-/// each row is today's. The order rows meet two sites at once: the earlier answers, and the same
-/// op without the earlier fault gets the later one, so the order of the checks is pinned too.
-/// The two version gates (`SealGate`, `LevelGate`) are `accept_op`'s, asked before `judge`.
+/// D-548 (I2a2b step 1, plan §1 M2): the unpack judges each entry with the checks a pushed op gets, through the one
+/// `access::write::judge`. Every classified refusal row gives the same answer through it as through `accept`, live and
+/// in a restore replay, and the pinned live answer of each row is today's. The order rows meet two sites at once: the
+/// earlier answers, and the same op without the earlier fault gets the later one, so the order of the checks is pinned
+/// too.
 #[test]
-fn refusal_of_answers_as_judge_did() {
-    use chorus_server::perms::RefusalSite;
-
+fn judge_answers_as_accept_does() {
     let t = refusal_table("rofjud");
     let mut replay_ids = t.replay_ids.clone().into_iter();
     let mut asked = 0;
     for (site, row) in &t.rows {
-        if matches!(site, RefusalSite::SealGate | RefusalSite::LevelGate) {
-            continue;
-        }
         let _on = held_review_for(*site);
         let label = format!("{} ({})", row.label, site.label());
         let who = t.account(row.who);
         let dev = row.device.unwrap_or_else(|| t.w.dev_for(&who)).to_string();
         let live = live_answer_as(&t.w, &who, &dev, &row.op, t.now);
         assert_eq!(live, row.live, "{label}: the live answer is today's");
-        assert_eq!(refusal_of_answer(&t.w, &who, &dev, &row.op, t.now, false), live, "{label}: live");
+        assert_eq!(judge_answer(&t.w, &who, &dev, &row.op, t.now, false), live, "{label}: live");
 
         let mut op = row.op.clone();
         op.id = replay_ids.next().expect("enough replay ids");
@@ -2831,7 +2821,7 @@ fn refusal_of_answers_as_judge_did() {
         op.occurred_at = Some(t.now - 10);
         op.received_at = Some(t.now - 5);
         let (replay, _, _) = replay_answer_as(&t.w, &who, &dev, &op, t.now);
-        let direct = refusal_of_answer(&t.w, &who, &dev, &op, t.now, true);
+        let direct = judge_answer(&t.w, &who, &dev, &op, t.now, true);
         // a replay that passes every check is stored (or refused by its projection), after them
         let expected = if matches!(replay.0.as_str(), "ok" | "unprocessable") { "ok" } else { replay.0.as_str() };
         assert_eq!(direct.0, expected, "{label}: replay code ({replay:?} through accept, {direct:?} directly)");
@@ -2840,7 +2830,7 @@ fn refusal_of_answers_as_judge_did() {
         }
         asked += 1;
     }
-    assert!(asked >= 30, "every site judge asks has a row ({asked})");
+    assert!(asked >= 34, "every site has a row ({asked})");
 
     for row in &t.order {
         let who = t.account(row.who);
@@ -2850,7 +2840,7 @@ fn refusal_of_answers_as_judge_did() {
         {
             let live = live_answer_as(&t.w, &who, &dev, op, t.now);
             assert_eq!(&live, want, "{}: {what}, through accept", row.label);
-            assert_eq!(&refusal_of_answer(&t.w, &who, &dev, op, t.now, false), want, "{}: {what}, directly", row.label);
+            assert_eq!(&judge_answer(&t.w, &who, &dev, op, t.now, false), want, "{}: {what}, directly", row.label);
         }
     }
 }
@@ -2884,8 +2874,8 @@ fn server_only_kinds_refused_from_devices() {
         op.device_id = None;
         assert!(chorus_core::server_auth::claims_server_authority(&op), "{kind}");
     }
-    let ingest = include_str!("../../src/ingest.rs");
-    let refused: BTreeSet<&str> = (ingest.lines().filter(|l| l.contains("&& !server_authored {")))
+    let judge = include_str!("../../src/access/write.rs");
+    let refused: BTreeSet<&str> = (judge.lines().filter(|l| l.contains("&& !server_authored {")))
         .flat_map(|l| l.split('"').skip(1).step_by(2))
         .collect();
     assert_eq!(refused, chorus_core::server_auth::SERVER_ONLY_KINDS.iter().copied().collect::<BTreeSet<_>>());
@@ -5318,7 +5308,7 @@ fn own_soft_deleted_post_poll_returns_unknown_parent_on_both() {
 }
 
 /// Wave 11 Hydrogen Finding 3: `check_account_entity_refs` must cover `message.edit` and
-/// `post.edit` for foreign `attachments`, matching `ingest::foreign_reference` in both Live and
+/// `post.edit` for foreign `attachments`, matching `access::write::owner::foreign_reference` in both Live and
 /// Replay.
 #[test]
 fn edit_with_foreign_attachment_refused_in_live_and_replay() {
@@ -5563,7 +5553,7 @@ fn channel_create_structural_override_matches_reference_in_replay() {
 }
 
 /// Wave 11 Opus p5 Finding L2: `account.set` and `system.set` naming another account's id must
-/// return `"that {table} belongs to another account"` on BOTH server (`ingest::foreign_scope`) and
+/// return `"that {table} belongs to another account"` on BOTH server (`access::write::owner::foreign_scope`) and
 /// reference (`gates::check_foreign_scope`), in both Live and Replay.
 #[test]
 fn account_and_system_set_foreign_scope_text_matches_reference() {

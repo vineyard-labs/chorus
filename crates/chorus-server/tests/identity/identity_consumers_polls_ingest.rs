@@ -1,11 +1,11 @@
 //! `docs/IDENTITY.md` §2's server rows for `polls.rs` (tallies and the nudge check) and
-//! `ingest::foreign_reference`, pinned as they are today.
+//! `access::write::owner::foreign_reference`, pinned as they are today.
 //!
 //! | call site | what it decides today, and from which inputs |
 //! | --- | --- |
 //! | `polls::recount` (after every `poll.vote`, a parent's delete/restore/visibility, or a close) | the counts-only tally of a poll, from the `poll_vote` rows whose **account can still read the parent now** (a vote by an account that left the space or lost the channel stops counting), each vote once, empty or invalid choices skipped. Nothing names a voter (D-086). An archived or deleted member's vote still counts (D-161). After a close the last tally is final: no later recount publishes (D-136). |
 //! | `polls::nudge_denied` | whether a live `poll.nudge` is refused: a poll the author's account cannot read, a closed poll, a member or `by_member_id` that is not one of the account's own live members, the same member nudged in the last 4 hours (`nudge_cooldown`, with the wait), or more than 30 nudged names in an hour (`rate_limited`). A member who has already voted is not refused: the nudge just does not ring for them (`activity.rs`). |
-//! | `ingest::foreign_reference` | which payload ids must be the author's own: a `field.set_value`'s member and field, a `relationship.set`'s `from_member_id` and type, a highlight's profile, a `group.add_member`'s member, a `member_status` or `chat_exclude:` pref's member(s), and the attachment ids a message, edit, forward or post carries. An id the server does not know yet passes (an early offline reference). |
+//! | `access::write::owner::foreign_reference` | which payload ids must be the author's own: a `field.set_value`'s member and field, a `relationship.set`'s `from_member_id` and type, a highlight's profile, a `group.add_member`'s member, a `member_status` or `chat_exclude:` pref's member(s), and the attachment ids a message, edit, forward or post carries. An id the server does not know yet passes (an early offline reference). |
 
 use crate::common;
 
@@ -200,7 +200,7 @@ fn payload_ids_must_be_the_authors_own() {
     assert!(why.contains("relationship type belongs to another account"), "{why}");
     // …and its target is checked only by the profile-visibility rule, not by `foreign_reference`:
     // once that member's profile is open to the author, another account's member can be a target.
-    // TODAY, NOT NECESSARILY RIGHT: IDENTITY.md §2, the `ingest::foreign_reference` row — the
+    // TODAY, NOT NECESSARILY RIGHT: IDENTITY.md §2, the `access::write::owner::foreign_reference` row — the
     // resolver's slice adds "also relation ends, composition parts, remap members, exclusions,
     // follow_layers", so this write becomes a refusal.
     w.visible(&b, &robin, json!({"mode": "server"}), json!({}));

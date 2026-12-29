@@ -609,7 +609,14 @@ pub(crate) mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(chans, vec![("Notes to self".to_string(), Some("notes".to_string()))]);
-        assert_eq!(ingest::scopes_of(&c, &e.account_id).unwrap().iter().filter(|s| s.starts_with("space:")).count(), 1);
+        assert_eq!(
+            crate::access::scope::scopes_of(&c, &e.account_id)
+                .unwrap()
+                .iter()
+                .filter(|s| s.starts_with("space:"))
+                .count(),
+            1
+        );
         // and the other way; no answer keeps the invite's kind
         assert_eq!(joined(&mut c, InviteKind::Person, Some("system"), "stars").unwrap().kind, "system");
         assert_eq!(joined(&mut c, InviteKind::Person, None, "alex").unwrap().kind, "person");
@@ -647,7 +654,7 @@ pub(crate) mod tests {
             kinds,
             ["account.set", "space.create", "space.join", "channel.create", "channel.create", "channel.create"]
         );
-        assert_eq!(ingest::scopes_of(&c, &e.account_id).unwrap().len(), 3);
+        assert_eq!(crate::access::scope::scopes_of(&c, &e.account_id).unwrap().len(), 3);
         // session works, then expires
         assert_eq!(authenticate(&c, &e.session, now + 10, 1000).unwrap().device_id, e.device_id);
         assert!(authenticate(&c, &e.session, now + 5000, 1000).is_err());

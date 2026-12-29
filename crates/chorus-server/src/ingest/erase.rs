@@ -290,8 +290,8 @@ fn standing_target(conn: &Connection, o: &Op, restore: bool) -> anyhow::Result<R
     Ok(Ok(Some(change)))
 }
 
-/// What [`super::refusal_of`] asks about an erase: the part of the answer that needs no ledger.
-pub(super) fn standing_refusal(conn: &Connection, o: &Op, restore: bool) -> anyhow::Result<Option<WriteDenial>> {
+/// What `access::write::judge` asks about an erase: the part of the answer that needs no ledger.
+pub(crate) fn standing_refusal(conn: &Connection, o: &Op, restore: bool) -> anyhow::Result<Option<WriteDenial>> {
     Ok(standing_target(conn, o, restore)?.err())
 }
 
@@ -424,7 +424,7 @@ pub(crate) fn admit_on_record(
 }
 
 /// Whether `o` places a change that was deleted for good meanwhile: what it stood in for is gone.
-pub(super) fn replaces_erased(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
+pub(crate) fn replaces_erased(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     for id in core_held::replaced_ops(o) {
         let gone = match oplog::by_id(conn, id)? {
             Some(c) => c.scope == o.scope && op::is_held_erased(&c.payload),

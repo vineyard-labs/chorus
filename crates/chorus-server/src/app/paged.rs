@@ -413,10 +413,10 @@ pub(super) enum Staged {
 pub(super) fn stage(s: &AppState, c: &mut Catchup, pages: usize, cancel: impl Fn() -> bool) -> anyhow::Result<Staged> {
     let conn = s.db.snapshot(Class::Catchup)?;
     match &c.only {
-        Some(only) if !ingest::can_access(&conn, &c.account, only)? => return Ok(Staged::Gone),
+        Some(only) if !crate::access::scope::can_access(&conn, &c.account, only)? => return Ok(Staged::Gone),
         Some(_) => {}
         None => {
-            let access = ingest::scopes_of(&conn, &c.account)?;
+            let access = crate::access::scope::scopes_of(&conn, &c.account)?;
             if access != c.access {
                 // A scope gained or lost: pages staged against the old list may belong to a scope
                 // the account no longer holds. Published cursors are kept; this segment is not.
@@ -499,10 +499,10 @@ pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &
         return Ok(Fate::BelowGate);
     }
     match &c.only {
-        Some(only) if !ingest::can_access(conn, &c.account, only)? => return Ok(Fate::Gone),
+        Some(only) if !crate::access::scope::can_access(conn, &c.account, only)? => return Ok(Fate::Gone),
         Some(_) => {}
         None => {
-            let access = ingest::scopes_of(conn, &c.account)?;
+            let access = crate::access::scope::scopes_of(conn, &c.account)?;
             if access != c.access {
                 if !c.note_discard() {
                     return Ok(Fate::GiveUp);

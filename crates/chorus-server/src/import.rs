@@ -42,6 +42,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::access::write::owner;
 use crate::config::Config;
 use crate::zip::ZipReader;
 use crate::{auth, ingest, keys, oplog, project};
@@ -317,10 +318,10 @@ pub fn import_account(
                 clashing += 1;
             }
             if o.scope != "server"
-                && (ingest::foreign_scope(conn, &b.account, o, false)?.is_some()
-                    || ingest::foreign_item(conn, &b.account, o)?.is_some()
-                    || ingest::foreign_reference(conn, &b.account, o, true)?.is_some()
-                    || ingest::foreign_speaker(conn, &b.account, o)?.is_some())
+                && (owner::foreign_scope(conn, &b.account, o, false)?.is_some()
+                    || owner::foreign_item(conn, &b.account, o)?.is_some()
+                    || owner::foreign_reference(conn, &b.account, o, true)?.is_some()
+                    || owner::foreign_speaker(conn, &b.account, o)?.is_some())
             {
                 foreign += 1;
             }

@@ -429,7 +429,7 @@ mod denial {
             // ── G0 shape and ownership: asked in live AND in a restore replay (§2.2) ──
             // `op::validate` (`validate_new` live, `validate` in a replay).
             Validate => G0,
-            // A speaker of another account (D-119; `ingest::foreign_speaker`).
+            // A speaker of another account (D-119; `owner::foreign_speaker`).
             ForeignSpeaker => G0,
             // Another account's front subject (`fronts::write_denied`).
             FrontOwnership => G0,
@@ -439,13 +439,13 @@ mod denial {
             // `check_handle_conflict` asks `handles::valid_claim` too since round 10).
             HandleConflict => G0,
             // A payload id of another account's member, field, attachment or relationship type
-            // (`ingest::foreign_reference`; the reference's `check_account_entity_refs`).
+            // (`owner::foreign_reference`; the reference's `check_account_entity_refs`).
             ForeignReference => G0,
             // A stage 1 key record's own shape, D-504's algorithm checks first (`keys::shape`,
             // core `keys::records::shape`; ENCRYPTION §4.8, §4.9 "Algorithm checks").
             KeyShape => G0,
             // ── G1 standing: asked in both modes ──
-            // The op's scope is not writable/accessible to this session (D-167; `ingest::can_write`).
+            // The op's scope is not writable/accessible to this session (D-167; `access::scope::can_write`).
             ScopeWritable => G1,
             // A server-only follow kind pushed by a device (`follow.request`, `follow.set_prefs`).
             ServerOnlyFollow => G1,
@@ -462,7 +462,7 @@ mod denial {
             // server, a token; `keys::author`, ENCRYPTION §4.8).
             KeyAuthor => G1,
             // ── G5 ownership: asked in both modes, raw in a replay (no reach suppression) ──
-            // An entity first written in another scope (`ingest::foreign_scope`).
+            // An entity first written in another scope (`owner::foreign_scope`).
             ForeignScope => G5,
             // The op's channel/message belongs to another space (`perms::foreign_space`).
             ForeignSpace => G5,
@@ -490,7 +490,7 @@ mod denial {
             SubjectMismatch,
             // A person's self profile must stay active (D-003): not asked in a replay, as in the reference.
             SelfMember,
-            // A message/post/attachment/relationship owned by another account (`ingest::foreign_item`):
+            // A message/post/attachment/relationship owned by another account (`owner::foreign_item`):
             // G0, but the reference also skips it in a replay.
             ForeignItem,
             // `ACCESS.md` §2.3's hold rule's permanent half (`perms::target_hold`).

@@ -431,6 +431,38 @@ pub fn with_savepoint<T>(conn: &Connection, name: &str, f: impl FnOnce() -> T) -
     out
 }
 
+/// `ingest::accept`, after asking `access::write::judge` for the same op in the same state: ingest's answer must be the
+/// judge's, whole (code, text, wait), so what a test finds of the ack it finds of the one judge (ACCESS.md §4.1). What
+/// the judge lets in may only fail to be stored (`unprocessable`), or be a "Delete forever" that `ingest` decides by unit.
+/// Not for an op whose id is stored already: that is answered before the judge is asked.
+#[allow(dead_code)]
+pub fn accept_judged(
+    conn: &Connection,
+    s: &chorus_server::ingest::Session,
+    op: Op,
+    now: i64,
+    restore: bool,
+) -> (chorus_core::sync::AckResult, Option<chorus_server::ingest::Accepted>) {
+    use chorus_server::access::write;
+    let mode = write::Mode::of(conn, &op, now, restore).unwrap();
+    let judged = write::judge(conn, s, &op, mode, now).unwrap();
+    let (kind, erase) = (op.kind.clone(), chorus_core::identity::held::is_erase(&op));
+    let (ack, accepted) = chorus_server::ingest::accept(conn, s, op, now, restore).unwrap();
+    let error = ack.error.as_ref();
+    match judged {
+        Some(d) => assert_eq!(
+            error.map(|e| (e.code.as_str(), e.message.as_str(), e.retry, e.retry_after_ms)),
+            Some((d.code, d.message.as_str(), d.retry_after_ms.is_some(), d.retry_after_ms)),
+            "{kind}: ingest answers what the judge does"
+        ),
+        None => assert!(
+            erase || error.is_none_or(|e| matches!(e.code.as_str(), "unprocessable" | "upgrade_required")),
+            "{kind}: ingest refuses what the judge lets in: {error:?}"
+        ),
+    }
+    (ack, accepted)
+}
+
 /// Run a closure with a temporary read of DB inside `ServerEnv` without holding lock across `.await`.
 pub fn db_op<T>(env: &ServerEnv, f: impl FnOnce(&Connection) -> T) -> T {
     let conn = env.state.db.write(chorus_server::metrics::Class::Other);
