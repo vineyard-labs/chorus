@@ -1450,7 +1450,7 @@ mod purged {
                         core_min,
                         read_only,
                         enabled_caps,
-                        access: Default::default(),
+                        access,
                     },
                     0,
                 );

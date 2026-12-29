@@ -324,7 +324,8 @@ fn a_lost_chat_is_hidden_and_nothing_of_it_is_deleted() {
 /// every single frame.
 #[test]
 fn no_order_of_what_can_happen_loses_a_word() {
-    let steps: [(&str, fn(&mut World)); 7] = [
+    type Step = (&'static str, fn(&mut World));
+    let steps: [Step; 7] = [
         ("repair", |w| {
             let digest = Digest { count: 1, xor: [7; 16] };
             w.dev("phone").inbox.push(Frame::Caught { scope: SPACE.into(), to: 0, digest });
