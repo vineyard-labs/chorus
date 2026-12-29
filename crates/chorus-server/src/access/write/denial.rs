@@ -1,7 +1,7 @@
 //! `WriteDenial` and its constructors, sealed in their own module (`ACCESS.md` §2.2, review r9 medium 3): the private
 //! `sealed` field means no code outside this module, the rest of `access::write` included, can build a denial with a
-//! struct literal, so every refusal goes through [`WriteDenial::standing`], [`WriteDenial::live`] /
-//! [`WriteDenial::live_if`] or [`WriteDenial::hold`] and names its class. The §6.5 scan fails on the old unclassified
+//! struct literal, so every refusal goes through [`WriteDenial::standing`], [`WriteDenial::live`] or
+//! [`WriteDenial::hold`] and names its class. The §6.5 scan fails on the old unclassified
 //! constructors and on a literal anywhere else.
 
 /// The code of `ACCESS.md` §2.3's hold (§2.2: live only), named once so no other module spells it
@@ -239,21 +239,11 @@ impl WriteDenial {
     }
     /// A **permanent refusal a restore replay skips**: a rule that judges reach (G2–G4), the
     /// chat's state (G6), the speakers (G7) or the action's right (G8) was applied when the op was
-    /// first written, and re-deciding it now would lose the op (review r8 high 1). Callers on the
-    /// live-only path use this; a caller that reads the mode itself uses [`Self::live_if`].
+    /// first written, and re-deciding it now would lose the op (review r8 high 1). A caller
+    /// reached in both modes reads the mode itself and builds this only live.
     pub(super) fn live(site: LiveSite, code: &'static str, message: impl Into<String>) -> Self {
         let _ = site;
         Self { code, message: message.into(), retry_after_ms: None, sealed: Seal }
-    }
-    /// [`Self::live`] for a caller that is reached in both modes: `None` when `preserved` (the
-    /// replay passes this rule).
-    pub(super) fn live_if(
-        preserved: bool,
-        site: LiveSite,
-        code: &'static str,
-        message: impl Into<String>,
-    ) -> Option<Self> {
-        (!preserved).then(|| Self::live(site, code, message))
     }
     /// A retryable hold — `ACCESS.md` §2.2's **one place** the live/replay distinction is made for
     /// one: a live judgement gets the hold (the device retries after `wait`), while a restore

@@ -148,7 +148,7 @@ fn update_first(gate: accounts::Gate) -> WriteDenial {
 }
 
 /// The op's shape, its gates and the rules that read stored state, in their order. A standing refusal is asked in both
-/// modes; every other rule reads the mode, here or in [`WriteDenial::hold`] and [`WriteDenial::live_if`].
+/// modes; every other rule reads the mode, here or in [`WriteDenial::hold`].
 fn gates(conn: &Connection, s: &Session, o: &Op, mode: Mode, now: i64) -> anyhow::Result<Option<WriteDenial>> {
     let Mode { restoring, preserved, .. } = mode;
     let standing = |site: StandingSite, why: String| Ok(Some(WriteDenial::standing(site, why)));

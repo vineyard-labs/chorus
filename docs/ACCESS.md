@@ -208,7 +208,7 @@ reference evaluator must agree on the protected forms and dispositions in the
 
 **The two refusal classes (round 10).** Every refusal the server builds on the write path names its
 class where it is built: `WriteDenial::standing(StandingSite::…)` (G0, G1 or G5: asked in live
-*and* in a replay) or `WriteDenial::live(LiveSite::…)` / `live_if(preserved, LiveSite::…)` (a rule
+*and* in a replay) or `WriteDenial::live(LiveSite::…)` (a rule
 a replay skips). The site enums are the registry: one `refusal_sites!` list in `access::write::denial` declares each
 site once with its class, `WriteDenial` is sealed (a private field) so nothing else can build one,
 ingest turns a denial into an ack in one place (`ingest::denial_ack`), and a §6.5 scan fails on an
