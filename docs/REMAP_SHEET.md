@@ -322,10 +322,17 @@ device's own locale and zone.
 - Other accounts' reactors each count by themselves, named or `Someone`.
 - The chip is marked as ours when the person speaking is in that count, or a reaction of theirs would join it.
 - Tap on a marked chip: the whole count goes, everyone's reaction in it, and the chip drops by one. Any other chip: adds the speaker's own.
-  The emoji palette does the same. If one of them may not react here now, nothing goes, and it says so:
+  The emoji palette does the same on a count that is several of ours as one. On any other, the palette adds the speaker's own on
+  the web (also when they have it: nothing to see) and answers like the chip on Android. If one of them may not react here now, nothing goes, and it says so:
   `Nothing changed: not everyone in this reaction may react here now.`
 - "React as Ember?" (asked once, where others see the name) adds Ember's or does nothing, whatever arrived while it was open.
-- The sheet for several members lists everyone as recorded, so one of them can still be taken away alone.
+- The sheet for several members lists everyone as recorded, so one of them can still be taken away alone. For a post: every
+  active member of ours, also somebody who is another member now. A hold opens it with nobody picked to speak too. Save writes
+  what the person changed in it and nothing else: somebody else's reaction that came or went meanwhile stays as it is.
+- A tap on a post acts as whoever fronts, as who they are now; nobody fronts: the first of ours by the name shown, never somebody
+  who is another member now.
+- Order, on both apps, whatever arrived first: emoji by the emoji; under one emoji the counts, and the names in one, by the
+  recorded member's id; `Someone` last.
 
 ### Private chats of someone who ended
 - Core's `closed_for_us` decides, never the app's own reading of the lineage, wherever stored rows make core answer for chats

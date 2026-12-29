@@ -1233,6 +1233,8 @@ the later design; its poll part needs one absolute result per reader, held by th
   for both, or says why they differ.
 - **Decided here beats the server's list.** A post read from the server lists our reactions too, perhaps from before a tap. If this
   device holds a decision about a member's reaction, given or taken back, that stands; what only the server lists is added once.
+  In a thread every post of ours (the post, what it answers, replies, quotes) uses the list read with it, an empty one too; only
+  without one the activity on our posts.
 - **Who reacted** reads `Ember (from Wren and Kai)`; a single reaction that counts as somebody else reads `Ember (from Wren)`.
 - **A tap** on a count that holds the speaker's own reaction, or that a reaction of theirs written now would
   join, takes away every reaction in it, and the chip goes down by one. Any other tap adds the speaker's own, and the chip goes up by one. (Taking away
@@ -1240,8 +1242,9 @@ the later design; its poll part needs one absolute result per reader, held by th
   - *Ambiguous*: a speaker who became both H and J would join H's count and J's, and adding theirs would make one of the two.
     The tap takes away one of them: the one with the fewest reactions, then the one with the smallest member id. The
     order they arrive in changes nothing.
-  - *One change*: several removals by one tap are one sync unit (SYNC §6.5): saved, sent and refused together. The sheet
-    for several members (D-142) lists and changes each recorded member's own, one op each.
+  - *One change*: several removals by one tap are one sync unit (SYNC §6.5): saved, sent and refused together. This
+    assumes a server that knows units (D-547); an older one ignores the field and could take one removal and refuse another. The sheet
+    for several members (D-142) lists each recorded member and writes what the person changed in it, over who has reacted by then, one op each.
   - *Who may*: taking back is judged as the server does, by who the recorded members read as (core's `recorded` query), so what
     Wren and Kai left in a private chat of theirs is Ember's to take back though neither can write there. An heir who is
     kept out of the chat stays out. Adding still needs a member who may speak there. If one of them may not,
