@@ -515,18 +515,15 @@ pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: i64, reading_
 }
 
 /// §4.9: which votes count as one, for a screen of chips in one call. A chip is one emoji on one
-/// message or post, `[[member, written_at], …]`; each gives its groups `[{votes, heirs}, …]`
+/// message or post, `[[member, written_at], …]`; each gives its groups `[{votes, heirs, taps}, …]`
 /// (`identity::counting::groups`).
 pub fn count_groups(rows_json: &str, chips_json: &str, at: i64) -> Result<String, String> {
     let l = lineage_rows(rows_json)?;
     let chips = parse_value("chips", chips_json)?;
     let vote = |v: &Value| Some((v[0].as_str()?.to_owned(), v[1].as_i64()?));
-    let groups = |chip: &Value| {
-        let votes = chip.as_array()?.iter().map(vote).collect::<Option<Vec<_>>>()?;
-        Some(crate::identity::counting::groups(&l, &votes, at))
-    };
-    let out: Option<Vec<_>> = chips.as_array().and_then(|all| all.iter().map(groups).collect());
-    out.map(|o| js(&o)).ok_or_else(|| "bad chips JSON".to_owned())
+    let votes = |chip: &Value| chip.as_array()?.iter().map(vote).collect::<Option<Vec<_>>>();
+    let chips: Option<Vec<_>> = chips.as_array().and_then(|all| all.iter().map(votes).collect());
+    chips.map(|c| js(&crate::identity::counting::groups(&l, &c, at))).ok_or_else(|| "bad chips JSON".to_owned())
 }
 
 /// §4.6: `{config, at, presence?, chats?, inputs?, remap}` → the preview (`identity::remap::Preview`).
@@ -3038,6 +3035,8 @@ struct IdentityQueryIn {
     /// = an explicit list (`[]` = restricted to nobody). Plain `Option<Option<T>>` loses absent vs null.
     #[serde(default, deserialize_with = "identity_query_listed")]
     listed: Option<Option<Vec<String>>>,
+    #[serde(default)]
+    recorded: Option<Vec<String>>,
 }
 
 fn identity_query_listed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Vec<String>>>, D::Error> {
@@ -3105,6 +3104,8 @@ struct IdentityResolutionOut<'a> {
     authorship: Option<crate::speaker::SpeakerContext>,
     #[serde(rename = "deviceExcluded", skip_serializing_if = "Vec::is_empty")]
     device_excluded: Vec<String>,
+    #[serde(rename = "recordedAllowed", skip_serializing_if = "Option::is_none")]
+    recorded_allowed: Option<bool>,
     #[serde(rename = "deviceList", skip_serializing_if = "Option::is_none")]
     device_list: Option<crate::map::Map<&'a str, bool>>,
     counted: &'a crate::identity::expand::Counted,
@@ -3147,7 +3148,10 @@ pub fn maybe_renew_time_rules(input: &str) -> Result<String, String> {
 /// `member`, `speakers` and `listed`. A missing `query` or key leaves those results null; an
 /// explicit `listed: null` is `"any"`, `[]` is `{"only":[]}`, and only a present key is answered.
 ///
-/// Optional query results include `deviceSpeakers`, `authorship`, `deviceExcluded` and `deviceList`.
+/// `recorded` (member ids) asks whether what they recorded in `channel` may be changed.
+///
+/// Optional query results include `deviceSpeakers`, `authorship`, `deviceExcluded`, `deviceList` and
+/// `recordedAllowed`.
 /// The base fields are `{counted, chatAccess, maySpeak, side, profilePosts, audience, listed,
 /// shown, hiddenLists, hiddenFronts, dualGroups, closedCycles, nextExpiryMs}`. `listed` is the
 /// ordered direct `Counted.edges[listed]` array (empty if absent); `dualGroups` is from the same
@@ -3186,12 +3190,14 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
             speakers,
             listed,
             device_view: m.query.as_ref().is_some_and(|q| q.device_view),
+            recorded: m.query.as_ref().and_then(|q| q.recorded.as_deref()).map(|ids| (ids, m.at)),
         },
     );
     let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
     let out = IdentityResolutionOut {
         device_excluded: if answers.device_speakers.is_some() { answers.device_excluded } else { Vec::new() },
         device_speakers: answers.device_speakers,
+        recorded_allowed: answers.recorded_allowed,
         authorship: m
             .query
             .as_ref()

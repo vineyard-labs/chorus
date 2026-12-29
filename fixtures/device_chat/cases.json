@@ -1368,5 +1368,786 @@
     },
     "visible": false,
     "speak": false
+  },
+  {
+    "name": "recorded: a chat kept to two who became Ember: what they left is Ember's to take back, though they can't write",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {},
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "ember",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "dm",
+          "listed": [
+            "wren",
+            "kai"
+          ]
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "wren",
+        "deviceView": true,
+        "recorded": [
+          "wren",
+          "kai"
+        ]
+      }
+    },
+    "visible": true,
+    "speak": false,
+    "recorded": true
+  },
+  {
+    "name": "recorded: nobody else's with it",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {},
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "ember",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "dm",
+          "listed": [
+            "wren",
+            "kai"
+          ]
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "wren",
+        "deviceView": true,
+        "recorded": [
+          "wren",
+          "june"
+        ]
+      }
+    },
+    "visible": true,
+    "speak": false,
+    "recorded": false
+  },
+  {
+    "name": "recorded: an exclusion follows them onto Ember",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "wren"
+            ]
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "june",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "shared",
+          "listed": []
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "wren",
+        "deviceView": true,
+        "recorded": [
+          "kai"
+        ]
+      }
+    },
+    "visible": true,
+    "speak": true,
+    "recorded": false
+  },
+  {
+    "name": "recorded: whoever is not kept out is not touched by that",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "wren"
+            ]
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "june",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "shared",
+          "listed": []
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "june",
+        "deviceView": true,
+        "recorded": [
+          "june"
+        ]
+      }
+    },
+    "visible": true,
+    "speak": true,
+    "recorded": true
+  },
+  {
+    "name": "recorded: an exclusion in our own space holds too",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "ember"
+            ]
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "june",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "wren",
+        "deviceView": true,
+        "recorded": [
+          "wren",
+          "kai"
+        ]
+      }
+    },
+    "visible": true,
+    "speak": true,
+    "recorded": false
+  },
+  {
+    "name": "recorded: nothing in a chat that is hidden",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {},
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "june",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "dm",
+          "listed": [
+            "wren",
+            "kai"
+          ]
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "wren",
+        "deviceView": true,
+        "recorded": [
+          "wren",
+          "kai"
+        ]
+      }
+    },
+    "visible": false,
+    "speak": false,
+    "recorded": false
+  },
+  {
+    "name": "recorded: no member of ours",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {},
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "june",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "shared",
+          "listed": []
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "wren",
+        "deviceView": true,
+        "recorded": [
+          "stranger"
+        ]
+      }
+    },
+    "visible": true,
+    "speak": true,
+    "recorded": false
+  },
+  {
+    "name": "recorded: nobody at all",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": {
+            "id": "wren"
+          },
+          "kai": {
+            "id": "kai"
+          },
+          "ember": {
+            "id": "ember"
+          },
+          "june": {
+            "id": "june"
+          }
+        },
+        "prefs": {},
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r",
+              "effective_at": 10,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "kai"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "june",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "shared",
+          "listed": []
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "wren",
+        "deviceView": true,
+        "recorded": []
+      }
+    },
+    "visible": true,
+    "speak": true,
+    "recorded": false
   }
 ]

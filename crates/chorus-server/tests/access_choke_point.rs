@@ -947,7 +947,7 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-core/src/identity/counting.rs",
-                func: "groups",
+                func: "reads",
                 reason: "core's one rule for which reactions count as one (§4.9, D-564)",
             },
             FnAllow {

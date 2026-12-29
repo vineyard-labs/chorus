@@ -1427,12 +1427,14 @@ mod r2r_tests {
     }
 
     fn ok(cfg: Value, moment: Value) -> Value {
+        let recorded = !moment["query"]["recorded"].is_null();
         let dto = resolve(cfg, moment).expect("identityResolve succeeds");
         let mut got: Vec<&str> = dto.as_object().expect("object").keys().map(String::as_str).collect();
         got.sort_unstable();
         let mut want = DTO_KEYS.to_vec();
+        want.extend(recorded.then_some("recordedAllowed"));
         want.sort_unstable();
-        assert_eq!(got, want, "the DTO carries exactly its 13 keys");
+        assert_eq!(got, want, "the DTO carries exactly its 13 keys, and an answer about records only when asked");
         dto
     }
 
@@ -1581,11 +1583,12 @@ mod r2r_tests {
     fn device_chat_vectors() {
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../../../../fixtures/device_chat/cases.json")).unwrap();
-        assert!(cases.len() >= 18);
+        assert!(cases.len() >= 26);
         for case in cases {
             let dto = ok(case["cfg"].clone(), case["moment"].clone());
             assert_eq!(dto["chatAccess"]["visible"], case["visible"], "{}", case["name"]);
             assert_eq!(dto["maySpeak"], case["speak"], "{}", case["name"]);
+            assert_eq!(dto.get("recordedAllowed"), case.get("recorded"), "{}", case["name"]);
         }
     }
 

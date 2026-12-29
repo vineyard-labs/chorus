@@ -1,5 +1,5 @@
 {
- "description": "§4.9 (D-199, D-564): which votes for one thing count as one, through `count_groups`. A chip is one emoji on one message or post: `[member, written_at]` for each vote. A group is `{votes: places in the chip, heirs: who they count as}`; a vote that counts as recorded has no heirs.",
+ "description": "§4.9 (D-199, D-564): which votes for one thing count as one, through `count_groups`. A chip is one emoji on one message or post: `[member, written_at]` for each vote. A group is `{votes: places in the chip, heirs: who they count as, taps: whose tap takes it away}`; a vote that counts as recorded has no heirs, and a tap by somebody in no group's `taps` adds a reaction.",
  "cases": [
   {
    "name": "no remap: everyone counts",
@@ -32,13 +32,19 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      }
     ],
     []
@@ -164,6 +170,11 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      }
     ],
@@ -174,6 +185,11 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      }
     ],
@@ -184,13 +200,21 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "june"
+      ]
      }
     ],
     [
@@ -201,6 +225,11 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      }
     ]
@@ -297,13 +326,19 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      }
     ]
    ]
@@ -407,7 +442,10 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "june"
+      ]
      },
      {
       "votes": [
@@ -416,13 +454,21 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      },
      {
       "votes": [
        2
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "moss"
+      ]
      }
     ]
    ]
@@ -522,26 +568,35 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      },
      {
       "votes": [
        2
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "ember"
+      ]
      }
     ]
    ]
   },
   {
    "name": "past: keep",
-   "why": "D-199: read as recorded at its written time: an older vote stays its writer's",
+   "why": "D-199: read as recorded at its written time: an older vote stays its writer's, and a tap by the heir adds theirs",
    "call": "count_groups",
    "input": {
     "rows": {
@@ -654,13 +709,19 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      }
     ],
     [
@@ -671,6 +732,11 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      }
     ],
@@ -679,7 +745,10 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
@@ -688,6 +757,10 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai"
       ]
      }
     ]
@@ -797,6 +870,11 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      }
     ],
@@ -805,13 +883,19 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      }
     ]
    ]
@@ -940,6 +1024,11 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
       ]
      }
     ],
@@ -948,13 +1037,19 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      }
     ],
     [
@@ -962,13 +1057,19 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      }
     ],
     [
@@ -979,6 +1080,10 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "wren"
       ]
      }
     ]
@@ -1075,20 +1180,26 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      }
     ]
    ]
   },
   {
    "name": "one vote links two heirs",
-   "why": "D-199: connected components; without the bridge they are two",
+   "why": "D-199: connected components; without the bridge they are two, and the bridge's own tap takes one of them",
    "call": "count_groups",
    "input": {
     "rows": {
@@ -1226,6 +1337,13 @@
       "heirs": [
        "ash",
        "ember"
+      ],
+      "taps": [
+       "ash",
+       "ember",
+       "kai",
+       "moss",
+       "wren"
       ]
      }
     ],
@@ -1236,6 +1354,10 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "wren"
       ]
      },
      {
@@ -1244,6 +1366,11 @@
       ],
       "heirs": [
        "ash"
+      ],
+      "taps": [
+       "ash",
+       "kai",
+       "moss"
       ]
      }
     ]
@@ -1398,7 +1525,10 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
@@ -1407,6 +1537,11 @@
       ],
       "heirs": [
        "ash"
+      ],
+      "taps": [
+       "ash",
+       "kai",
+       "moss"
       ]
      }
     ]
@@ -1519,19 +1654,28 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "ember"
+      ]
      },
      {
       "votes": [
        2
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "moss"
+      ]
      }
     ]
    ]
@@ -1646,13 +1790,20 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai"
       ]
      },
      {
       "votes": [
        2
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "moss"
+      ]
      }
     ]
    ]
@@ -1791,6 +1942,12 @@
       ],
       "heirs": [
        "ash"
+      ],
+      "taps": [
+       "ash",
+       "ember",
+       "kai",
+       "wren"
       ]
      }
     ]
@@ -1798,7 +1955,7 @@
   },
   {
    "name": "the heir moves on, and what they had stays theirs",
-   "why": "past: keep on the later remap leaves the earlier answer",
+   "why": "past: keep on the later remap leaves the earlier answer; what they write now is Ash's, so their tap adds it",
    "call": "count_groups",
    "input": {
     "rows": {
@@ -1925,6 +2082,10 @@
       ],
       "heirs": [
        "ember"
+      ],
+      "taps": [
+       "kai",
+       "wren"
       ]
      }
     ]
@@ -2007,13 +2168,1142 @@
       "votes": [
        0
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
      },
      {
       "votes": [
        1
       ],
-      "heirs": []
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
+     }
+    ]
+   ]
+  },
+  {
+   "name": "only the heir reacted",
+   "why": "a tap by somebody who is the heir now takes it away: theirs would count with it",
+   "call": "count_groups",
+   "input": {
+    "rows": {
+     "remaps": [
+      {
+       "id": "r1",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      }
+     ],
+     "entries": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "position": 1,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      }
+     ],
+     "members": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "wren",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "from",
+       "member_id": "kai",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      }
+     ]
+    },
+    "chips": [
+     [
+      [
+       "ember",
+       50
+      ]
+     ],
+     [
+      [
+       "june",
+       5
+      ],
+      [
+       "ember",
+       150
+      ]
+     ]
+    ],
+    "at": 300
+   },
+   "expect": [
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [],
+      "taps": [
+       "june"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
+      ]
+     }
+    ]
+   ]
+  },
+  {
+   "name": "a tap that would make one count of two",
+   "why": "it takes the one with fewer reactions, then the one with the first member id, whatever the order",
+   "call": "count_groups",
+   "input": {
+    "rows": {
+     "remaps": [
+      {
+       "id": "r1",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      }
+     ],
+     "entries": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "recreated",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "position": 1,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      }
+     ],
+     "members": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "wren",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ash",
+       "position": 1
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "from",
+       "member_id": "kai",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      }
+     ]
+    },
+    "chips": [
+     [
+      [
+       "ember",
+       150
+      ],
+      [
+       "ash",
+       150
+      ]
+     ],
+     [
+      [
+       "ash",
+       150
+      ],
+      [
+       "ember",
+       150
+      ]
+     ],
+     [
+      [
+       "ash",
+       150
+      ],
+      [
+       "june",
+       5
+      ],
+      [
+       "ember",
+       150
+      ],
+      [
+       "kai",
+       10
+      ]
+     ],
+     [
+      [
+       "kai",
+       10
+      ],
+      [
+       "ember",
+       150
+      ],
+      [
+       "ash",
+       150
+      ]
+     ]
+    ],
+    "at": 300
+   },
+   "expect": [
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [
+       "ash"
+      ],
+      "taps": [
+       "ash",
+       "wren"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [
+       "ash"
+      ],
+      "taps": [
+       "ash",
+       "wren"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [
+       "ash"
+      ],
+      "taps": [
+       "ash",
+       "wren"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [],
+      "taps": [
+       "june"
+      ]
+     },
+     {
+      "votes": [
+       2,
+       3
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0,
+       1
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai"
+      ]
+     },
+     {
+      "votes": [
+       2
+      ],
+      "heirs": [
+       "ash"
+      ],
+      "taps": [
+       "ash",
+       "wren"
+      ]
+     }
+    ]
+   ]
+  },
+  {
+   "name": "a remap that ended decides only for what was written in it",
+   "why": "each vote goes by the entries that apply to it: June, who has nothing to do with Ember, reacted while it was in force",
+   "call": "count_groups",
+   "input": {
+    "rows": {
+     "remaps": [
+      {
+       "id": "r1",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      },
+      {
+       "id": "r2",
+       "effective_at": 200,
+       "until_at": 250,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      }
+     ],
+     "entries": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "split",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "position": 1,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "split",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      }
+     ],
+     "members": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "wren",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "from",
+       "member_id": "kai",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "moss",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      }
+     ]
+    },
+    "chips": [
+     [
+      [
+       "wren",
+       260
+      ],
+      [
+       "kai",
+       260
+      ]
+     ],
+     [
+      [
+       "wren",
+       260
+      ],
+      [
+       "kai",
+       260
+      ],
+      [
+       "june",
+       210
+      ]
+     ],
+     [
+      [
+       "moss",
+       210
+      ],
+      [
+       "june",
+       210
+      ]
+     ]
+    ],
+    "at": 300
+   },
+   "expect": [
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
+     },
+     {
+      "votes": [
+       2
+      ],
+      "heirs": [],
+      "taps": [
+       "june"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "moss"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [],
+      "taps": [
+       "june"
+      ]
+     }
+    ]
+   ]
+  },
+  {
+   "name": "a split that ended holds nobody else apart",
+   "why": "taking Moss's away must not make one count of the other two",
+   "call": "count_groups",
+   "input": {
+    "rows": {
+     "remaps": [
+      {
+       "id": "r1",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      },
+      {
+       "id": "r2",
+       "effective_at": 200,
+       "until_at": 250,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      }
+     ],
+     "entries": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "split",
+       "handles": "keep"
+      }
+     ],
+     "members": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "wren",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "moss",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      }
+     ]
+    },
+    "chips": [
+     [
+      [
+       "wren",
+       260
+      ],
+      [
+       "ember",
+       260
+      ]
+     ],
+     [
+      [
+       "wren",
+       260
+      ],
+      [
+       "moss",
+       210
+      ],
+      [
+       "ember",
+       260
+      ]
+     ]
+    ],
+    "at": 300
+   },
+   "expect": [
+    [
+     {
+      "votes": [
+       0,
+       1
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "wren"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0,
+       2
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "wren"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [],
+      "taps": [
+       "moss"
+      ]
+     }
+    ]
+   ]
+  },
+  {
+   "name": "a swap",
+   "why": "each reads as the other, so they are two counts and nobody's tap takes the other's away",
+   "call": "count_groups",
+   "input": {
+    "rows": {
+     "remaps": [
+      {
+       "id": "r1",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      }
+     ],
+     "entries": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "position": 1,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      }
+     ],
+     "members": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "ash",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "from",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e2",
+       "side": "to",
+       "member_id": "ash",
+       "position": 0
+      }
+     ]
+    },
+    "chips": [
+     [
+      [
+       "ash",
+       50
+      ],
+      [
+       "ember",
+       50
+      ]
+     ],
+     [
+      [
+       "ash",
+       50
+      ]
+     ]
+    ],
+    "at": 300
+   },
+   "expect": [
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ash"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [
+       "ash"
+      ],
+      "taps": [
+       "ember"
+      ]
+     }
+    ],
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ash"
+      ]
+     }
+    ]
+   ]
+  },
+  {
+   "name": "two remaps at the same moment, recorded at the same time: the later one is split",
+   "why": "§4.2: the id breaks the tie, so every device agrees",
+   "call": "count_groups",
+   "input": {
+    "rows": {
+     "remaps": [
+      {
+       "id": "r1",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      },
+      {
+       "id": "r2",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      }
+     ],
+     "entries": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "split",
+       "handles": "keep"
+      }
+     ],
+     "members": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "wren",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "kai",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      }
+     ]
+    },
+    "chips": [
+     [
+      [
+       "wren",
+       10
+      ],
+      [
+       "kai",
+       20
+      ]
+     ]
+    ],
+    "at": 300
+   },
+   "expect": [
+    [
+     {
+      "votes": [
+       0
+      ],
+      "heirs": [],
+      "taps": [
+       "wren"
+      ]
+     },
+     {
+      "votes": [
+       1
+      ],
+      "heirs": [],
+      "taps": [
+       "kai"
+      ]
+     }
+    ]
+   ]
+  },
+  {
+   "name": "two remaps at the same moment, recorded at the same time: the later one counts as one",
+   "why": "§4.2: the id breaks the tie, so every device agrees",
+   "call": "count_groups",
+   "input": {
+    "rows": {
+     "remaps": [
+      {
+       "id": "r1",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      },
+      {
+       "id": "r2",
+       "effective_at": 100,
+       "until_at": null,
+       "scope": "partial",
+       "root_id": null,
+       "maintainer_id": null,
+       "visibility": null,
+       "companion_ids": [],
+       "reversed_at": null,
+       "hlc": "000000000000-0000-00000000"
+      }
+     ],
+     "entries": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "split",
+       "handles": "keep"
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "position": 0,
+       "mode": "replaced",
+       "past": "heirs",
+       "counts": "merged",
+       "handles": "keep"
+      }
+     ],
+     "members": [
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "wren",
+       "position": 0
+      },
+      {
+       "remap_id": "r1",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "from",
+       "member_id": "kai",
+       "position": 0
+      },
+      {
+       "remap_id": "r2",
+       "entry_id": "e1",
+       "side": "to",
+       "member_id": "ember",
+       "position": 0
+      }
+     ]
+    },
+    "chips": [
+     [
+      [
+       "wren",
+       10
+      ],
+      [
+       "kai",
+       20
+      ]
+     ]
+    ],
+    "at": 300
+   },
+   "expect": [
+    [
+     {
+      "votes": [
+       0,
+       1
+      ],
+      "heirs": [
+       "ember"
+      ],
+      "taps": [
+       "ember",
+       "kai",
+       "wren"
+      ]
      }
     ]
    ]
