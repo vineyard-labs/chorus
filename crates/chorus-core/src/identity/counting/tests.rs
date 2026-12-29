@@ -92,15 +92,20 @@ fn a_tap_that_would_bridge_two_counts_takes_the_smaller_one_in_any_order() {
     assert_eq!(takes(&[("f", 50), ("e", 50), ("b", 50)]), [["f"]]);
 }
 
+/// Who somebody becomes, the mode, what happens to the past, and whether they count as one.
+type Drawn = (Vec<&'static str>, usize, usize, bool);
+/// When, for how long, reversed, and an entry for some of the people.
+type DrawnRemap = (i64, Option<i64>, bool, Vec<Option<Drawn>>);
+
 fn lineages() -> impl Strategy<Value = Lineage> {
     // who each person becomes in one remap: an entry of their own, so nobody is named twice
     let one = (proptest::sample::subsequence(&PEOPLE[..], 0..=2), 0..5usize, 0..3usize, any::<bool>());
     let entries = proptest::collection::vec(proptest::option::weighted(0.4, one), PEOPLE.len());
     let remap = (0..30i64, proptest::option::of(1..20i64), proptest::bool::weighted(0.1), entries);
     proptest::collection::vec(remap, 0..5).prop_map(|remaps| {
-        let remap = |(n, (at, len, reversed, entries)): (usize, (i64, Option<i64>, bool, Vec<Option<_>>))| {
+        let remap = |(n, (at, len, reversed, entries)): (usize, DrawnRemap)| {
             let entries = entries.into_iter().enumerate().filter_map(|(i, e)| {
-                let (to, mode, past, merged): (Vec<&str>, usize, usize, bool) = e?;
+                let (to, mode, past, merged) = e?;
                 let mut mode = [
                     RemapMode::Replaced,
                     RemapMode::Recreated,

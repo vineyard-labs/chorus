@@ -957,7 +957,10 @@ pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<
         answer.access
     });
     let batch = q.device_view && q.device_speakers;
-    let policy = q.channel.filter(|_| batch || q.member.is_some() || q.recorded.is_some()).map(|ch| speaker_policy(cfg, c, chats, ch));
+    let policy = q
+        .channel
+        .filter(|_| batch || q.member.is_some() || q.recorded.is_some())
+        .map(|ch| speaker_policy(cfg, c, chats, ch));
     let allows = |m: &str| {
         composer_open
             && !m.is_empty()

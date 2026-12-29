@@ -31,7 +31,9 @@ fn counts(p: &Projection, account: &str, at: i64) -> Chips {
         (g.votes.iter().map(|i| votes[*i].0.clone()).collect::<Vec<_>>(), g.taps)
     };
     let groups = counting::groups(&l, &votes, at);
-    keys.into_iter().zip(groups.into_iter().zip(&votes).map(|(g, v)| g.into_iter().map(|g| who(v, g)).collect())).collect()
+    keys.into_iter()
+        .zip(groups.into_iter().zip(&votes).map(|(g, v)| g.into_iter().map(|g| who(v, g)).collect()))
+        .collect()
 }
 
 #[test]
