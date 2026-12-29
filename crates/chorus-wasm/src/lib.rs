@@ -255,16 +255,6 @@ pub fn adapt_color(color: &str, dark: bool, intensity: &str) -> String {
     api::adapt_color(color, dark, intensity)
 }
 
-#[wasm_bindgen(js_name = hlcTick)]
-pub fn hlc_tick(last: &str, node: u32, now_ms: f64) -> Result<String, JsError> {
-    wrap(api::hlc_tick(last, node, now_ms as u64))
-}
-
-#[wasm_bindgen(js_name = hlcObserve)]
-pub fn hlc_observe(last: &str, node: u32, remote: &str, now_ms: f64) -> Result<String, JsError> {
-    wrap(api::hlc_observe(last, node, remote, now_ms as u64))
-}
-
 /// The device's replica (engine + in-memory store + clock). See `chorus_core::replica`.
 #[wasm_bindgen]
 pub struct WebReplica(api::JsonReplica);
@@ -369,11 +359,6 @@ impl WebReplica {
         self.0.disconnect();
     }
 
-    /// "Sync everything now": frames asking for every scope again (empty unless live).
-    pub fn recheck(&mut self) -> String {
-        self.0.recheck()
-    }
-
     /// Scopes still being repaired after a digest mismatch (JSON array).
     pub fn repairing(&self) -> String {
         self.0.repairing()
@@ -462,11 +447,6 @@ impl WebReplica {
     #[wasm_bindgen(js_name = deferredCount)]
     pub fn deferred_count(&self) -> u32 {
         self.0.deferred_count() as u32
-    }
-
-    /// Slow mode (D-076): frames for held ops whose wait is over (JSON array).
-    pub fn tick(&mut self, now: f64) -> String {
-        self.0.tick(now as i64)
     }
 
     /// Held ops, soonest first (JSON array of `{id, until}`).
