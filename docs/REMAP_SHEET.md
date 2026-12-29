@@ -322,6 +322,9 @@ device's own locale and zone.
 - Other accounts' reactors each count by themselves, named or `Someone`.
 - The chip is marked as ours when the person speaking is in that count, or a reaction of theirs would join it.
 - Tap on a marked chip: the whole count goes, everyone's reaction in it, and the chip drops by one. Any other chip: adds the speaker's own.
+  The emoji palette does the same. If one of them may not react here now, nothing goes, and it says so:
+  `Nothing changed: not everyone in this reaction may react here now.`
+- "React as Ember?" (asked once, where others see the name) adds Ember's or does nothing, whatever arrived while it was open.
 - The sheet for several members lists everyone as recorded, so one of them can still be taken away alone.
 
 ### Private chats of someone who ended

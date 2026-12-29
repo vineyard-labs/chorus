@@ -1211,23 +1211,41 @@ member, in effect, without an end. The rest of this section is the later design.
 keep their recorded totals for everybody, and other accounts see recorded counts. The rest of this section is
 the later design; its poll part needs one absolute result per reader, held by the server.
 
-- **One function decides**: core's `identity::counting::groups`, for web and Android alike
-  (`countGroups`; `fixtures/identity/lineage/count_groups.json`). It is asked per message or post and
-  emoji, so hearts on two messages never become one. Each app asks for all its chips in one call when a
-  reaction or a remap changed, not at all without remaps, and reads the answer while drawing.
+- **Whose a reaction is comes first**, by the account of the member who reacted (never the message's author). Only our own
+  go to core. Another account's, named or "Someone" (D-154), is always a count of its own, and nothing about it (its
+  time neither) can change how ours count.
+- **One function decides**: core's `identity::counting::groups`, for web and Android alike (`countGroups`;
+  `fixtures/identity/lineage/count_groups.json`): which reactions count together, and whose tap takes a count away. It is
+  asked per message or post and emoji, so hearts on two messages never become one. Each app asks for all its chips in one call when a
+  reaction or a remap changed, not at all without remaps, and makes **one list of chips** from the answer
+  (`reaction-count.ts`, `ReactionCounts.kt`): every number, name, button, sheet and tap reads that list.
 - **When a reaction was written** is the `Op::time()` of the add that wins, projected as
   `reaction_at` (`{at}`, under the key of the `reaction` set). Removed and added again: the later add's.
-- **Whose policy**: heir H's is the `counts` of the last entry, in canonical order, that lists H in `to`, among
-  the remaps applicable under Record to at least one vote of the chip. None: H joins nothing. This is
-  the text below for a chain; it also answers for a swap, for a bounded remap that has ended
-  (D-270: it still decides for what was written in it) and for an heir who has since moved on with `past: keep`.
-- **Other accounts' reactors**, named or "Someone" (D-154), are never handed to core: each counts by itself.
+- **Whose policy**: each reaction goes by the entries that apply to it. It reads as its heirs under Record at its own time; for
+  each heir H, the last entry in canonical order that lists H in `to`, among the remaps applicable to **that reaction**,
+  says merged or split. No such entry (H's own reaction, usually): it joins those that count as one on H and
+  decides nothing. Reactions that share such an heir are one count, directly or through others. This holds for a chain,
+  a swap, a bounded remap that has ended (D-270: it still decides for what was written in it) and an heir who has since moved on with `past: keep`.
+- **Where this differs from the later design below.** Below, H has one policy for the whole partition, from the entries whose
+  `to` *resolves* Current to H. Here it is asked per reaction, so none decides for another and taking one count away can't
+  split or join the rest. And `to` must *list* H: a swap is one simultaneous substitution, so in A → B merged with B → A split,
+  A's old reaction reads B and is merged there; resolving the destination again would wrongly ask B → A. Whoever builds the poll part chooses one of the two
+  for both, or says why they differ.
+- **Decided here beats the server's list.** A post read from the server lists our reactions too, perhaps from before a tap. If this
+  device holds a decision about a member's reaction, given or taken back, that stands; what only the server lists is added once.
 - **Who reacted** reads `Ember (from Wren and Kai)`; a single reaction that counts as somebody else reads `Ember (from Wren)`.
-- **A tap** on a chip that holds the speaker's own reaction, or that a reaction of theirs written now would
-  join, takes away every reaction in that count, one ordinary remove op per recorded member: the chip
-  goes down by one. Any other tap adds the speaker's own: the chip goes up by one. (Taking away
-  only one of Wren's and Kai's would leave the count where it was, as if the tap had failed.) The sheet
-  for several members (D-142) still lists and changes each recorded member's own.
+- **A tap** on a count that holds the speaker's own reaction, or that a reaction of theirs written now would
+  join, takes away every reaction in it, and the chip goes down by one. Any other tap adds the speaker's own, and the chip goes up by one. (Taking away
+  only one of Wren's and Kai's would leave the count where it was, as if the tap had failed.)
+  - *Ambiguous*: a speaker who became both H and J would join H's count and J's, and adding theirs would make one of the two.
+    The tap takes away one of them: the one with the fewest reactions, then the one with the smallest member id. The
+    order they arrive in changes nothing.
+  - *One change*: several removals by one tap are one sync unit (SYNC §6.5): saved, sent and refused together. The sheet
+    for several members (D-142) lists and changes each recorded member's own, one op each.
+  - *Who may*: taking back is judged as the server does, by who the recorded members read as (core's `recorded` query), so what
+    Wren and Kai left in a private chat of theirs is Ember's to take back though neither can write there. An heir who is
+    kept out of the chat stays out. Adding still needs a member who may speak there. If one of them may not,
+    nothing changes and the person is told. Held messages and archived chats take no reactions.
 - **Nothing is written, sent or stored on the server** beyond those ordinary ops; REST and exports keep recorded reactions.
 
 - `polls::after_op` also runs for `remap.create`, `remap.reverse` and their held resolutions:
@@ -3163,6 +3181,8 @@ entry point each, both one-line wrappers over `chorus_core::api` (no logic in th
   malformed `listed` fails closed. The answer has exactly the 13 keys `{counted, chatAccess,
   maySpeak, side, profilePosts, audience, listed, shown, hiddenLists, hiddenFronts, dualGroups,
   closedCycles, nextExpiryMs}`, with `counted` unchanged from §1.3's `Counted` JSON.
+  Asked with `recorded: [member…]` (D-564) it also says `recordedAllowed`: whether what those members recorded in
+  the chat may be changed, by the server's rule for records and with this device's exclusions; false for anybody not ours.
   `listed` is the ordered direct `Counted.edges[listed]` array, each a serialized `Edge` including
   `relation` and `reltype` (empty when absent; no transitive closure or external `others`).
   `dualGroups` is the Dual groups from the same `display_rules` pass as `hiddenLists`/`hiddenFronts`
