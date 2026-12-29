@@ -320,7 +320,4 @@ export const core = {
   spacePerms: (levels: Json): string[] => JSON.parse(wasm.spacePerms(JSON.stringify(levels))),
   adaptColor: (color: string, dark: boolean, intensity: 'off' | 'subtle' | 'vivid' = 'subtle'): MemberColors =>
     JSON.parse(wasm.adaptColor(color, dark, intensity)),
-  hlcTick: (last: string, node: number, now = Date.now()): string => wasm.hlcTick(last, node, now),
-  hlcObserve: (last: string, node: number, remote: string, now = Date.now()): string =>
-    wasm.hlcObserve(last, node, remote, now),
 };

@@ -796,6 +796,15 @@ baseline lacks `target_features`, so Binaryen rejects `memory.copy` without them
 exports, so keep the matching JS glue. Measure gzip-9 on the shipped file. Smaller raw wasm
 can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 
+**Wasm size after I3g (2026-12-29).** Keep release symbols mangled through wasm-bindgen
+(`--no-demangle`) until Binaryen orders functions by name, then strip them. The sort groups
+similar generic bodies differently and saves about 4 KB gzip-9. For a readable profile, run
+wasm-bindgen separately without that flag and keep names with `wasm-opt -g` in place of
+`--strip-debug`. Use the shipped build for byte counts. Five duplicate elimination passes
+reached the same size as seven here. Binaryen's `--merge-similar-functions` shrank the raw
+file by 49 KB but added 1,644 bytes gzip-9 at 585ac72d. LLVM's `--ir-outliner` produced
+a `CallIndirect` that wasm-bindgen-cli 0.2.129 could not interpret.
+
 ## `verify.py --perf` silently skipped core's ignored benches (2026-12-15, Claude Opus 5.5)
 
 - Core's speed benches (`identity::tests::resolve_500_members`, `front_history`/`front_effective`

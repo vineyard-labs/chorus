@@ -23,16 +23,21 @@ execFileSync('cargo', [
 // Stage the matching JS and types alongside the binary until optimization succeeds.
 const stage = mkdtempSync(join(tmpdir(), 'chorus-bindgen-'))
 try {
-  execFileSync('wasm-bindgen', [input, '--out-dir', stage, '--target', 'web'], options)
+  // Sorting by Rust's mangled names groups more similar bodies in gzip's window.
+  // Keep readable names in debug builds, where they survive into the browser.
+  execFileSync('wasm-bindgen', [
+    input, '--out-dir', stage, '--target', 'web', ...(debug ? [] : ['--no-demangle']),
+  ], options)
   if (!debug) {
     const optimized = join(stage, 'optimized.wasm')
     execFileSync(process.execPath, [
       'web/node_modules/binaryen/bin/wasm-opt', join(stage, wasm),
       '--enable-bulk-memory', '--enable-nontrapping-float-to-int', '--enable-sign-ext',
       '--enable-multivalue', '--enable-reference-types',
-      '--duplicate-function-elimination', '--duplicate-function-elimination',
-      '--duplicate-function-elimination', '--remove-unused-module-elements',
-      '--reorder-functions-by-name', '--strip-debug', '-o', optimized,
+      // Merging identical callees can make their callers identical on the next pass.
+      ...Array(5).fill('--duplicate-function-elimination'), '--remove-unused-module-elements',
+      '--reorder-locals', '--reorder-functions-by-name', '--strip-debug', '--strip-producers',
+      '-o', optimized,
     ], options)
     renameSync(optimized, join(stage, wasm))
   }
