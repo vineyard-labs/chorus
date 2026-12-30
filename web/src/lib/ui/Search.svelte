@@ -33,6 +33,11 @@
     { id: 'links', label: 'Links' }, { id: 'posts', label: 'Journal' }, { id: 'saved', label: 'Saved' }, { id: 'switches', label: 'Switches' }];
   const LIBRARY = ['chats', 'media', 'files', 'links'];
   let query = $state('');
+  let field: HTMLInputElement;
+  function clearSearch() {
+    query = '';
+    field.focus();
+  }
   let tab = $state<Tab>('messages');
   let picking = $state<'from' | 'in' | 'date' | null>(null);
   $effect(() => { tab = initialScope; });
@@ -40,7 +45,7 @@
   let index: SearchIndex | null = null, journal: JournalIndex | null = null;
   type Hit = SearchMessage & { context_before?: MessageRow | null; context_after?: MessageRow | null };
   let remote = $state<Hit[]>([]), remotePosts = $state<FriendPost[]>([]);
-  let cursor = $state<string | null>(null), loading = $state(false), error = $state('');
+  let cursor = $state<string | null>(null), loading = $state(false), failed = $state(false);
   // SyncClient is a plain class. Only connection changes replace this raw snapshot.
   let connection = $state.raw({status:sync.status, session:sync.device?.session, account:sync.accountId});
   type Request = {projection:Projection; key:string; connection:typeof connection; revision:number; url:string; scope:typeof scope};
@@ -152,15 +157,16 @@
   let controller:AbortController|null=null;
   $effect(() => {
     const p=projection,k=key,c=connection; void revision;
-    remote=[]; remotePosts=[]; cursor=null; owner=null; active=null; ancestors=new Map(); error=''; loading=false;
+    remote=[]; remotePosts=[]; cursor=null; owner=null; active=null; ancestors=new Map(); failed=false; loading=false;
     if(!query.trim() || scope==='switches' || LIBRARY.includes(scope) || c.status!=='live' || (scope==='messages' ? !parsedMessage.q : !parsed.terms.length)) return;
     const ctx:Request={projection:p,key:k,connection:c,revision,url:url(),scope};active=ctx;
     const abort=new AbortController();controller=abort;
+    // An empty local page is provisional even during the debounce.
+    loading=true;
     const timer=setTimeout(async()=>{
       if(!valid(ctx)) return;
-      loading=true;
       try {const result=await page(ctx,null,abort.signal);if(valid(ctx) && !abort.signal.aborted) append(ctx,result);}
-      catch(e){if(valid(ctx) && !abort.signal.aborted) error=e instanceof Error?e.message:String(e);}
+      catch{if(valid(ctx) && !abort.signal.aborted) failed=true;}
       finally{if(valid(ctx) && !abort.signal.aborted) loading=false;}
     },250);
     return ()=>{clearTimeout(timer);abort.abort();};
@@ -168,9 +174,9 @@
   async function more() {
     const ctx=active,next=cursor,abort=controller;
     if(!ctx || !next || !abort || loading || !valid(ctx)) return;
-    loading=true;
+    loading=true; failed=false;
     try {const result=await page(ctx,next,abort.signal);if(valid(ctx) && cursor===next && !abort.signal.aborted) append(ctx,result,true);}
-    catch(e){if(valid(ctx) && !abort.signal.aborted) error=String(e);}
+    catch{if(valid(ctx) && !abort.signal.aborted) failed=true;}
     finally{if(valid(ctx) && !abort.signal.aborted) loading=false;}
   }
   const lookup = (id:string) => {const m=messageById(projection,id);return m && visible(m) ? m : undefined;};
@@ -197,8 +203,8 @@
     <button class="back" aria-label="Back" onclick={() => (onclose ? onclose() : history.back())}><Icon name="back" size={22} /></button>
     <label class="field"><Icon name="search" size={20} />
       <!-- svelte-ignore a11y_autofocus -->
-      <input type="search" aria-label={channelId ? 'Search this chat' : label} placeholder={channelId ? `Search ${available ? chatName(channelId) : 'this chat'}` : 'Search'} bind:value={query} autofocus />
-      {#if query}<button class="clear" aria-label="Clear" onclick={() => (query = '')}><Icon name="close" size={18} /></button>{/if}</label>
+      <input type="search" aria-label={channelId ? 'Search this chat' : label} placeholder={channelId ? `Search ${available ? chatName(channelId) : 'this chat'}` : 'Search'} bind:this={field} bind:value={query} autofocus />
+      {#if query}<button class="clear" aria-label="Clear search" onclick={clearSearch}><Icon name="close" size={18} /></button>{/if}</label>
   </header>
   {#if !channelId}<UnderlineTabs tabs={TABS} bind:value={tab} label="Search scope" />{/if}
   {#if scope === 'messages'}
@@ -208,7 +214,10 @@
       <button class:on={parsed.after != null} onclick={() => (picking = 'date')}>{dateLabel}</button>
     </div>
   {/if}
-  {#if error}<p role="status">Server search unavailable. Local results are below. {error}</p>{/if}
+  {#if failed}<p class="count" role="status">{current ? 'Couldn’t load more results. Try again.' : 'Server search unavailable. Searching this device only.'}</p>
+  {:else if available && query.trim() && connection.status !== 'live' && (scope === 'messages' || scope === 'posts' || scope === 'saved')}
+    <p class="count" role="status">Searching this device only. {scope === 'messages' ? 'Older messages may be missing.' : 'Shared posts need a connection.'}</p>
+  {/if}
   {#if scope==='messages' && parsedMessage.error}<p role="alert">{parsedMessage.error}</p>{/if}
   {#if !available}<EmptyState icon="lock" label="Private chat" />
   {:else if scope==='chats'}
@@ -229,21 +238,21 @@
   {:else if scope==='messages' && !query.trim()}<EmptyState icon="search" label="Search messages" />
   {:else if scope!=='messages' && !query.trim()}<EmptyState icon="search" label="Type to search" />
   {:else if scope==='messages'}
-    <p class="count">{hits.length}{local.length===100 || cursor ? '+' : ''} {hits.length === 1 ? 'message' : 'messages'} found</p>
+    {#if hits.length}<p class="count">{hits.length}{local.length===100 || cursor ? '+' : ''} {hits.length === 1 ? 'message' : 'messages'} found</p>{/if}
     {#each hits as hit (hit.id)}
       {@const context = contexts.get(hit.id) ?? []}
       <div class="match" role="link" tabindex="0" aria-label="Message search result" onclick={(e) => !inner(e) && open(hit)} onkeydown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(hit)}>
         <p class="where">{who(hit)} · {chatName(hit.channel_id)} · {new Date(hit.occurred_at).toLocaleString()}</p>
         {#each context as m (m.id)}<div class:matched={m.id===hit.id}><Message {m} {lineage} readOnly cont={false} {people} {dark} {lookup} mine={false} right={false} onreply={noop} onreplyin={noop} onquote={noop} onedit={noop} ondelete={noop} onrestore={noop} onpin={noop} onforward={noop} onselect={noop} selecting={false} selected={false} onthread={noop} chips={chips(m.id)} speaker={null} onreact={noop} {emojiById} cwAutoExpand={false} extra={pollBody}/></div>{/each}
       </div>
-    {:else}<EmptyState icon="search" label="No matches" />{/each}
+    {:else}{#if !loading && !parsedMessage.error}<EmptyState icon="search" label="No matches" />{/if}{/each}
   {:else if scope==='switches'}
     {#each switches as sw (sw.id)}<article><p>{sw.names.join(' & ')||'Switched out'} · {new Date(sw.occurred_at).toLocaleString()}</p><p>{sw.note??''}</p></article>{:else}<EmptyState icon="search" label="No matches" />{/each}
   {:else}
     {#each allPosts as hit (hit.id)}
       {#if hit.local}<PostCard post={hit.local} {projection} {people} {dark} speaker={null} {social} {saved} onreply={()=>location.hash=`/journal/post/${hit.id}`}/>
       {:else if hit.remote}<FriendPostCard post={hit.remote} account="Shared post" {projection} speaker={null} speakerName="" {dark}/>{/if}
-    {:else}<EmptyState icon="search" label="No matches" />{/each}
+    {:else}{#if !loading}<EmptyState icon="search" label="No matches" />{/if}{/each}
   {/if}
   {#if loading}<p class="count" role="status">Searching…</p>{/if}
   {#if cursor && current}<button class="more" disabled={loading} onclick={more}>Load more</button>{/if}
@@ -268,6 +277,7 @@
   .clear { width: 32px; height: 32px; }
   .field { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--s-2); min-height: 44px; padding: 0 var(--s-2) 0 14px; border-radius: var(--r-lg); background: var(--surface-2); color: var(--ink-3); }
   .field input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--ink); font: inherit; font-size: var(--fs-base); caret-color: var(--accent); }
+  .field input::-webkit-search-cancel-button { display: none; }
   .field:focus-within { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 60%, transparent); }
   .chips { display: flex; gap: var(--s-2); overflow-x: auto; padding: var(--s-1) 0; scrollbar-width: none; }
   .chips button { flex: none; min-height: 34px; padding: 0 14px; border: 1px solid var(--line); border-radius: 17px; background: none; color: var(--ink-2); font: inherit; font-size: 14px; cursor: pointer; }
