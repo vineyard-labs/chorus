@@ -398,9 +398,11 @@ describe('round 2', () => {
     expect(await focusIn(page)).toBe('End this dual?');
     await page.evaluate(() => {
       const dialog = document.body.appendChild(document.createElement('dialog'));
-      dialog.setAttribute('aria-modal', 'true');
+      dialog.append(document.createElement('button'), document.createElement('button'));
       dialog.showModal();
     });
+    await page.keyboard.press('Tab');
+    expect(await page.locator('dialog button:last-child').evaluate((el) => document.activeElement === el)).toBe(true);
     await page.keyboard.press('Escape');
     await page.locator('dialog').waitFor({ state: 'hidden' });
     expect(await focusIn(page)).toBe('End this dual?');

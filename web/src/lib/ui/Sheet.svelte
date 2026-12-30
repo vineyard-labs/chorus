@@ -65,6 +65,8 @@
   function key(e: KeyboardEvent) {
     if (!el || top() !== me || e.defaultPrevented || e.isComposing) return;
     if (e.key !== 'Tab' && e.key !== 'Escape') return;
+    // showModal() makes the sheet inert without adding an aria-modal attribute.
+    if (document.querySelector('dialog:modal')) return;
     const now = document.activeElement;
     const modal = now?.closest('[aria-modal="true"]');
     if (modal && !open.some((s) => s.el === modal)) return; // a dialog of another kind is over it
