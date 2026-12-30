@@ -1,4 +1,5 @@
 <script lang="ts">
+  import './journal/feed.css';
   import { onMount, untrack } from 'svelte';
   import { channels, groups, members, selfMember, type MemberRow } from '../data';
   import { posts, type PostRow } from '../posts';
@@ -128,7 +129,7 @@
   $effect(() => { void section; void tag; settled = false; const t = setTimeout(() => (settled = true), 800); return () => clearTimeout(t); });
 </script>
 
-<div class="journal-layout"><section class="journal">
+<div class="journal-layout"><section class="journal feed-column">
   {#if SUB[section]}<div class="sub"><button class="icon-btn back" aria-label="Back" onclick={() => setSection('timeline')}><Icon name="chevron" size={20} /></button><h2>{SUB[section]}</h2></div>
   {:else}<div class="feed-head"><UnderlineTabs label="Journal sections" value={section} {tabs} onchange={setSection} /></div>{#if arrivals?.pill}<NewPostsPill onclick={toTop} />{/if}{/if}
   {#if section === 'lists'}<div class="page"><JournalLists {projection} {dark} /></div>{:else if section === 'feeds'}<div class="page"><JournalFeeds {projection} {dark} onlists={() => setSection('lists')} /></div>
@@ -187,22 +188,7 @@
   .filter strong { overflow-wrap: anywhere; }
   .filter button { flex: none; }
   @media (min-width: 1024px) {
-    .feed-head { position: sticky; top: 0; z-index: 7; background: var(--bg); }
-    .feed-head :global(.tabs button) { flex: 1 0 auto; justify-content: center; min-height: 52px; }
-    .feed-head :global(.tabs button:hover) { background: var(--surface); }
-    .feed-head :global(.tabs button:focus-visible) { outline-offset: -3px; }
-    .feed-head :global(.tabs button[aria-selected=true]::after) { margin: auto; max-width: 80px; }
     .feed-head + :global(.slot) { top: 64px; }
-    .journal :global(.post) { padding: var(--s-4) var(--s-5) var(--s-2); }
-    .journal :global(.post .body) { font-size: var(--fs-base); line-height: 1.48; }
-    .journal :global(.post .authors) { font-size: var(--fs-base); }
-    .journal :global(.post .tags) { font-size: var(--fs-sm); overflow-wrap: anywhere; }
-    .journal :global(.post .actions) { margin-top: var(--s-1); }
-    .journal :global(.quick) { background: color-mix(in srgb, var(--surface) 55%, var(--bg)); }
-    .journal :global(.quick .cell) { padding: var(--s-4) var(--s-5); }
-    .journal :global(.quick .actions) { border-top: 1px solid var(--line); padding-top: var(--s-2); }
-    .journal :global(.quick:focus-within) { background: var(--surface); }
-    .journal :global(:focus-visible) { scroll-margin-top: 64px; }
   }
   @media (max-width: 1279px) { .journal-layout { grid-template-columns: minmax(0, 1fr); } .journal-layout > :global(.journal-context) { display: none; } }
 

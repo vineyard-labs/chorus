@@ -1,4 +1,8 @@
 <script lang="ts">
+  import './journal/feed.css';
+  import AvatarImage from './AvatarImage.svelte';
+  import RichText from './RichText.svelte';
+  import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
   import { ageOf } from '../field-age';
   import { channels, fieldDefs, fieldValues, members, messages, type MemberRow } from '../data';
@@ -49,16 +53,28 @@
   const saved = $derived(savedPosts(projection.rows.pref ?? {}, sync.accountId));
   const postById = $derived(new Map(all.map((p) => [p.id, p])));
   const memberName = (m: string) => people.get(m)?.display_name ?? people.get(m)?.name ?? 'Someone';
-  let tab = $state<'posts' | 'replies' | 'highlights' | 'relationships'>('posts');
+  let tab = $state<'posts' | 'replies' | 'journal' | 'media' | 'highlights' | 'about'>('posts');
   const highlighted = $derived(highlightedPostIds(projection, id));
   // D-441: a subsystem's own profile Posts and Replies tabs also list its direct members' posts (one level down)
   const postAuthors = $derived(profilePostAuthors(projection, sync.accountId, id));
-  const shown = $derived(tab === 'highlights' ? all.filter((post) => highlighted.has(post.id) && !post.deleted) : memberPosts(all, postAuthors, tab === 'replies').filter((post) => !post.repost_of));
+  const authored = $derived(all.filter((post) => !post.deleted && !post.repost_of && post.authors.includes(id)));
+  const entries = $derived(authored.filter((post) => post.kind === 'entry' && !post.reply_to));
+  const photos = $derived(authored.flatMap((post) => (post.attachments ?? [])
+    .filter((file) => file.mime.startsWith('image/')).map((file) => ({ post, file }))));
   const pinned = $derived(all.find((post) => post.id === member?.pinned_post_id && !post.deleted));
+  const feed = $derived(memberPosts(all, postAuthors, false).filter((post) => !post.repost_of));
+  const shown = $derived.by(() => {
+    if (tab === 'journal') return entries;
+    if (tab === 'highlights') return all.filter((post) => highlighted.has(post.id) && !post.deleted);
+    if (tab === 'replies') return memberPosts(all, postAuthors, true).filter((post) => !post.repost_of);
+    return pinned ? [pinned, ...feed.filter((post) => post.id !== pinned?.id)] : feed;
+  });
+  const empty = { posts: 'No posts yet', replies: 'No replies yet', journal: 'No entries yet', highlights: 'No highlights yet' };
   const custom = $derived(fieldDefs(projection).map((def) => ({
     name: def.name, value: def.type === 'date' && def.options.show_age ? (ageOf(fieldValues(projection).get(id)?.get(def.id), new Date()) ?? undefined) : fieldValues(projection).get(id)?.get(def.id),
   })).filter((field) => field.value !== undefined && field.value !== null && field.value !== '' && !(Array.isArray(field.value) && !field.value.length)));
   const shownValue = (value: unknown) => Array.isArray(value) ? value.join(', ') : typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value);
+  const bioEntities = $derived(projection.rows.member?.[id]?.fields.description_entities);
   const now = Date.now();
   const lineage = $derived(lineageOf(projection));
   const timeZone = $derived(typeof projection.rows.system?.[sync.accountId]?.fields.timezone === 'string' ? projection.rows.system[sync.accountId].fields.timezone as string : undefined);
@@ -89,54 +105,106 @@
   }
 </script>
 
-<section class="profile">
+<section class="profile feed-column">
   {#if member}
     <ProfileHeader banner={member.banner_blob} avatar={member.avatar_blob} glyph={member.sigils[0] ?? member.name[0]} name={member.display_name ?? member.name}
       {handle} color={member.color} {status} marker={lineage?.marker(id)} subtitle={[member.pronouns, member.sigils.join(' ')].filter(Boolean).join(' · ')} {dark}>
-      {#snippet actions()}{#if own}{#if dmFrom}<button class="action" onclick={() => openMemberDm(projection, dmFrom, id)}>Message</button>{/if}{#if who}<button class="action" onclick={() => (stating = true)}>Set status</button>{/if}<a class="action" href="#/members/{id}">Edit profile</a>{/if}{/snippet}
-      {#if member.description}<p class="bio">{member.description}</p>{/if}
-      {#if custom.length}<dl class="fields">{#each custom as field (field.name)}<div><dt>{field.name}</dt><dd>{shownValue(field.value)}</dd></div>{/each}</dl>{/if}
+      {#snippet actions()}
+        {#if own}
+          {#if dmFrom}<button class="action" onclick={() => openMemberDm(projection, dmFrom, id)}>Message</button>{/if}
+          {#if who}<button class="action" onclick={() => (stating = true)}>Set status</button>{/if}
+          <a class="action" href="#/members/{id}">Edit profile</a>
+        {/if}
+      {/snippet}
+      {#if member.description}<p class="bio"><RichText text={member.description} entities={Array.isArray(bioEntities) ? bioEntities : []} /></p>{/if}
     </ProfileHeader>
-    {#if own}
-      {@const via = shownBody(projection, sync.accountId).via.get(id)}
-      {#if via}<p>Fronting with {memberName(via)}</p>{/if}
-      {#each listedBeside(projection, sync.accountId, id) as link}
-        <p>{link.name}: {memberName(link.member)}</p>
-      {/each}
-    {/if}
-    <div class="stats" aria-label="Member stats">
-      <span>Front: {weekHours} h this week · {monthHours} h in 28 days</span>
-      <span>{lastFront ? `Last fronted ${new Date(lastFront).toLocaleDateString()}` : 'No front recorded'}</span>
-      <span>{messageCount} messages</span>
+    <div class="summary">
+      {#if own}
+        {@const via = shownBody(projection, sync.accountId).via.get(id)}
+        {#if via}<p>Fronting with {memberName(via)}</p>{/if}
+        {#each listedBeside(projection, sync.accountId, id) as link}
+          <p>{link.name}: {memberName(link.member)}</p>
+        {/each}
+      {/if}
+      <div class="counts">
+        <button onclick={() => (tab = 'posts')}><strong>{feed.length}</strong> {feed.length === 1 ? 'post' : 'posts'}</button>
+        <button onclick={() => (tab = 'journal')}><strong>{entries.length}</strong> {entries.length === 1 ? 'entry' : 'entries'}</button>
+        <span><strong>{messageCount}</strong> {messageCount === 1 ? 'message' : 'messages'}</span>
+      </div>
     </div>
-    {#if lineage?.touching(id).length}<Lazy load={screens.lineage} {lineage} {id} nameOf={memberName} />{/if}
-    {#if pinned}<section class="pinned"><h2>Pinned post</h2><PostCard {projection} post={pinned} quote={quoteView(pinned.quote_post_id, postById, memberName)} {people} {dark} {speaker} {social} {saved} replyCount={social.replies.get(pinned.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(pinned.id)}`)} />{#if own}<button onclick={() => pin(null)}>Unpin post</button>{/if}</section>{/if}
-    {#if writeAs}
+    <div class="feed-head">
+      <UnderlineTabs label="Profile sections" bind:value={tab} tabs={[
+        { id: 'posts', label: 'Posts' }, { id: 'replies', label: 'Replies' }, { id: 'journal', label: 'Journal' },
+        { id: 'media', label: 'Media' }, { id: 'highlights', label: 'Highlights' }, { id: 'about', label: 'About' },
+      ]} />
+    </div>
+    {#if writeAs && tab === 'posts'}
       <Lazy load={screens.composer} c={composerFor('main')} {projection} {dark} surface="quick" authors={[writeAs]} onexpand={() => openComposer({ inline: true })} />
     {/if}
-    <UnderlineTabs label="Profile sections" bind:value={tab} tabs={[{ id: 'posts', label: 'Posts' }, { id: 'replies', label: 'Replies' }, { id: 'highlights', label: 'Highlights' }, { id: 'relationships', label: 'Relationships' }]} />
-    {#if tab === 'relationships'}<Lazy load={screens.relationships} {projection} {id} {own} {dark} />
-    {:else}<div class="list">{#each shown as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark} {speaker} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} />{#if own}<div class="post-tools">{#if member.pinned_post_id !== post.id}<button onclick={() => pin(post.id)}>Pin to profile</button>{/if}<button onclick={() => highlight(post.id)}>{highlighted.has(post.id) ? 'Remove highlight' : 'Highlight post'}</button></div>{/if}{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>{/if}
+    {#if tab === 'about'}
+      <div class="about">
+        {#if custom.length}<dl class="fields">{#each custom as field (field.name)}<div><dt>{field.name}</dt><dd>{shownValue(field.value)}</dd></div>{/each}</dl>{/if}
+        <div class="stats" aria-label="Member stats">
+          <span>Front: {weekHours} h this week · {monthHours} h in 28 days</span>
+          <span>{lastFront ? `Last fronted ${new Date(lastFront).toLocaleDateString()}` : 'No front recorded'}</span>
+        </div>
+        {#if lineage?.touching(id).length}<Lazy load={screens.lineage} {lineage} {id} nameOf={memberName} />{/if}
+        <h2>Relationships</h2>
+        <Lazy load={screens.relationships} {projection} {id} {own} {dark} />
+      </div>
+    {:else if tab === 'media'}
+      {#if photos.length}
+        <div class="photos">
+          {#each photos as { post, file }}
+            <a href="#/journal/post/{encodeURIComponent(post.id)}">
+              {#if post.cw || file.is_spoiler}
+                <span>{post.cw || 'Spoiler'}</span>
+              {:else}
+                <AvatarImage hash={file.thumb_blob_hash ?? file.blob_hash} glyph="Photo" name={file.alt_text || file.filename} />
+              {/if}
+            </a>
+          {/each}
+        </div>
+      {:else}<EmptyState icon="image" label="No photos" />{/if}
+    {:else}
+      {#each shown as post (post.id)}
+        {@const isPinned = member.pinned_post_id === post.id}
+        {#if tab === 'posts' && isPinned}<div class="pin"><Icon name="pin" size={15} />Pinned</div>{/if}
+        <PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark}
+          {speaker} {social} {saved} replyCount={social.replies.get(post.id) ?? 0}
+          profileActions={own ? { pinned: isPinned, highlighted: highlighted.has(post.id),
+            pin: () => pin(isPinned ? null : post.id), highlight: () => highlight(post.id) } : undefined}
+          onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} />
+      {:else}<EmptyState icon="journal" label={empty[tab]} />{/each}
+    {/if}
   {:else}<p>This member is unavailable.</p>{/if}
 </section>
 {#if stating && who}<MemberState {projection} {dark} {who} onclose={() => (stating = false)} />{/if}
 
 <style>
-  .profile { max-width: 760px; margin: 0 auto; display: grid; gap: var(--s-4); }
-  /* the quick box is a cell between hairlines, as at the top of the Journal */
-  .profile > :global(form.composer.quick) { border-top: 1px solid var(--line); }
+  .profile { max-width: 720px; margin: 0 auto; min-height: calc(100dvh - 76px); border-inline: 1px solid var(--line); }
+  .summary, .about { padding: var(--s-2) var(--s-5); overflow-wrap: anywhere; }
+  .about { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-4); padding-block: var(--s-5); }
+  .about h2 { margin: 0; font-size: var(--fs-lg); }
+  .counts, .pin { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4); color: var(--ink-3); font-size: var(--fs-sm); }
+  .counts button { border: 0; padding: 0; background: none; font: inherit; color: var(--ink-2); cursor: pointer; min-height: 36px; }
+  .counts strong { color: var(--ink); }
+  .counts button:hover { text-decoration: underline; }
+  .pin { padding: var(--s-3) var(--s-5) 0; gap: var(--s-2); font-weight: 600; }
+  .photos { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; }
+  .photos a { aspect-ratio: 1; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; background: var(--surface); overflow: hidden; color: var(--ink-2); text-decoration: none; }
+  .photos span { padding: var(--s-2); overflow-wrap: anywhere; }
   p { margin: 0; }
-  .bio { color: var(--ink-2); }
-  .action { background: none; font: inherit; cursor: pointer; padding: 7px var(--s-4); border: 1px solid var(--line); border-radius: var(--r-full); color: var(--ink); font-weight: 600; text-decoration: none; }
+  .action { display: inline-flex; align-items: center; min-height: 44px; background: var(--bg); font: inherit; font-size: var(--fs-sm); cursor: pointer; padding: 0 var(--s-4); border: 1px solid var(--line); border-radius: var(--r-full); color: var(--ink); font-weight: 600; text-decoration: none; }
   .action:hover { background: var(--surface-2); }
-  .fields, .stats { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-4); color: var(--ink-2); }
-  .fields div { display: flex; gap: var(--s-1); }
+  a.action { background: var(--ink); color: var(--bg); }
+  a.action:hover { background: var(--ink-2); }
+  .fields, .stats { display: grid; gap: var(--s-2); color: var(--ink-2); margin: 0; }
+  .fields div { display: flex; flex-wrap: wrap; gap: var(--s-2); }
   dt { font-weight: 600; } dd { margin: 0; }
   .stats { font-size: var(--fs-sm); }
-  .pinned { display: grid; gap: var(--s-2); }
-  .pinned h2 { margin: 0; font-size: var(--fs-md); }
-  .pinned > button { justify-self: start; }
-  .post-tools { display: flex; gap: var(--s-2); }
-  a, button { color: var(--accent); }
-  .list { display: grid; gap: var(--s-3); }
+  @media (max-width: 640px) {
+    .profile { border: 0; }
+    .action { padding-inline: var(--s-3); }
+  }
 </style>

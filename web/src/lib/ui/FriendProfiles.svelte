@@ -12,6 +12,8 @@
   import MemberBanner from './MemberBanner.svelte';
   import RichText from './RichText.svelte';
   import Icon from './Icon.svelte';
+  import './journal/feed.css';
+  import UnderlineTabs from './kit/UnderlineTabs.svelte';
   import ProfileHeader from './ProfileHeader.svelte';
   import FriendPostCard from './FriendPostCard.svelte';
   import type { FriendPost } from '../friends-feed';
@@ -115,7 +117,7 @@
   const birthday = (b: string) => (b.startsWith('--') ? new Date(`2000${b.slice(1)}T00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'long' }) : new Date(`${b}T00:00`).toLocaleDateString(undefined, { dateStyle: 'long' }));
 </script>
 
-<section class="friend">
+<section class="friend" class:detail={!!memberId} class:feed-column={!!memberId}>
   <a class="back" href={memberId ? `#/people/${encodeURIComponent(accountId)}` : '#/people'}>‹ {memberId ? (owner?.name ?? 'Members') : 'Friends'}</a>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 
@@ -138,10 +140,9 @@
         {/snippet}
         {#if profile.description}<p class="bio"><RichText text={profile.description} entities={profile.description_entities ?? []} /></p>{/if}
       </ProfileHeader>
-      <nav class="tabs" aria-label="Profile sections">
-        <button class:on={tab === 'posts'} aria-pressed={tab === 'posts'} onclick={() => (tab = 'posts')}>Posts</button>
-        <button class:on={tab === 'about'} aria-pressed={tab === 'about'} onclick={() => (tab = 'about')}>About</button>
-      </nav>
+      <div class="feed-head">
+        <UnderlineTabs label="Profile sections" bind:value={tab} tabs={[{ id: 'posts', label: 'Posts' }, { id: 'about', label: 'About' }]} />
+      </div>
       {#if tab === 'posts'}
         {#if posts === null}<p class="muted">Loading…</p>
         {:else}
@@ -208,10 +209,11 @@
   .back { color: var(--ink-2); text-decoration: none; font-size: var(--fs-sm); }
   h1 { margin: 0; font-size: var(--fs-2xl); }
   .avatar.small { display: inline-grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; overflow: hidden; flex: none; background: var(--surface-2); box-shadow: 0 0 0 2px var(--ring); font-size: 20px; }
-  .tabs { display: flex; gap: var(--s-2); border-bottom: 1px solid var(--line); }
-  .tabs button { border: 0; background: none; color: var(--ink-2); padding: var(--s-2) var(--s-3); cursor: pointer; font: inherit; }
-  .tabs button.on { border-bottom: 2px solid var(--accent); color: var(--ink); font-weight: 600; }
-  .posts { display: grid; gap: var(--s-3); }
+  .detail { max-width: 720px; display: block; border-inline: 1px solid var(--line); overflow-wrap: anywhere; }
+  .detail > .back { display: flex; align-items: center; min-height: 44px; padding-inline: var(--s-5); }
+  .detail > .feed-head { margin-top: var(--s-3); }
+  .detail > p, .detail > section, .detail > dl, .posts > p { margin: var(--s-4) var(--s-5); }
+  .posts { display: grid; grid-template-columns: minmax(0, 1fr); }
   .alerts { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: var(--s-2) 14px; min-height: 40px; border-radius: var(--r-full); border: 1px solid var(--line);
     background: var(--surface); color: var(--ink); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
   .alerts.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }

@@ -197,7 +197,7 @@
 {:else if projection && setupName !== null}
   <Setup {projection} name={setupName} ondone={() => { setupOwed.done(sync.accountId); setupDone++; }} />
 {:else if projection}
-  <div class="shell" data-status={status} class:chat-page={router.route.name === 'chat'} class:journal-page={router.route.name === 'journal' || router.route.name === 'post'} class:nav-open={navOpen}>
+  <div class="shell" data-status={status} class:chat-page={router.route.name === 'chat'} class:journal-page={router.route.name === 'journal' || router.route.name === 'post' || router.route.name === 'profile' || (router.route.name === 'friend' && !!router.route.memberId)} class:nav-open={navOpen}>
     <a class="skip" href="#main-content" onclick={(e) => { e.preventDefault(); document.getElementById('main-content')?.focus(); }}>Skip to content</a>
     <aside class="app-nav" aria-label="App navigation">
       <a class="identity" href="#/" title={accountName}>

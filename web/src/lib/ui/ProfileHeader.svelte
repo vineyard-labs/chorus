@@ -29,25 +29,34 @@
     <span class="avatar"><AvatarImage hash={avatar ?? undefined} {glyph} {name} /></span>
     {#if actions}<div class="actions">{@render actions()}</div>{/if}
   </div>
-  <h1 class="display" style="color: {tone?.name ?? 'inherit'}">{name}</h1>
-  {#if handle}<p class="handle">@{handle}</p>{/if}
-  <StatusLine text={status} class="status" />
-  <StatusLine text={marker} class="status" />
-  {#if subtitle}<p class="subtitle">{subtitle}</p>{/if}
-  {@render children?.()}
+  <div class="identity">
+    <h1 class="display" style="color: {tone?.name ?? 'inherit'}">{name}</h1>
+    {#if handle}<p class="handle">@{handle}</p>{/if}
+    <StatusLine text={status} class="status" />
+    <StatusLine text={marker} class="status" />
+    {#if subtitle}<p class="subtitle">{subtitle}</p>{/if}
+    {@render children?.()}
+  </div>
 </header>
 
 <style>
-  .profile-head { display: grid; gap: var(--s-2); min-width: 0; }
-  .banner { height: clamp(120px, 24vw, 220px); overflow: hidden; border-radius: var(--r-lg); background: var(--surface-2); }
-  .banner.empty { height: clamp(72px, 12vw, 110px); background: color-mix(in srgb, var(--ring) 35%, var(--surface)); }
+  .profile-head { --inset: var(--s-5); min-width: 0; }
+  .identity { display: grid; gap: var(--s-1); padding: var(--s-3) var(--inset) 0; overflow-wrap: anywhere; }
+  .identity :global(.bio) { margin: var(--s-2) 0 0; white-space: pre-wrap; line-height: 1.5; }
+  @media (max-width: 640px) { .profile-head { --inset: var(--s-4); } }
+  .banner { width: 100%; aspect-ratio: 3 / 1; min-height: 128px; overflow: hidden; background: var(--surface-2); }
+  .banner.empty { aspect-ratio: 4 / 1; background: color-mix(in srgb, var(--ring) 35%, var(--surface)); }
   .banner :global(img) { width: 100%; height: 100%; object-fit: cover; }
-  .bar { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s-3); margin: -48px 0 0 var(--s-4); min-height: 48px; }
-  .avatar { display: grid; place-items: center; width: 96px; height: 96px; flex: none; border-radius: 50%; overflow: hidden;
+  .bar { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s-3); margin: 0 var(--inset); }
+  .avatar { display: grid; place-items: center; width: clamp(84px, 10vw, 124px); aspect-ratio: 1; margin-top: clamp(-62px, -5vw, -42px); position: relative; flex: none; border-radius: 50%; overflow: hidden;
     background: var(--ring); color: var(--avatar-ink); font-size: var(--fs-3xl); font-weight: 700; box-shadow: 0 0 0 4px var(--bg); }
   .avatar :global(img) { width: 100%; height: 100%; object-fit: cover; }
-  .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-2); padding-bottom: var(--s-1); }
-  h1 { margin: var(--s-1) 0 0; overflow-wrap: anywhere; }
+  .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-2); padding-top: var(--s-3); min-width: 0; }
+  h1 { margin: 0; font-size: var(--fs-2xl); line-height: 1.2; overflow-wrap: anywhere; }
+  @media (max-width: 560px) {
+    .bar { flex-wrap: wrap; gap: 0; }
+    .actions { margin-left: auto; }
+  }
   .subtitle { margin: 0; color: var(--ink-3); }
   .profile-head :global(.status) { font-size: var(--fs-sm); }
   .handle { margin: calc(-1 * var(--s-1)) 0 0; color: var(--ink-2); overflow-wrap: anywhere; }

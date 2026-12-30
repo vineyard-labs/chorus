@@ -48,6 +48,15 @@ it('defaults every timeline card to 300 Unicode characters and leaves detail com
   expect(render(PostThread, { props: { projection, id: 'post', dark: true } }).body).toContain('HIDDEN_SUFFIX');
 });
 
+it('shows a pinned profile post once and keeps management actions in its menu', () => {
+  const html = render(Profile, { props: { projection: fixture(false, 'A pinned post'), id: 'kai', dark: true } }).body;
+  expect(html.match(/data-post-id="post"/g)).toHaveLength(1);
+  expect(html).toContain('Pinned');
+  expect(html).not.toContain('Highlight post');
+  expect(html).not.toContain('Unpin post');
+  for (const section of ['Posts', 'Replies', 'Journal', 'Media', 'Highlights', 'About']) expect(html).toContain(section);
+});
+
 it('keeps short multiline and exactly 300 character posts whole without Show more', () => {
   for (const text of ['one\ntwo\nthree\nfour', '🪴'.repeat(300)]) {
     const projection = fixture(false, text);

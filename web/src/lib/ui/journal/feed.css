@@ -1,0 +1,17 @@
+@media (min-width: 1024px) {
+  .feed-column .feed-head { position: sticky; top: 0; z-index: 7; background: var(--bg); }
+  .feed-column .feed-head .tabs button { flex: 1 0 auto; justify-content: center; min-height: 52px; }
+  .feed-column .feed-head .tabs button:hover { background: var(--surface); }
+  .feed-column .feed-head .tabs button:focus-visible { outline-offset: -3px; }
+  .feed-column .feed-head .tabs button[aria-selected=true]::after { margin: auto; max-width: 80px; }
+  .feed-column .post { padding: var(--s-4) var(--s-5) var(--s-2); }
+  .feed-column .post .body { font-size: var(--fs-base); line-height: 1.48; }
+  .feed-column .post .authors { font-size: var(--fs-base); }
+  .feed-column .post .tags { font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .feed-column .post .actions { margin-top: var(--s-1); }
+  .feed-column .quick { background: color-mix(in srgb, var(--surface) 55%, var(--bg)); }
+  .feed-column .quick .cell { padding: var(--s-4) var(--s-5); }
+  .feed-column .quick .actions { border-top: 1px solid var(--line); padding-top: var(--s-2); }
+  .feed-column .quick:focus-within { background: var(--surface); }
+  .feed-column :focus-visible { scroll-margin-top: 64px; }
+}

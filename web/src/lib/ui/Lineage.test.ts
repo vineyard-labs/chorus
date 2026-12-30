@@ -84,8 +84,8 @@ it('a profile counts messages for whoever they read as, as its front hours do', 
   const ops: Op[] = [[DEC1 - 5 * DAY, 'channel.create', CHAT, { space_id: SPACE, kind: 'text', name: 'notes' }, `space:${SPACE}`], say(1, DEC1 - DAY, wren), say(2, DEC1 - DAY + 1, ember), say(3, DEC1 - DAY + 2, moss)];
   const count = (p: Projection, id: string) => words(html(Profile, { projection: p, id, dark: false })).match(/\d+ messages?/)?.[0];
   const [before, after] = [projected([], ops), projected([BECAME], ops)];
-  expect([count(before, wren), count(before, ember)]).toEqual(['1 messages', '1 messages']);
-  expect([count(after, wren), count(after, ember), count(after, moss)]).toEqual(['0 messages', '2 messages', '1 messages']);
+  expect([count(before, wren), count(before, ember)]).toEqual(['1 message', '1 message']);
+  expect([count(after, wren), count(after, ember), count(after, moss)]).toEqual(['0 messages', '2 messages', '1 message']);
 });
 
 const postOp = (n: number, at: number, author: string): [number, string, string, object] =>

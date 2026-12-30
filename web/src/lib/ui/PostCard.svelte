@@ -38,11 +38,12 @@
   import { PostHearts } from '../post-hearts.svelte';
   import type { Served } from '../reaction-count';
 
-  let { post, people, dark, served, speaker, compactEntry = false, onreply, projection, replyCount = 0, replyToNames, inThread = false, quote = null, social, saved, repostedBy, full = false, quoteCount = 0, onquotes }: {
+  let { post, people, dark, served, speaker, compactEntry = false, onreply, projection, replyCount = 0, replyToNames, inThread = false, quote = null, social, saved, repostedBy, full = false, quoteCount = 0, onquotes, profileActions }: {
     post: PostRow; people: Map<string, MemberRow>; dark: boolean;
     speaker: string | null;
     /** What the server lists for it: other accounts' reactions, which are not on this device. */
     served?: Served | null;
+    profileActions?: { pinned: boolean; highlighted: boolean; pin: () => void; highlight: () => void };
     /** In a feed: stop at 300 characters with Show more (an entry opens its thread). */
     compactEntry?: boolean;
     onreply: () => void;
@@ -228,6 +229,10 @@
     {#if share}<MenuRow icon="copy" label="Copy text" onclick={copy} />{/if}
     {#if own && !post.repost_of}<MenuRow icon="edit" label="Edit post" onclick={() => { menu = false; editing = true; }} />{/if}
     {#if own}<MenuRow icon="users" label="Change audience" onclick={() => { menu = false; changingAudience = true; }} />{/if}
+    {#if profileActions}
+      <MenuRow icon="pin" label={profileActions.pinned ? 'Unpin from profile' : 'Pin to profile'} onclick={() => { menu = false; profileActions?.pin(); }} />
+      <MenuRow icon="bookmark" label={profileActions.highlighted ? 'Remove highlight' : 'Highlight post'} onclick={() => { menu = false; profileActions?.highlight(); }} />
+    {/if}
     <MenuRow icon="layers" label="Stage" href="#/stage-post/{post.id}" onclick={() => (menu = false)} />
   </MenuSheet>
 {/if}
