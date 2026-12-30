@@ -6,6 +6,11 @@ export interface RailPost { tags: string[]; occurred_at: number; deleted?: boole
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 const keyOf = (tag: string) => tag.trim().replace(/^#/, '').toLowerCase();
 
+export function hasJournalTag(tags: string[], selected: string): boolean {
+  const key = keyOf(selected);
+  return !!key && tags.some((tag) => keyOf(tag) === key);
+}
+
 interface Acc { tag: string; firstAt: number; count: number; newestAt: number; newestBy: string | null }
 
 function tally(rows: RailPost[]): Acc[] {

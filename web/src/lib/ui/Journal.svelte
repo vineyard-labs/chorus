@@ -23,6 +23,7 @@
   import { router } from '../router.svelte';
   import JournalLists from './JournalLists.svelte';
   import JournalFeeds from './JournalFeeds.svelte';
+  import { hasJournalTag } from '../journal-rail';
   import JournalRail from './journal/JournalRail.svelte';
   import FeedPosts from './FeedPosts.svelte';
   import { savedFeeds } from '../feeds';
@@ -66,9 +67,18 @@
   const tabs = $derived(tabIds.map((id) => ({ id: id === 'system' ? 'timeline' : id, label: BUILT_IN_NAMES[id] ?? feedRows.find((f) => f.id === id)?.name ?? 'Feed' })));
   const SUB: Record<string, string> = { saved: 'Saved', lists: 'Lists', feeds: 'Feeds' };
   const section = $derived(journalUi.section);
-  const setSection = (id: string) => (journalUi.section = id);
+  let tag = $state('');
+  function setSection(id: string, filter = '') {
+    tag = filter;
+    journalUi.section = id;
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+  // The app bar can open Feeds without going through the rail.
+  $effect(() => { if (section !== 'timeline') tag = ''; });
   const pinnedFeed = $derived(feedRows.find((f) => f.id === section));
-  const shownTimeline = $derived(section === 'entries' ? timeline.filter((item) => item.kind === 'post' && item.post.kind === 'entry') : timeline);
+  const shownTimeline = $derived(tag && section === 'timeline'
+    ? timeline.filter((item) => item.kind === 'post' && hasJournalTag(item.post.tags, tag))
+    : section === 'entries' ? timeline.filter((item) => item.kind === 'post' && item.post.kind === 'entry') : timeline);
   const savedPostsList = $derived(savedList(entries, saved));
   // the quick box tops the timeline on wider screens; a phone starts a post from the full composer
   const wide = new MediaQuery('min-width: 641px', true);
@@ -100,7 +110,7 @@
   const scrollUp = () => window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
   const toTop = () => { scrollUp(); arrivals = seen(arrivals); };
   $effect(() => {
-    const tab = section, latest = newest;
+    const tab = tag ? `tag:${tag}` : section, latest = newest;
     if (!systemTab) { arrivals = null; return; }
     const r = arrive(untrack(() => arrivals), tab, latest, { atTop, justPosted: sentRecently() ? latest : null });
     arrivals = r.state;
@@ -115,12 +125,12 @@
   // a post entering the list after it settled slides in; the first list and a tab change do not
   const arrives = (node: HTMLElement) => { if (settled && !reduced) node.animate([{ opacity: 0, transform: 'translateY(-8px)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: 'ease-out' }); };
   let settled = false;
-  $effect(() => { void section; settled = false; const t = setTimeout(() => (settled = true), 800); return () => clearTimeout(t); });
+  $effect(() => { void section; void tag; settled = false; const t = setTimeout(() => (settled = true), 800); return () => clearTimeout(t); });
 </script>
 
 <div class="journal-layout"><section class="journal">
   {#if SUB[section]}<div class="sub"><button class="icon-btn back" aria-label="Back" onclick={() => setSection('timeline')}><Icon name="chevron" size={20} /></button><h2>{SUB[section]}</h2></div>
-  {:else}<UnderlineTabs label="Journal sections" value={section} {tabs} onchange={setSection} />{#if arrivals?.pill}<NewPostsPill onclick={toTop} />{/if}{/if}
+  {:else}<div class="feed-head"><UnderlineTabs label="Journal sections" value={section} {tabs} onchange={setSection} /></div>{#if arrivals?.pill}<NewPostsPill onclick={toTop} />{/if}{/if}
   {#if section === 'lists'}<div class="page"><JournalLists {projection} {dark} /></div>{:else if section === 'feeds'}<div class="page"><JournalFeeds {projection} {dark} onlists={() => setSection('lists')} /></div>
   {:else if pinnedFeed}<FeedPosts {projection} {dark} feed={pinnedFeed} />
   {:else if section === 'friends'}<JournalFriends {projection} {speaker} speakerName={speaker ? name(speaker) : ''} {dark} />
@@ -133,7 +143,9 @@
     {:else}<EmptyState icon="bookmark" label="Nothing saved" />{/each}
   </div>
   {:else}
-  {#if wide.current}<Lazy load={screens.composer} c={composerFor('main')} {projection} {dark} surface="quick" authors={speaker ? [speaker] : []} onexpand={() => openComposer({ inline: true })} onsent={noteSent} />{/if}
+  {#if tag}
+    <div class="filter"><strong>#{tag}</strong><button class="icon-btn" aria-label="Clear tag filter" onclick={() => setSection('timeline')}><Icon name="close" size={18} /></button></div>
+  {:else if wide.current}<Lazy load={screens.composer} c={composerFor('main')} {projection} {dark} surface="quick" authors={speaker ? [speaker] : []} onexpand={() => openComposer({ inline: true })} onsent={noteSent} />{/if}
   <div class="timeline">
     {#each shownTimeline as item (`${item.kind}:${item.id}`)}
       {#if item.kind === 'post'}
@@ -166,13 +178,34 @@
     {#if !self}<MenuRow label="System board" icon="layers" href="#/journal/board" onclick={() => (journalUi.menu = false)} />{/if}
   </MenuSheet>
 {/if}
-<JournalRail {projection} {section} onsection={setSection} />
+<JournalRail {projection} {section} {tabs} {tag} onsection={setSection} />
 {#if !SUB[section] && !journalCompose.open}<ComposeFab kind={section === 'entries' ? 'entry' : 'note'} />{/if}</div>
 
 <style>
-  .journal-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--s-6); }
+  .journal-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--s-6); max-width: 1024px; margin-inline: auto; }
+  .filter { display: flex; align-items: center; justify-content: space-between; padding: var(--s-1) var(--s-4); color: var(--accent); background: var(--accent-soft); }
+  .filter strong { overflow-wrap: anywhere; }
+  .filter button { flex: none; }
+  @media (min-width: 1024px) {
+    .feed-head { position: sticky; top: 0; z-index: 7; background: var(--bg); }
+    .feed-head :global(.tabs button) { flex: 1 0 auto; justify-content: center; min-height: 52px; }
+    .feed-head :global(.tabs button:hover) { background: var(--surface); }
+    .feed-head :global(.tabs button:focus-visible) { outline-offset: -3px; }
+    .feed-head :global(.tabs button[aria-selected=true]::after) { margin: auto; max-width: 80px; }
+    .feed-head + :global(.slot) { top: 64px; }
+    .journal :global(.post) { padding: var(--s-4) var(--s-5) var(--s-2); }
+    .journal :global(.post .body) { font-size: var(--fs-base); line-height: 1.48; }
+    .journal :global(.post .authors) { font-size: var(--fs-base); }
+    .journal :global(.post .tags) { font-size: var(--fs-sm); overflow-wrap: anywhere; }
+    .journal :global(.post .actions) { margin-top: var(--s-1); }
+    .journal :global(.quick) { background: color-mix(in srgb, var(--surface) 55%, var(--bg)); }
+    .journal :global(.quick .cell) { padding: var(--s-4) var(--s-5); }
+    .journal :global(.quick .actions) { border-top: 1px solid var(--line); padding-top: var(--s-2); }
+    .journal :global(.quick:focus-within) { background: var(--surface); }
+    .journal :global(:focus-visible) { scroll-margin-top: 64px; }
+  }
   @media (max-width: 1279px) { .journal-layout { grid-template-columns: minmax(0, 1fr); } .journal-layout > :global(.journal-context) { display: none; } }
-  .journal-layout > :global(.journal-context) { margin-top: var(--s-6); }
+
   /* one column: tabs, the quick box and the posts are cells that stack with no gaps, bordered at the sides as F6.13's */
   .journal { width: 100%; max-width: 760px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; align-content: start; min-width: 0; }
   /* down to the screen's foot (under the app bar; above the tab bar below 1024 px) */

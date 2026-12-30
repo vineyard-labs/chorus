@@ -1,92 +1,72 @@
 <script lang="ts">
   import { members, selfMember } from '../../data';
   import { posts } from '../../posts';
-  import { savedFeeds } from '../../feeds';
-  import { BUILT_IN_NAMES, pinnedTabs, storedPins } from '../../feed-pins';
   import { asRead, lineageOf } from '../../lineage';
   import { trendingTags, tagLine } from '../../journal-rail';
-  import { sync, type Projection } from '../../sync/client';
+  import type { Projection } from '../../sync/client';
+  import { openComposer } from '../../journal-compose.svelte';
   import Icon from '../Icon.svelte';
 
-  let { projection, section, onsection }: { projection: Projection; section: string; onsection: (id: string) => void } = $props();
+  let { projection, section, tabs, tag, onsection }: { projection: Projection; section: string; tabs: { id: string; label: string }[]; tag: string; onsection: (id: string, filter?: string) => void } = $props();
 
   const singlet = $derived(!!selfMember(projection));
   const names = $derived(new Map(members(projection).map((m) => [m.id, m.display_name ?? m.name] as [string, string])));
   const trends = $derived(trendingTags(asRead(lineageOf(projection), posts(projection)), Date.now()));
-  const feeds = $derived(savedFeeds(projection));
-  const tabIds = $derived(pinnedTabs(storedPins(projection, sync.accountId), new Set(feeds.map((f) => f.id))));
-  // saved feeds in the pinned list are this account's own (feeds shared by others are not pinnable)
-  const rows = $derived(tabIds.map((id) => {
-    const builtIn = !!BUILT_IN_NAMES[id];
-    return { id, section: id === 'system' ? 'timeline' : id, builtIn,
-      name: BUILT_IN_NAMES[id] ?? feeds.find((f) => f.id === id)?.name ?? 'Feed', line: builtIn ? 'Pinned' : 'Made by you' };
-  }));
 </script>
 
 <aside class="journal-context" aria-label="Journal">
-  <a class="search" href="#/search/posts"><Icon name="search" size={18} />Search posts, tags and members</a>
+  <button class="write" onclick={() => openComposer({ kind: section === 'entries' ? 'entry' : 'note' })}><Icon name="edit" size={19} />New post</button>
+  <a class="search" href="#/search/posts"><Icon name="search" size={18} />Search journal</a>
+
+  <nav aria-label="Journal shortcuts">
+    {#each tabs as tab (tab.id)}
+      <button class="row" aria-current={!tag && section === tab.id ? 'page' : undefined} onclick={() => onsection(tab.id)}>
+        <Icon name={tab.id === 'friends' ? 'members' : tab.id === 'entries' ? 'book' : tab.id === 'timeline' ? 'journal' : 'hash'} size={19} />
+        <span class="name">{tab.label}</span>
+      </button>
+    {/each}
+    <div class="tools">
+      {#each [{ id: 'feeds', name: 'All feeds', icon: 'hash' }, { id: 'saved', name: 'Saved', icon: 'bookmark' }, { id: 'lists', name: 'Lists', icon: 'members' }] as tool}
+        <button class="row" aria-current={section === tool.id ? 'page' : undefined} onclick={() => onsection(tool.id)}>
+          <Icon name={tool.icon} size={19} />{tool.name}
+        </button>
+      {/each}
+    </div>
+  </nav>
 
   {#if trends.length}
-    <section class="card" aria-labelledby="rail-tags">
+    <section aria-labelledby="rail-tags">
       <h2 id="rail-tags">{singlet ? 'Your tags' : 'Trending in our system'}</h2>
-      <ul>
-        {#each trends as t (t.tag.toLowerCase())}
-          <li><a class="row" href="#/search/posts"><span class="tag">#{t.tag}</span><span class="line">{tagLine(t, t.newestBy ? names.get(t.newestBy) ?? null : null)}</span></a></li>
-        {/each}
-      </ul>
+      {#each trends as t (t.tag.toLowerCase())}
+        {@const selected = tag.toLowerCase() === t.tag.toLowerCase()}
+        <button class="row trend" aria-pressed={selected} onclick={() => onsection('timeline', selected ? '' : t.tag)}>
+          <span class="name">#{t.tag}</span>
+          <span class="line">{tagLine(t, t.newestBy ? names.get(t.newestBy) ?? null : null)}</span>
+        </button>
+      {/each}
     </section>
   {/if}
-
-  <section class="card" aria-labelledby="rail-feeds">
-    <h2 id="rail-feeds">Your feeds</h2>
-    <ul>
-      {#each rows as r (r.id)}
-        <li><button type="button" class="row feed" class:on={section === r.section} aria-current={section === r.section ? 'true' : undefined} onclick={() => onsection(r.section)}>
-          <span class="tile"><Icon name={r.builtIn ? 'journal' : 'hash'} size={20} /></span>
-          <span class="text"><span class="name">{r.name}</span><span class="line">{r.line}</span></span></button></li>
-      {/each}
-      <li><button type="button" class="row all" onclick={() => onsection('feeds')}><span class="name">All feeds</span></button></li>
-    </ul>
-  </section>
-
-  <section class="card formatting" aria-label="Formatting">
-    <h2>Formatting</h2>
-    <p>Use <strong>bold</strong>, <em>italic</em>, <code>code</code>, lists and <span class="spoiler" aria-hidden="true"></span> (a spoiler). Long posts fold after 3 lines in feeds.</p>
-  </section>
-
-  <footer>
-    <button type="button" onclick={() => onsection('saved')}>Saved</button>
-    <span aria-hidden="true">·</span>
-    <button type="button" onclick={() => onsection('lists')}>Lists</button>
-  </footer>
+  <details>
+    <summary>Formatting</summary>
+    <p>Use <strong>bold</strong>, <em>italic</em>, <code>code</code>, lists and spoilers. Select Show more to read a long post.</p>
+  </details>
 </aside>
 
 <style>
-  .journal-context { display: grid; align-content: start; gap: var(--s-4); min-width: 0; }
-  .search { display: flex; align-items: center; gap: var(--s-3); min-height: 44px; padding: 0 var(--s-4); border-radius: var(--r-full); background: var(--surface-2); color: var(--ink-3); text-decoration: none; font-size: var(--fs-sm); }
-  .search :global(svg) { flex: none; }
-  .card { background: var(--surface); border-radius: var(--r-md); padding: var(--s-4); min-width: 0; }
-  h2 { margin: 0 0 var(--s-2); font-size: 15px; font-weight: 600; color: var(--ink); }
-  ul { list-style: none; margin: 0; padding: 0; display: grid; }
-  .row { display: flex; align-items: center; gap: var(--s-3); width: 100%; min-height: 44px; box-sizing: border-box; padding: var(--s-2) 0; border: 0; background: none; text-align: left; font: inherit; color: var(--ink-2); text-decoration: none; cursor: pointer; min-width: 0; }
-  a.row { display: grid; align-content: center; gap: 0; }
-  .tag { color: var(--accent); font-size: var(--fs-sm); font-weight: 600; }
-  .line { color: var(--ink-3); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tile { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: var(--r-row); background: var(--accent-soft); color: var(--accent); }
-  .text { display: grid; min-width: 0; flex: 1; }
-  .name { font-size: var(--fs-sm); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .feed.on { color: var(--ink); }
-  .all { color: var(--ink-3); min-height: 40px; }
-  .all .name { font-weight: 400; }
-  .row:hover .name, .row:hover .tag { text-decoration: underline; }
-  .formatting { background: none; border: 1px solid var(--line); color: var(--ink-2); }
-  .formatting h2 { font-size: var(--fs-xs); font-weight: 400; color: var(--ink-3); }
-  .formatting p { margin: 0; font-size: var(--fs-sm); line-height: 1.5; }
-  .formatting strong, .formatting em { color: var(--ink); }
-  code { color: var(--accent); font-family: inherit; }
-  .spoiler { display: inline-block; width: 3.2em; height: 1em; vertical-align: text-bottom; border-radius: 4px; background: var(--surface-3); }
-  footer { display: flex; align-items: center; gap: var(--s-2); padding: 0 var(--s-1); color: var(--ink-3); font-size: var(--fs-xs); }
-  footer button { border: 0; background: none; padding: var(--s-2) 0; min-height: 32px; font: inherit; color: var(--ink-3); cursor: pointer; }
-  footer button:hover { color: var(--ink); text-decoration: underline; }
+  .journal-context { align-self: start; position: sticky; top: 0; max-height: 100dvh; overflow-y: auto; scrollbar-width: thin; min-width: 0; padding: var(--s-4) var(--s-1); }
+  button, a { display: flex; align-items: center; gap: var(--s-3); width: 100%; min-height: 44px; padding: 0 var(--s-4); border: 0; border-radius: var(--r-row); font: inherit; background: none; color: var(--ink-2); cursor: pointer; text-align: left; text-decoration: none; }
+  .write { justify-content: center; border-radius: var(--r-full); background: var(--accent); color: var(--on-accent); font-weight: 600; gap: var(--s-2); }
+  .search { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-full); color: var(--ink-2); margin-block: var(--s-3) var(--s-4); font-size: var(--fs-sm); }
+  .row { font-size: var(--fs-md); }
+  .name, .line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row:hover, .search:hover { background: var(--surface-2); color: var(--ink); }
+  .row[aria-current], .trend[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .tools, section, details { border-top: 1px solid var(--line); margin-top: var(--s-3); padding-top: var(--s-3); }
+  h2 { color: var(--ink); font-size: var(--fs-base); margin: var(--s-2) var(--s-4); }
+  .trend { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; padding-block: var(--s-2); color: var(--accent); }
+  .line { font-size: var(--fs-sm); color: var(--ink-3); font-weight: 400; }
+  details { font-size: var(--fs-sm); color: var(--ink-2); padding-inline: var(--s-4); }
+  summary { cursor: pointer; padding-block: var(--s-2); }
+  p { margin: var(--s-1) 0; line-height: 1.5; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>

@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { tagLine, trendingTags, type RailPost } from './journal-rail';
+import { hasJournalTag, tagLine, trendingTags, type RailPost } from './journal-rail';
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 100 * DAY;
 const post = (tags: string[], daysAgo: number, extra: Partial<RailPost> = {}): RailPost =>
   ({ tags, occurred_at: NOW - daysAgo * DAY, authors: ['a'], ...extra });
+
+it('opens the exact tag from the rail, including spelling variants counted together', () => {
+  const tags = ['#Garden ', 'night sky'];
+  expect(hasJournalTag(tags, 'garden')).toBe(true);
+  expect(hasJournalTag(tags, 'Night Sky')).toBe(true);
+  expect(hasJournalTag(tags, 'gardening')).toBe(false);
+  expect(hasJournalTag(tags, 'sky')).toBe(false);
+});
 
 describe('trendingTags', () => {
   it('orders this week by count', () => {
