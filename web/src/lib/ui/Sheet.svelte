@@ -6,8 +6,10 @@
   let handoff: HTMLElement[] | null = null;
   /** The sheet on top: the highest layer, the last opened of those. */
   const top = () => open.reduce<(typeof open)[number] | undefined>((t, s) => (!t || s.layer >= t.layer ? s : t), undefined);
-  const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
-  const focusables = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.getClientRects().length > 0);
+  const FOCUSABLE = 'a[href], button, input, select, textarea, summary, [tabindex]';
+  const focusables = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) =>
+    x.tabIndex >= 0 && !x.matches(':disabled') && !x.closest('[inert]') &&
+    x.getClientRects().length > 0 && getComputedStyle(x).visibility === 'visible');
 </script>
 
 <script lang="ts">
@@ -47,19 +49,26 @@
       queueMicrotask(() => {
         if (handoff === self.backs) handoff = null;
         const now = document.activeElement;
-        if (now && now !== document.body && now.isConnected && (!open.length || open.some((s) => s.el.contains(now)))) return;
         const over = top();
-        (self.backs.find((b) => b.isConnected && (!over || over.el.contains(b))) ?? over?.el)?.focus();
+        if (now && now !== document.body && now.isConnected && (!over || over.el.contains(now))) return;
+        // A save or sync can disable or hide the opener while the question is up.
+        for (const b of self.backs) {
+          if (!b.isConnected || (over && !over.el.contains(b))) continue;
+          b.focus();
+          if (document.activeElement === b) return;
+        }
+        over?.el.focus();
       });
     };
   });
 
   function key(e: KeyboardEvent) {
-    if (!el || top() !== me) return;
-    if (e.key === 'Escape') { onclose(); return; }
-    if (e.key !== 'Tab') return;
+    if (!el || top() !== me || e.defaultPrevented || e.isComposing) return;
+    if (e.key !== 'Tab' && e.key !== 'Escape') return;
     const now = document.activeElement;
-    if (now && !el.contains(now) && now.closest('[aria-modal="true"]')) return; // a dialog of another kind is over it
+    const modal = now?.closest('[aria-modal="true"]');
+    if (modal && !open.some((s) => s.el === modal)) return; // a dialog of another kind is over it
+    if (e.key === 'Escape') { e.preventDefault(); onclose(); return; }
     const all = focusables(el);
     const inside = !!now && el.contains(now);
     if (!all.length) { e.preventDefault(); el.focus(); }

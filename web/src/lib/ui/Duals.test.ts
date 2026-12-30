@@ -386,6 +386,48 @@ describe('round 2', () => {
     expect(await radios(page)).toEqual(['Ash', 'Kai', 'Wren']); // a pick confirmed with Next stays
   }), 30_000);
 
+  it('Escape belongs to the input method, a control that handled it or a different modal first', () => open(async (page) => {
+    await sheet(page, projected([together()]), wren, true);
+    const opener = page.getByRole('button', { name: 'End this dual' });
+    await opener.click();
+    const ask = page.getByRole('dialog', { name: 'End this dual?' });
+    await ask.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
+    expect(await focusIn(page)).toBe('End this dual?');
+    await ask.evaluate((el) => el.addEventListener('keydown', (e) => e.preventDefault(), { once: true }));
+    await page.keyboard.press('Escape');
+    expect(await focusIn(page)).toBe('End this dual?');
+    await page.evaluate(() => {
+      const dialog = document.body.appendChild(document.createElement('dialog'));
+      dialog.setAttribute('aria-modal', 'true');
+      dialog.showModal();
+    });
+    await page.keyboard.press('Escape');
+    await page.locator('dialog').waitFor({ state: 'hidden' });
+    expect(await focusIn(page)).toBe('End this dual?');
+    await page.keyboard.press('Escape');
+    expect(await focusIn(page)).toBe('Dual of Wren and Ember');
+  }), 30_000);
+
+  it('Tab skips controls outside the tab order and a disabled opener returns focus to the parent sheet', () => open(async (page) => {
+    await sheet(page, projected([together()]), wren, true);
+    const opener = page.getByRole('button', { name: 'End this dual' });
+    await opener.click();
+    const ask = page.getByRole('dialog', { name: 'End this dual?' });
+    const cancel = ask.getByRole('button', { name: 'Cancel' });
+    await cancel.focus();
+    await ask.evaluate((el) => {
+      el.appendChild(document.createElement('button')).tabIndex = -1;
+      el.appendChild(document.createElement('button')).style.visibility = 'hidden';
+    });
+    await page.keyboard.press('Tab');
+    expect(await focusIn(page)).toBe('End this dual?');
+    await page.keyboard.press('Shift+Tab');
+    expect(await cancel.evaluate((el) => document.activeElement === el)).toBe(true);
+    await opener.evaluate((el) => el.setAttribute('disabled', ''));
+    await page.keyboard.press('Escape');
+    expect(await focusIn(page)).toBe('Dual of Wren and Ember');
+  }), 30_000);
+
   it('focus goes into the sheet on top, Tab keeps it there, and it comes back on close', () => open(async (page) => {
     await sheet(page, projected([together()]), wren, true);
     expect(await focusIn(page)).toBe('Dual of Wren and Ember');
