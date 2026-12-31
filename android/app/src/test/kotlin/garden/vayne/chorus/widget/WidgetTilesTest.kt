@@ -148,7 +148,15 @@ class WidgetTilesTest {
             goneId to ResolvedFront(goneId, "Old", emptyList(), emptyList(), null, "unavailable", null, true, emptyList(), emptyList(), emptyMap()),
         )
         val named = NamedFronts("{}", layers, fronts, resolved, bodyId)
-        val namedModel = model.copy(namedFronts = named, current = bodyOwn.map { it.displayEntry() })
+        val namedModel = Model(
+            members = model.members,
+            groups = model.groups,
+            membership = model.membership,
+            current = bodyOwn.map { it.displayEntry() },
+            since = null,
+            switches = model.switches,
+            namedFronts = named,
+        )
 
         // Default and deleted fronts fall back to Body.
         assertEquals(bodyId, widgetFrontId(namedModel, bodyId, null))
@@ -166,11 +174,16 @@ class WidgetTilesTest {
 
     @Test
     fun legacyPresenceSeparatesFrontFromCocon() {
-        val legacy = model.copy(
+        val legacy = Model(
+            members = model.members,
+            groups = model.groups,
+            membership = model.membership,
             current = listOf(
                 Entry("member", "ash", "front", true),
                 Entry("member", "kai", "cocon", false),
             ),
+            since = null,
+            switches = model.switches,
         )
         assertNull(widgetFrontId(legacy, "acct", "anything"))
         val presence = frontPresenceBySubject(legacy, widgetFrontEntries(legacy, "acct", null))
