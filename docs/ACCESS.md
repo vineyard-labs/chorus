@@ -988,10 +988,10 @@ edge is settled as the earliest applicable floor (Q54, 2026-11-24).
   (membership, roles, overrides, archive, delete or restore of a channel or space, and a visibility
   change, deletion or erasure of a message that is an ancestor). It works **per affected chain,
   whole thread subtree included**, for the accounts the op can affect: which channels and threads
-  went from `receive` to not, and back. A purge does the same around its rebuild: it takes the
-  receive sets of the purged message's subtree before the rewrite and diffs them after, in the same
-  transaction. Changes are written to a small notice log `access_notice(account_id, channel_id,
-  kind, at, seq)` (`kind` = `gone` | `back`) and sent live; because `purge::run` runs from the CLI,
+  went from `receive` to not, and back. A purge compares receive sets around its rebuild in the same transaction, including
+  changes to permissions and membership outside a purged message's subtree. Archive and soft
+  deletion alone leave `Receive` unchanged (§2.6). Changes are written to a small notice log `access_notice(account_id, channel_id,
+  space_id, kind, at, seq)` (`kind` = `gone` | `back`) and sent live; because `purge::run` runs from the CLI,
   purge notices are not live and reach devices at their next catch-up (`welcome.access`):
 
   ```json
@@ -1006,7 +1006,11 @@ edge is settled as the earliest applicable floor (Q54, 2026-11-24).
   itself. A `reconcile` welcome carries **every** chat the account can't view
   now, since the device drops what it knew. The device's side is built (SYNC §6.5 "A lost chat").
 
-  Catch-up sends the notices after the device's cursor before the ops (`welcome.access`). A device
+  Catch-up sends the latest notice per chat before the ops (`welcome.access`), even if the
+  op cursor has passed it. A purge has no new op sequence and a lost space may have no cursor.
+  The writer checks again at the handoff to live sync so a change during paging reaches the
+  device before the final digests. The first grant needs no notice. Only a prior loss can
+  produce a `back`. A rebuild alone never changes this log. A device
   hides the channel and its threads, keeps everything it has, and says "No longer available since
   <time>"; `back` shows it again and the ordinary catch-up fills the gap. A notice is only ever
   written for a channel the account could receive just before (never for a channel it never saw),

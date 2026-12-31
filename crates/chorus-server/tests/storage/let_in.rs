@@ -64,6 +64,34 @@ impl Shared {
     }
 }
 
+#[test]
+fn notice_log_names_the_whole_received_subtree_and_no_other_chat() {
+    let mut s = Shared::new();
+    s.set(&["view", "history"], &[]);
+    let parent = s.say("parent");
+    let thread = s.w.channel(&s.alice, &s.space, "thread", "thread", json!({"parent_message_id":parent}));
+    let child = s.w.say(&s.alice, &s.space, &thread, &[&s.ash], "child");
+    let nested = s.w.channel(&s.alice, &s.space, "thread", "nested", json!({"parent_message_id":child}));
+    s.w.channel(&s.alice, &s.space, "text", "private", json!({}));
+    let mut channels = vec![s.open.clone(), thread, nested];
+    channels.sort();
+    for (allow, state) in [(&[][..], "gone"), (&["view", "history"][..], "back")] {
+        let op = s.set(allow, &[]);
+        let actual = s
+            .w
+            .c
+            .prepare(
+                "SELECT channel_id FROM access_notice WHERE account_id=?1 AND seq=?2 AND kind=?3 ORDER BY channel_id",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![s.bob, op.seq, state], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(actual, channels);
+    }
+}
+
 fn let_in(c: &Connection, channel: &str, account: &str) -> Option<i64> {
     c.query_row(
         "SELECT let_in_at FROM channel_permission WHERE channel_id = ?1 AND target_type = 'account' AND target_id = ?2",

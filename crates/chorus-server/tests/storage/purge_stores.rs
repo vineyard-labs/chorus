@@ -515,6 +515,11 @@ fn world() -> World {
         "title": "Post alerts for zqxamember", "member_id": KAI, "account_id": A}),
     );
     note(&w.c, 4, "export_ready", None, json!({"t": "export_ready", "title": "zqxbnote"}));
+    exec(
+        &w.c,
+        "INSERT INTO access_notice(account_id,channel_id,space_id,kind,at,seq) VALUES (?1,'ch-notice',?2,'gone',1,NULL)",
+        params![A, SHARED],
+    );
 
     // export bundles: A's and B's finished ones, a CLI export of A, a scratch copy left behind
     w.a_job = bundle(&w.cfg, &w.c, A);

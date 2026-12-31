@@ -2238,13 +2238,25 @@ async fn a_device_can_send_itself_a_test_notification() {
 /// device that is connected then gets what was written meanwhile, without connecting anew.
 #[tokio::test]
 async fn taking_a_view_denial_back_shows_a_connected_device_what_it_missed() {
-    let s = start().await;
+    view_denial(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn access_notices_survive_restart_and_reconcile_after_backup_restore() {
+    view_denial(true).await;
+}
+
+async fn view_denial(capable: bool) {
+    let s = if capable { start_file("access-notice").await } else { start().await };
     let sys = enrol(&s, auth::InviteKind::System, None, 91, "stars").await;
     let friend = enrol(&s, auth::InviteKind::Person, None, 92, "alex").await;
     let mut phone = Device::new(&sys, 91);
     phone.connect(&s).await;
     phone.drain(Q).await;
     let mut laptop = Device::new(&friend, 92);
+    if capable {
+        laptop.engine.caps.push(chorus_core::sync::CAP_ACCESS1.into());
+    }
     laptop.connect(&s).await;
     laptop.drain(Q).await;
     let kai = new_id(1, [93; 10]);
@@ -2267,8 +2279,19 @@ async fn taking_a_view_denial_back_shows_a_connected_device_what_it_missed() {
     laptop.drain(Q).await;
     let mods = new_id(3, [1; 10]);
     phone.create("channel.create", &scope, &mods, json!({"space_id": club, "kind": "text", "name": "mods"})).await;
+    let first = phone
+        .create(
+            "message.send",
+            &scope,
+            &new_id(3, [4; 10]),
+            json!({"channel_id":mods,"authors":[kai],"text":"before","entities":[]}),
+        )
+        .await;
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    assert!(laptop.store.ops.contains_key(&first));
     let rule = |deny: Value| json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": deny});
-    phone.create("channel.set_permission", &scope, &mods, rule(json!(["view"]))).await;
+    let denial = phone.create("channel.set_permission", &scope, &mods, rule(json!(["view"]))).await;
     let message = new_id(3, [2; 10]);
     let said = json!({"channel_id": mods, "authors": [kai], "text": "mods only", "entities": []});
     phone.create("message.send", &scope, &message, said).await;
@@ -2278,10 +2301,63 @@ async fn taking_a_view_denial_back_shows_a_connected_device_what_it_missed() {
         model::project(d.store.confirmed()).rows.get("message").is_some_and(|rows| rows.contains_key(&message))
     };
     assert!(!has(&laptop), "hidden while the rule denies it");
+    assert_eq!(laptop.store.kept.contains_key(&first), capable);
+    assert_eq!(laptop.store.access.contains_key(&mods), capable);
+    let backups = common::TestDir::new("access-backup");
+    let backup = capable.then(|| chorus_server::backup::create(&s.state.cfg, Some(backups.path())).unwrap());
     phone.create("channel.set_permission", &scope, &mods, rule(json!([]))).await;
     phone.drain(Q).await;
     laptop.drain(Q).await;
     assert!(has(&laptop), "shown once the rule is taken back");
+    let Some(backup) = backup else { return };
+    assert!(laptop.store.access[&mods] < 0);
+    assert!(laptop.store.ops.contains_key(&first));
+    laptop.disconnect();
+    laptop.engine = ClientEngine::new(friend["device_id"].as_str().unwrap());
+    laptop.engine.caps.push(chorus_core::sync::CAP_ACCESS1.into());
+    let mut cfg = s.state.cfg.clone();
+    cfg.server.data_dir = backups.join("restored");
+    chorus_server::backup::restore(&backup, &cfg.server.data_dir).unwrap();
+    let conn = db::open(&cfg.db_path()).unwrap();
+    let restored = serve_file(conn, cfg, backups).await;
+    let epoch = laptop.store.epoch.clone();
+    laptop.connect(&restored).await;
+    laptop.drain(Q).await;
+    assert_ne!(laptop.store.epoch, epoch);
+    assert!(laptop.store.access[&mods] > 0, "reconcile replaces the newer back");
+    assert!(laptop.store.kept.contains_key(&first));
+    assert!(!has(&laptop));
+    laptop.disconnect();
+    {
+        use chorus_server::{project, purge};
+        let mut conn = restored.state.db.lock().unwrap();
+        let count = |c: &rusqlite::Connection| {
+            c.query_row("SELECT count(*) FROM access_notice", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let before = count(&conn);
+        project::rebuild(&mut conn).unwrap();
+        assert_eq!(count(&conn), before);
+        purge::run(&restored.state.cfg, &mut conn, &purge::Target::Op(denial), "operator").unwrap();
+        assert!(count(&conn) > before);
+    }
+    laptop.connect(&restored).await;
+    laptop.drain(Q).await;
+    assert!(laptop.store.access[&mods] < 0, "purge back without advancing the cursor");
+    assert!(has(&laptop));
+    laptop.disconnect();
+    let mut conn = restored.state.db.lock().unwrap();
+    let id = friend["account_id"].as_str().unwrap();
+    chorus_server::purge::run(
+        &restored.state.cfg,
+        &mut conn,
+        &chorus_server::purge::Target::Account(id.into()),
+        "operator",
+    )
+    .unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM access_notice WHERE account_id=?1", [id], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
 }
 
 /// Channel permissions (M5.10, perms.rs) end to end: a private channel in a shared space stays
@@ -2396,6 +2472,7 @@ async fn channel_permissions_through_the_real_server() {
     assert!(texts(&laptop).contains(&"mods only".to_string()), "gaining view repairs a connected device");
     let fresh = enrol(&s, auth::InviteKind::Device, Some(&alex), 94, "").await;
     let mut tablet = Device::new(&fresh, 94);
+    tablet.engine.caps.push(chorus_core::sync::CAP_ACCESS1.into());
     tablet.connect(&s).await;
     tablet.drain(Q).await;
     assert!(texts(&tablet).contains(&"mods only".to_string()), "an allowed account gets it in catch-up");
@@ -2475,6 +2552,8 @@ async fn channel_permissions_through_the_real_server() {
     laptop.drain(Q).await;
     phone.drain(Q).await;
     assert!(texts(&phone).contains(&"congrats!".to_string()), "the owner hears the guest");
+    tablet.drain(Q).await;
+    assert!(tablet.store.scopes.contains(&home));
     // taking view away ends the guest's scope
     phone
         .create(
@@ -2487,6 +2566,16 @@ async fn channel_permissions_through_the_real_server() {
     phone.drain(Q).await;
     laptop.drain(Q).await;
     assert!(!laptop.store.scopes.contains(&home), "no view left: no scope");
+    assert!(laptop.store.access.is_empty());
+    loop {
+        let f = next_frame(tablet.ws.as_mut().unwrap()).await.unwrap();
+        match &f {
+            Frame::Access { channel, state, .. } if channel == &news && state == "gone" => break,
+            Frame::Scope { remove, .. } if remove.contains(&home) => panic!("scope before gone"),
+            Frame::Caught { scope, .. } if scope == &home => panic!("caught before gone"),
+            _ => {}
+        }
+    }
 }
 
 /// SPEC §5.3: an edited message's history, over REST with the message's own read rule (API.md
@@ -4674,6 +4763,10 @@ async fn start_file_with(prefix: &str, pages: usize) -> Server {
     db::migrate(&mut conn).unwrap();
     db::set_meta(&conn, "instance_id", "test").unwrap();
     db::set_meta(&conn, "epoch", "1").unwrap();
+    serve_file(conn, cfg, dir).await
+}
+
+async fn serve_file(conn: rusqlite::Connection, cfg: Config, dir: common::TestDir) -> Server {
     let state = app::Shared::new(conn, cfg).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -975,12 +975,36 @@ impl WorldHarness {
     }
 
     fn record_accepted(&mut self, acc: &ingest::Accepted) {
+        let prior = self.world_snapshot();
         self.reflog.push_accepted(&acc.op);
         for d in &acc.derived {
             self.reflog.push_accepted(d);
         }
         self.cached_world = None;
         self.last_op_id = Some(acc.op.id.clone());
+        self.check_gone(prior, acc.op.seq, 0);
+    }
+
+    fn check_gone(&mut self, prior: World, seq: Option<i64>, cursor: i64) {
+        let after = self.world_snapshot();
+        let mut expected = Vec::new();
+        for account in &self.accounts {
+            for (channel, _) in chorus_core::access::reference::gone(&prior, &after, &account.id) {
+                expected.push((account.id.clone(), channel));
+            }
+        }
+        expected.sort();
+        let actual = db_op(&self.env, |conn| {
+            conn.prepare_cached(
+                "SELECT account_id,channel_id FROM access_notice WHERE seq IS ?1 AND rowid>?2 AND kind='gone' ORDER BY 1,2",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![seq,cursor], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        });
+        assert_eq!(actual, expected, "notice losses at seq {seq:?}, after row {cursor}");
     }
 
     fn bootstrap(&mut self, init: &InitConfig) {
@@ -1379,6 +1403,7 @@ impl WorldHarness {
         if init.open_restore_early {
             db_op(&self.env, |c| reconcile::start(c, self.now).unwrap());
             self.restore_opened_at = Some(self.now);
+            self.cached_world = None;
         }
     }
 
@@ -1611,6 +1636,10 @@ impl WorldHarness {
                     let mid = meta.id.clone();
                     touched_msgs.insert(mid.clone());
                     let cfg = self.env.state.cfg.clone();
+                    let prior = self.world_snapshot();
+                    let cursor = db_op(&self.env, |c| {
+                        c.query_row("SELECT coalesce(max(rowid),0) FROM access_notice", [], |r| r.get(0)).unwrap()
+                    });
                     let op_ids = {
                         let mut conn = self.env.state.db.write(chorus_server::metrics::Class::Other);
                         let ids = purge::ops_for(&conn, &purge::Target::Message(mid.clone())).unwrap();
@@ -1683,6 +1712,7 @@ impl WorldHarness {
                         }
                     }
                     self.cached_world = None;
+                    self.check_gone(prior, None, cursor);
                 }
             }
             GenStep::RestoreToggle { open } => {

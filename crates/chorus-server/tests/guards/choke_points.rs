@@ -350,6 +350,15 @@ pub(super) fn occurrences(files: &[(String, String)], needle: &str, allowed: &[&
     found
 }
 
+#[test]
+fn only_access_notices_writes_the_notice_log_and_builds_access_frames() {
+    let files = production_sources(&source_root());
+    for needle in ["INSERT INTO access_notice", "UPDATE access_notice", "Frame::Access {"] {
+        let found = occurrences(&files, needle, &["access/notices.rs"]);
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
 /// H3 (D-443 (a)): a snapshot is restored or checked in exactly one place. A second publication path,
 /// or a second copy/verification routine, must be routed through `backup` or deleted.
 #[test]

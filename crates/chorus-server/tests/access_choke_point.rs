@@ -538,6 +538,10 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/access/read.rs",
                 reason: "the read rule's reach (`channel_visible`, `message_sql`, `readable_channel_space`)",
             },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/notices.rs",
+                reason: "`access::notices`: compares `sync_visible_channel_sql` across accounts holding each space scope (D-453)",
+            },
         ],
     },
     Rule {

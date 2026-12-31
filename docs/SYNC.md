@@ -939,8 +939,7 @@ answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspende
 possible (D-167: read and export, no writes).
 
 **A lost chat (D-453, ACCESS §4.5).** A chat this account can no longer view is hidden on the device and
-kept, never deleted. *Today no server sends the notice and no app states `access1`, so nothing of this
-happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
+kept, never deleted. *The server and core support this. No released app states `access1` yet.* The rules, all in `sync/kept.rs`:
 - **What is lost.** Only `gone` and `back` with a channel, space and positive `since` count. The server
   advances `since` strictly per chat, even for transitions in the same millisecond. The device ignores
   older and tied notices. It saves the last notice for each chat with the metadata (`MemStore::access`). Lost with a chat are its messages, everything
