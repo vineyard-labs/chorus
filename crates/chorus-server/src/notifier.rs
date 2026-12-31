@@ -2789,15 +2789,16 @@ fn summarize(
         }
     }
     let (Some((first_id, _)), Some((_, head))) = (items.first(), items.last()) else { return Ok(Vec::new()) };
+    let first_id = first_id.clone();
     let mut summary = head.clone();
-    summary.text = Some(digest_text(&items));
+
     for (id, _) in &items[1..] {
         conn.execute(
             "UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1",
             params![id, now, first_id],
         )?;
     }
-    deliver(conn, first_id, follower, &mut summary, now)
+    deliver(conn, &first_id, follower, &mut summary, Some(&mut items), now)
 }
 
 /// Everything one due row asks for: its reveal, and its alert, now or later.
@@ -2944,7 +2945,7 @@ fn handle(
         prefs: &prefs,
     });
     match route {
-        Route::Deliver { at } if at <= now => return deliver(conn, id, follower, &mut q, now),
+        Route::Deliver { at } if at <= now => return deliver(conn, id, follower, &mut q, None, now),
         Route::Deliver { at } => hold(conn, id, &mut q, QueueState::Held, at)?,
         Route::Digest { at } => hold(conn, id, &mut q, QueueState::Digest, at)?,
         Route::RevealOnly => close(conn, id, &mut q, now)?,
@@ -3006,8 +3007,35 @@ fn deliver(
     id: &str,
     follower: &str,
     q: &mut Queued,
+    digest: Option<&mut [(String, Queued)]>,
     now: i64,
 ) -> anyhow::Result<Vec<crate::push::Outbound>> {
+    // D-567: route and diff are final. Only the rendered text survives this substitution.
+    let shared = crate::remap::share::names(conn, follower, &q.target_account_id)?;
+    let relabel = |item: &mut Queued| {
+        let mut changed = false;
+        for seen in item.diff_arrived.iter().chain(&item.diff_left).chain(&item.view) {
+            if let Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } = seen
+                && let Some(name) = shared.get(subject_id).filter(|n| n.fronts)
+                && let Some(recorded) = item.names.get_mut(subject_id)
+            {
+                recorded.0.clone_from(&name.name);
+                changed = true;
+            }
+        }
+        changed
+    };
+    if let Some(items) = digest {
+        for (_, item) in &mut *items {
+            relabel(item);
+        }
+        q.text = Some(digest_text(items));
+    } else if !shared.is_empty() {
+        let mut copy = q.clone();
+        if relabel(&mut copy) {
+            q.text = Some(describe(&copy));
+        }
+    }
     q.state = QueueState::Delivered;
     let at = q.displayed.and_then(|d| d.at);
     conn.execute(
