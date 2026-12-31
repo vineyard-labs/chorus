@@ -71,10 +71,8 @@ impl Shared {
         let state = self.clone();
         let ident3 = self.lanes_have_ident3();
         let remap_sharing = self.lanes_have_remap_sharing();
-        Ok(tokio::task::spawn_blocking(move || {
-            run_in_lane(class, lane, permit, ident3, remap_sharing, || work(state))
-        })
-        .await?)
+        Ok(tokio::task::spawn_blocking(move || run_in_lane(class, lane, permit, ident3, remap_sharing, || work(state)))
+            .await?)
     }
 
     /// Like [`Shared::db_task`], but a task that is no longer wanted is not started: `wanted` is

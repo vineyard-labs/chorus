@@ -26,11 +26,7 @@ pub(crate) enum Failure {
 }
 
 pub(crate) fn classify(error: &anyhow::Error) -> Failure {
-    if crate::db::is_busy(error) {
-        Failure::Busy
-    } else {
-        Failure::Internal
-    }
+    if crate::db::is_busy(error) { Failure::Busy } else { Failure::Internal }
 }
 
 /// The error frame a sync socket sends before it closes on `error`; logs it.
