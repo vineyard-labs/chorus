@@ -113,8 +113,13 @@ pub fn router(state: AppState) -> Router {
         .route("/accounts/{id}/alerts", get(person_alerts).put(person_alert_request).delete(person_alert_cancel))
         .route("/alerts", get(alerts_incoming))
         .route("/alerts/{member}/{account}", put(alert_approve).delete(alert_decline))
-        .route("/remaps/sharing", get(remaps_sharing_list))
-        .route("/remaps/{id}/sharing", put(remaps_sharing_put).delete(remaps_sharing_delete))
+        .route("/remaps/sharing", get(remaps_sharing_list).layer(axum::middleware::map_response(remaps::no_store)))
+        .route(
+            "/remaps/{id}/sharing",
+            put(remaps_sharing_put)
+                .delete(remaps_sharing_delete)
+                .layer(axum::middleware::map_response(remaps::no_store)),
+        )
         .route(
             "/blobs/{hash}",
             get(blobs::get_blob)

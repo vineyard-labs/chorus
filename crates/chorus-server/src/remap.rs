@@ -268,67 +268,132 @@ pub fn recompute_reversals(
     Ok(())
 }
 
+/// Check whether `account` owns a projected `remap.create` row for `remap_id` without decoding
+/// any projection fields. Used by [`share::stop`] so Stop always clears readers and rotates even
+/// when projection data is damaged.
+pub(crate) fn has_owned_create(conn: &Connection, account: &str, remap_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM remap WHERE account_id = ?1 AND id = ?2 AND op_id IS NOT NULL)")?
+        .query_row(params![account, remap_id], |r| r.get(0))
+}
+
+/// Owned remaps loaded for [`share`] and [`load`]: decoded [`Lineage`], optional held [`Ledger`],
+/// plus every owned create id (`op_id IS NOT NULL`) and the subset whose projection rows could not
+/// be decoded cleanly (e.g. `NULL` or non-integer `effective_at`).
+pub(crate) struct LoadedRemaps {
+    pub lineage: Lineage,
+    pub ledger: Option<chorus_core::identity::held::Ledger>,
+    pub owned_ids: std::collections::BTreeSet<String>,
+    pub damaged_ids: std::collections::BTreeSet<String>,
+}
+
 /// All projected creates for `account` (including held/excluded ones), plus the held ledger if
-/// any. Used by [`share`] so held remaps are distinguished from unknown remaps without a second
-/// reader of `remap_entry` or `remap_member` (D-443).
-pub(crate) fn load_with_held(
-    conn: &Connection,
-    account: &str,
-) -> anyhow::Result<(Lineage, Option<chorus_core::identity::held::Ledger>)> {
-    let remaps: Vec<RemapRow> = conn
-        .prepare_cached(REMAPS)?
-        .query_map([account], |r| {
-            let json = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            Ok(RemapRow {
-                id: r.get(0)?,
-                effective_at: r.get::<_, Option<i64>>(1)?.unwrap_or_default(),
-                until_at: r.get(2)?,
-                scope: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                root_id: r.get(4)?,
-                maintainer_id: r.get(5)?,
-                visibility: json(r.get(6)?),
-                companion_ids: json(r.get(7)?).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
-                reversed_at: r.get(8)?,
-                hlc: r.get::<_, Option<String>>(9)?.and_then(|h| h.parse().ok()).unwrap_or_default(),
-            })
-        })?
-        .collect::<Result<_, _>>()?;
-    let entries: Vec<EntryRow> = conn
-        .prepare_cached(REMAP_ENTRIES)?
-        .query_map([account], |r| {
-            Ok(EntryRow {
-                remap_id: r.get(0)?,
-                entry_id: r.get(1)?,
-                position: r.get(2)?,
-                mode: r.get(3)?,
-                past: r.get(4)?,
-                counts: r.get(5)?,
-                handles: r.get(6)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?;
-    let members: Vec<MemberRow> = conn
-        .prepare_cached(REMAP_MEMBERS)?
-        .query_map([account], |r| {
-            Ok(MemberRow {
-                remap_id: r.get(0)?,
-                entry_id: r.get(1)?,
-                side: r.get(2)?,
-                member_id: r.get(3)?,
-                position: r.get(4)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?;
+/// any. Used by [`share`] so held and damaged remaps are distinguished from unknown remaps without
+/// a second reader of `remap_entry` or `remap_member` (D-443).
+pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result<LoadedRemaps> {
+    let mut owned_ids = std::collections::BTreeSet::new();
+    let mut damaged_ids = std::collections::BTreeSet::new();
+    let mut remaps = Vec::new();
+    {
+        let mut st = conn.prepare_cached(REMAPS)?;
+        let mut rows = st.query([account])?;
+        while let Some(r) = rows.next()? {
+            let Ok(id) = r.get::<_, String>(0) else { continue };
+            owned_ids.insert(id.clone());
+            let decoded = (|| -> rusqlite::Result<RemapRow> {
+                let json = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                // `effective_at` is required on every projected create (`op_id IS NOT NULL`);
+                // `NULL` or a non-integer value is damaged projection data, never `0`.
+                let effective_at: i64 = r.get(1)?;
+                let until_at: Option<i64> = r.get(2)?;
+                let scope: String = r.get(3)?;
+                let root_id: Option<String> = r.get(4)?;
+                let maintainer_id: Option<String> = r.get(5)?;
+                let visibility = json(r.get(6)?);
+                let companion_ids = json(r.get(7)?).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                let reversed_at: Option<i64> = r.get(8)?;
+                let hlc = r.get::<_, Option<String>>(9)?.and_then(|h| h.parse().ok()).unwrap_or_default();
+                Ok(RemapRow {
+                    id: id.clone(),
+                    effective_at,
+                    until_at,
+                    scope,
+                    root_id,
+                    maintainer_id,
+                    visibility,
+                    companion_ids,
+                    reversed_at,
+                    hlc,
+                })
+            })();
+            match decoded {
+                Ok(row) => remaps.push(row),
+                Err(_) => {
+                    damaged_ids.insert(id);
+                }
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    {
+        let mut st = conn.prepare_cached(REMAP_ENTRIES)?;
+        let mut rows = st.query([account])?;
+        while let Some(r) = rows.next()? {
+            let Ok(remap_id) = r.get::<_, String>(0) else { continue };
+            let decoded = (|| -> rusqlite::Result<EntryRow> {
+                Ok(EntryRow {
+                    remap_id: remap_id.clone(),
+                    entry_id: r.get(1)?,
+                    position: r.get(2)?,
+                    mode: r.get(3)?,
+                    past: r.get(4)?,
+                    counts: r.get(5)?,
+                    handles: r.get(6)?,
+                })
+            })();
+            match decoded {
+                Ok(e) => entries.push(e),
+                Err(_) => {
+                    damaged_ids.insert(remap_id);
+                }
+            }
+        }
+    }
+    let mut members = Vec::new();
+    {
+        let mut st = conn.prepare_cached(REMAP_MEMBERS)?;
+        let mut rows = st.query([account])?;
+        while let Some(r) = rows.next()? {
+            let Ok(remap_id) = r.get::<_, String>(0) else { continue };
+            let decoded = (|| -> rusqlite::Result<MemberRow> {
+                Ok(MemberRow {
+                    remap_id: remap_id.clone(),
+                    entry_id: r.get(1)?,
+                    side: r.get(2)?,
+                    member_id: r.get(3)?,
+                    position: r.get(4)?,
+                })
+            })();
+            match decoded {
+                Ok(m) => members.push(m),
+                Err(_) => {
+                    damaged_ids.insert(remap_id);
+                }
+            }
+        }
+    }
+    if !damaged_ids.is_empty() {
+        remaps.retain(|r| !damaged_ids.contains(&r.id));
+    }
     let lineage = lineage::from_rows(&remaps, &entries, &members);
     let ledger = crate::held::load_ledger(conn, account)?;
-    Ok((lineage, ledger))
+    Ok(LoadedRemaps { lineage, ledger, owned_ids, damaged_ids })
 }
 
 /// The account's lineage from its remap rows: the server's one SQL read of `remap_entry` and
 /// `remap_member`, handed to `lineage::from_rows` and filtered through `held::Ledger::filter_lineage`
 /// (D-443, D-544). A row whose create has not arrived is left out.
 pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
-    let (lineage, ledger) = load_with_held(conn, account)?;
+    let LoadedRemaps { lineage, ledger, .. } = load_with_held(conn, account)?;
     match ledger {
         Some(ledger) => Ok(ledger.filter_lineage(lineage)),
         None => Ok(lineage),

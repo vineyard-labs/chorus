@@ -37,13 +37,28 @@ pub const ERR_BAD_BUCKET: &str = "That bucket doesn’t exist anymore. Choose an
 pub const ERR_DAMAGED: &str = "This remap can’t be shared right now.";
 
 /// Purge SQL rules for `data_locations::TABLES` (D-443, A10).
+/// Scoped by op owner and kind (`remap.create` for `remap_id`, `member.create` for endpoints) so
+/// purging an unrelated entity (e.g. a bucket with the same id) never deletes a `remap_share` row.
 pub const PURGE_SHARE_ACCOUNT: &str = "DELETE FROM remap_share WHERE account_id = ?1";
 pub const PURGE_SHARE_OP: &str = "DELETE FROM remap_share
-    WHERE remap_id IN (SELECT id FROM temp.purge_entity)
-       OR from_id IN (SELECT id FROM temp.purge_entity)
-       OR to_id IN (SELECT id FROM temp.purge_entity)";
+    WHERE EXISTS (
+        SELECT 1 FROM op
+        WHERE op.id IN (SELECT id FROM temp.purge_op)
+          AND op.account_id = remap_share.account_id
+          AND op.entity_id IS NOT NULL
+          AND (
+              (op.kind = 'remap.create' AND op.entity_id = remap_share.remap_id)
+              OR (op.kind = 'member.create' AND op.entity_id IN (remap_share.from_id, remap_share.to_id))
+          )
+    )";
 pub const PURGE_SHARE_HELD: &str = "DELETE FROM remap_share
-    WHERE remap_id IN (SELECT entity_id FROM op WHERE id IN (SELECT id FROM temp.purge_op) AND kind = 'remap.create')";
+    WHERE EXISTS (
+        SELECT 1 FROM op
+        WHERE op.id IN (SELECT id FROM temp.purge_op)
+          AND op.account_id = remap_share.account_id
+          AND op.kind = 'remap.create'
+          AND op.entity_id = remap_share.remap_id
+    )";
 pub const PURGE_READER_ACCOUNT: &str = "DELETE FROM remap_share_reader WHERE account_id = ?1 OR reader_id = ?1";
 pub const PURGE_READER_OP: &str = "DELETE FROM remap_share_reader
     WHERE NOT EXISTS (
@@ -364,21 +379,27 @@ fn build_item(ctx: &ItemCtx<'_>, remap_id: &str, remap: Option<&Remap>) -> Item 
     Item { remap_id: remap_id.to_string(), state, expect, audience, readers: "none", can_share, reason }
 }
 
-/// `GET /remaps/sharing` (A4): all owned creates (including held ones) union retained share rows.
+/// `GET /remaps/sharing` (A4): all owned creates (including held or damaged ones) union retained
+/// share rows.
 pub fn list(conn: &Connection, account: &str, now: i64) -> anyhow::Result<ListResponse> {
     let enabled = is_enabled();
-    let (lineage, ledger) = super::load_with_held(conn, account)?;
+    let loaded = super::load_with_held(conn, account)?;
     let shares = load_share_rows(conn, account)?;
     let branch = crate::backup::branch(conn)?;
-    let ctx = ItemCtx { conn, account, ledger: ledger.as_ref(), shares: &shares, branch: &branch, enabled, now };
+    let ctx = ItemCtx { conn, account, ledger: loaded.ledger.as_ref(), shares: &shares, branch: &branch, enabled, now };
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for r in &lineage.remaps {
+    for r in &loaded.lineage.remaps {
         seen.insert(r.id.as_str());
         items.push(build_item(&ctx, &r.id, Some(r)));
     }
+    for id in &loaded.owned_ids {
+        if seen.insert(id.as_str()) {
+            items.push(build_item(&ctx, id, None));
+        }
+    }
     for id in shares.keys() {
-        if !seen.contains(id.as_str()) {
+        if seen.insert(id.as_str()) {
             items.push(build_item(&ctx, id, None));
         }
     }
@@ -399,13 +420,14 @@ pub fn put(
         return Err(ShareError::SwitchedOff);
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let (lineage, ledger) = super::load_with_held(&tx, account)?;
+    let loaded = super::load_with_held(&tx, account)?;
     let shares = load_share_rows(&tx, account)?;
     let branch = crate::backup::branch(&tx)?;
-    let remap = lineage.remaps.iter().find(|r| r.id == remap_id);
+    let remap = loaded.lineage.remaps.iter().find(|r| r.id == remap_id);
     let row = shares.get(remap_id);
+    let owned = remap.is_some() || loaded.owned_ids.contains(remap_id) || row.is_some();
     // 2. not ours or unknown
-    if remap.is_none() && row.is_none() {
+    if !owned {
         return Err(ShareError::NotFound);
     }
     // 3. expect differs (or missing)
@@ -414,7 +436,7 @@ pub fn put(
         let ctx = ItemCtx {
             conn: &tx,
             account,
-            ledger: ledger.as_ref(),
+            ledger: loaded.ledger.as_ref(),
             shares: &shares,
             branch: &branch,
             enabled: true,
@@ -423,8 +445,8 @@ pub fn put(
         let item = build_item(&ctx, remap_id, remap);
         return Err(ShareError::Changed(Box::new(item)));
     }
-    // 4..11. remap & member eligibility
-    let (from_id, to_id) = match check_remap(&tx, account, remap, ledger.as_ref(), &shares, now) {
+    // 4..11. remap & member eligibility (damaged owned creates have `remap == None` -> 422 ERR_DAMAGED)
+    let (from_id, to_id) = match check_remap(&tx, account, remap, loaded.ledger.as_ref(), &shares, now) {
         Ok(pair) => pair,
         Err(msg) => return Err(ShareError::CannotShare(msg)),
     };
@@ -458,14 +480,17 @@ pub fn put(
 }
 
 /// `DELETE /remaps/{id}/sharing` (A3, A4): Stop always wins, takes no `expect`, writes an `off`
-/// row with a fresh revision even if none existed, and works even when sharing is switched off.
+/// row with a fresh revision even if none existed, and works even when sharing is switched off or
+/// projection data is damaged.
 pub fn stop(conn: &Connection, account: &str, remap_id: &str, now: i64) -> Result<Item, ShareError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let (lineage, ledger) = super::load_with_held(&tx, account)?;
-    let mut shares = load_share_rows(&tx, account)?;
-    let branch = crate::backup::branch(&tx)?;
-    let remap = lineage.remaps.iter().find(|r| r.id == remap_id);
-    if remap.is_none() && !shares.contains_key(remap_id) {
+    // Establish ownership from the keyed register or owned create independently of decoding
+    // projection columns or the held ledger, so damaged rows can never block Stop.
+    let has_share: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM remap_share WHERE account_id = ?1 AND remap_id = ?2)")?
+        .query_row(params![account, remap_id], |r| r.get(0))?;
+    let owned = has_share || super::has_owned_create(&tx, account, remap_id)?;
+    if !owned {
         return Err(ShareError::NotFound);
     }
     let rev = fresh_revision();
@@ -484,27 +509,30 @@ pub fn stop(conn: &Connection, account: &str, remap_id: &str, now: i64) -> Resul
     )?
     .execute(params![account, remap_id, rev, now])?;
     tx.commit()?;
-    shares.insert(
-        remap_id.to_string(),
-        ShareRow {
-            remap_id: remap_id.to_string(),
-            revision: rev,
-            state: "off".into(),
-            from_id: None,
-            to_id: None,
-            audience: None,
-        },
-    );
-    let ctx = ItemCtx {
-        conn,
-        account,
-        ledger: ledger.as_ref(),
-        shares: &shares,
-        branch: &branch,
-        enabled: is_enabled(),
-        now,
+
+    let (can_share, reason) = if !is_enabled() {
+        (false, Some(ERR_SWITCHED_OFF.into()))
+    } else {
+        match (super::load_with_held(conn, account), load_share_rows(conn, account)) {
+            (Ok(loaded), Ok(shares)) => {
+                let remap = loaded.lineage.remaps.iter().find(|r| r.id == remap_id);
+                match check_remap(conn, account, remap, loaded.ledger.as_ref(), &shares, now) {
+                    Ok(_) => (true, None),
+                    Err(msg) => (false, Some(msg)),
+                }
+            }
+            _ => (false, Some(ERR_DAMAGED.into())),
+        }
     };
-    Ok(build_item(&ctx, remap_id, remap))
+    Ok(Item {
+        remap_id: remap_id.to_string(),
+        state: "off",
+        expect: rev,
+        audience: None,
+        readers: "none",
+        can_share,
+        reason,
+    })
 }
 
 fn end_live(conn: &Connection, account: &str, remap_id: &str, now: i64) -> anyhow::Result<()> {

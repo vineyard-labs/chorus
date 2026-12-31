@@ -1335,6 +1335,11 @@ const RULES: &[Rule] = &[
                 reason: "the account remap presence probe",
             },
             FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "has_owned_create",
+                reason: "keyed ownership check for remap::share Stop without decoding projection fields",
+            },
+            FnAllow {
                 file: "crates/chorus-server/src/remap/plan.rs",
                 func: "HEADERS",
                 reason: "an account's own remaps with a plan, for the one module that unpacks them (D-548)",

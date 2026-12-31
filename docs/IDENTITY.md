@@ -1143,8 +1143,8 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
 **The first version (D-565, D-566, D-567, owner, 2026-12-29)** shares simple names only: one member who became one other
 member, in effect, without an end, `past: heirs`, neither member in another live share. It lives in a
 server-only register (`remap_share`, `remap_share_reader`, outside the op log, sync and exports;
-`remap.visibility` stays private). Sharing and stopping need a connection (`GET/PUT/DELETE
-/remaps/sharing`), Stop always wins, and a restore or move starts with nothing shared. Readers admitted
+`remap.visibility` stays private). Sharing and stopping need a connection (`GET /remaps/sharing`,
+`PUT`/`DELETE /remaps/{id}/sharing`), Stop always wins, and a restore or move starts with nothing shared. Readers admitted
 together wait for the slowest delay in their group; archiving or deleting either member, reversing the
 remap, or Stop ends sharing at once in the changing transaction. The rest of this section is the later design.
 

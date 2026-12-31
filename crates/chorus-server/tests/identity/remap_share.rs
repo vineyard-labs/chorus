@@ -640,7 +640,8 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     }
 
     // 0. Write bar (upgrade_required): before Alice's device states `ident2`, both PUT and DELETE
-    // return 403 `upgrade_required` (even when sharing is off), while GET still works.
+    // return 403 `upgrade_required` (even when sharing is off, and even with malformed JSON),
+    // with `Cache-Control: private, no-store`, while GET still works.
     let r_gate_put = client
         .put(format!("{base}/remaps/{rid}/sharing"))
         .bearer_auth(&tok_a)
@@ -649,10 +650,23 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
         .await
         .unwrap();
     assert_eq!(r_gate_put.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r_gate_put.headers().get("cache-control").unwrap(), "private, no-store");
     assert_eq!(r_gate_put.json::<Value>().await.unwrap()["error"]["code"], "upgrade_required");
+
+    let r_gate_malformed = client
+        .put(format!("{base}/remaps/{rid}/sharing"))
+        .bearer_auth(&tok_a)
+        .json(&json!({"expect": 123, "audience": {"mode": "friends"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gate_malformed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r_gate_malformed.headers().get("cache-control").unwrap(), "private, no-store");
+    assert_eq!(r_gate_malformed.json::<Value>().await.unwrap()["error"]["code"], "upgrade_required");
 
     let r_gate_del = client.delete(format!("{base}/remaps/{rid}/sharing")).bearer_auth(&tok_a).send().await.unwrap();
     assert_eq!(r_gate_del.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r_gate_del.headers().get("cache-control").unwrap(), "private, no-store");
     assert_eq!(r_gate_del.json::<Value>().await.unwrap()["error"]["code"], "upgrade_required");
 
     // Now Alice's device states `ident2`.
@@ -661,7 +675,8 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
         c.execute("UPDATE device SET caps = '[\"ident2\"]' WHERE id = ?1", [&dev_a]).unwrap();
     }
 
-    // 1. Default OFF constant: GET returns mode:"off", PUT returns 503, DELETE still works!
+    // 1. Default OFF constant: GET returns mode:"off", PUT returns 503 (even on malformed JSON),
+    // DELETE still works!
     const { assert!(!share::ENABLED, "round 1 ships with ENABLED = false") };
     let r = client.get(format!("{base}/remaps/sharing")).bearer_auth(&tok_a).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
@@ -685,6 +700,17 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     let b_put_off: Value = r_put_off.json().await.unwrap();
     assert_eq!(b_put_off["error"]["code"], "not_on_this_server_yet");
 
+    let r_put_off_malformed = client
+        .put(format!("{base}/remaps/{rid}/sharing"))
+        .bearer_auth(&tok_a)
+        .json(&json!({"expect": 123, "audience": {"mode": "friends"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_put_off_malformed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r_put_off_malformed.headers().get("cache-control").unwrap(), "private, no-store");
+    assert_eq!(r_put_off_malformed.json::<Value>().await.unwrap()["error"]["code"], "not_on_this_server_yet");
+
     let r_del_off = client.delete(format!("{base}/remaps/{rid}/sharing")).bearer_auth(&tok_a).send().await.unwrap();
     assert_eq!(r_del_off.status(), StatusCode::OK);
     assert_eq!(r_del_off.headers().get("cache-control").unwrap(), "private, no-store");
@@ -692,7 +718,7 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     // Turn sharing on for this server's lanes to test active HTTP flows.
     state.remap_sharing_for_test.store(true, Relaxed);
 
-    // 2. API token is rejected (device sessions only).
+    // 2. API token is rejected (device sessions only), and every 401 carries `private, no-store`.
     let api_tok: Value = client
         .post(format!("{base}/tokens"))
         .bearer_auth(&tok_a)
@@ -704,25 +730,23 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
         .await
         .unwrap();
     let pat = api_tok["token"].as_str().unwrap();
-    assert_eq!(
-        client.get(format!("{base}/remaps/sharing")).bearer_auth(pat).send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .put(format!("{base}/remaps/{rid}/sharing"))
-            .bearer_auth(pat)
-            .json(&json!({"expect": "x", "audience": {"mode": "friends"}}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client.delete(format!("{base}/remaps/{rid}/sharing")).bearer_auth(pat).send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+    let r_pat_get = client.get(format!("{base}/remaps/sharing")).bearer_auth(pat).send().await.unwrap();
+    assert_eq!(r_pat_get.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r_pat_get.headers().get("cache-control").unwrap(), "private, no-store");
+
+    let r_pat_put = client
+        .put(format!("{base}/remaps/{rid}/sharing"))
+        .bearer_auth(pat)
+        .json(&json!({"expect": "x", "audience": {"mode": "friends"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pat_put.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r_pat_put.headers().get("cache-control").unwrap(), "private, no-store");
+
+    let r_pat_del = client.delete(format!("{base}/remaps/{rid}/sharing")).bearer_auth(pat).send().await.unwrap();
+    assert_eq!(r_pat_del.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r_pat_del.headers().get("cache-control").unwrap(), "private, no-store");
 
     // 3. Another account's remap id gives 404 byte-for-byte identical to a nonexistent id.
     let ghost = uid(999);
@@ -765,17 +789,50 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
         .await
         .unwrap();
     assert_eq!(r_susp_put.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r_susp_put.headers().get("cache-control").unwrap(), "private, no-store");
     assert_eq!(r_susp_put.json::<Value>().await.unwrap()["error"]["code"], "suspended");
+
+    let r_susp_malformed = client
+        .put(format!("{base}/remaps/{rid}/sharing"))
+        .bearer_auth(&tok_a)
+        .json(&json!({"expect": 123, "audience": {"mode": "friends"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_susp_malformed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r_susp_malformed.headers().get("cache-control").unwrap(), "private, no-store");
+    assert_eq!(r_susp_malformed.json::<Value>().await.unwrap()["error"]["code"], "suspended");
 
     let r_susp_del = client.delete(format!("{base}/remaps/{rid}/sharing")).bearer_auth(&tok_a).send().await.unwrap();
     assert_eq!(r_susp_del.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r_susp_del.headers().get("cache-control").unwrap(), "private, no-store");
     assert_eq!(r_susp_del.json::<Value>().await.unwrap()["error"]["code"], "suspended");
 
-    // Resume and verify full PUT -> 409 stale -> DELETE round trip over HTTP.
+    // Resume and verify malformed JSON + full PUT -> 409 stale -> DELETE round trip over HTTP.
     {
         let c = state.db.write(chorus_server::metrics::Class::RestWrite);
         accounts::resume(&c, &acct_a, chorus_server::now_ms()).unwrap();
     }
+    let r_bad_json = client
+        .put(format!("{base}/remaps/{rid}/sharing"))
+        .bearer_auth(&tok_a)
+        .json(&json!({"expect": 123, "audience": {"mode": "friends"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_json.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r_bad_json.headers().get("cache-control").unwrap(), "private, no-store");
+
+    let r_raw_bad = client
+        .put(format!("{base}/remaps/{rid}/sharing"))
+        .bearer_auth(&tok_a)
+        .header("content-type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_raw_bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r_raw_bad.headers().get("cache-control").unwrap(), "private, no-store");
     let list: Value =
         client.get(format!("{base}/remaps/sharing")).bearer_auth(&tok_a).send().await.unwrap().json().await.unwrap();
     assert_eq!(list["mode"], "on");
@@ -821,4 +878,205 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     assert_ne!(del_ok["expect"], put_ok["expect"]);
 
     srv.abort();
+}
+
+/// R1 Astra finding 1: purging an unrelated entity with the same ID (e.g. a `bucket.create`
+/// matching a stopped remap ID or a live share's endpoint, or another account's `remap.create`)
+/// must preserve the Stop revision, reject a delayed PUT with 409, and retain unrelated live
+/// shares and readers.
+#[test]
+fn unrelated_purge_preserves_stop_revision_and_live_shares() {
+    let _on = share::enable_for_test();
+    let dir = TempDir::new("unrelated_purge");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = data;
+
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let (acct_a, acct_b, reader) = (uid(1), uid(2), uid(3));
+    let (sa, _) = make_account(&conn, &acct_a, "alpha");
+    let (sb, _) = make_account(&conn, &acct_b, "beta");
+    conn.execute("UPDATE account SET kind = 'system' WHERE id IN (?1, ?2)", params![acct_a, acct_b]).unwrap();
+    let _ = make_account(&conn, &reader, "reader");
+
+    // Account A: members m1, m2, m3, m4; absent remap X (m1 -> m2) and live remap R_live (m3 -> m4).
+    let (m1, m2, m3, m4) = (uid(10), uid(11), uid(12), uid(13));
+    let (rid_x, rid_live) = (uid(200), uid(201));
+    push(&conn, &sa, mk_op(&sa, 1, "member.create", 1, Some(&m1), 0, json!({"name": "M1"})), T, false);
+    push(&conn, &sa, mk_op(&sa, 2, "member.create", 1, Some(&m2), 0, json!({"name": "M2"})), T, false);
+    push(&conn, &sa, mk_op(&sa, 3, "member.create", 1, Some(&m3), 0, json!({"name": "M3"})), T, false);
+    push(&conn, &sa, mk_op(&sa, 4, "member.create", 1, Some(&m4), 0, json!({"name": "M4"})), T, false);
+    push(&conn, &sa, simple_remap(&sa, 5, &rid_x, &m1, &m2, T - 1000), T, false);
+    push(&conn, &sa, simple_remap(&sa, 6, &rid_live, &m3, &m4, T - 1000), T, false);
+
+    // Read absent remap X (`none:<branch>`), then Stop X.
+    let list0 = share::list(&conn, &acct_a, T).unwrap();
+    let stale_none = list0.items.iter().find(|i| i.remap_id == rid_x).unwrap().expect.clone();
+    assert!(stale_none.starts_with("none:"));
+    let stopped = share::stop(&conn, &acct_a, &rid_x, T + 1).unwrap();
+    assert_eq!(stopped.state, "off");
+    assert_ne!(stopped.expect, stale_none);
+
+    // Share R_live and attach a reader row.
+    let exp_live = list0.items.iter().find(|i| i.remap_id == rid_live).unwrap().expect.clone();
+    let live = share::put(&conn, &acct_a, &rid_live, Some(&exp_live), &json!({"mode": "friends"}), T + 2).unwrap();
+    assert_eq!(live.state, "on");
+    conn.execute(
+        "INSERT INTO remap_share_reader (account_id, remap_id, reader_id, accepted_at, draws, due_at, released_at)
+         VALUES (?1, ?2, ?3, ?4, '[0.5]', ?5, ?5)",
+        params![acct_a, rid_live, reader, T + 2, T + 3],
+    )
+    .unwrap();
+
+    // Push unrelated ops sharing bare IDs:
+    // 1) A's bucket.create with entity_id == rid_x
+    // 2) A's bucket.create with entity_id == m3 (R_live's from_id)
+    // 3) B's bucket.create with entity_id == m4 (R_live's to_id)
+    let b_same_x = push(&conn, &sa, bucket_op(&sa, 7, &rid_x, "SameAsX"), T + 4, false);
+    let b_same_m3 = push(&conn, &sa, bucket_op(&sa, 8, &m3, "SameAsM3"), T + 5, false);
+    let b_other_m4 = push(&conn, &sb, bucket_op(&sb, 101, &m4, "OtherSameAsM4"), T + 6, false);
+
+    // Purge all three unrelated ops.
+    for op_id in [b_same_x.id, b_same_m3.id, b_other_m4.id] {
+        purge::run(&cfg, &mut conn, &purge::Target::Op(op_id), "test").unwrap();
+    }
+
+    // Stop's off row and revision must survive intact, and the delayed PUT must still be refused (409).
+    assert_eq!(share_state(&conn, &acct_a, &rid_x), Some(("off".into(), stopped.expect.clone())));
+    let err = share::put(&conn, &acct_a, &rid_x, Some(&stale_none), &json!({"mode": "friends"}), T + 10)
+        .expect_err("delayed PUT with pre-Stop none:<branch> must still be refused after unrelated purges");
+    assert!(matches!(err, share::ShareError::Changed(item) if item.state == "off" && item.expect == stopped.expect));
+
+    // Unrelated live share and its reader must remain untouched.
+    assert_eq!(share_state(&conn, &acct_a, &rid_live), Some(("on".into(), live.expect)));
+    let readers: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM remap_share_reader WHERE account_id = ?1 AND remap_id = ?2",
+            params![acct_a, rid_live],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(readers, 1, "unrelated purge must retain live share readers");
+}
+
+/// R1 Astra finding 2: damaged projection data (`NULL` or non-integer `effective_at`, on the
+/// target remap or an unrelated remap) must never block `Stop` (including with the switch off),
+/// and must never coerce `NULL` `effective_at` to `0` — damaged owned creates remain addressable
+/// and are refused on `PUT` with A4's damaged-data 422.
+#[test]
+fn damaged_projection_allows_stop_and_refuses_put() {
+    let _on = share::enable_for_test();
+    let w = system("damaged_proj");
+    let (m3, m4) = (uid(81), uid(82));
+    push(&w.conn, &w.s1, mk_op(&w.s1, 35, "member.create", 1, Some(&m3), 0, json!({"name": "Ash"})), T, false);
+    push(&w.conn, &w.s1, mk_op(&w.s1, 36, "member.create", 1, Some(&m4), 0, json!({"name": "Birch"})), T, false);
+
+    let (r_live, r_null_eff, r_bad_type) = (uid(210), uid(211), uid(212));
+    push(&w.conn, &w.s1, simple_remap(&w.s1, 37, &r_live, &w.kit, &w.kb, T - 1000), T, false);
+    // Future remap whose effective_at will be damaged to NULL.
+    push(&w.conn, &w.s1, simple_remap(&w.s1, 38, &r_null_eff, &m3, &m4, T + 60_000), T, false);
+    push(&w.conn, &w.s1, simple_remap(&w.s1, 39, &r_bad_type, &m3, &m4, T - 1000), T, false);
+
+    // Share r_live and seed a reader row.
+    let exp_live =
+        share::list(&w.conn, &w.acct, T).unwrap().items.into_iter().find(|i| i.remap_id == r_live).unwrap().expect;
+    let live = share::put(&w.conn, &w.acct, &r_live, Some(&exp_live), &json!({"mode": "friends"}), T + 1).unwrap();
+    w.conn
+        .execute(
+            "INSERT INTO remap_share_reader (account_id, remap_id, reader_id, accepted_at, draws, due_at, released_at)
+             VALUES (?1, ?2, ?3, ?4, '[0.5]', ?5, ?5)",
+            params![w.acct, r_live, uid(99), T + 1, T + 2],
+        )
+        .unwrap();
+
+    // Corrupt projection rows directly (both values are allowed by non-STRICT migration 0042).
+    w.conn.execute("UPDATE remap SET effective_at = NULL WHERE id = ?1", [&r_null_eff]).unwrap();
+    w.conn.execute("UPDATE remap SET effective_at = 'not-an-int' WHERE id = ?1", [&r_bad_type]).unwrap();
+
+    // 1. GET stays working; damaged owned creates remain addressable with ERR_DAMAGED.
+    let list = share::list(&w.conn, &w.acct, T + 3).unwrap();
+    let item_null = list.items.iter().find(|i| i.remap_id == r_null_eff).expect("NULL effective_at stays listed");
+    assert!(!item_null.can_share);
+    assert_eq!(item_null.reason.as_deref(), Some(share::ERR_DAMAGED));
+    let item_bad = list.items.iter().find(|i| i.remap_id == r_bad_type).expect("non-int effective_at stays listed");
+    assert!(!item_bad.can_share);
+    assert_eq!(item_bad.reason.as_deref(), Some(share::ERR_DAMAGED));
+
+    // 2. PUT on NULL or non-integer effective_at refuses with A4's damaged-data 422 (never treats NULL as 0).
+    for (rid, exp) in [(&r_null_eff, &item_null.expect), (&r_bad_type, &item_bad.expect)] {
+        match share::put(&w.conn, &w.acct, rid, Some(exp), &json!({"mode": "friends"}), T + 4).unwrap_err() {
+            share::ShareError::CannotShare(msg) => assert_eq!(msg, share::ERR_DAMAGED),
+            other => panic!("expected CannotShare(ERR_DAMAGED) for {rid}, got {other:?}"),
+        }
+    }
+
+    // 3. Stop on r_live succeeds even with unrelated corrupt remap rows: clears readers and rotates.
+    let stopped_live = share::stop(&w.conn, &w.acct, &r_live, T + 5).unwrap();
+    assert_eq!(stopped_live.state, "off");
+    assert_ne!(stopped_live.expect, live.expect);
+    let rem_readers: i64 = w
+        .conn
+        .query_row("SELECT count(*) FROM remap_share_reader WHERE remap_id = ?1", [&r_live], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rem_readers, 0, "Stop must clear readers despite unrelated corrupt projection");
+
+    // 4. Corrupt r_live itself, re-seed live share + reader, and verify Stop works both ON and OFF.
+    w.conn.execute("UPDATE remap SET effective_at = 'corrupt' WHERE id = ?1", [&r_live]).unwrap();
+    w.conn
+        .execute(
+            "UPDATE remap_share SET state = 'on', revision = 'rev-live-1', from_id = ?2, to_id = ?3, audience = '{\"mode\":\"friends\"}'
+             WHERE account_id = ?1 AND remap_id = ?4",
+            params![w.acct, w.kit, w.kb, r_live],
+        )
+        .unwrap();
+    w.conn
+        .execute(
+            "INSERT INTO remap_share_reader (account_id, remap_id, reader_id, accepted_at, draws, due_at, released_at)
+             VALUES (?1, ?2, ?3, ?4, '[0.5]', ?5, ?5)",
+            params![w.acct, r_live, uid(99), T + 6, T + 7],
+        )
+        .unwrap();
+
+    let stopped_corrupt_on = share::stop(&w.conn, &w.acct, &r_live, T + 8).unwrap();
+    assert_eq!(stopped_corrupt_on.state, "off");
+    assert_ne!(stopped_corrupt_on.expect, "rev-live-1");
+    assert!(!stopped_corrupt_on.can_share);
+    assert_eq!(stopped_corrupt_on.reason.as_deref(), Some(share::ERR_DAMAGED));
+    let rem_readers: i64 = w
+        .conn
+        .query_row("SELECT count(*) FROM remap_share_reader WHERE remap_id = ?1", [&r_live], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rem_readers, 0);
+
+    // Same with the switch OFF: Stop still clears readers and rotates.
+    {
+        let _off = share::disable_for_test();
+        w.conn
+            .execute(
+                "UPDATE remap_share SET state = 'on', revision = 'rev-live-2', from_id = ?2, to_id = ?3, audience = '{\"mode\":\"friends\"}'
+                 WHERE account_id = ?1 AND remap_id = ?4",
+                params![w.acct, w.kit, w.kb, r_live],
+            )
+            .unwrap();
+        w.conn
+            .execute(
+                "INSERT INTO remap_share_reader (account_id, remap_id, reader_id, accepted_at, draws, due_at, released_at)
+                 VALUES (?1, ?2, ?3, ?4, '[0.5]', ?5, ?5)",
+                params![w.acct, r_live, uid(99), T + 9, T + 10],
+            )
+            .unwrap();
+
+        let stopped_corrupt_off = share::stop(&w.conn, &w.acct, &r_live, T + 11).unwrap();
+        assert_eq!(stopped_corrupt_off.state, "off");
+        assert_ne!(stopped_corrupt_off.expect, "rev-live-2");
+        assert!(!stopped_corrupt_off.can_share);
+        assert_eq!(stopped_corrupt_off.reason.as_deref(), Some(share::ERR_SWITCHED_OFF));
+        let rem_readers: i64 = w
+            .conn
+            .query_row("SELECT count(*) FROM remap_share_reader WHERE remap_id = ?1", [&r_live], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rem_readers, 0, "Stop with switch off must clear readers even when target row is corrupt");
+    }
 }
