@@ -2,7 +2,10 @@ package garden.vayne.chorus.ui
 
 import garden.vayne.chorus.data.listedBeside
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -28,6 +31,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -36,20 +40,25 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import garden.vayne.chorus.data.Blobs
 import garden.vayne.chorus.data.ChatAttachment
+import garden.vayne.chorus.data.Front
 import garden.vayne.chorus.data.FrontSpan
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.JournalPresentation
 import garden.vayne.chorus.data.JournalPost
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.MemberCustomization
+import garden.vayne.chorus.data.Mode
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.ProfileApi
 import garden.vayne.chorus.data.ProfileBundle
 import garden.vayne.chorus.data.ProfileHighlights
 import garden.vayne.chorus.data.ProfileMetrics
 import garden.vayne.chorus.data.ProfilePresentation
+import garden.vayne.chorus.data.Subject
 import garden.vayne.chorus.data.Subsystems
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
@@ -93,6 +102,7 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
     var busy by remember(memberId) { mutableStateOf(false) }
     var removedHighlights by remember(memberId) { mutableStateOf<Set<String>>(emptySet()) }
     var subsystemOpen by remember(memberId) { mutableStateOf(false) }
+    var switchOpen by remember(memberId) { mutableStateOf(false) }
     // the status line under the name (IDENTITY §5.9), and "Set status": the state editor works for any member, fronting or not
     var statusOpen by rememberSaveable(memberId) { mutableStateOf(false) }
     val statuses = rememberStatusLines(chorus, model)
@@ -163,9 +173,28 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
             else runCatching { chorus.frontHistory() }.getOrNull()?.let(ProfileMetrics::spans) ?: model.frontSpans
     }
     val list = rememberLazyListState()
-    LazyColumn(Modifier.fillMaxSize().background(p.bg), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
+    val motion = rememberChorusMotion()
+    val density = LocalDensity.current
+    val bannerPx = with(density) { 128.dp.roundToPx() }
+    val collapsedBarPx = with(density) { 52.dp.roundToPx() }
+    val showCollapsedBar by remember { derivedStateOf {
+        list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > bannerPx
+    } }
+    val showPinnedTabs by remember { derivedStateOf {
+        val tabsItem = list.layoutInfo.visibleItemsInfo.find { it.key == "tabs" }
+        list.firstVisibleItemIndex > 2 || (tabsItem != null && tabsItem.offset <= collapsedBarPx)
+    } }
+    val counts = remember(model, memberId) { ProfilePresentation.counts(model, memberId) }
+    val frontStatus = remember(model, memberId) { ProfilePresentation.frontStatus(model, memberId) }
+    val canSwitch = !model.isPerson && !member.archived
+    val subject = remember(model, member) {
+        model.subject("member", member.id) ?: Subject("member", member.id, member.shownName, member.color, member.glyph, member.avatarBlob)
+    }
+    Box(Modifier.fillMaxSize().background(p.bg)) {
+    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "hero") {
             ProfileHero(member, chorus, closeLabel, onClose, writeLabel, onWrite, onMessage = if (canMessage) ({ message() }) else null, onEdit = { editing = true }, onStatus = { statusOpen = true },
+                onSwitch = if (canSwitch) ({ switchOpen = true }) else null, fronting = frontStatus != null,
                 subsystemLabel = if (model.isPerson) null else if (Subsystems.groupOf(model, memberId) != null) "Who’s inside"
                     else "Make a subsystem", onSubsystem = { subsystemOpen = true })
         }
@@ -173,7 +202,7 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
             ProfileDetails(member, model, spans, error, statuses[memberId], onTab = { tab = it }, onInside = { subsystemOpen = true }, onOpenProfile = onOpenProfile,
                 onRelationships = { relationshipsOpen = true })
         }
-        stickyHeader(key = "tabs") { ProfileTabRow(tab) { tab = it } }
+        item(key = "tabs") { ProfileTabRow(tab) { tab = it } }
         fun posts(shown: List<JournalPost>, empty: String, icon: Int) {
             if (shown.isEmpty()) item(key = "empty:$tab") {
                 ProfileEmpty(icon, empty, Modifier.animateItem())
@@ -237,25 +266,75 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
             }
         }
     }
+    Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+        AnimatedVisibility(showCollapsedBar,
+            enter = fadeIn(ChorusMotion.tween(motion, ChorusMotion.Quick)),
+            exit = fadeOut(ChorusMotion.tween(motion, ChorusMotion.Quick))) {
+            ProfileCollapsedBar(member.shownName, "${counts.posts} ${if (counts.posts == 1) "post" else "posts"}",
+                member.glyph, member.color, member.avatarBlob, closeLabel, onClose)
+        }
+        if (showPinnedTabs) ProfileTabRow(tab) { tab = it }
+    }
+    }
+    if (switchOpen && canSwitch) Drawer({ switchOpen = false }, "Fronting · ${member.shownName}") {
+        MenuRow("Switch in", R.drawable.ic_switch_arrows, "Make ${member.shownName} the only one fronting", enabled = !busy) {
+            switchOpen = false
+            write("Could not switch in.") { Front.tap(chorus, subject, Mode.Replace) }
+        }
+        if (frontStatus == null) MenuRow("Co-front", R.drawable.ic_user_plus, "Add ${member.shownName} alongside who’s fronting", enabled = !busy) {
+            switchOpen = false
+            write("Could not add to front.") { Front.tap(chorus, subject, Mode.Add) }
+        }
+        if (frontStatus != null) MenuRow("Leave front", R.drawable.ic_close, "Take ${member.shownName} out of front", enabled = !busy) {
+            switchOpen = false
+            write("Could not leave front.") { Front.tap(chorus, subject, Mode.Remove) }
+        }
+    }
     if (subsystemOpen) SubsystemSheet(chorus, model, member) { subsystemOpen = false }
     if (statusOpen) model.subject("member", member.id)?.let { MemberStatePage(chorus, model, it) { statusOpen = false } }
+}
+
+/** Sticky compact top bar shown once the profile banner scrolls off-screen. */
+@Composable
+internal fun ProfileCollapsedBar(name: String, subtitle: String?, glyph: String, color: String, avatarBlob: String?,
+    closeLabel: String, onClose: () -> Unit) {
+    val p = LocalChorusPalette.current
+    Column(Modifier.fillMaxWidth().background(p.surface)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            ChatIconButton(R.drawable.ic_back, "Back to $closeLabel", onClose)
+            Avatar(glyph, color, 28.dp, avatarBlob = avatarBlob, ring = false)
+            Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                Text(name, color = p.ink, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (subtitle != null) Text(subtitle, color = p.ink3, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+            }
+        }
+        HorizontalDivider(color = p.line, thickness = .5.dp)
+    }
 }
 
 /** Our member's hero: the shared [ProfileHeroFrame] with Post / Edit profile and the `⋯` menu. */
 @Composable
 private fun ProfileHero(member: Member, chorus: Chorus, closeLabel: String, onClose: () -> Unit,
-    writeLabel: String?, onWrite: () -> Unit, onMessage: (() -> Unit)?, onEdit: () -> Unit, onStatus: () -> Unit, subsystemLabel: String?, onSubsystem: () -> Unit) {
+    writeLabel: String?, onWrite: () -> Unit, onMessage: (() -> Unit)?, onEdit: () -> Unit, onStatus: () -> Unit,
+    onSwitch: (() -> Unit)?, fronting: Boolean, subsystemLabel: String?, onSubsystem: () -> Unit) {
     val p = LocalChorusPalette.current
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     ProfileHeroFrame(chorus, member.bannerBlob, member.color, member.glyph, member.avatarBlob, closeLabel, onClose,
         menuTitle = member.shownName, menu = { close ->
             MenuRow("Edit profile", R.drawable.ic_edit) { close(); onEdit() }
+            if (onSwitch != null) MenuRow(if (fronting) "Fronting · Switch / Leave" else "Switch in / Co-front", R.drawable.ic_switch_arrows) { close(); onSwitch() }
             if (!member.archived) MenuRow("Set status", R.drawable.ic_emoji) { close(); onStatus() }
             // Message takes the hero's first pill; the way into writing stays one tap away
             if (onMessage != null) MenuRow(writeLabel ?: "Post as ${member.shownName}", if (writeLabel == null) R.drawable.ic_edit else R.drawable.ic_journal) { close(); onWrite() }
             if (subsystemLabel != null) MenuRow(subsystemLabel, R.drawable.ic_layers) { close(); onSubsystem() }
             MenuRow("Copy name", R.drawable.ic_copy) { close(); clipboard.setText(androidx.compose.ui.text.AnnotatedString(member.shownName)) }
         }) {
+        if (onSwitch != null) Box(Modifier.size(34.dp).clip(CircleShape)
+            .background(if (fronting) p.accentSoft else p.surface2)
+            .clickable(onClickLabel = "Switch in or co-front ${member.shownName}", onClick = onSwitch),
+            contentAlignment = Alignment.Center) {
+            Icon(painterResource(R.drawable.ic_switch_arrows), null, Modifier.size(18.dp), tint = if (fronting) p.accent else p.ink)
+        }
         if (onMessage != null) ProfilePill("Message", R.drawable.ic_message, filled = true, description = "Message ${member.shownName}", onClick = onMessage)
         else ProfilePill(writeLabel ?: "Post", if (writeLabel == null) R.drawable.ic_edit else R.drawable.ic_journal,
             filled = true, description = if (writeLabel == null) "Post as ${member.shownName}" else "Open ${member.shownName}’s journal",
@@ -273,8 +352,12 @@ internal fun ProfileHeroFrame(chorus: Chorus, bannerBlob: String?, color: String
     actions: @Composable RowScope.() -> Unit) {
     val p = LocalChorusPalette.current
     var open by remember { mutableStateOf(false) }
+    var viewingBlob by remember { mutableStateOf<Pair<String, String>?>(null) }
     Box(Modifier.fillMaxWidth().height(184.dp)) {
-        ProfileBanner(bannerBlob, color, chorus, Modifier.fillMaxWidth().height(128.dp))
+        ProfileBanner(bannerBlob, color, chorus, Modifier.fillMaxWidth().height(128.dp)
+            .then(if (bannerBlob != null) Modifier.clickable(onClickLabel = "View banner full-screen") {
+                viewingBlob = bannerBlob to "Profile banner"
+            } else Modifier))
         HeroButton(R.drawable.ic_back, "Back to $closeLabel", onClose, Modifier.align(Alignment.TopStart).padding(12.dp))
         if (menu != null) Box(Modifier.align(Alignment.TopEnd).padding(12.dp)) {
             HeroButton(R.drawable.ic_more, "More profile options", { open = true })
@@ -283,11 +366,34 @@ internal fun ProfileHeroFrame(chorus: Chorus, bannerBlob: String?, color: String
             }
         }
         Box(Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 10.dp).size(92.dp)
-            .background(p.bg, CircleShape), contentAlignment = Alignment.Center) {
+            .background(p.bg, CircleShape)
+            .then(if (avatarBlob != null) Modifier.clip(CircleShape).clickable(onClickLabel = "View avatar full-screen") {
+                viewingBlob = avatarBlob to "Profile avatar"
+            } else Modifier), contentAlignment = Alignment.Center) {
             Avatar(glyph, color, 84.dp, avatarBlob = avatarBlob, ring = false)
         }
         Row(Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             content = actions)
+    }
+    viewingBlob?.let { (hash, label) -> ProfileImageViewer(hash, label, chorus) { viewingBlob = null } }
+}
+
+@Composable
+private fun ProfileImageViewer(hash: String, label: String, chorus: Chorus, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    val dev = chorus.device
+    val image by produceState<android.graphics.Bitmap?>(null, hash, dev?.session) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { Blobs.image(ctx, hash, dev, kind = "profile", maxPx = 2048, maxBytes = 10L * 1024 * 1024) }.getOrNull()
+        }
+    }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .94f)).clickable(onClick = onDismiss)) {
+            val bmp = image
+            if (bmp != null) Image(bmp.asImageBitmap(), label, Modifier.fillMaxSize().padding(16.dp), contentScale = ContentScale.Fit)
+            else CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
+            HeroButton(R.drawable.ic_close, "Close", onDismiss, Modifier.align(Alignment.TopEnd).padding(16.dp))
+        }
     }
 }
 
@@ -443,12 +549,12 @@ private fun ProfileChip(label: String, icon: Int? = null, onClick: (() -> Unit)?
 
 /** Sticky under-lined tabs; the line under the chosen tab grows in and the old one shrinks away. */
 @Composable
-private fun ProfileTabRow(selected: String, onSelect: (String) -> Unit) {
+internal fun ProfileTabRow(selected: String, tabs: List<String> = ProfileTabs, onSelect: (String) -> Unit) {
     val p = LocalChorusPalette.current
     val motion = rememberChorusMotion()
     Column(Modifier.fillMaxWidth().background(p.bg)) {
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
-            for (tab in ProfileTabs) {
+            for (tab in tabs) {
                 val chosen = tab == selected
                 val line by animateFloatAsState(if (chosen) 1f else 0f, ChorusMotion.tween(motion), label = "profile tab")
                 Column(Modifier.clickable(onClickLabel = "Show $tab") { onSelect(tab) }.padding(horizontal = 11.dp).width(IntrinsicSize.Max),

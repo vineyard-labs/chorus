@@ -1,10 +1,16 @@
 package garden.vayne.chorus.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -19,6 +25,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.text.TextStyle
@@ -42,7 +49,10 @@ import org.json.JSONObject
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
 internal fun FriendProfiles(chorus: Chorus, model: garden.vayne.chorus.data.Model, accountId: String, accountName: String, onClose: () -> Unit,
-    initialMember: String? = null, backEnabled: Boolean = true) {
+    initialMember: String? = null, backEnabled: Boolean = true,
+    onThread: ((String) -> Unit)? = null, onReply: ((garden.vayne.chorus.data.SharedPost) -> Unit)? = null,
+    onQuote: ((String) -> Unit)? = null, onOpenPost: ((String) -> Unit)? = null,
+    onProfile: ((String, String) -> Unit)? = null) {
     val p = LocalChorusPalette.current
     var memberId by rememberSaveable(accountId, initialMember) { mutableStateOf(initialMember) }
     var looked by remember(accountId) { mutableStateOf<String?>(null) }
@@ -107,7 +117,7 @@ internal fun FriendProfiles(chorus: Chorus, model: garden.vayne.chorus.data.Mode
                         finally { alertsBusy = false }
                     }
                 }
-            })
+            }, onThread = onThread, onReply = onReply, onQuote = onQuote, onOpenPost = onOpenPost, onProfile = onProfile)
         return
     }
     Column(Modifier.fillMaxSize().background(p.bg)) {
@@ -150,13 +160,18 @@ internal fun FriendProfiles(chorus: Chorus, model: garden.vayne.chorus.data.Mode
     }
 }
 
+private val FriendProfileTabs = listOf("Posts", "About")
+
 /** One of their members, on the profile every member has (owner, 2026-11-06): the shared hero with
  * Post alerts beside the avatar, name and pronouns, bio, then Posts (theirs we may read, top level)
  * and About (fields and relationships). */
 @Composable
 private fun FriendMemberProfile(chorus: Chorus, model: garden.vayne.chorus.data.Model, accountId: String, memberId: String,
     shownAccount: String, m: JSONObject?, missing: Boolean, error: String?, backLabel: String, onBack: () -> Unit,
-    alerts: String, alertsBusy: Boolean, onAlerts: () -> Unit) {
+    alerts: String, alertsBusy: Boolean, onAlerts: () -> Unit,
+    onThread: ((String) -> Unit)? = null, onReply: ((garden.vayne.chorus.data.SharedPost) -> Unit)? = null,
+    onQuote: ((String) -> Unit)? = null, onOpenPost: ((String) -> Unit)? = null,
+    onProfile: ((String, String) -> Unit)? = null) {
     val p = LocalChorusPalette.current
     fun JSONObject.text(key: String) = optString(key).takeIf { !isNull(key) && it.isNotBlank() }
     fun shown(x: JSONObject) = x.text("display_name") ?: x.text("name") ?: "Someone"
@@ -166,64 +181,98 @@ private fun FriendMemberProfile(chorus: Chorus, model: garden.vayne.chorus.data.
         value = try { PeopleApi.memberPosts(dev, accountId, memberId) }
             catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { emptyList() }
     }
-    Column(Modifier.fillMaxSize().background(p.bg).verticalScroll(rememberScrollState())) {
-        if (m == null) {
+    if (m == null) {
+        Column(Modifier.fillMaxSize().background(p.bg)) {
             SubpageBar(backLabel, null, onBack)
             error?.let { Text(it, color = p.danger, modifier = Modifier.padding(horizontal = 16.dp)) }
             if (missing) EmptyState(garden.vayne.chorus.designsystem.R.drawable.ic_eye_off, "Not shared with you")
             else LinearProgressIndicator(Modifier.fillMaxWidth(), color = p.accent, trackColor = p.surface3)
-            return@Column
         }
-        val color = m.text("color") ?: "#A09184"
-        ProfileHeroFrame(chorus, m.text("banner_blob"), color, m.text("sigil") ?: shown(m).take(1).uppercase(), m.text("avatar_blob"),
-            backLabel, onBack) {
-            // ask to hear when they post; their system says yes or no (D-106)
-            if (m.has("post_alerts")) ProfilePill(when (alerts) { "active" -> "Post alerts on"; "requested" -> "Requested · Cancel"; else -> "Get post alerts" },
-                garden.vayne.chorus.designsystem.R.drawable.ic_bell, filled = alerts == "active", onClick = { if (!alertsBusy) onAlerts() })
-        }
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(shown(m), color = tonesOf(color).name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-            // their handle (D-126), and the full name only when they shared it with us
-            m.text("handle")?.let { Text("@$it", color = p.ink2) }
-            val fullName = m.text("name")?.takeIf { m.text("display_name") != null && it != m.text("display_name") }
-            Text(listOfNotNull(fullName, m.text("pronouns"), shownAccount).joinToString(" · "), color = p.ink3)
-            if (alerts == "requested") Text("$shownAccount will see your request.", color = p.ink3, style = MaterialTheme.typography.bodySmall)
-            error?.let { Text(it, color = p.danger) }
-            m.text("description")?.let { Text(it, color = p.ink) }
-        }
-        TabRow(if (tab == "Posts") 0 else 1, containerColor = p.bg, contentColor = p.accent) {
-            for (name in listOf("Posts", "About")) Tab(selected = tab == name, onClick = { tab = name },
-                text = { Text(name, color = if (tab == name) p.ink else p.ink3) })
-        }
-        if (tab == "Posts") {
-            val shownPosts = posts
-            when {
-                shownPosts == null -> Text("Loading…", color = p.ink3, modifier = Modifier.padding(16.dp))
-                shownPosts.isEmpty() -> Text("No posts shared with you yet.", color = p.ink3, modifier = Modifier.padding(16.dp))
-                else -> for (post in shownPosts) {
-                    SharedPostPreview(post, shownAccount, chorus, model)
-                    HorizontalDivider(color = p.line, thickness = .5.dp)
+        return
+    }
+    val color = m.text("color") ?: "#A09184"
+    val glyph = m.text("sigil") ?: shown(m).take(1).uppercase()
+    val avatarBlob = m.text("avatar_blob")
+    val list = rememberLazyListState()
+    val motion = rememberChorusMotion()
+    val density = LocalDensity.current
+    val bannerPx = with(density) { 128.dp.roundToPx() }
+    val collapsedBarPx = with(density) { 52.dp.roundToPx() }
+    val showCollapsedBar by remember { derivedStateOf {
+        list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > bannerPx
+    } }
+    val showPinnedTabs by remember { derivedStateOf {
+        val tabsItem = list.layoutInfo.visibleItemsInfo.find { it.key == "tabs" }
+        list.firstVisibleItemIndex > 2 || (tabsItem != null && tabsItem.offset <= collapsedBarPx)
+    } }
+    val postCountSubtitle = posts?.let { "${it.size} ${if (it.size == 1) "post" else "posts"}" }
+    Box(Modifier.fillMaxSize().background(p.bg)) {
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
+            item(key = "hero") {
+                ProfileHeroFrame(chorus, m.text("banner_blob"), color, glyph, avatarBlob, backLabel, onBack) {
+                    // ask to hear when they post; their system says yes or no (D-106)
+                    if (m.has("post_alerts")) ProfilePill(when (alerts) { "active" -> "Post alerts on"; "requested" -> "Requested · Cancel"; else -> "Get post alerts" },
+                        garden.vayne.chorus.designsystem.R.drawable.ic_bell, filled = alerts == "active", onClick = { if (!alertsBusy) onAlerts() })
                 }
             }
-        } else Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            val fields = m.optJSONArray("fields") ?: JSONArray()
-            val birthday = m.text("birthday")
-            if (birthday != null || fields.length() > 0) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surface).padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                birthday?.let { FriendField("Birthday") { Text(garden.vayne.chorus.data.ProfilePresentation.birthday(it), color = p.ink) } }
-                for (i in 0 until fields.length()) {
-                    val f = fields.getJSONObject(i)
-                    FriendField(f.optString("name")) { FriendValue(f.optString("type"), f.opt("value")) }
+            item(key = "details") {
+                Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(shown(m), color = tonesOf(color).name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                    // their handle (D-126), and the full name only when they shared it with us
+                    m.text("handle")?.let { Text("@$it", color = p.ink2) }
+                    val fullName = m.text("name")?.takeIf { m.text("display_name") != null && it != m.text("display_name") }
+                    Text(listOfNotNull(fullName, m.text("pronouns"), shownAccount).joinToString(" · "), color = p.ink3)
+                    if (alerts == "requested") Text("$shownAccount will see your request.", color = p.ink3, style = MaterialTheme.typography.bodySmall)
+                    error?.let { Text(it, color = p.danger) }
+                    m.text("description")?.let { Text(it, color = p.ink) }
                 }
             }
-            val links = m.optJSONArray("relationships") ?: JSONArray()
-            if (links.length() > 0) Text("Relationships", color = p.ink, style = MaterialTheme.typography.titleMedium)
-            for (i in 0 until links.length()) {
-                val link = links.getJSONObject(i)
-                Text("${link.optString("type")} · ${shown(link.getJSONObject("target"))}" +
-                    (link.getJSONObject("target").text("handle")?.let { "  @$it" } ?: ""), color = p.ink)
-                link.text("note")?.let { Text(it, color = p.ink2) }
+            item(key = "tabs") { ProfileTabRow(tab, FriendProfileTabs) { tab = it } }
+            if (tab == "Posts") {
+                val shownPosts = posts
+                when {
+                    shownPosts == null -> item(key = "loading") { Text("Loading…", color = p.ink3, modifier = Modifier.padding(16.dp)) }
+                    shownPosts.isEmpty() -> item(key = "empty") { EmptyState(garden.vayne.chorus.designsystem.R.drawable.ic_journal, "No posts shared with you yet") }
+                    else -> items(shownPosts, key = { "post:${it.id}" }) { post ->
+                        SharedPostPreview(post, shownAccount, chorus, model,
+                            onThread = onThread?.let { open -> { open(it.id) } },
+                            onReply = onReply,
+                            onProfile = onProfile,
+                            onQuote = onQuote?.let { quote -> { quote(it.id) } },
+                            onOpenPost = onOpenPost ?: onThread)
+                        HorizontalDivider(color = p.line, thickness = .5.dp)
+                    }
+                }
+            } else item(key = "about") {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val fields = m.optJSONArray("fields") ?: JSONArray()
+                    val birthday = m.text("birthday")
+                    if (birthday != null || fields.length() > 0) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surface).padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        birthday?.let { FriendField("Birthday") { Text(garden.vayne.chorus.data.ProfilePresentation.birthday(it), color = p.ink) } }
+                        for (i in 0 until fields.length()) {
+                            val f = fields.getJSONObject(i)
+                            FriendField(f.optString("name")) { FriendValue(f.optString("type"), f.opt("value")) }
+                        }
+                    }
+                    val links = m.optJSONArray("relationships") ?: JSONArray()
+                    if (links.length() > 0) Text("Relationships", color = p.ink, style = MaterialTheme.typography.titleMedium)
+                    for (i in 0 until links.length()) {
+                        val link = links.getJSONObject(i)
+                        Text("${link.optString("type")} · ${shown(link.getJSONObject("target"))}" +
+                            (link.getJSONObject("target").text("handle")?.let { "  @$it" } ?: ""), color = p.ink)
+                        link.text("note")?.let { Text(it, color = p.ink2) }
+                    }
+                }
             }
+        }
+        Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+            AnimatedVisibility(showCollapsedBar,
+                enter = fadeIn(ChorusMotion.tween(motion, ChorusMotion.Quick)),
+                exit = fadeOut(ChorusMotion.tween(motion, ChorusMotion.Quick))) {
+                ProfileCollapsedBar(shown(m), postCountSubtitle, glyph, color, avatarBlob, backLabel, onBack)
+            }
+            if (showPinnedTabs) ProfileTabRow(tab, FriendProfileTabs) { tab = it }
         }
     }
 }

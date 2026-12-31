@@ -3,7 +3,9 @@ package garden.vayne.chorus.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -86,6 +88,20 @@ internal fun lineStyle(value: TextFieldValue): String {
     }
 }
 
+/** One glyph of a scrollable formatting row: comfortable 46x44 dp touch target, matching JournalFormatToolbar. */
+@Composable
+private fun FormatGlyph(icon: Int?, label: String, enabled: Boolean, on: Boolean = false, text: String? = null, onClick: () -> Unit) {
+    val p = LocalChorusPalette.current
+    val tint = if (!enabled) p.ink3.copy(alpha = .5f) else if (on) p.accent else p.ink2
+    Box(Modifier.size(width = 46.dp, height = 44.dp).clip(RoundedCornerShape(10.dp))
+        .background(if (on) p.accentSoft else androidx.compose.ui.graphics.Color.Transparent)
+        .clickable(enabled, role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = label; selected = on }, contentAlignment = Alignment.Center) {
+        if (icon != null) Glyph(icon, tint, 22.dp)
+        else Text(text.orEmpty(), color = tint, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
 /**
  * F6.2's first toolbar row: T opens the Formatting drawer; B I S, headings, lists, quote, code,
  * link and spoiler act on the selection. [headings] adds H1/H2 (posts and entries, D-134).
@@ -95,31 +111,34 @@ internal fun ComposerFormatRow(value: TextFieldValue, enabled: Boolean, headings
     onLink: () -> Unit, onChange: (TextFieldValue) -> Unit) {
     val ready = enabled && value.composition == null
     val style = lineStyle(value)
-    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-        ToolGlyph(R.drawable.ic_type, "Formatting", enabled, onClick = onStyles)
-        ToolGlyph(R.drawable.ic_format_bold, "Bold", ready, EditorFormatting.active(value, "**")) { onChange(EditorFormatting.inline(value, "**")) }
-        ToolGlyph(R.drawable.ic_format_italic, "Italic", ready, EditorFormatting.active(value, "_")) { onChange(EditorFormatting.inline(value, "_")) }
-        ToolGlyph(R.drawable.ic_format_strike, "Strikethrough", ready, EditorFormatting.active(value, "~~")) { onChange(EditorFormatting.inline(value, "~~")) }
-        if (headings) ToolGlyph(null, "Heading", ready, style == "heading1" || style == "heading2", text = "H") {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        FormatGlyph(R.drawable.ic_type, "Formatting", enabled, onClick = onStyles)
+        FormatGlyph(R.drawable.ic_format_bold, "Bold", ready, EditorFormatting.active(value, "**")) { onChange(EditorFormatting.inline(value, "**")) }
+        FormatGlyph(R.drawable.ic_format_italic, "Italic", ready, EditorFormatting.active(value, "_")) { onChange(EditorFormatting.inline(value, "_")) }
+        FormatGlyph(R.drawable.ic_format_strike, "Strikethrough", ready, EditorFormatting.active(value, "~~")) { onChange(EditorFormatting.inline(value, "~~")) }
+        if (headings) FormatGlyph(null, "Heading", ready, style == "heading1" || style == "heading2", text = "H") {
             // H cycles body → H1 → H2 → body
             onChange(EditorFormatting.style(value, when (style) { "heading1" -> "heading2"; "heading2" -> ""; else -> "heading1" }))
         }
-        ToolGlyph(R.drawable.ic_format_list_ul, "Bullets", ready) { onChange(EditorFormatting.lines(value, "• ")) }
-        ToolGlyph(R.drawable.ic_format_list_ol, "Numbers", ready) { onChange(EditorFormatting.lines(value, "", numbered = true)) }
-        ToolGlyph(R.drawable.ic_format_quote, "Quote", ready, style == "quote") { onChange(EditorFormatting.style(value, if (style == "quote") "" else "quote")) }
-        ToolGlyph(R.drawable.ic_format_code, "Code", ready, EditorFormatting.active(value, "`")) { onChange(EditorFormatting.inline(value, "`")) }
-        ToolGlyph(R.drawable.ic_link, "Link", ready, onClick = onLink)
-        ToolGlyph(R.drawable.ic_format_eye_off, "Spoiler", ready, EditorFormatting.active(value, "||")) { onChange(EditorFormatting.inline(value, "||")) }
+        FormatGlyph(R.drawable.ic_format_list_ul, "Bullets", ready) { onChange(EditorFormatting.lines(value, "• ")) }
+        FormatGlyph(R.drawable.ic_format_list_ol, "Numbers", ready) { onChange(EditorFormatting.lines(value, "", numbered = true)) }
+        FormatGlyph(R.drawable.ic_format_quote, "Quote", ready, style == "quote") { onChange(EditorFormatting.style(value, if (style == "quote") "" else "quote")) }
+        FormatGlyph(R.drawable.ic_format_code, "Code", ready, EditorFormatting.active(value, "`")) { onChange(EditorFormatting.inline(value, "`")) }
+        FormatGlyph(R.drawable.ic_link, "Link", ready, onClick = onLink)
+        FormatGlyph(R.drawable.ic_format_eye_off, "Spoiler", ready, EditorFormatting.active(value, "||")) { onChange(EditorFormatting.inline(value, "||")) }
     }
 }
 
 /** F6.2's second toolbar row: what goes with the words, one tap each, and the word count. */
 @Composable
 internal fun ComposerActionRow(enabled: Boolean, poll: Boolean, cw: Boolean, tags: Boolean, words: Int,
-    onImage: () -> Unit, onCamera: () -> Unit, onPoll: () -> Unit, onEmoji: () -> Unit, onCw: () -> Unit, onTags: () -> Unit) {
+    onImage: () -> Unit, onCamera: () -> Unit, onPoll: () -> Unit, onEmoji: () -> Unit, onCw: () -> Unit, onTags: () -> Unit,
+    onFile: (() -> Unit)? = null) {
     val p = LocalChorusPalette.current
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        ToolGlyph(R.drawable.ic_image, "Photos and files", enabled, onClick = onImage)
+        ToolGlyph(R.drawable.ic_image, "Photos and videos", enabled, onClick = onImage)
+        if (onFile != null) ToolGlyph(R.drawable.ic_file, "Attach file", enabled, onClick = onFile)
         ToolGlyph(R.drawable.ic_camera, "Camera", enabled, onClick = onCamera)
         ToolGlyph(R.drawable.ic_poll, "Poll", enabled, poll, onClick = onPoll)
         ToolGlyph(R.drawable.ic_emoji, "Emoji", enabled, onClick = onEmoji)

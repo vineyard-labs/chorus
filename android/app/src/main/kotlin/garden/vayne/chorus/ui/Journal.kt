@@ -8,10 +8,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -41,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -133,7 +137,7 @@ fun Journal(chorus: Chorus, model: Model, externalReplyPost: garden.vayne.chorus
     }
 }
 
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.chorus.data.JournalDraftSession,
     externalReplyPost: garden.vayne.chorus.data.ReplyLaunch?, onExternalReplyConsumed: () -> Unit, externalOpenPost: String?,
@@ -202,7 +206,11 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
     val actions = rememberCoroutineScope()
     val ctx = LocalContext.current
     var attachments by field({ it.files.map { file -> file.pending() } }) { copy(files = it.map { file -> file.durable() }) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        for (uri in uris) try { attachments = attachments + PendingAttachment.of(ctx, uri) }
+        catch (e: Exception) { error = "Could not attach this photo: ${e.message}" }
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         for (uri in uris) try { attachments = attachments + PendingAttachment.of(ctx, uri) }
         catch (e: Exception) { error = "Could not attach this file: ${e.message}" }
     }
@@ -308,7 +316,9 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         }
     }
 
-    val feedListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val systemListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val entriesListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val feedListState = if (journalTab == "entries") entriesListState else systemListState
     // other accounts' replies and hearts on our posts, for our own cards' counts (D-127)
     LaunchedEffect(chorus.device?.session, model.posts.size) {
         val dev = chorus.device ?: return@LaunchedEffect
@@ -321,7 +331,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
     var announced by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var newPosts by remember { mutableStateOf(false) }
     // read before the list measures an inserted post, so it says where the reader was
-    val atTop by remember { androidx.compose.runtime.derivedStateOf {
+    val atTop by remember(feedListState) { androidx.compose.runtime.derivedStateOf {
         feedListState.firstVisibleItemIndex == 0 && feedListState.firstVisibleItemScrollOffset < 48 } }
     // a post's stage (F8.5) covers the Journal, as a chat's covers the chat
     var stagingPost by rememberSaveable { mutableStateOf<String?>(null) }
@@ -350,7 +360,15 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
     if (shown.startsWith("friend:")) {
         val (account, member) = shown.substringAfter(":").split(' ').let { it[0] to it.getOrElse(1) { "" } }
         FriendProfiles(chorus, model, account, "", onClose = { if (shown == route) friendProfile = null },
-            initialMember = member.ifEmpty { null }, backEnabled = active && shown == route)
+            initialMember = member.ifEmpty { null }, backEnabled = active && shown == route,
+            onThread = { friendProfile = null; threadPostId = it },
+            onReply = { post ->
+                friendProfile = null
+                launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, chorus.device?.accountId, liveBuckets))
+            },
+            onQuote = { friendProfile = null; launchDraft("quote", it) },
+            onOpenPost = { friendProfile = null; threadPostId = it },
+            onProfile = openFriend)
         return@ChorusScene
     }
     if (shown.startsWith("profile:")) {
@@ -373,6 +391,18 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         }
         BackHandler(active && shown == route) { back() }
         JournalThread(chorus, model, id, onClose = back, onReply = { launchReply(it) },
+            onExpandReply = { target, prefill ->
+                if (prefill.isNotBlank() && !draftState.draft.occupied) {
+                    session.edit {
+                        copy(reply = target.postId, quote = null,
+                            audience = target.audience.mode, buckets = target.audience.buckets,
+                            replyAccount = target.accountId,
+                            body = prefill, selectionStart = prefill.length, selectionEnd = prefill.length,
+                            editing = true, authors = author?.id?.let(::listOf) ?: authors)
+                    }
+                    profileId = null; threadPostId = null; section = "timeline"
+                } else launchReply(target)
+            },
             replyAuthor = author, replyAuthors = mine, onPickAuthor = { if (!draftState.draft.occupied) selectedAuthors = listOf(it) else error = "Open your draft to change its authors." },
             onQuote = { launchDraft("quote", it.id) },
             onOpenPost = { next -> threadBack = (threadStack + id).joinToString("\n"); threadPostId = next },
@@ -545,7 +575,9 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
                 }
                 ComposerActionRow(!busy, pollOn, cwOpen || cw.isNotBlank(), editorOptions || tags.isNotBlank() || mood.isNotBlank(),
                     body.trim().split(Regex("\\s+")).count { it.isNotBlank() },
-                    onImage = { picker.launch("*/*") }, onCamera = { shootCamera() },
+                    onImage = { mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+                    onFile = { filePicker.launch("*/*") },
+                    onCamera = { shootCamera() },
                     onPoll = { pollOn = !pollOn }, onEmoji = { emojiOpen = true },
                     onCw = { if (cw.isNotBlank() || cwOpen) { cw = ""; cwOpen = false } else cwOpen = true },
                     onTags = { editorOptions = !editorOptions })
@@ -567,12 +599,17 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         JournalLists(chorus, model, selectedListId, onSelect = { selectedListId = it },
             onTimeline = { section = "timeline" },
             onReply = { launchOwnReply(it) },
-            onThread = { threadPostId = it })
+            onThread = { threadPostId = it },
+            onQuote = { launchDraft("quote", it.id) },
+            onOpenPost = { threadPostId = it },
+            onProfile = { profileId = it })
         return@ChorusScene
     }
     if (shown == "feeds") {
         JournalFeeds(chorus, model, onTimeline = { section = "timeline" }, onThread = { threadPostId = it }, onProfile = openFriend,
-            onLists = { section = "lists" }, onOpenTab = { chosenTab = it; section = "timeline" }, backEnabled = active && shown == route)
+            onLists = { section = "lists" }, onOpenTab = { chosenTab = it; section = "timeline" }, backEnabled = active && shown == route,
+            onReply = { post -> launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, chorus.device?.accountId, liveBuckets)) },
+            onQuote = { launchDraft("quote", it) }, onOpenPost = { threadPostId = it })
         return@ChorusScene
     }
     if (shown == "board") {
@@ -586,7 +623,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         BackHandler(active && shown == route) { section = "timeline" }
         JournalSaved(chorus, model, onBack = { section = "timeline" }, onReply = { launchOwnReply(it) },
             onThread = { threadPostId = it }, onQuote = { launchDraft("quote", it.id) },
-            onProfile = { profileId = it })
+            onProfile = { profileId = it }, onSearch = { onSearch("Saved") })
         return@ChorusScene
     }
 
@@ -619,14 +656,52 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         } else newPosts = true
     }
     LaunchedEffect(feedListState.firstVisibleItemIndex) { if (feedListState.firstVisibleItemIndex == 0) newPosts = false }
+    val journalTabs = tabIds.map { id -> id to (feedRowList.find { it.id == id }?.name ?: id) }
+    val selectedTabIndex = journalTabs.indexOfFirst { it.first == journalTab }.coerceAtLeast(0)
+    val pagerState = rememberPagerState(initialPage = selectedTabIndex) { journalTabs.size }
+    val scrollToTopTicks = remember { mutableStateMapOf<String, Int>() }
+    var authorMenu by remember { mutableStateOf(false) }
+    var timelineRefreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(pagerState.currentPage, journalTabs) {
+        val current = journalTabs.getOrNull(pagerState.currentPage)?.first
+        if (current != null && current != chosenTab) chosenTab = current
+    }
+    LaunchedEffect(selectedTabIndex, journalTabs.size) {
+        if (selectedTabIndex in journalTabs.indices && pagerState.currentPage != selectedTabIndex) {
+            if (motion) pagerState.animateScrollToPage(selectedTabIndex) else pagerState.scrollToPage(selectedTabIndex)
+        }
+    }
     Column(Modifier.fillMaxSize().background(p.bg)) {
         Row(Modifier.fillMaxWidth().background(p.surface).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            author?.let { member -> Box(Modifier.clickable(enabled = model.isPerson, onClickLabel = "My profile") { profileId = member.id }) { ChatAvatar(member, 36.dp) } }
-            Column(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 6.dp)) {
-                Text("Journal", style = MaterialTheme.typography.titleMedium.copy(fontSize = 20.sp, lineHeight = 26.sp), color = p.ink)
-                // offline shows in the connection banner (F2.5)
-                author?.let { Text("Posting as ${it.shownName}", color = p.ink3,
-                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(enabled = author != null,
+                onClickLabel = if (model.isPerson) "My profile" else "Choose who is posting or open profile") {
+                val member = author ?: return@clickable
+                if (model.isPerson) profileId = member.id else authorMenu = true
+            }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                author?.let { member -> ChatAvatar(member, 36.dp) }
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                    Text("Journal", style = MaterialTheme.typography.titleMedium.copy(fontSize = 20.sp, lineHeight = 26.sp), color = p.ink)
+                    // offline shows in the connection banner (F2.5)
+                    author?.let {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Posting as ${it.shownName}", color = p.ink3,
+                                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false))
+                            if (!model.isPerson && mine.size > 1) Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_chevron_down),
+                                null, Modifier.size(14.dp), tint = p.ink3)
+                        }
+                    }
+                }
+            }
+            if (!model.isPerson && author != null) MenuDrawer(authorMenu, { authorMenu = false }, "Posting as") {
+                MenuRow("Open ${author.shownName}’s profile", leading = { ChatAvatar(author, 28.dp) }) {
+                    authorMenu = false; profileId = author.id
+                }
+                for (member in mine) MenuRow(member.shownName, subtitle = member.pronouns, selected = member.id == author.id,
+                    leading = { ChatAvatar(member, 32.dp) }) {
+                    authorMenu = false
+                    session.edit { copy(authorHint = member.id, authors = if (!occupied) listOf(member.id) else authors) }
+                }
             }
             ChatIconButton(R.drawable.ic_hash, "Feeds") { section = "feeds" }
             ChatIconButton(R.drawable.ic_search, "Search Journal") { onSearch("Posts") }
@@ -641,44 +716,82 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
                 MenuRow("Lists", R.drawable.ic_folder) { feedMenu = false; section = "lists" }
             }
         }
-        val journalTabs = tabIds.map { id -> id to (feedRowList.find { it.id == id }?.name ?: id) }
-        // many pins scroll sideways under the same underline
-        Box(Modifier.fillMaxWidth().then(if (journalTabs.size > 3) Modifier.horizontalScroll(rememberScrollState()) else Modifier)) {
-            UnderlineTabs(journalTabs.map { it.second to 0 }, journalTabs.indexOfFirst { it.first == journalTab }.coerceAtLeast(0)) { chosenTab = journalTabs[it].first }
+        // many pins scroll sideways under the same underline; Column keeps the hairline beneath the tabs
+        Column(Modifier.fillMaxWidth().then(if (journalTabs.size > 3) Modifier.horizontalScroll(rememberScrollState()) else Modifier)) {
+            UnderlineTabs(journalTabs.map { it.second to 0 }, selectedTabIndex) { idx ->
+                val tappedId = journalTabs[idx].first
+                if (tappedId == journalTab) {
+                    scrollToTopTicks[tappedId] = (scrollToTopTicks[tappedId] ?: 0) + 1
+                    if (tappedId == "system" || tappedId == "entries") {
+                        actions.launch {
+                            val targetState = if (tappedId == "entries") entriesListState else systemListState
+                            if (motion) targetState.animateScrollToItem(0) else targetState.scrollToItem(0)
+                            newPosts = false
+                        }
+                    }
+                } else {
+                    chosenTab = tappedId
+                    actions.launch { if (motion) pagerState.animateScrollToPage(idx) else pagerState.scrollToPage(idx) }
+                }
+            }
         }
         Box(Modifier.weight(1f)) {
-        val customFeed = feedRowList.find { it.id == journalTab && !it.builtIn }?.feed
-        if (customFeed != null) FeedPosts(chorus, model, customFeed, onThread = { threadPostId = it }, onProfile = openFriend)
-        else if (journalTab == "friends") JournalFriends(chorus, model, onThread = { threadPostId = it }, onProfile = openFriend, onReply = { post ->
-            launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, chorus.device?.accountId, liveBuckets))
-        }, onQuote = { launchDraft("quote", it) }) else LazyColumn(Modifier.fillMaxSize(), state = feedListState, contentPadding = PaddingValues(bottom = 80.dp)) {
-        if (shownEvents.isEmpty()) item {
-            EmptyState(if (journalTab == "entries") R.drawable.ic_book else R.drawable.ic_journal, "Nothing yet")
-        }
-        for (event in shownEvents) item(key = "${if (event.post == null) "switch" else "post"}:${event.id}") {
-            Column(Modifier.animateItem(fadeInSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Gentle) else null,
-                placementSpec = if (motion) ChorusMotion.settle() else null,
-                fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)) {
-            if (event.post != null) JournalPostCard(event.post, model, chorus,
-                onReply = { launchReply(garden.vayne.chorus.data.ReplyLaunch.forOwn(it, liveBuckets)) },
-                onThread = { threadPostId = it.id },
-                onQuote = { launchDraft("quote", it.id) },
-                onOpenPost = { threadPostId = it },
-                onProfile = { profileId = it })
-            // a switch is a quiet marker in the timeline, aligned with the post avatars; a hairline
-            // runs on after it so it never reads as a post
-            else Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) { ChatIcon(R.drawable.ic_switch_arrows, tint = p.ink3) }
-                Text(event.switchLabel.orEmpty() + " · " + compactAgo(event.at), color = p.ink3,
-                    style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false))
-                Box(Modifier.weight(1f).height(1.dp).background(p.line))
+        val currentCustomFeed = feedRowList.find { it.id == journalTab && !it.builtIn }?.feed
+        HorizontalPager(state = pagerState, key = { journalTabs[it].first }, beyondViewportPageCount = 1, modifier = Modifier.fillMaxSize()) { pageIndex ->
+            val pageTabId = journalTabs[pageIndex].first
+            val customFeed = feedRowList.find { it.id == pageTabId && !it.builtIn }?.feed
+            when {
+                customFeed != null -> FeedPosts(chorus, model, customFeed, onThread = { threadPostId = it }, onProfile = openFriend,
+                    onReply = { post -> launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, chorus.device?.accountId, liveBuckets)) },
+                    onQuote = { launchDraft("quote", it) }, onOpenPost = { threadPostId = it },
+                    scrollToTopTick = scrollToTopTicks[pageTabId] ?: 0)
+                pageTabId == "friends" -> JournalFriends(chorus, model, onThread = { threadPostId = it }, onProfile = openFriend, onReply = { post ->
+                    launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, chorus.device?.accountId, liveBuckets))
+                }, onQuote = { launchDraft("quote", it) }, scrollToTopTick = scrollToTopTicks[pageTabId] ?: 0)
+                else -> {
+                    val pageEvents = events.filter { pageTabId != "entries" || it.post?.kind == "entry" }
+                    val pageListState = if (pageTabId == "entries") entriesListState else systemListState
+                    androidx.compose.material3.pulltorefresh.PullToRefreshBox(timelineRefreshing, {
+                        timelineRefreshing = true
+                        actions.launch {
+                            try {
+                                chorus.syncOnce()
+                                chorus.device?.let { dev -> runCatching { garden.vayne.chorus.data.JournalActivityApi.refresh(dev) } }
+                            } finally { timelineRefreshing = false }
+                        }
+                    }, Modifier.fillMaxSize()) {
+                        LazyColumn(Modifier.fillMaxSize(), state = pageListState, contentPadding = PaddingValues(bottom = 80.dp)) {
+                            if (pageEvents.isEmpty()) item {
+                                EmptyState(if (pageTabId == "entries") R.drawable.ic_book else R.drawable.ic_journal, "Nothing yet")
+                            }
+                            for (event in pageEvents) item(key = "${if (event.post == null) "switch" else "post"}:${event.id}") {
+                                Column(Modifier.animateItem(fadeInSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Gentle) else null,
+                                    placementSpec = if (motion) ChorusMotion.settle() else null,
+                                    fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)) {
+                                    if (event.post != null) JournalPostCard(event.post, model, chorus,
+                                        onReply = { launchReply(garden.vayne.chorus.data.ReplyLaunch.forOwn(it, liveBuckets)) },
+                                        onThread = { threadPostId = it.id },
+                                        onQuote = { launchDraft("quote", it.id) },
+                                        onOpenPost = { threadPostId = it },
+                                        onProfile = { profileId = it })
+                                    // a switch is a quiet marker in the timeline, aligned with the post avatars; a hairline
+                                    // runs on after it so it never reads as a post
+                                    else Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) { ChatIcon(R.drawable.ic_switch_arrows, tint = p.ink3) }
+                                        Text(event.switchLabel.orEmpty() + " · " + compactAgo(event.at), color = p.ink3,
+                                            style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false))
+                                        Box(Modifier.weight(1f).height(1.dp).background(p.line))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            }
         }
-        }
-        NewPostsPill(newPosts && journalTab != "friends" && customFeed == null, motion, Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) {
+        NewPostsPill(newPosts && journalTab != "friends" && currentCustomFeed == null, motion, Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) {
             actions.launch {
                 if (motion) feedListState.animateScrollToItem(0) else feedListState.scrollToItem(0)
                 newPosts = false
@@ -788,7 +901,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
             Box(Modifier.size(if (full) 48.dp else 40.dp).clip(CircleShape).clickable(enabled = onProfile != null) {
                 if (authors.size > 1) authorsOpen = true else authors.firstOrNull()?.let { onProfile?.invoke(it) }
             }, contentAlignment = Alignment.TopCenter) {
-                authors.firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 40.dp) }
+                authors.firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, if (full) 48.dp else 40.dp) }
             }
             MenuDrawer(authorsOpen, { authorsOpen = false }, if (post.authors.size > 1) "Written together" else "Open a profile", "Open a profile".takeIf { post.authors.size > 1 }) {
                 for (id in authors) model.member(id)?.let { member -> MenuRow(member.shownName, subtitle = member.pronouns,
@@ -849,7 +962,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
                 style = MaterialTheme.typography.bodySmall)
         }
         // a content warning hides what it warns about, not the row
-        if (showActions) JournalPostActions(post, model, chorus, onReply = { (onThread ?: onReply)(post) }, onQuote = onQuote, thread = thread)
+        if (showActions) JournalPostActions(post, model, chorus, onReply = { onReply(post) }, onQuote = onQuote, thread = thread)
     }
     if (audienceOpen) JournalAudienceDialog(post, model, chorus, onDismiss = { audienceOpen = false })
     if (postEditing) PostEditDialog(post, chorus) { postEditing = false }
@@ -868,19 +981,24 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
 @Composable
 internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose: () -> Unit,
     onReply: (garden.vayne.chorus.data.ReplyLaunch) -> Unit,
+    onExpandReply: ((garden.vayne.chorus.data.ReplyLaunch, String) -> Unit)? = null,
     replyAuthor: Member? = null, replyAuthors: List<Member> = emptyList(), onPickAuthor: ((String) -> Unit)? = null,
     onQuote: ((JournalPost) -> Unit)? = null, onOpenPost: ((String) -> Unit)? = null,
     /** Opens another account's member profile (account, member) when it is shared with us. */
     onProfile: ((String, String) -> Unit)? = null) {
     val p = LocalChorusPalette.current
+    val scope = rememberCoroutineScope()
     var historyOpen by remember(postId) { mutableStateOf(false) }
     var threadMenu by remember(postId) { mutableStateOf(false) }
+    var likesOpen by remember(postId) { mutableStateOf(false) }
+    var repostsOpen by remember(postId) { mutableStateOf(false) }
     if (historyOpen) PostHistoryDialog(postId, chorus) { historyOpen = false }
     val motion = rememberChorusMotion()
     var remote by remember(postId) { mutableStateOf<PostDetail?>(null) }
     var error by remember(postId) { mutableStateOf<String?>(null) }
     var refresh by remember(postId) { mutableStateOf(0) }
     var refreshing by remember(postId) { mutableStateOf(false) }
+    val knownFollows by garden.vayne.chorus.data.PeopleApi.knownFollows.collectAsState()
     val local = PostThreads.ownReplies(model, postId)
     LaunchedEffect(postId, chorus.device?.session, refresh) {
         val dev = chorus.device ?: return@LaunchedEffect
@@ -938,7 +1056,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                     placementSpec = if (motion) ChorusMotion.settle() else null, fadeOutSpec = null)) {
                     // own parents keep every action, as own replies do
                     val own = model.posts.find { it.id == parent.id }
-                    if (own != null) JournalPostCard(own, model, chorus, onReply = { open(it.id) }, onThread = { open(it.id) },
+                    if (own != null) JournalPostCard(own, model, chorus, onReply = { onReply(garden.vayne.chorus.data.ReplyLaunch.forOwn(it, liveBuckets)) }, onThread = { open(it.id) },
                         onQuote = onQuote, onOpenPost = open, lineAbove = i > 0, inThread = true, quoted = parent.quoted, thread = remote,
                         lineBelow = true, wide = true, divider = false)
                     else ThreadReplyCard(parent, chorus, model, replyAuthor?.id, onOpen = { open(parent.id) },
@@ -955,7 +1073,8 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
             }
             if (focused != null) item(key = "detail:$postId") {
                 val hearts = ReactionCounts.countsOf(chips, PostReactions.HEART).size
-                val reposts = JournalSocial.reposts(model.posts, postId).size
+                val repostList = JournalSocial.reposts(model.posts, postId)
+                val reposts = repostList.size
                 val at = Date(focused.occurredAt)
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
                     Text(listOfNotNull(DateFormat.getTimeInstance(DateFormat.SHORT).format(at),
@@ -970,11 +1089,13 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                         HorizontalDivider(color = p.line, thickness = .5.dp)
                         Row(Modifier.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                             if (replies.isNotEmpty()) DetailStat(replies.size, if (replies.size == 1) "reply" else "replies")
-                            if (reposts > 0) DetailStat(reposts, if (reposts == 1) "repost" else "reposts")
+                            if (reposts > 0) DetailStat(reposts, if (reposts == 1) "repost" else "reposts",
+                                onClick = { repostsOpen = true })
                             // tap to list them under the post
                             if (quotes.isNotEmpty()) DetailStat(quotes.size, if (quotes.size == 1) "quote" else "quotes",
                                 onClick = { showQuotes = true })
-                            if (hearts > 0) DetailStat(hearts, if (hearts == 1) "like" else "likes")
+                            if (hearts > 0) DetailStat(hearts, if (hearts == 1) "like" else "likes",
+                                onClick = { likesOpen = true })
                         }
                     }
                     if (!sticky) {
@@ -1005,7 +1126,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                     placementSpec = if (motion) ChorusMotion.settle() else null, fadeOutSpec = null)) {
                     // own replies keep the whole action row; others' open as their own thread
                     val own = model.posts.find { it.id == reply.id }
-                    if (own != null) JournalPostCard(own, model, chorus, onReply = { open(it.id) }, onThread = { open(it.id) },
+                    if (own != null) JournalPostCard(own, model, chorus, onReply = { onReply(garden.vayne.chorus.data.ReplyLaunch.forOwn(it, liveBuckets)) }, onThread = { open(it.id) },
                         onQuote = onQuote, onOpenPost = open, inThread = listed === replies, quoted = reply.quoted, thread = remote)
                     else ThreadReplyCard(reply, chorus, model, replyAuthor?.id, onOpen = { open(reply.id) }, onOpenPost = open,
                         onProfile = onProfile, onQuote = onQuote)
@@ -1015,8 +1136,79 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
         }
         HorizontalDivider(color = p.line)
         // a long read keeps comment, repost, like, save and share under the thumb (F6.12)
-        if (sticky && focused != null) Box(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding()) { actionRow(focused) }
-        else JournalReplyBar(replyAuthor, replyAuthors, onPickAuthor, enabled = replyLaunch != null, onReply = startReply)
+        if (sticky && focused != null) Box(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding().padding(horizontal = 20.dp)) { actionRow(focused) }
+        else {
+            val replyWarning = replyLaunch?.let { target ->
+                garden.vayne.chorus.data.ProfileAudience.replyVisibilityWarning(
+                    audience = target.audience,
+                    ownAccountId = chorus.device?.accountId,
+                    targetAccountId = target.accountId,
+                    follows = knownFollows?.takeIf { it.first == chorus.device?.accountId }?.second,
+                    bucketAssignments = model.bucketAssignments,
+                    liveBuckets = liveBuckets,
+                )
+            }
+            var quickText by rememberSaveable(postId) { mutableStateOf("") }
+            var quickBusy by remember(postId) { mutableStateOf(false) }
+            var quickError by remember(postId) { mutableStateOf<String?>(null) }
+            JournalReplyBar(
+                author = replyAuthor,
+                authors = replyAuthors,
+                onPick = onPickAuthor,
+                text = quickText,
+                onTextChange = { quickText = it; quickError = null },
+                enabled = replyLaunch != null && !quickBusy,
+                busy = quickBusy,
+                warning = replyWarning,
+                error = quickError,
+                onSend = {
+                    val target = replyLaunch ?: return@JournalReplyBar
+                    val dev = chorus.device ?: return@JournalReplyBar
+                    val speaker = replyAuthor ?: return@JournalReplyBar
+                    val trimmed = quickText.trim()
+                    if (trimmed.isEmpty() || quickBusy) return@JournalReplyBar
+                    quickBusy = true; quickError = null
+                    scope.launch {
+                        try {
+                            val live = chorus.model.value
+                            val payload = PostCompose.payload(live, dev.accountId, "note", speaker.id, trimmed,
+                                "", "", target.audience.mode, "", "", replyTo = target.postId,
+                                bucketIds = target.audience.buckets, authorIds = listOf(speaker.id))
+                            chorus.create("post.create", chorus.newId(), payload, scope = "account:${dev.accountId}")
+                            quickText = ""
+                            refresh++
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) { quickError = e.message ?: "Could not send reply. Try again." }
+                        finally { quickBusy = false }
+                    }
+                },
+                onExpand = {
+                    val target = replyLaunch ?: return@JournalReplyBar
+                    val draftText = quickText
+                    quickText = ""
+                    onExpandReply?.invoke(target, draftText) ?: onReply(target)
+                },
+            )
+        }
+    }
+    val heartCounts = ReactionCounts.countsOf(chips, PostReactions.HEART)
+    MenuDrawer(likesOpen, { likesOpen = false }, "Likes",
+        "${heartCounts.size} ${if (heartCounts.size == 1) "like" else "likes"}") {
+        for (c in heartCounts) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(PostReactions.HEART, fontSize = 20.sp)
+            Text(ReactionCounts.name(c, model::memberName), color = p.ink, fontSize = 16.sp)
+        }
+    }
+    val repostList = JournalSocial.reposts(model.posts, postId)
+    MenuDrawer(repostsOpen, { repostsOpen = false }, "Reposts",
+        "${repostList.size} ${if (repostList.size == 1) "repost" else "reposts"}") {
+        for (repost in repostList) {
+            val names = model.authorNames(repost) ?: "Someone"
+            val first = model.authorIds(repost).firstNotNullOfOrNull(model::member)
+            MenuRow(names, subtitle = compactAgo(repost.occurredAt),
+                leading = first?.let { m -> { ChatAvatar(m, 32.dp) } }) { repostsOpen = false }
+        }
     }
 }
 
@@ -1068,33 +1260,67 @@ private fun DetailStat(count: Int, label: String, onClick: (() -> Unit)? = null)
     }
 }
 
-/** The pinned reply bar: who is replying (tap the chip to change), a rounded "Write your reply"
- * field and send. Both open the existing reply composer, where the audience is checked. */
+/** The pinned inline reply bar: who is replying (tap to change), a real inline text input with
+ * Send, and an expand button to open the full composer (carrying any typed text). Keeps the
+ * parent-loaded and D-440 audience visibility guards intact. */
 @Composable
-private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((String) -> Unit)?, enabled: Boolean = true, onReply: () -> Unit) {
+private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((String) -> Unit)?,
+    text: String, onTextChange: (String) -> Unit, enabled: Boolean = true, busy: Boolean = false,
+    warning: String? = null, error: String? = null, onSend: () -> Unit, onExpand: () -> Unit) {
     val p = LocalChorusPalette.current
     var picking by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
     val canPick = onPick != null && authors.size > 1
-    Row(Modifier.fillMaxWidth().background(p.surface).padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (author != null) Box {
-            Row(Modifier.clip(CircleShape).then(if (canPick) Modifier.clickable(onClickLabel = "Change who is replying") { picking = true } else Modifier)
-                .heightIn(min = 48.dp).padding(end = if (canPick) 4.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
-                ChatAvatar(author, 32.dp, label = "Replying as ${author.shownName}")
-                if (canPick) Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_chevron_down), null, Modifier.size(16.dp), tint = p.ink3)
-            }
-            MenuDrawer(picking, { picking = false }, "Reply as") {
-                for (member in authors) MenuRow(member.shownName, subtitle = member.pronouns, selected = member.id == author.id,
-                    leading = { ChatAvatar(member, 36.dp) }) { picking = false; onPick?.invoke(member.id) }
-            }
+    val canSend = enabled && !busy && author != null && text.isNotBlank()
+    Column(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding()) {
+        if (warning != null && (focused || text.isNotEmpty())) {
+            Text(warning, color = p.ink3, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
         }
-        Box(Modifier.weight(1f).heightIn(min = 44.dp).clip(CircleShape).background(p.surface2)
-            .clickable(enabled = enabled, onClickLabel = "Write a reply", onClick = onReply).padding(horizontal = 16.dp), contentAlignment = Alignment.CenterStart) {
-            // the parent post is still loading: its audience decides where the reply starts
-            Text(if (enabled) "Write your reply" else "The post hasn't loaded yet", color = p.ink3, style = MaterialTheme.typography.bodyMedium)
+        if (error != null) {
+            Text(error, color = p.danger, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
         }
-        IconButton(onClick = onReply, enabled = enabled, modifier = Modifier.size(48.dp)) {
-            ChatIcon(R.drawable.ic_send, "Write a reply", if (enabled) p.accent else p.ink3)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (author != null) Box {
+                Row(Modifier.clip(CircleShape).then(if (canPick) Modifier.clickable(onClickLabel = "Change who is replying") { picking = true } else Modifier)
+                    .heightIn(min = 44.dp).padding(start = 4.dp, end = if (canPick) 2.dp else 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ChatAvatar(author, 32.dp, label = "Replying as ${author.shownName}")
+                    if (canPick) Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_chevron_down), null, Modifier.size(16.dp), tint = p.ink3)
+                }
+                MenuDrawer(picking, { picking = false }, "Reply as") {
+                    for (member in authors) MenuRow(member.shownName, subtitle = member.pronouns, selected = member.id == author.id,
+                        leading = { ChatAvatar(member, 36.dp) }) { picking = false; onPick?.invoke(member.id) }
+                }
+            }
+            BasicTextField(
+                value = text,
+                onValueChange = onTextChange,
+                enabled = enabled,
+                maxLines = 4,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = p.ink, fontSize = 15.sp, lineHeight = 20.sp),
+                cursorBrush = SolidColor(p.accent),
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp).clip(RoundedCornerShape(22.dp)).background(p.surface2)
+                    .onFocusChanged { focused = it.isFocused }
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .semantics { contentDescription = "Reply text" },
+                decorationBox = { inner ->
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        if (text.isEmpty()) Text(
+                            if (enabled) "Write your reply" else "The post hasn't loaded yet",
+                            color = p.ink3, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        inner()
+                    }
+                },
+            )
+            IconButton(onClick = onExpand, enabled = enabled, modifier = Modifier.size(44.dp)) {
+                ChatIcon(R.drawable.ic_edit, "Open full composer", if (enabled) p.ink2 else p.ink3)
+            }
+            IconButton(onClick = onSend, enabled = canSend, modifier = Modifier.size(44.dp)) {
+                ChatIcon(R.drawable.ic_send, "Send reply", if (canSend) p.accent else p.ink3)
+            }
         }
     }
 }
@@ -1131,8 +1357,9 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
     }, avatar = {
         val own = authorIds.firstNotNullOfOrNull(model::member)
         val profile = reply.profiles.firstOrNull()?.takeIf { onProfile != null && reply.accountId != null }
-        if (own != null) ChatAvatar(own, 40.dp)
-        else Avatar(names.take(1).uppercase(), reply.color ?: "#42A397", 40.dp, avatarBlob = reply.avatarBlob, ring = false,
+        val avatarSize = if (full) 48.dp else 40.dp
+        if (own != null) ChatAvatar(own, avatarSize)
+        else Avatar(names.take(1).uppercase(), reply.color ?: "#42A397", avatarSize, avatarBlob = reply.avatarBlob, ring = false,
             modifier = if (profile == null) Modifier else Modifier.clip(CircleShape)
                 .clickable(onClickLabel = "Open their profile") { onProfile?.invoke(reply.accountId.orEmpty(), profile) })
     }) {

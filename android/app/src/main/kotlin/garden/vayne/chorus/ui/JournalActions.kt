@@ -27,8 +27,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -68,6 +70,7 @@ internal fun JournalActions(/** Its reactions as they count (D-564). */ chips: L
     members: List<Member> = emptyList(), here: Set<String> = emptySet(),
     nameOf: (String) -> String) {
     val p = LocalChorusPalette.current
+    val haptics = LocalHapticFeedback.current
     val notice = LocalContext.current.getSharedPreferences("chorus.journal", 0)
     var who by remember { mutableStateOf(false) }
     // what was asked for when the question about names came up, and who asked
@@ -84,7 +87,12 @@ internal fun JournalActions(/** Its reactions as they count (D-564). */ chips: L
         if (change.add.isNotEmpty() && readersSeeName && !notice.getBoolean(NAME_NOTICE, false)) asked = HeartAsked(change, by)
         else if (!change.empty) onReact?.invoke(change, by != null)
     }
-    fun heart() { if (member != null) react(ReactionCounts.tap(counts, member.id), member.shownName) }
+    fun heart() {
+        if (member != null) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            react(ReactionCounts.tap(counts, member.id), member.shownName)
+        }
+    }
     // the large detail row repeats the counts in its stats line above, so it shows icons only
     fun shown(count: Int) = count.takeIf { !large }
     val icon = if (large) 22.dp else 18.dp
@@ -110,6 +118,7 @@ internal fun JournalActions(/** Its reactions as they count (D-564). */ chips: L
                 MenuRow(if (reposted) "Undo repost" else "Repost", R.drawable.ic_repost, enabled = enabled && canRepost,
                     subtitle = if (canRepost) null else "Only your own system’s posts can be reposted") {
                     repostMenu = false
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     if (reposted) onUndoRepost?.invoke() else onRepost?.invoke()
                 }
                 MenuRow("Quote", R.drawable.ic_format_quote, if (onQuote != null) "Repost with your own words" else "This post can’t be quoted",
@@ -131,7 +140,10 @@ internal fun JournalActions(/** Its reactions as they count (D-564). */ chips: L
     actions += "save" to {
         val tint = faded(if (saved) p.accent else p.ink3, onBookmark != null)
         ActionButton(null, tint, if (onBookmark == null) "Save (not available for this post)" else if (saved) "Remove from saved" else "Save", large,
-            enabled = onBookmark != null, onClick = { onBookmark?.invoke() }) {
+            enabled = onBookmark != null, onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onBookmark?.invoke()
+            }) {
             PopIcon(if (saved) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark, saved, tint, icon)
         }
     }
@@ -331,11 +343,11 @@ internal fun JournalPostActions(post: JournalPost, model: Model, chorus: Chorus,
             { shareJournalText(ctx, post.title, text) }
         },
         onCopyLink = chorus.device?.base?.let { base -> { copyLink(ctx, garden.vayne.chorus.data.ChorusLinks.linkTo(base, "post", post.id)) } },
-        // saving is a private account pref: it syncs to this account's devices and never reaches the author
+        // saving is a private account pref: it syncs to this account's devices and never reaches the author (works for own and friends' posts)
         saved = model.accountPrefs.isSaved(post.id),
-        onBookmark = if (foreign) null else ({ write("Could not update your saved posts. Try again.") {
+        onBookmark = { write("Could not update your saved posts. Try again.") {
             chorus.create("pref.set", null, AccountPrefs.bookmarkPayload(post.id, !model.accountPrefs.isSaved(post.id)))
-        } }),
+        } },
         onReact = { change, together ->
             val owner = chorus.editorOwner
             write(PostReactions.NOT_SAVED) { chorus.reactToPost(owner, post.id, PostReactions.HEART, change, together) }

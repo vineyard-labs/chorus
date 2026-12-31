@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,11 +16,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,46 +67,68 @@ internal fun feedRows(model: Model, shared: List<FeedInfo>): List<FeedRow> {
 }
 
 /** The posts a saved feed reads, through the server's audience filter, with paging (also a Journal tab). */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FeedPosts(chorus: Chorus, model: Model, feed: FeedInfo, modifier: Modifier = Modifier,
-    onThread: ((String) -> Unit)? = null, onProfile: ((String, String) -> Unit)? = null) {
+    onThread: ((String) -> Unit)? = null, onProfile: ((String, String) -> Unit)? = null,
+    onReply: ((SharedPost) -> Unit)? = null, onQuote: ((String) -> Unit)? = null,
+    onOpenPost: ((String) -> Unit)? = null, scrollToTopTick: Int = 0) {
     val p = LocalChorusPalette.current
+    val motion = rememberChorusMotion()
     val actions = rememberCoroutineScope()
     var posts by remember(feed.id) { mutableStateOf<List<SharedPost>>(emptyList()) }
     var cursor by remember(feed.id) { mutableStateOf<String?>(null) }
     var loading by remember(feed.id) { mutableStateOf(true) }
+    var refreshing by remember(feed.id) { mutableStateOf(false) }
+    var refresh by remember(feed.id) { mutableStateOf(0) }
     var error by remember(feed.id) { mutableStateOf<String?>(null) }
-    LaunchedEffect(feed.id, feed.query, chorus.device?.session) {
+    LaunchedEffect(feed.id, feed.query, chorus.device?.session, refresh) {
         val dev = chorus.device ?: return@LaunchedEffect
-        loading = true; error = null
+        if (posts.isEmpty()) loading = true
+        error = null
         try { val page = Feeds.items(dev, feed.id); posts = page.posts; cursor = page.nextCursor }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { error = e.message ?: "Could not load this feed." }
-        finally { loading = false }
+        finally { loading = false; refreshing = false }
     }
-    LazyColumn(modifier.fillMaxSize()) {
-        if (feed.shared && Feeds.usesFronting(feed.query)) item {
-            Text("Shows who was fronting, as far as readers were told", color = p.ink3, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
+    val list = rememberLazyListState()
+    LaunchedEffect(scrollToTopTick) {
+        if (scrollToTopTick > 0) {
+            if (motion) list.animateScrollToItem(0) else list.scrollToItem(0)
         }
-        if (error != null) item { Text(error.orEmpty(), color = p.danger, modifier = Modifier.padding(16.dp)) }
-        if (!loading && posts.isEmpty() && error == null) item { EmptyState(R.drawable.ic_journal, "Nothing yet") }
-        items(posts, key = { it.id }) { post -> SharedPostPreview(post, feed.ownerName, chorus, model,
-            onThread = onThread?.let { open -> { open(it.id) } }, onProfile = onProfile) }
-        if (cursor != null) item {
-            TextButton(enabled = !loading, onClick = {
-                val next = cursor ?: return@TextButton
-                loading = true
-                actions.launch {
-                    try {
-                        val dev = checkNotNull(chorus.device) { "Not signed in." }
-                        val page = Feeds.items(dev, feed.id, next)
-                        posts = posts + page.posts.filter { item -> posts.none { it.id == item.id } }
-                        cursor = page.nextCursor
-                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (e: Exception) { error = e.message ?: "Could not load more posts." }
-                    finally { loading = false }
-                }
-            }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Load more") }
+    }
+    PullToRefreshBox(refreshing, { refreshing = true; refresh++ }, modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 80.dp)) {
+            if (feed.shared && Feeds.usesFronting(feed.query)) item {
+                Text("Shows who was fronting, as far as readers were told", color = p.ink3, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
+            }
+            if (error != null) item { Text(error.orEmpty(), color = p.danger, modifier = Modifier.padding(16.dp)) }
+            if (!loading && posts.isEmpty() && error == null) item { EmptyState(R.drawable.ic_journal, "Nothing yet") }
+            items(posts, key = { it.id }) { post ->
+                SharedPostPreview(post, feed.ownerName, chorus, model,
+                    onThread = onThread?.let { open -> { open(it.id) } },
+                    onReply = onReply,
+                    onProfile = onProfile,
+                    onQuote = onQuote?.let { quote -> { quote(it.id) } },
+                    onOpenPost = onOpenPost ?: onThread)
+                HorizontalDivider(color = p.line, thickness = .5.dp)
+            }
+            if (cursor != null) item {
+                TextButton(enabled = !loading, onClick = {
+                    val next = cursor ?: return@TextButton
+                    loading = true
+                    actions.launch {
+                        try {
+                            val dev = checkNotNull(chorus.device) { "Not signed in." }
+                            val page = Feeds.items(dev, feed.id, next)
+                            posts = posts + page.posts.filter { item -> posts.none { it.id == item.id } }
+                            cursor = page.nextCursor
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) { error = e.message ?: "Could not load more posts." }
+                        finally { loading = false }
+                    }
+                }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Load more") }
+            }
         }
     }
 }
@@ -110,7 +137,8 @@ internal fun FeedPosts(chorus: Chorus, model: Model, feed: FeedInfo, modifier: M
 @Composable
 internal fun JournalFeeds(chorus: Chorus, model: Model, onTimeline: () -> Unit, onThread: ((String) -> Unit)? = null,
     onProfile: ((String, String) -> Unit)? = null, onLists: () -> Unit = {}, onOpenTab: (String) -> Unit = {},
-    backEnabled: Boolean = true) {
+    backEnabled: Boolean = true, onReply: ((SharedPost) -> Unit)? = null, onQuote: ((String) -> Unit)? = null,
+    onOpenPost: ((String) -> Unit)? = null) {
     val p = LocalChorusPalette.current
     val actions = rememberCoroutineScope()
     var shared by remember { mutableStateOf<List<FeedInfo>>(emptyList()) }
@@ -150,7 +178,8 @@ internal fun JournalFeeds(chorus: Chorus, model: Model, onTimeline: () -> Unit, 
                 }
                 if (!open.shared) ChatIconButton(R.drawable.ic_pencil, "Edit feed") { editing = open.id }
             }
-            FeedPosts(chorus, model, open.feed, onThread = onThread, onProfile = onProfile)
+            FeedPosts(chorus, model, open.feed, onThread = onThread, onProfile = onProfile,
+                onReply = onReply, onQuote = onQuote, onOpenPost = onOpenPost)
         }
         return
     }

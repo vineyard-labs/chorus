@@ -20,11 +20,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.Chorus
+import garden.vayne.chorus.data.JournalPost
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
@@ -50,7 +53,9 @@ internal fun feedsOfList(model: Model, name: String): List<String> =
  */
 @Composable
 internal fun JournalLists(chorus: Chorus, model: Model, selectedId: String, onSelect: (String) -> Unit,
-    onTimeline: () -> Unit, onReply: (String) -> Unit, onThread: (String) -> Unit) {
+    onTimeline: () -> Unit, onReply: (String) -> Unit, onThread: (String) -> Unit,
+    onQuote: ((JournalPost) -> Unit)? = null, onOpenPost: ((String) -> Unit)? = null,
+    onProfile: ((String) -> Unit)? = null) {
     val p = LocalChorusPalette.current
     val actions = rememberCoroutineScope()
     val list = model.memberLists.find { it.id == selectedId }
@@ -60,6 +65,7 @@ internal fun JournalLists(chorus: Chorus, model: Model, selectedId: String, onSe
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf(false) }
+    var listTab by rememberSaveable(selectedId) { mutableStateOf(0) }
     BackHandler(list != null) { onSelect("") }
 
     fun write(kind: String, entityId: String, payload: JSONObject, after: () -> Unit = {}) {
@@ -83,6 +89,9 @@ internal fun JournalLists(chorus: Chorus, model: Model, selectedId: String, onSe
             }
             if (list != null) ChatIconButton(R.drawable.ic_delete, "Delete list") { confirm = true }
             else ChatIconButton(R.drawable.ic_plus_circle, "New list") { creating = true }
+        }
+        if (list != null) Column(Modifier.fillMaxWidth()) {
+            UnderlineTabs(listOf("Posts" to 0, "Members (${list.memberIds.size})" to 0), listTab) { listTab = it }
         }
         if (error != null) Text(error.orEmpty(), color = p.danger, modifier = Modifier.padding(16.dp))
         LazyColumn(Modifier.fillMaxSize()) {
@@ -119,6 +128,18 @@ internal fun JournalLists(chorus: Chorus, model: Model, selectedId: String, onSe
                         Text("New list", color = p.accent, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 8.dp))
                     }
                 }
+            } else if (listTab == 0) {
+                val posts = model.posts.filter { post -> post.authors.any { it in list.memberIds } }
+                if (posts.isEmpty()) item {
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        EmptyState(R.drawable.ic_journal, if (list.memberIds.isEmpty()) "No members in this list yet" else "No posts from these members yet")
+                        if (list.memberIds.isEmpty()) TextButton(onClick = { listTab = 1 }) { Text("Add members") }
+                    }
+                }
+                items(posts, key = { "post:${it.id}" }) { post ->
+                    JournalPostCard(post, model, chorus, onReply = { onReply(it.id) }, onThread = { onThread(it.id) },
+                        onQuote = onQuote, onOpenPost = onOpenPost ?: onThread, onProfile = onProfile)
+                }
             } else {
                 items(mine, key = { "member:${it.id}" }) { member ->
                     val included = member.id in list.memberIds
@@ -130,10 +151,6 @@ internal fun JournalLists(chorus: Chorus, model: Model, selectedId: String, onSe
                         Text(member.shownName, color = p.ink, fontSize = 16.sp, modifier = Modifier.weight(1f))
                         if (included) Glyph(R.drawable.ic_check, p.accent, 22.dp)
                     }
-                }
-                val posts = model.posts.filter { post -> post.authors.any { it in list.memberIds } }
-                items(posts, key = { "post:${it.id}" }) { post ->
-                    JournalPostCard(post, model, chorus, onReply = { onReply(it.id) }, onThread = { onThread(it.id) })
                 }
             }
         }

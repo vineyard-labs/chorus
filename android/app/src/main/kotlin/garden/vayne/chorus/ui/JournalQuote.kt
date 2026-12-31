@@ -27,7 +27,8 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
  * rather than guessed at; a content warning is shown instead of the text. */
 @Composable
 internal fun QuoteEmbed(quoted: JournalPost?, model: Model, modifier: Modifier = Modifier, onOpen: (() -> Unit)? = null,
-    names: String? = null, gone: String = "Quoted post unavailable") {
+    names: String? = null, gone: String = "Quoted post unavailable",
+    avatarBlob: String? = null, color: String? = null) {
     val p = LocalChorusPalette.current
     val shape = RoundedCornerShape(12.dp)
     Column(modifier.fillMaxWidth().clip(shape).border(1.dp, p.line, shape)
@@ -39,7 +40,9 @@ internal fun QuoteEmbed(quoted: JournalPost?, model: Model, modifier: Modifier =
             val read = model.byline(quoted)
             val names = read?.names(model::memberName) ?: names ?: model.authorNames(quoted) ?: "Someone"
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                (read?.ids ?: quoted.authors).firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 20.dp) }
+                val own = (read?.ids ?: quoted.authors).firstNotNullOfOrNull(model::member)
+                if (own != null) ChatAvatar(own, 20.dp)
+                else if (avatarBlob != null || color != null) Avatar(names.take(1).uppercase(), color ?: "#A09184", 20.dp, avatarBlob = avatarBlob, ring = false)
                 Text(names, color = p.ink, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, lineHeight = 18.sp), modifier = Modifier.weight(1f, fill = false))
                 Text("· ${compactAgo(quoted.occurredAt)}", color = p.ink3, style = MaterialTheme.typography.bodySmall, maxLines = 1, softWrap = false)
@@ -62,7 +65,8 @@ internal fun ThreadQuote(quotePostId: String, quoted: ThreadReply?, model: Model
     if (local != null || remote == null) QuoteEmbed(local, model, onOpen = open, gone = gone)
     else QuoteEmbed(JournalPost(remote.id, "note", remote.authorIds, remote.title, remote.text, remote.occurredAt, remote.cw,
         "server", null, null, emptyList(), entities = remote.entities), model, onOpen = open,
-        names = remote.authorNames.joinToString(" & ").ifBlank { "Someone" }, gone = gone)
+        names = remote.authorNames.joinToString(" & ").ifBlank { "Someone" }, gone = gone,
+        avatarBlob = remote.avatarBlob, color = remote.color)
 }
 
 /** Another account's post, read once per process through the server's audience check; null while
