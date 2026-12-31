@@ -1,13 +1,32 @@
 package garden.vayne.chorus.ui
 
-import android.graphics.Bitmap
 import android.content.ActivityNotFoundException
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.MediaController
+import android.widget.Toast
+import android.widget.VideoView
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -20,17 +39,26 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -149,7 +177,7 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
     val personNotes = model.isPerson && space.id in model.personHomes
     var tab by rememberSaveable(channel.id) { mutableStateOf(if (personNotes) "media" else "members") }
     var shown by remember(channel.id, tab) { mutableStateOf(60) }
-    var viewing by remember(channel.id) { mutableStateOf<ChatFileItem?>(null) }
+    var viewingIndex by remember(channel.id) { mutableStateOf<Int?>(null) }
     val media = remember(library) { ChatLibrary.media(library) }
     val files = remember(library) { ChatLibrary.files(library) }
     val links = remember(library) { ChatLibrary.links(library) }
@@ -222,7 +250,9 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
                 if (media.isEmpty()) EmptyState(R.drawable.ic_image, "Nothing yet")
                 for (row in media.take(shown).chunked(3)) Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 1.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    for (item in row) MediaTile(item, chorus, Modifier.weight(1f).aspectRatio(1f)) { viewing = item }
+                    for (item in row) MediaTile(item, chorus, Modifier.weight(1f).aspectRatio(1f)) {
+                        viewingIndex = media.indexOf(item).takeIf { it >= 0 }
+                    }
                     repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
                 if (media.size > shown) TextButton(onClick = { shown += 60 }, modifier = Modifier.padding(8.dp)) { Text("Show more") }
@@ -310,10 +340,24 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
     }
     if (foldersOpen && onFolders != null) ChatFoldersDrawer(title, channel, space, model.accountPrefs.chatFolders, onFolders,
         onNewFolder?.let { new -> { foldersOpen = false; new("new:${channel.id}") } }) { foldersOpen = false }
-    viewing?.let { item ->
-        MediaViewer(item.attachment, chorus, ChatLibrary.who(item.message, model), item.message.occurredAt,
-            item.message.cw?.let { "Content warning: $it" } ?: "Spoiler".takeIf { item.attachment.spoiler }, onClose = { viewing = null },
-            onShowMessage = if (messages.any { it.id == item.message.id }) ({ viewing = null; onShowMessage(item.message.id) }) else null)
+    viewingIndex?.let { startIndex ->
+        if (media.isNotEmpty()) {
+            val viewerItems = remember(media, model, messages) {
+                media.map { item ->
+                    MediaViewerItem(
+                        attachment = item.attachment,
+                        who = ChatLibrary.who(item.message, model),
+                        at = item.message.occurredAt,
+                        cover = item.message.cw?.let { "Content warning: $it" } ?: "Spoiler".takeIf { item.attachment.spoiler },
+                        onShowMessage = if (messages.any { it.id == item.message.id }) ({
+                            viewingIndex = null
+                            onShowMessage(item.message.id)
+                        }) else null,
+                    )
+                }
+            }
+            MediaViewer(viewerItems, chorus, initialIndex = startIndex, onClose = { viewingIndex = null })
+        }
     }
 }
 
@@ -430,56 +474,521 @@ internal fun MediaTile(item: ChatFileItem, chorus: Chorus, modifier: Modifier, o
     }
 }
 
-/** Full-screen photo: covered content ([cover]) asks first; the original opens in another app. */
+/** One media item shown in [MediaViewer]. */
+internal data class MediaViewerItem(
+    val attachment: ChatAttachment,
+    val who: String = "",
+    val at: Long = 0L,
+    val cover: String? = null,
+    val onShowMessage: (() -> Unit)? = null,
+)
+
+/** Pure gesture and layout math for [MediaViewer], kept out of Compose for JVM tests. */
+internal object MediaViewerMath {
+    const val MIN_SCALE = 1f
+    const val MAX_SCALE = 4f
+    const val DOUBLE_TAP_SCALE = 2.5f
+    const val DISMISS_THRESHOLD_DP = 120f
+
+    fun clampScale(scale: Float): Float = scale.coerceIn(MIN_SCALE, MAX_SCALE)
+
+    fun toggleDoubleTapScale(currentScale: Float): Float =
+        if (currentScale > 1.05f) MIN_SCALE else DOUBLE_TAP_SCALE
+
+    fun clampPan(offsetX: Float, offsetY: Float, scale: Float, width: Float, height: Float): Pair<Float, Float> {
+        if (scale <= MIN_SCALE || width <= 0f || height <= 0f) return 0f to 0f
+        val maxX = (width * (scale - 1f)) / 2f
+        val maxY = (height * (scale - 1f)) / 2f
+        return offsetX.coerceIn(-maxX, maxX) to offsetY.coerceIn(-maxY, maxY)
+    }
+
+    fun dismissAlpha(dragY: Float, maxDragPx: Float): Float {
+        if (maxDragPx <= 0f) return 1f
+        return (1f - abs(dragY) / maxDragPx).coerceIn(0.25f, 1f)
+    }
+
+    fun shouldDismiss(dragY: Float, thresholdPx: Float): Boolean = abs(dragY) >= thresholdPx
+
+    fun pageIndicator(index: Int, total: Int): String? =
+        if (total > 1) "${(index + 1).coerceIn(1, total)} / $total" else null
+
+    fun mediaCollectionSubdir(mime: String): String = when {
+        mime.startsWith("video/") -> "Movies/Chorus"
+        mime.startsWith("image/") -> "Pictures/Chorus"
+        else -> "Download/Chorus"
+    }
+}
+
+/** Save an attachment to the device gallery via MediaStore (API 29+, no storage permission needed). */
+internal suspend fun saveAttachmentToGallery(ctx: Context, chorus: Chorus, attachment: ChatAttachment): Result<String> =
+    withContext(Dispatchers.IO) {
+        val file = Blobs.file(ctx.applicationContext, attachment.blobHash, chorus.device)
+            ?: return@withContext Result.failure(IllegalStateException("File unavailable offline or download failed."))
+        val mime = attachment.mime.ifBlank { "application/octet-stream" }
+        val (collection, relativePath) = when {
+            mime.startsWith("video/") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MOVIES}/Chorus"
+            mime.startsWith("image/") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_PICTURES}/Chorus"
+            else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_DOWNLOADS}/Chorus"
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, attachment.filename.ifBlank { "chorus-media" })
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = ctx.contentResolver
+        val uri = resolver.insert(collection, values)
+            ?: return@withContext Result.failure(IllegalStateException("Could not create gallery entry."))
+        try {
+            val out = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Could not write gallery entry.")
+            out.use { dst -> file.inputStream().use { src -> src.copyTo(dst) } }
+            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            Result.success("Saved to gallery")
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            Result.failure(e)
+        }
+    }
+
+/** Load a video thumbnail from [ChatAttachment.thumbHash] or a locally cached video file (no network fetch unless [allowDownload]). */
+internal suspend fun loadVideoThumbnail(
+    ctx: Context,
+    attachment: ChatAttachment,
+    chorus: Chorus,
+    allowDownload: Boolean = false,
+): Bitmap? = withContext(Dispatchers.IO) {
+    attachment.thumbHash?.let { hash ->
+        Blobs.image(ctx.applicationContext, hash, chorus.device, maxPx = 720)?.let { return@withContext it }
+    }
+    val localFile: File? = Blobs.pendingFile(ctx.applicationContext, attachment.blobHash)
+        ?: File(File(ctx.applicationContext.cacheDir, "chat-blobs"), attachment.blobHash).takeIf(File::isFile)
+        ?: if (allowDownload) Blobs.file(ctx.applicationContext, attachment.blobHash, chorus.device) else null
+    if (localFile == null || !localFile.isFile) return@withContext null
+    val retriever = MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(localFile.path)
+        retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    } catch (_: Exception) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
+}
+
+/** Full-screen photo/video viewer (single-item backwards-compatible overload). */
 @Composable
 internal fun MediaViewer(a: ChatAttachment, chorus: Chorus, who: String, at: Long, cover: String?,
     onClose: () -> Unit, onShowMessage: (() -> Unit)? = null) {
+    MediaViewer(
+        items = listOf(MediaViewerItem(a, who, at, cover, onShowMessage)),
+        chorus = chorus,
+        initialIndex = 0,
+        onClose = onClose,
+    )
+}
+
+/** Full-screen swipeable media lightbox with pinch/double-tap zoom, drag-to-dismiss, gallery save and video playback. */
+@Composable
+internal fun MediaViewer(
+    items: List<MediaViewerItem>,
+    chorus: Chorus,
+    initialIndex: Int = 0,
+    onClose: () -> Unit,
+) {
+    if (items.isEmpty()) return
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var revealed by remember(a.id) { mutableStateOf(cover == null) }
-    var openError by remember(a.id) { mutableStateOf<String?>(null) }
-    val bitmap by produceState<Bitmap?>(null, a.id, revealed) {
-        if (revealed && a.mime.startsWith("image/")) value = withContext(Dispatchers.IO) {
-            Blobs.image(ctx.applicationContext, a.blobHash, chorus.device, maxPx = 2048)
-        }
+    val motion = rememberChorusMotion()
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { MediaViewerMath.DISMISS_THRESHOLD_DP.dp.toPx() }
+    val maxFadePx = with(density) { 360.dp.toPx() }
+
+    val startPage = initialIndex.coerceIn(0, items.lastIndex)
+    val pagerState = rememberPagerState(initialPage = startPage, pageCount = { items.size })
+    var revealedIds by remember(items) { mutableStateOf(emptySet<String>()) }
+    var zoomedPage by remember { mutableStateOf<Int?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    val dismissOffsetY = remember { Animatable(0f) }
+
+    val currentItem = items[pagerState.currentPage.coerceIn(0, items.lastIndex)]
+    val a = currentItem.attachment
+    val revealed = currentItem.cover == null || a.id in revealedIds
+    val isCurrentZoomed = zoomedPage == pagerState.currentPage
+
+    LaunchedEffect(pagerState.currentPage) {
+        statusMessage = null
+        if (zoomedPage != null && zoomedPage != pagerState.currentPage) zoomedPage = null
     }
-    var menu by remember(a.id) { mutableStateOf(false) }
+
+    val backdropAlpha = MediaViewerMath.dismissAlpha(dismissOffsetY.value, maxFadePx)
+    val pageLabel = MediaViewerMath.pageIndicator(pagerState.currentPage, items.size)
+
     // Everything the reader can act on sits in the top bar: a full-width dialog's window starts
     // below the status bar on Android 15+, so its lowest strip can land under the gesture bar.
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(Modifier.fillMaxSize().background(Color.Black)) {
+        Column(Modifier.fillMaxSize().background(Color.Black.copy(alpha = backdropAlpha))) {
             Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { ChatIcon(R.drawable.ic_close, "Close photo", Color.White) }
                 Column(Modifier.weight(1f)) {
-                    Text(who.ifBlank { a.filename }, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    if (at > 0) Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(at)),
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(currentItem.who.ifBlank { a.filename }, color = Color.White, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        if (pageLabel != null) Text(pageLabel, color = Color.White.copy(alpha = .7f), fontSize = 12.sp)
+                    }
+                    if (currentItem.at > 0) Text(
+                        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(currentItem.at)),
                         color = Color.White.copy(alpha = .7f), fontSize = 12.sp)
                 }
-                if (revealed || onShowMessage != null) {
+                if (revealed) {
+                    IconButton(enabled = !saving, onClick = {
+                        saving = true
+                        statusMessage = null
+                        scope.launch {
+                            val result = saveAttachmentToGallery(ctx, chorus, a)
+                            saving = false
+                            val msg = result.getOrElse { it.message ?: "Could not save to gallery." }
+                            statusMessage = msg
+                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    }) { ChatIcon(R.drawable.ic_down, "Save to gallery", Color.White.copy(alpha = if (saving) .4f else 1f)) }
+                }
+                if (revealed || currentItem.onShowMessage != null) {
                     IconButton(onClick = { menu = true }) { ChatIcon(R.drawable.ic_more, "Photo options", Color.White) }
                     MenuDrawer(menu, { menu = false }, a.filename.ifBlank { "Photo" }) {
-                        if (onShowMessage != null) MenuRow("Show in chat", R.drawable.ic_chat) { menu = false; onShowMessage() }
+                        currentItem.onShowMessage?.let { show ->
+                            MenuRow("Show in chat", R.drawable.ic_chat) { menu = false; show() }
+                        }
+                        if (revealed) MenuRow("Save to gallery", R.drawable.ic_down, enabled = !saving) {
+                            menu = false
+                            saving = true
+                            statusMessage = null
+                            scope.launch {
+                                val result = saveAttachmentToGallery(ctx, chorus, a)
+                                saving = false
+                                val msg = result.getOrElse { it.message ?: "Could not save to gallery." }
+                                statusMessage = msg
+                                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }
                         if (revealed) MenuRow("Open in another app", R.drawable.ic_share) {
-                            menu = false; scope.launch { openError = openAttachment(ctx, chorus, a) }
+                            menu = false
+                            scope.launch { statusMessage = openAttachment(ctx, chorus, a) }
                         }
                     }
                 }
             }
             if (revealed && a.altText.isNotBlank()) Text(a.altText, color = Color.White.copy(alpha = .85f), fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            if (openError != null) Text(openError.orEmpty(), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                val shown = bitmap
-                when {
-                    !revealed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(cover.orEmpty(), color = Color.White)
-                        TextButton(onClick = { revealed = true }) { Text("Show") }
-                    }
-                    !a.mime.startsWith("image/") -> Text(a.filename, color = Color.White)
-                    shown == null -> Text("Loading, or unavailable offline.", color = Color.White.copy(alpha = .7f))
-                    else -> Image(shown.asImageBitmap(), contentDescription = a.altText.ifBlank { a.filename },
-                        contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+            if (statusMessage != null) Text(statusMessage.orEmpty(), color = Color.White.copy(alpha = .9f), fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = !isCurrentZoomed,
+                modifier = Modifier.weight(1f).fillMaxWidth().graphicsLayer { translationY = dismissOffsetY.value },
+            ) { page ->
+                val item = items[page]
+                val itemRevealed = item.cover == null || item.attachment.id in revealedIds
+                MediaViewerPage(
+                    item = item,
+                    chorus = chorus,
+                    revealed = itemRevealed,
+                    isActivePage = page == pagerState.currentPage,
+                    motion = motion,
+                    onReveal = { revealedIds = revealedIds + item.attachment.id },
+                    onZoomChanged = { zoomed ->
+                        zoomedPage = if (zoomed) page else if (zoomedPage == page) null else zoomedPage
+                    },
+                    onDismissDragDelta = { dy ->
+                        scope.launch { dismissOffsetY.snapTo(dismissOffsetY.value + dy) }
+                    },
+                    onDismissDragEnd = {
+                        if (MediaViewerMath.shouldDismiss(dismissOffsetY.value, dismissThresholdPx)) {
+                            onClose()
+                        } else {
+                            scope.launch {
+                                if (motion) dismissOffsetY.animateTo(0f, ChorusMotion.settle())
+                                else dismissOffsetY.snapTo(0f)
+                            }
+                        }
+                    },
+                    onError = { statusMessage = it },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaViewerPage(
+    item: MediaViewerItem,
+    chorus: Chorus,
+    revealed: Boolean,
+    isActivePage: Boolean,
+    motion: Boolean,
+    onReveal: () -> Unit,
+    onZoomChanged: (Boolean) -> Unit,
+    onDismissDragDelta: (Float) -> Unit,
+    onDismissDragEnd: () -> Unit,
+    onError: (String) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val a = item.attachment
+    if (!revealed) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(item.cover.orEmpty(), color = Color.White)
+                TextButton(onClick = onReveal) { Text("Show") }
+            }
+        }
+        return
+    }
+    if (a.mime.startsWith("video/")) {
+        MediaViewerVideoPage(a, chorus, isActivePage, onError)
+        return
+    }
+    if (!a.mime.startsWith("image/")) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                ChatIcon(R.drawable.ic_file, tint = Color.White)
+                Text(a.filename, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 24.dp))
+                TextButton(onClick = { scope.launch { openAttachment(ctx, chorus, a)?.let(onError) } }) {
+                    Text("Open in another app", color = Color.White)
                 }
+            }
+        }
+        return
+    }
+
+    val bitmap by produceState<Bitmap?>(null, a.id, revealed) {
+        value = withContext(Dispatchers.IO) {
+            Blobs.image(ctx.applicationContext, a.blobHash, chorus.device, maxPx = 2048)
+        }
+    }
+    var scale by remember(a.id) { mutableFloatStateOf(1f) }
+    var offsetX by remember(a.id) { mutableFloatStateOf(0f) }
+    var offsetY by remember(a.id) { mutableFloatStateOf(0f) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    val scaleAnim = remember(a.id) { Animatable(1f) }
+
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage && scale != 1f) {
+            scale = 1f
+            offsetX = 0f
+            offsetY = 0f
+            scaleAnim.snapTo(1f)
+            onZoomChanged(false)
+        }
+    }
+
+    Box(
+        Modifier.fillMaxSize()
+            .onSizeChanged { containerSize = it }
+            .pointerInput(a.id) {
+                detectTapGestures(onDoubleTap = { tap ->
+                    val target = MediaViewerMath.toggleDoubleTapScale(scale)
+                    scope.launch {
+                        scaleAnim.snapTo(scale)
+                        if (target <= MediaViewerMath.MIN_SCALE) {
+                            offsetX = 0f
+                            offsetY = 0f
+                        } else if (containerSize.width > 0 && containerSize.height > 0) {
+                            val cx = containerSize.width / 2f
+                            val cy = containerSize.height / 2f
+                            val (clampedX, clampedY) = MediaViewerMath.clampPan(
+                                (cx - tap.x) * (target - 1f),
+                                (cy - tap.y) * (target - 1f),
+                                target,
+                                containerSize.width.toFloat(),
+                                containerSize.height.toFloat(),
+                            )
+                            offsetX = clampedX
+                            offsetY = clampedY
+                        }
+                        if (motion) {
+                            scaleAnim.animateTo(target, ChorusMotion.settle(), block = { scale = value })
+                        } else {
+                            scaleAnim.snapTo(target)
+                            scale = target
+                        }
+                        onZoomChanged(scale > 1.05f)
+                    }
+                })
+            }
+            .pointerInput(a.id) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var verticalDismissLocked = false
+                    var horizontalIgnored = false
+                    var accumX = 0f
+                    var accumY = 0f
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.count { it.pressed }
+                        if (pressed >= 2) {
+                            val zoom = event.calculateZoom()
+                            val pan = event.calculatePan()
+                            val newScale = MediaViewerMath.clampScale(scale * zoom)
+                            val (clampedX, clampedY) = MediaViewerMath.clampPan(
+                                offsetX + pan.x,
+                                offsetY + pan.y,
+                                newScale,
+                                containerSize.width.toFloat(),
+                                containerSize.height.toFloat(),
+                            )
+                            scale = newScale
+                            offsetX = clampedX
+                            offsetY = clampedY
+                            onZoomChanged(scale > 1.05f)
+                            event.changes.forEach { it.consume() }
+                        } else if (pressed == 1) {
+                            val change = event.changes.first()
+                            val delta = change.positionChange()
+                            if (scale > 1.05f) {
+                                val (clampedX, clampedY) = MediaViewerMath.clampPan(
+                                    offsetX + delta.x,
+                                    offsetY + delta.y,
+                                    scale,
+                                    containerSize.width.toFloat(),
+                                    containerSize.height.toFloat(),
+                                )
+                                offsetX = clampedX
+                                offsetY = clampedY
+                                change.consume()
+                            } else if (!horizontalIgnored) {
+                                accumX += delta.x
+                                accumY += delta.y
+                                if (!verticalDismissLocked && (abs(accumX) > touchSlop || abs(accumY) > touchSlop)) {
+                                    if (abs(accumY) > abs(accumX) * 1.2f) {
+                                        verticalDismissLocked = true
+                                    } else {
+                                        horizontalIgnored = true
+                                    }
+                                }
+                                if (verticalDismissLocked) {
+                                    onDismissDragDelta(delta.y)
+                                    change.consume()
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (verticalDismissLocked) onDismissDragEnd()
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val shown = bitmap
+        if (shown == null) {
+            Text("Loading, or unavailable offline.", color = Color.White.copy(alpha = .7f))
+        } else {
+            Image(
+                bitmap = shown.asImageBitmap(),
+                contentDescription = a.altText.ifBlank { a.filename },
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offsetX
+                    translationY = offsetY
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MediaViewerVideoPage(
+    a: ChatAttachment,
+    chorus: Chorus,
+    isActivePage: Boolean,
+    onError: (String) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var playingFile by remember(a.id) { mutableStateOf<File?>(null) }
+    var loadingVideo by remember(a.id) { mutableStateOf(false) }
+    val thumb by produceState<Bitmap?>(null, a.id, chorus.device?.session) {
+        value = loadVideoThumbnail(ctx, a, chorus, allowDownload = false)
+    }
+
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage) playingFile = null
+    }
+
+    val activeFile = playingFile
+    if (activeFile != null && activeFile.isFile) {
+        var videoViewRef by remember(activeFile.path) { mutableStateOf<VideoView?>(null) }
+        DisposableEffect(activeFile.path) {
+            onDispose { runCatching { videoViewRef?.stopPlayback() } }
+        }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            AndroidView(
+                factory = { viewCtx ->
+                    VideoView(viewCtx).apply {
+                        videoViewRef = this
+                        val controller = MediaController(viewCtx)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        setOnPreparedListener { mp ->
+                            mp.isLooping = false
+                            start()
+                        }
+                        setOnErrorListener { _, _, _ ->
+                            playingFile = null
+                            scope.launch { openAttachment(ctx, chorus, a)?.let(onError) }
+                            true
+                        }
+                        setVideoPath(activeFile.path)
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        return
+    }
+
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val shownThumb = thumb
+        if (shownThumb != null) {
+            Image(shownThumb.asImageBitmap(), contentDescription = a.altText.ifBlank { a.filename },
+                contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+        } else {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(horizontal = 24.dp)) {
+                ChatIcon(R.drawable.ic_image, tint = Color.White.copy(alpha = .6f))
+                Text(a.filename, color = Color.White.copy(alpha = .85f), fontSize = 14.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+                Text(ChatLibrary.size(a.size), color = Color.White.copy(alpha = .6f), fontSize = 12.sp)
+            }
+        }
+        Box(
+            Modifier.size(68.dp).clip(CircleShape).background(Color.Black.copy(alpha = .68f))
+                .clickable(enabled = !loadingVideo, role = Role.Button, onClickLabel = "Play video") {
+                    loadingVideo = true
+                    scope.launch {
+                        val file = withContext(Dispatchers.IO) {
+                            Blobs.file(ctx.applicationContext, a.blobHash, chorus.device)
+                        }
+                        loadingVideo = false
+                        if (file != null && file.isFile) {
+                            playingFile = file
+                        } else {
+                            onError("Video unavailable offline or download failed.")
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (loadingVideo) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+            } else {
+                Text("▶", color = Color.White, fontSize = 26.sp)
             }
         }
     }
