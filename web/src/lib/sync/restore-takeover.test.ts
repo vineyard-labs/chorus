@@ -26,6 +26,9 @@ const writes: { tab: string; meta: boolean; removed: string[]; ops: string[] }[]
 /** Read by a tab's takeover (its third `loadHead`: a start reads the head twice, SYNC §6.5): a copy,
  * for the cold start to open. */
 let takenOverFrom: Disk | null = null;
+/** The files this browser has a copy of, and those it queued to upload again. */
+const cached = new Set<string>();
+const staged: string[] = [];
 
 const copy = (d: Disk): Disk => ({ ops: new Map([...d.ops].map(([k, v]) => [k, structuredClone(v)])), meta: structuredClone(d.meta), hlc: d.hlc, gen: d.gen });
 
@@ -155,8 +158,8 @@ async function tab(name: string, disk: Disk): Promise<Client> {
   vi.doMock('./persist', async (importOriginal) => ({ ...(await importOriginal<typeof import('./persist')>()), ...persistFor(name, disk) }));
   vi.doMock('./device', () => ({ renew: async (d: unknown) => d, apiBase: () => 'http://chorus.test/api/v1' }));
   vi.doMock('./erase', () => ({ eraseKeptCopy: async () => {}, erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
-  vi.doMock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));
-  vi.doMock('./blobs', () => ({ keepStorage: async () => {}, loadBlob: async () => null }));
+  vi.doMock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async (b: Blob) => { staged.push(await b.text()); } }));
+  vi.doMock('./blobs', () => ({ keepStorage: async () => {}, loadBlob: async (hash: string) => (cached.has(hash) ? new Blob([hash]) : null) }));
   vi.doMock('./keep', () => ({ keepEverything: async () => false, fillFiles: async () => {} }));
   vi.doMock('./snapshot', () => ({ readSnapshot: () => null }));
   const { loadCore } = await import('../core/index');
@@ -215,6 +218,8 @@ beforeEach(() => {
   FakeBus.all = [];
   FakeBus.deaf = new Set();
   writes.length = 0;
+  cached.clear();
+  staged.length = 0;
   takenOverFrom = null;
   locks = new FakeLocks();
   vi.stubGlobal('WebSocket', FakeSocket);
@@ -341,5 +346,41 @@ describe('a takeover during a restore (D-469)', () => {
     expect(after.some((w) => w.tab === 'B' && w.meta)).toBe(true);
     expect(disk.meta?.dropped).toEqual(expect.arrayContaining([m2.id]));
     expect(disk.meta?.restoring).toEqual(expect.arrayContaining([m1.id]));
+  });
+});
+
+describe('files a restored server may lack (SYNC §7.3)', () => {
+  it('are asked for when a chat that was lost at the restore is back (D-453)', async () => {
+    const { disk, m } = await seededDisk();
+    const file = '0190a000-0000-7000-8000-0000000000f1';
+    const hash = 'ab'.repeat(32);
+    const [m1] = m;
+    disk.ops.clear();
+    disk.ops.set(m1.id, { ...m1, payload: { channel_id: CHANNEL, text: 'm1', authors: [], attachments: [file] } });
+    const id = `${m1.id.slice(0, -1)}${m1.id.endsWith('0') ? '1' : '0'}`;
+    disk.ops.set(id, { ...m1, id, kind: 'attachment.create', entity_id: file, seq: 2, payload: { blob_hash: hash } });
+    cached.add(hash);
+    const a = await tab('A', disk);
+    await a.start();
+    await settle();
+    const s = FakeSocket.all[0];
+    // the restored server has none of it, and the account can't view the chat
+    const notice = (state: string, since: number) => ({ channel: CHANNEL, space: SPACE.slice(6), state, since });
+    const nothing = { t: 'caught', scope: SPACE, to: 0, digest: { count: 0, xor: '0'.repeat(32) } };
+    s.frame({ ...welcome('e2', true), access: [notice('gone', 1_000)] });
+    s.frame(nothing);
+    await settle();
+    expect(s.pushed()).toEqual([]);
+    expect(staged).toEqual([]);
+    s.frame({ t: 'access', ...notice('back', 2_000) });
+    for (let i = 0; i < 4 && !s.pushed().length; i++) {
+      s.frame(nothing); // the check after the `back`, and the pull it asks for
+      await settle();
+    }
+    expect(s.pushed()).toEqual([id]); // the message waits for the answer to its file's record
+    expect(staged).toEqual([hash]);
+    s.frame(nothing);
+    await settle();
+    expect(staged).toEqual([hash]); // once
   });
 });

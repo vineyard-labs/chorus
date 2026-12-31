@@ -91,6 +91,8 @@ pub struct Replica {
     /// is folded again. All it shows is of ops the view depends on ([`held::concerns`]), what the server made of a plan
     /// too.
     held_screen: Option<((bool, bool), String)>,
+    /// The [`MemStore::restore_version`] whose files were asked for ([`Replica::restoring_blobs`]).
+    blobs_asked: u64,
 }
 
 /// What to persist after a call.
@@ -158,6 +160,7 @@ impl Replica {
             held_view: None,
             held_dirty: false,
             held_screen: None,
+            blobs_asked: 0,
         }
     }
 
@@ -185,6 +188,7 @@ impl Replica {
     /// it; a retry deadline is kept only for an op still on its way. Nothing of a previous tab's
     /// memory is added: what is saved is the truth (r9 A).
     fn settle_saved(&mut self) {
+        self.store.hide_lost(1);
         self.store.settle_restore_markers();
         self.store.relist_unsent(false);
         let store = &self.store;
@@ -203,7 +207,7 @@ impl Replica {
     /// [`Replica::adopt_local`] with the frames as `egress` may send them.
     pub(crate) fn adopt_local_with(&mut self, ops: Vec<Op>, now: i64, egress: Egress) -> Vec<Outgoing> {
         for o in ops {
-            if crate::sync::server_stamped(&o) || !self.store.wants(&o) || self.store.ops.contains_key(&o.id) {
+            if crate::sync::server_stamped(&o) || !self.store.wants(&o) || self.store.holds(&o.id) {
                 continue;
             }
             self.clock.observe(o.hlc, now.max(0) as u64);
@@ -310,6 +314,7 @@ impl Replica {
             held_view: None,
             held_dirty,
             held_screen: None,
+            blobs_asked: 0,
         }
     }
 
@@ -319,7 +324,7 @@ impl Replica {
     pub fn add_ops<R: Into<Record>>(&mut self, ops: Vec<R>) {
         for o in ops {
             let o = o.into();
-            if self.store.ops.contains_key(&o.id) || !self.store.admit_saved(&o) {
+            if self.store.holds(&o.id) || !self.store.admit_saved(&o) {
                 continue;
             }
             // A new op's HLC must be above everything this device already holds, or a merge can put
@@ -336,6 +341,7 @@ impl Replica {
     /// Index up to `n` more ops; true when all are.
     pub fn index_step(&mut self, n: usize) -> bool {
         if self.indexing.is_none() {
+            self.store.hide_lost(1);
             self.refresh_held();
         }
         let (ids, at) = self.indexing.get_or_insert_with(|| {
@@ -797,12 +803,8 @@ impl Replica {
     /// gone with its tombstone (the account lost the space) is forgotten. True when one was made.
     fn delete_cancelled_sends(&mut self, now: i64) -> bool {
         let store = &self.store;
-        let gone: Vec<String> = store
-            .cancelled
-            .iter()
-            .filter(|id| !store.dropped.contains(*id) && !store.ops.contains_key(*id))
-            .cloned()
-            .collect();
+        let gone: Vec<String> =
+            store.cancelled.iter().filter(|id| !store.dropped.contains(*id) && !store.holds(id)).cloned().collect();
         let due: Vec<Op> = store
             .cancelled
             .iter()
@@ -921,7 +923,15 @@ impl Replica {
     /// restored or still waiting to be sent. The device re-uploads the ones it has (SYNC.md
     /// §7.3): the server's files are as old as its backup, and a file uploaded to it since (for
     /// an op sent since, or one still queued) is gone.
-    pub fn restoring_blobs(&self) -> Vec<String> {
+    ///
+    /// Asked after every `welcome` and `caught`: it answers once each time restore copies were added, which is
+    /// not only at a reconcile. A chat that comes back (D-453) brings its own later, and an app closed before
+    /// it had queued the files finds the copies in its saved outbox.
+    pub fn restoring_blobs(&mut self) -> Vec<String> {
+        let version = self.store.restore_version;
+        if std::mem::replace(&mut self.blobs_asked, version) == version {
+            return Vec::new();
+        }
         // every unsent record, receipt-bearing restore copies included: a parked copy still names
         // the files the restored server needs before it can take it (D-488)
         let mut v: Vec<String> = [true, false]
@@ -1087,6 +1097,9 @@ impl MemStore {
             cursors: self.cursors.clone(),
             scopes: self.scopes.clone(),
             ops: Default::default(),
+            access: self.access.clone(),
+            kept: Default::default(),
+            lost: Default::default(),
             local_order: self.local_order.clone(),
             rejected: self.rejected.clone(),
             restoring: self.restoring.clone(),

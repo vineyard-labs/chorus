@@ -320,6 +320,7 @@ fn raw_ops_retention_keeps_canonical_bytes_after_demotion() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: Vec::new(),
+            access: Default::default(),
         },
         10_001,
     );
@@ -520,7 +521,8 @@ fn raw_ops_record_ack_awaits_the_canonical_record_across_a_restart() {
         (&kept[..kept.len() - 1], &key, false),
         (&format!("{kept}x"), &key, false),
         ("null", &new, false),
-        ("[]", &new, serde_json::from_str::<crate::sync::MemStore>("[]").is_ok()),
+        // metadata is always an object: a struct written as an array is refused (`tagged::Input`)
+        ("[]", &new, false),
         ("7", &new, false),
         ("not json", &new, false),
         (r#"{"cursors": 7}"#, &new, false),
@@ -913,6 +915,7 @@ fn reconcile_welcome(scope: &str) -> Frame {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     }
 }
 

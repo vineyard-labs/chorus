@@ -54,7 +54,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
           if (!Array.isArray(value) || !value.every((c) => typeof c === 'string')) throw new Error('malformed enabled_caps');
         }
         return '[]';
-      }, held: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
+      }, held: () => '[]', restoringBlobs: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
     }),
   },

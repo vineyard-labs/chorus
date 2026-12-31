@@ -434,6 +434,7 @@ fn held_erase_indivisible_at_slot_500() {
         core_min: String::new(),
         read_only: None,
         enabled_caps: Vec::new(),
+        access: Default::default(),
     };
     let mut out: Vec<Frame> =
         serde_json::from_str(&r.on_frame(&serde_json::to_string(&welcome).unwrap(), BASE).unwrap()).unwrap();

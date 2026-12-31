@@ -11,7 +11,8 @@
 //!    compared with an op's `account_id` anywhere but `MemStore::admits`;
 //! 2. the host-facing surface reads stored ops past the rule: a `fn` of `replica.rs` or its modules other than the
 //!    sync machinery named in `ENGINE` touches `store.ops` or `store.rejected`, or `api.rs`, the wasm
-//!    or the UniFFI binding touches them at all;
+//!    or the UniFFI binding touches them at all; or any of them touches `store.kept`, what is hidden of a lost
+//!    chat (D-453): only `sync/kept.rs` and the store itself do;
 //! 3. the web reads stored ops outside `persist.ts`'s `loadOps`, parses a saved snapshot's
 //!    projection outside `readSnapshot`, `readSnapshot` stops asking the core (`snapshotShows`), or
 //!    the client calls it without the saved metadata;
@@ -136,13 +137,15 @@ fn scan_rust(rel: &str, text: &str) -> Vec<String> {
     // 2. the host-facing surface reads stored ops past the rule
     let host = HOST_SURFACE.contains(&rel);
     if is_replica(rel) || host {
-        for pat in ["store.ops", "store.rejected"] {
+        for pat in ["store.ops", "store.rejected", "store.kept"] {
             for p in find_all(code, pat) {
-                if in_tests(p) || (p > 0 && is_ident(code[p - 1])) {
+                // `store.kept_with(…)` and the like ask something else
+                let longer = pat == "store.kept" && code.get(p + pat.len()).is_some_and(|c| is_ident(*c));
+                if longer || in_tests(p) || (p > 0 && is_ident(code[p - 1])) {
                     continue;
                 }
                 let at = enclosing(p).unwrap_or("");
-                if host || !ENGINE.contains(&at) {
+                if host || pat == "store.kept" || !ENGINE.contains(&at) {
                     v.push(format!(
                         "{rel}:{}: `{pat}` read in `{at}`, past the device-side read rule (`MemStore::readable`)",
                         line_of(&lexed.chars, p)
@@ -391,6 +394,9 @@ fn guard_catches_planted_bypasses() {
     let planted =
         format!("{replica}\nimpl Replica {{ pub fn issues_again(&self) -> usize {{ self.store.rejected.len() }} }}\n");
     assert!(scan_rust(REPLICA, &planted).iter().any(|m| m.contains("`store.rejected` read in `issues_again`")));
+    // core: what is hidden of a lost chat, even from the sync machinery
+    let planted = "impl Replica { fn add_ops(&self) -> usize { self.store.kept.len() } }";
+    assert!(scan_rust(REPLICA, planted).iter().any(|m| m.contains("`store.kept` read in `add_ops`")));
     // core: a second "another account's copy" rule
     let planted = format!(
         "{sync}\nimpl MemStore {{ fn foreign(&self, o: &Op) -> bool {{ o.account_id.as_deref() != self.account.as_deref() }} }}\n"

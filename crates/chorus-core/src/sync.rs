@@ -21,6 +21,10 @@ use crate::op::{self, Op, OpError, Scope};
 use crate::server_auth::Record;
 use crate::time::{self, ClockSample};
 
+mod kept;
+mod mem_access;
+pub use kept::{AccessNotice, AccessNotices, CAP_ACCESS1, GONE};
+
 /// Max ops per push batch.
 pub const BATCH_OPS: usize = 500;
 /// Batches in flight per connection.
@@ -276,6 +280,18 @@ pub enum Frame {
         /// means the empty set. Clients never infer it from `read_only` or a release list.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         enabled_caps: Vec<String>,
+        /// The chats this account lost or got back that this device has not heard of (D-453), and on
+        /// a `reconcile` every one it can't view now. Only for a device that stated [`CAP_ACCESS1`].
+        #[serde(default, skip_serializing_if = "AccessNotices::is_empty")]
+        access: AccessNotices,
+    },
+    /// [`AccessNotice`], live: before the `caught` that no longer counts the chat, and before the
+    /// `scope` that takes its space away. Only for a device that stated [`CAP_ACCESS1`].
+    Access {
+        channel: String,
+        space: String,
+        state: String,
+        since: i64,
     },
     Push {
         batch: String,
@@ -946,6 +962,18 @@ pub trait ClientStore {
     fn trim(&mut self, window: i64);
     /// [`ClientStore::trim`] for just these ops (ones confirmed a moment ago).
     fn trim_ids(&mut self, window: i64, ids: &[String]);
+    /// Which chats this account lost or got back (D-453), before anything of a scope is swept or
+    /// forgotten: what the device holds of a lost one is hidden and kept. `restored`: the server's epoch
+    /// changed, and the list is all it knows. Whether anything of it was news. A store that keeps
+    /// nothing hidden keeps the default.
+    fn take_access(&mut self, _notices: Vec<AccessNotice>, _restored: bool) -> bool {
+        false
+    }
+    /// The digests of `scope` agree. Keep omissions hidden, trim expired rows and report whether
+    /// this account has copies to offer a restored server.
+    fn settle_kept(&mut self, _scope: &str, _window: Option<i64>) -> bool {
+        false
+    }
     /// What this device knows about the creating op of `id`'s entity, for an `unknown_parent`
     /// ack on `id` (no default: every store must answer).
     fn parent_state(&self, id: &str) -> ParentState;
@@ -1552,6 +1580,9 @@ pub struct ClientEngine {
     /// repaired or swept. When the restore window closes each gets one check from its cursor
     /// ([`ClientEngine::after_restore`]).
     deferred: BTreeSet<String>,
+    /// Scopes with a chat that came back on this connection: a digest that agrees may be from before, so
+    /// one more check comes before offering restore copies ([`ClientStore::settle_kept`]).
+    returned: BTreeSet<String>,
     /// Keep only message-family ops written since this time (SYNC §6.5), `None`: everything.
     /// Takes effect at the next connect.
     pub window: Option<i64>,
@@ -1613,6 +1644,7 @@ impl ClientEngine {
             repair_attempts: HashMap::new(),
             pulls_out: BTreeMap::new(),
             deferred: BTreeSet::new(),
+            returned: BTreeSet::new(),
             window: None,
             fence: None,
             caps: Vec::new(),
@@ -2208,7 +2240,8 @@ impl ClientEngine {
         }
         let live: BTreeSet<String> = crate::sort::set(store.scopes());
         for scope in std::mem::take(&mut self.deferred) {
-            if !live.contains(&scope) || self.pulls_out.contains_key(&scope) || self.repairing.contains_key(&scope) {
+            // (a repair with no pull out had its answer while a restore copy was pending: it needs another)
+            if !live.contains(&scope) || self.pulls_out.contains_key(&scope) {
                 continue;
             }
             self.asked(&scope);
@@ -2286,6 +2319,9 @@ impl ClientEngine {
             // the bound is on repairs that do not settle a mismatch, in a row: once the digests
             // agree, a later mismatch (a restore copy checked when its window closed) gets its own
             self.repair_attempts.remove(scope);
+            if self.returned.remove(scope) || store.settle_kept(scope, self.window) {
+                self.deferred.insert(scope.to_string());
+            }
         }
     }
 
@@ -2363,7 +2399,7 @@ impl ClientEngine {
     fn on_frame_inner(&mut self, store: &mut dyn ClientStore, frame: Frame, egress: Egress) -> Vec<Outgoing> {
         let mut out: Vec<Outgoing> = Vec::new();
         match frame {
-            Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
+            Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, access, .. } => {
                 self.last_offset_ms = offset_ms;
                 if self.account_id.as_ref() != Some(&account_id) {
                     self.paused_reviews.clear();
@@ -2372,6 +2408,8 @@ impl ClientEngine {
                 self.account_id = Some(account_id);
                 self.read_only = read_only;
                 store.set_epoch(&epoch);
+                store.take_access(access.list(), reconcile);
+                self.returned.clear();
                 // scopes the account lost while this device was away
                 for gone in store.scopes().into_iter().filter(|s| !scopes.contains(s)) {
                     store.forget(&gone);
@@ -2551,6 +2589,21 @@ impl ClientEngine {
                     self.deferred.insert(scope);
                 } else {
                     self.settle_caught(store, &scope, digest, &mut out);
+                    // kept copies a restored server may not have go to it now
+                    if store.restore_pending() {
+                        out.extend(self.pump_with(store, egress));
+                    }
+                }
+            }
+            Frame::Access { channel, space, state, since } => {
+                let back = state == "back";
+                if store.take_access(vec![AccessNotice { channel, space, state, since }], false) && back {
+                    // the check that finds what to pull again (`after_restore`, below); of every scope: what
+                    // could not be placed while the chat was lost may be of another space
+                    for scope in store.scopes() {
+                        self.returned.insert(scope.clone());
+                        self.deferred.insert(scope);
+                    }
                 }
             }
             Frame::Scope { add, remove } => {
@@ -2589,6 +2642,14 @@ pub struct MemStore {
     /// All records this device knows, by id. Pending ones have `seq == None`.
     #[serde(skip)]
     pub ops: BTreeMap<String, Record>,
+    /// The chats this account lost, each with since when; negative, got back then (D-453).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub access: BTreeMap<String, i64>,
+    /// What this device holds of the chats it lost, hidden ([`kept`]): rows of the same storage.
+    #[serde(skip)]
+    pub kept: BTreeMap<String, Record>,
+    #[serde(skip)]
+    pub(crate) lost: kept::Lost,
     /// Creation order of local ops not yet confirmed (compacted by [`MemStore::compact`]).
     pub local_order: Vec<String>,
     pub rejected: BTreeMap<String, AckError>,
@@ -2946,7 +3007,9 @@ impl MemStore {
         if record.kind == "remap.unpacked" || (record.kind == "remap.create" && record.v > 1) {
             self.planned.insert(record.id.clone());
         }
-        self.ops.insert(record.id.clone(), record);
+        if let Some(record) = self.keep_if_lost(record) {
+            self.ops.insert(record.id.clone(), record);
+        }
     }
 
     /// Whether `o` only says that a change was deleted for good: its tombstone, or the decision to. A restored
@@ -3029,6 +3092,7 @@ impl MemStore {
 
     /// Op ids that may look different to the projection since the last call.
     pub fn take_touched(&mut self) -> BTreeSet<String> {
+        self.touch_unsent();
         std::mem::take(&mut self.touched)
     }
 
@@ -3051,7 +3115,7 @@ impl MemStore {
     /// `ops` and `dirty` ([`MemStore::remove_row`]).
     pub(crate) fn take_removed(&mut self) -> Vec<String> {
         let removed = std::mem::take(&mut self.removed);
-        removed.into_iter().filter(|id| !self.ops.contains_key(id)).collect()
+        removed.into_iter().filter(|id| !self.holds(id)).collect()
     }
 
     pub(crate) fn take_authored(&mut self) -> Vec<String> {
@@ -3071,7 +3135,8 @@ impl MemStore {
     }
 
     fn take_dirty_with<R>(&mut self, copy: impl Fn(&Record) -> R) -> (Vec<R>, bool) {
-        let rows = self.dirty.iter().filter_map(|id| self.ops.get(id)).map(copy).collect();
+        let rows =
+            self.dirty.iter().filter_map(|id| self.ops.get(id).or_else(|| self.kept.get(id))).map(copy).collect();
         self.dirty.clear();
         let meta = std::mem::replace(&mut self.meta_dirty, false);
         (rows, meta)
@@ -3095,7 +3160,7 @@ impl MemStore {
 
     /// Whether any copy of `id` is kept, shown or not: a new op may not take its id.
     pub fn holds(&self, id: &str) -> bool {
-        self.ops.contains_key(id)
+        self.ops.contains_key(id) || self.kept.contains_key(id)
     }
 
     /// The refused ops *Sync issues* may show, with why ([`MemStore::readable`] with [`Read::Issue`]).
@@ -3128,6 +3193,10 @@ impl MemStore {
     }
 
     fn admits(&self, o: &Op, read: Read) -> bool {
+        (!matches!(read, Read::Content) || !self.unplaced_for_read(&o.id)) && self.admits_placed(o, read)
+    }
+
+    fn admits_placed(&self, o: &Op, read: Read) -> bool {
         // an awaiting copy (D-488) keeps the ceiling it had while it was a pending restore copy
         let restore_copy = if o.seq.is_none() { self.is_restoring(&o.id) } else { self.is_awaiting(&o.id) };
         let foreign_restore =
@@ -3137,7 +3206,8 @@ impl MemStore {
         }
         let refused = self.rejected.contains_key(&o.id);
         match read {
-            Read::Content => !refused,
+            // an unsent op of a chat this account lost stays in the outbox, out of view (D-453)
+            Read::Content => !refused && !(o.seq.is_none() && self.is_lost(o)),
             Read::Issue => refused,
             Read::Status => true,
         }
@@ -3170,6 +3240,9 @@ impl MemStore {
         // only when it names any, so a store with none keeps the key it had before D-488
         if !self.awaiting_canonical.is_empty() {
             field("awaiting", &mut self.awaiting_canonical.iter().map(String::as_str));
+        }
+        if !self.access.is_empty() {
+            field("lost", &mut self.access.iter().filter(|(_, since)| **since > 0).map(|(chat, _)| chat.as_str()));
         }
         h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
     }
@@ -3209,7 +3282,8 @@ impl MemStore {
             self.dropped.remove(&o.id);
             self.meta_dirty = true;
         }
-        if !self.scopes.is_empty() && !self.scopes.contains(&o.scope) {
+        // (a kept row of a lost chat, D-453, outlives its scope)
+        if !self.scopes.is_empty() && !self.scopes.contains(&o.scope) && o.seq.is_none_or(|s| s > 0) {
             let restoring = self.restoring.remove(&o.id);
             if restoring || server_copy {
                 self.meta_dirty |= restoring;
@@ -3460,6 +3534,10 @@ impl ClientStore for MemStore {
         }
         self.dirty.insert(id.into());
         self.touched.insert(id.into());
+        // accepted just before the chat was lost
+        if self.ops.get(id).is_some_and(|r| self.is_lost(r)) {
+            self.hide(id.into(), 1);
+        }
     }
     /// A refusal of a pending row: a protected copy only under [`MemStore::answers_restore_copy`],
     /// receipt-bearing ones included (it stays on the device, under the read rule's ceiling).
@@ -3573,15 +3651,10 @@ impl ClientStore for MemStore {
         self.meta_dirty = true;
     }
     fn digest(&self, scope: &str) -> Digest {
-        Digest::of(self.ops.values().filter(|o| o.scope == scope && o.seq.is_some()).map(|o| o.id.as_str()))
+        self.fold(scope, None)
     }
     fn digest_kept(&self, scope: &str, keep: &BTreeSet<String>) -> Digest {
-        Digest::of(
-            self.ops
-                .values()
-                .filter(|o| o.scope == scope && o.seq.is_some() && keep.contains(&o.id))
-                .map(|o| o.id.as_str()),
-        )
+        self.fold(scope, Some(keep))
     }
     fn restore_pending(&self) -> bool {
         self.pending_records(true).next().is_some()
@@ -3591,15 +3664,13 @@ impl ClientStore for MemStore {
         self.meta_dirty = true;
     }
     fn trim(&mut self, window: i64) {
-        let gone: Vec<String> = self
-            .ops
-            .values()
-            .filter(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.is_restoring(&o.id))
-            .map(|o| o.id.clone())
-            .collect();
-        for id in gone {
-            self.remove_row(id);
-        }
+        self.sweep(&|r| outside_window(r, Some(window)));
+    }
+    fn take_access(&mut self, notices: Vec<AccessNotice>, restored: bool) -> bool {
+        self.access_said(notices, restored)
+    }
+    fn settle_kept(&mut self, scope: &str, window: Option<i64>) -> bool {
+        self.let_go_of_kept(scope, window)
     }
     fn trim_ids(&mut self, window: i64, ids: &[String]) {
         for id in ids {
@@ -3611,6 +3682,9 @@ impl ClientStore for MemStore {
                 self.remove_row(id.clone());
             }
         }
+        self.renumber(&|r| {
+            if r.seq > Some(0) && outside_window(r, Some(window)) && ids.contains(&r.id) { -1 } else { 1 }
+        });
     }
     fn forget(&mut self, scope: &str) {
         self.evict(scope, &BTreeSet::new());
@@ -3630,15 +3704,7 @@ impl ClientStore for MemStore {
         }
     }
     fn evict(&mut self, scope: &str, keep: &BTreeSet<String>) {
-        let gone: Vec<String> = self
-            .ops
-            .values()
-            .filter(|o| o.scope == scope && o.seq.is_some() && !keep.contains(&o.id) && !self.is_restoring(&o.id))
-            .map(|o| o.id.clone())
-            .collect();
-        for id in gone {
-            self.remove_row(id);
-        }
+        self.evict_all_but(scope, keep);
     }
     fn parent_state(&self, id: &str) -> ParentState {
         let Some(op) = self.ops.get(id) else { return ParentState::Unknown };
@@ -3736,6 +3802,8 @@ struct Conn {
     scopes: BTreeSet<String>,
     /// Its window (SYNC §6.5), from its hello.
     window: Option<i64>,
+    /// Its hello stated [`CAP_ACCESS1`].
+    access: bool,
 }
 
 /// In-memory reference server.
@@ -3755,6 +3823,8 @@ pub struct MemServer {
     /// After a restore, devices may re-push ops with their original stamps (SYNC.md §7.3).
     /// Closed by an admin once every device has reconciled.
     pub restore_open: bool,
+    /// Which chats each account can't view (D-453, `mem_access.rs`).
+    pub chats: mem_access::Chats,
 }
 
 impl MemServer {
@@ -3769,6 +3839,7 @@ impl MemServer {
             conns: BTreeMap::new(),
             rejected: Vec::new(),
             restore_open: false,
+            chats: Default::default(),
         }
     }
 
@@ -3836,10 +3907,16 @@ impl MemServer {
         self.epoch += 1;
         self.restore_open = true;
         self.conns.clear();
+        self.notices_restored();
     }
 
-    fn catch_up(&self, scope: &str, after: i64, window: Option<i64>) -> Vec<Frame> {
-        let ops: Vec<Op> = self.scope_ops(scope, after).filter(|o| !outside_window(o, window)).cloned().collect();
+    fn catch_up(&self, account: &str, scope: &str, after: i64, window: Option<i64>) -> Vec<Frame> {
+        let unseen = self.unseen(account);
+        let ops: Vec<Op> = self
+            .scope_ops(scope, after)
+            .filter(|o| !outside_window(o, window) && !unseen.contains(&o.id))
+            .cloned()
+            .collect();
         let to = self.max_seq(scope);
         let mut out: Vec<Frame> = ops
             .chunks(PAGE_OPS)
@@ -3849,7 +3926,7 @@ impl MemServer {
                 to: c.last().and_then(|o| o.seq).unwrap_or(to),
             })
             .collect();
-        out.push(Frame::Caught { scope: scope.into(), to, digest: self.digest_in(scope, window) });
+        out.push(Frame::Caught { scope: scope.into(), to, digest: self.digest_for(account, scope, window) });
         out
     }
 
@@ -3873,7 +3950,7 @@ impl MemServer {
         if let Some(&i) = self.by_id.get(&o.id) {
             let stored = &self.log[i];
             if stored.account_id.as_deref() == Some(conn.account.as_str())
-                || (restore && conn.scopes.contains(&stored.scope))
+                || (restore && conn.scopes.contains(&stored.scope) && !self.unseen(&conn.account).contains(&stored.id))
             {
                 return (AckResult::ok(stored), None);
             }
@@ -3888,7 +3965,10 @@ impl MemServer {
         // Authorship: a fresh op is the pusher's; a restored op keeps its author, who must
         // still have access, and the pusher must be able to read the scope too.
         let author = if preserved { o.account_id.clone().unwrap_or_default() } else { conn.account.clone() };
-        let allowed = Scope::parse(&o.scope).is_some() && can(&author) && can(&conn.account);
+        let allowed = Scope::parse(&o.scope).is_some()
+            && can(&author)
+            && can(&conn.account)
+            && (preserved || !self.about_hidden(&conn.account, &o));
         if !allowed {
             let e = OpError::BadScope(format!("{} not writable", o.scope));
             self.rejected.push((o.id.clone(), e.clone()));
@@ -3933,7 +4013,7 @@ impl MemServer {
     pub fn on_frame(&mut self, device: &str, frame: Frame, now: i64) -> Vec<(String, Frame)> {
         let mut out = Vec::new();
         match frame {
-            Frame::Hello { epoch, cursors, clock, window, .. } => {
+            Frame::Hello { epoch, cursors, clock, window, caps, .. } => {
                 let Some(account) = self.devices.get(device).cloned() else {
                     out.push((
                         device.into(),
@@ -3953,8 +4033,13 @@ impl MemServer {
                 let max_seq: BTreeMap<String, i64> = scopes.iter().map(|s| (s.clone(), self.max_seq(s))).collect();
                 let reconcile = epoch.as_ref().is_some_and(|e| *e != self.epoch_str())
                     || cursors.iter().any(|(s, c)| *c > *max_seq.get(s).unwrap_or(&0));
-                self.conns
-                    .insert(device.into(), Conn { account, sample, scopes: scopes.iter().cloned().collect(), window });
+                let access = caps.iter().any(|c| c == CAP_ACCESS1);
+                let notices = if access { self.notices(&account, reconcile) } else { Vec::new() }.into();
+                let seen_by = account.clone();
+                self.conns.insert(
+                    device.into(),
+                    Conn { account, sample, scopes: scopes.iter().cloned().collect(), window, access },
+                );
                 out.push((
                     device.into(),
                     Frame::Welcome {
@@ -3968,12 +4053,15 @@ impl MemServer {
                         core_min: "0.1.0".into(),
                         read_only: None,
                         enabled_caps: release_enabled_caps(),
+                        access: notices,
                     },
                 ));
                 if !reconcile {
                     for s in &scopes {
                         let after = *cursors.get(s).unwrap_or(&0);
-                        out.extend(self.catch_up(s, after, window).into_iter().map(|f| (device.to_string(), f)));
+                        out.extend(
+                            self.catch_up(&seen_by, s, after, window).into_iter().map(|f| (device.to_string(), f)),
+                        );
                     }
                 }
             }
@@ -4036,7 +4124,11 @@ impl MemServer {
                 // fan out to every other connected device that reads the scope
                 for o in fresh {
                     for (d, c) in &self.conns {
-                        if d != device && c.scopes.contains(&o.scope) && !outside_window(&o, c.window) {
+                        if d != device
+                            && c.scopes.contains(&o.scope)
+                            && !outside_window(&o, c.window)
+                            && !self.unseen(&c.account).contains(&o.id)
+                        {
                             let seq = o.seq.unwrap_or(0);
                             out.push((d.clone(), Frame::Ops { scope: o.scope.clone(), ops: vec![o.clone()], to: seq }));
                         }
@@ -4046,7 +4138,10 @@ impl MemServer {
             Frame::Pull { scope, after } => {
                 if let Some(c) = self.conns.get(device).filter(|c| c.scopes.contains(&scope)) {
                     let window = c.window;
-                    out.extend(self.catch_up(&scope, after, window).into_iter().map(|f| (device.to_string(), f)));
+                    let account = c.account.clone();
+                    out.extend(
+                        self.catch_up(&account, &scope, after, window).into_iter().map(|f| (device.to_string(), f)),
+                    );
                 }
             }
             Frame::Ping { .. } => out.push((device.into(), Frame::Pong { server_time: now })),

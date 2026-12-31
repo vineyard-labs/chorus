@@ -297,7 +297,8 @@ fn fixtures_pass() {
         // saved state (`tests/upgrade_recovery.rs`); `schedule` holds time_rules renewal vectors run
         // by `schedule`'s `shared_renewal_contract` and the web/Android conformance suites;
         // `identity_preview` is run by `tests/suite/identity_preview.rs` and both clients' bridge matrices;
-        // `subsystem_switches` is what the apps' switches write (`tests/suite/subsystem_switches.rs`)
+        // `subsystem_switches` is what the apps' switches write (`tests/suite/subsystem_switches.rs`);
+        // `sync` is a device's steps through a lost chat (`src/sync/kept/tests/shared.rs`, and both clients)
         let own_runner = matches!(
             area.file_name().and_then(|n| n.to_str()),
             Some(
@@ -307,6 +308,7 @@ fn fixtures_pass() {
                     | "remap_batch_v2"
                     | "schedule"
                     | "subsystem_switches"
+                    | "sync"
                     | "upgrade_recovery"
             )
         );

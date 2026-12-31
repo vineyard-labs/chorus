@@ -74,6 +74,7 @@ pub(in crate::replica) fn welcome(epoch: &str, reconcile: bool, server_caps: boo
         core_min: String::new(),
         read_only: None,
         enabled_caps: if server_caps { vec![CAP_IDENT3.into()] } else { Vec::new() },
+        access: Default::default(),
     }
 }
 
@@ -714,6 +715,7 @@ fn an_account_switch_drops_the_old_accounts_held_selection() {
         read_only,
         enabled_caps,
         server_time,
+        access: Default::default(),
     };
     r.on_frame(w, 0);
     let _ = r.projection();
@@ -1428,6 +1430,7 @@ mod purged {
                     core_min,
                     read_only,
                     enabled_caps,
+                    access,
                 } = welcome("E", false, true)
                 else {
                     unreachable!()
@@ -1447,6 +1450,7 @@ mod purged {
                         core_min,
                         read_only,
                         enabled_caps,
+                        access,
                     },
                     0,
                 );

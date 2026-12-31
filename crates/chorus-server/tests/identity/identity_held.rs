@@ -2726,6 +2726,7 @@ fn held_evidence_device_budget() {
             core_min: String::new(),
             read_only: None,
             enabled_caps: vec![chorus_core::sync::CAP_IDENT3.into()],
+            access: Default::default(),
         };
         let all = |conn: &Connection| chorus_server::oplog::scope_after(conn, &scope, 0, usize::MAX).unwrap();
         let caught = |ops: &[Op]| Frame::Caught {

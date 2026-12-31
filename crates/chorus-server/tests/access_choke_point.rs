@@ -340,11 +340,28 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "WITH RECURSIVE / parent_message_id thread walk or schema link",
-        fn_allow: &[FnAllow {
-            file: "crates/chorus-core/src/seal/classes.rs",
-            func: "PLAIN_PATHS",
-            reason: "E1 seal class table: `channel.create`'s `parent_message_id` is a plain payload path (ENCRYPTION §2.2), a classification row, not a walk",
-        }],
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/seal/classes.rs",
+                func: "PLAIN_PATHS",
+                reason: "E1 seal class table: `channel.create`'s `parent_message_id` is a plain payload path (ENCRYPTION §2.2), a classification row, not a walk",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/sync/kept.rs",
+                func: "about",
+                reason: "what `Lost::has` asks of an op, the device's one answer to \"is this op of a lost chat\" (D-453, SYNC §6.5): a thread goes with the message it hangs under",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/sync/mem_access.rs",
+                func: "of",
+                reason: "the simulator's server, which works out where an op belongs apart from the device's rule on purpose",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/sync/mem_access.rs",
+                func: "above",
+                reason: "the simulator's server, which works out where an op belongs apart from the device's rule on purpose",
+            },
+        ],
         patterns: &[MatchKind::StringSqlPhrase(&["WITH", "RECURSIVE"]), MatchKind::StringWord("parent_message_id")],
         allow: &[
             AllowEntry {
@@ -525,7 +542,18 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "restore::allowed / subject_mismatch / message_subject choke points",
-        fn_allow: &[],
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/sync/kept.rs",
+                func: "about",
+                reason: "what `Lost::has` asks of an op, the device's one answer to \"is this op of a lost chat\" (D-453, SYNC §6.5), by calling `op::message_subject`",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/sync/mem_access.rs",
+                func: "above",
+                reason: "the simulator's server, which works out where an op belongs apart from the device's rule on purpose",
+            },
+        ],
         patterns: &[
             MatchKind::CodePath("restore::allowed"),
             MatchKind::CodeWord("subject_mismatch"),

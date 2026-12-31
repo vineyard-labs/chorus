@@ -27,7 +27,7 @@ fn js<T: serde::Serialize>(v: &T) -> String {
 /// halves the serde code in the web core (R25, NOTES.md). Bulk op lists use [`parse_ops`].
 fn parse<T: for<'de> Deserialize<'de>>(what: &str, s: &str) -> Result<T, String> {
     let v = parse_value(what, s)?;
-    serde_json::from_value(v).map_err(|e| format!("bad {what} JSON: {e}"))
+    T::deserialize(crate::tagged::Input(v)).map_err(|e| format!("bad {what} JSON: {e}"))
 }
 
 fn parse_value(what: &str, s: &str) -> Result<Value, String> {
@@ -1481,8 +1481,9 @@ impl JsonReplica {
         }
     }
 
-    /// Blobs to upload again after a reconcile (JSON array of hashes; SYNC.md §7.3).
-    pub fn restoring_blobs(&self) -> String {
+    /// Blobs to upload again to a restored server (JSON array of hashes; SYNC.md §7.3): asked after every
+    /// `welcome` and `caught`, and empty unless restore copies were added since the last time.
+    pub fn restoring_blobs(&mut self) -> String {
         js(&self.0.restoring_blobs())
     }
 
