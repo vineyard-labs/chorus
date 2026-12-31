@@ -15,14 +15,12 @@ import android.os.Bundle
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
-import androidx.compose.ui.graphics.toArgb
 import androidx.core.graphics.createBitmap
 import garden.vayne.chorus.MainActivity
 import garden.vayne.chorus.R
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.FrontScene
 import garden.vayne.chorus.data.Model
-import garden.vayne.chorus.ui.tones
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
@@ -41,9 +39,14 @@ class FrontWidget : AppWidgetProvider() {
         scope.launch {
             try {
                 val model = Chorus.get(ctx).awaitModel()
-                for (id in ids) manager.updateAppWidget(id, views(ctx, model, manager.getAppWidgetOptions(id)))
+                for (id in ids) manager.updateAppWidget(id, views(ctx, model, manager.getAppWidgetOptions(id), id))
             } finally { pending.finish() }
         }
+    }
+
+    override fun onDeleted(ctx: Context, ids: IntArray) {
+        val state = WidgetState(ctx)
+        ids.forEach(state::forget)
     }
 
     override fun onAppWidgetOptionsChanged(ctx: Context, manager: AppWidgetManager, id: Int, options: Bundle) {
@@ -57,7 +60,7 @@ class FrontWidget : AppWidgetProvider() {
         fun refreshAll(ctx: Context, model: Model) {
             val manager = AppWidgetManager.getInstance(ctx)
             val ids = manager.getAppWidgetIds(ComponentName(ctx, FrontWidget::class.java))
-            for (id in ids) manager.updateAppWidget(id, views(ctx, model, manager.getAppWidgetOptions(id)))
+            for (id in ids) manager.updateAppWidget(id, views(ctx, model, manager.getAppWidgetOptions(id), id))
         }
 
         /** Switch opens the switcher; Handover opens the Handover chat's composer (D-132), an Activity intent so it asks to unlock first. */
@@ -66,29 +69,34 @@ class FrontWidget : AppWidgetProvider() {
             else Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_SWITCH)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
 
-        internal fun views(ctx: Context, model: Model, options: Bundle?): RemoteViews {
+        internal fun views(ctx: Context, model: Model, options: Bundle?, widgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID): RemoteViews {
             if (Build.VERSION.SDK_INT >= 31) {
-                return RemoteViews(mapOf(SizeF(110f, 110f) to small(ctx, model), SizeF(220f, 110f) to large(ctx, model)))
+                return RemoteViews(mapOf(
+                    SizeF(110f, 110f) to small(ctx, model, widgetId),
+                    SizeF(220f, 110f) to large(ctx, model, widgetId),
+                ))
             }
             val wide = (options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH) ?: 250) >= 200
-            return if (wide) large(ctx, model) else small(ctx, model)
+            return if (wide) large(ctx, model, widgetId) else small(ctx, model, widgetId)
         }
 
-        private fun rings(ctx: Context, model: Model): Pair<List<Pair<String, List<garden.vayne.chorus.data.Subject>>>, String> {
+        private fun rings(ctx: Context, model: Model, widgetId: Int): Pair<List<Pair<String, List<garden.vayne.chorus.data.Subject>>>, String> {
             val account = Chorus.get(ctx).device?.accountId.orEmpty()
-            val named = model.namedFronts
-            val body = named?.bodyId?.ifEmpty { null } ?: account
-            val entries = if (named != null) named.entries(body) else model.current
-            val scene = FrontScene.shown(model, body, entries, account)
+            val configuredFrontId = if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                WidgetState(ctx).frontId(widgetId, account.ifEmpty { null })
+            } else null
+            val frontId = widgetFrontId(model, account.ifEmpty { null }, configuredFrontId) ?: account
+            val entries = widgetFrontEntries(model, account.ifEmpty { null }, configuredFrontId)
+            val scene = FrontScene.shown(model, frontId, entries, account)
             val layers = scene.all.filter { !it.separate }.take(3).map { l ->
                 l.name to l.entries.mapNotNull { model.subject(it.subjectType, it.subjectId) }
             }
-            return layers to (named?.fronts?.get(body)?.name?.ifBlank { null } ?: "Body")
+            return layers to widgetFrontName(model, account.ifEmpty { null }, configuredFrontId)
         }
 
-        private fun large(ctx: Context, model: Model): RemoteViews {
+        private fun large(ctx: Context, model: Model, widgetId: Int): RemoteViews {
             val v = RemoteViews(ctx.packageName, R.layout.widget_front)
-            val (layers, name) = rings(ctx, model)
+            val (layers, name) = rings(ctx, model, widgetId)
             v.setTextViewText(R.id.f_name, name)
             val labels = listOf(R.id.f_l1 to R.id.f_n1, R.id.f_l2 to R.id.f_n2, R.id.f_l3 to R.id.f_n3)
             labels.forEachIndexed { i, (label, names) ->
@@ -110,9 +118,9 @@ class FrontWidget : AppWidgetProvider() {
             return v
         }
 
-        private fun small(ctx: Context, model: Model): RemoteViews {
+        private fun small(ctx: Context, model: Model, widgetId: Int): RemoteViews {
             val v = RemoteViews(ctx.packageName, R.layout.widget_front_small)
-            val (layers, _) = rings(ctx, model)
+            val (layers, _) = rings(ctx, model, widgetId)
             val inner = layers.firstOrNull()
             v.setTextViewText(R.id.f_l1, inner?.first ?: "Fronting")
             val faces = inner?.second.orEmpty()
@@ -124,14 +132,7 @@ class FrontWidget : AppWidgetProvider() {
         }
 
         private fun disc(c: Canvas, ctx: Context, s: garden.vayne.chorus.data.Subject, cx: Float, cy: Float, r: Float, edge: Int) {
-            val dark = Avatars.dark(ctx)
-            val t = tones(s.color, dark)
-            val p = Paint(Paint.ANTI_ALIAS_FLAG)
-            p.color = t.ring.toArgb(); c.drawCircle(cx, cy, r, p)
-            p.style = Paint.Style.STROKE; p.strokeWidth = r * .12f; p.color = edge; c.drawCircle(cx, cy, r, p)
-            p.style = Paint.Style.FILL; p.color = t.avatarInk.toArgb(); p.textAlign = Paint.Align.CENTER
-            p.textSize = r * .9f; p.typeface = android.graphics.Typeface.DEFAULT_BOLD
-            c.drawText(s.glyph.take(2), cx, cy - (p.descent() + p.ascent()) / 2, p)
+            Avatars.drawSubject(c, ctx, s, cx, cy, r, edge, Chorus.get(ctx).device?.accountId)
         }
 
         /** Concentric layer rings with each face on its ring, as in the app's Fronts cards. */

@@ -1,11 +1,17 @@
 package garden.vayne.chorus.widget
 
 import garden.vayne.chorus.data.Entry
+import garden.vayne.chorus.data.FrontLayer
+import garden.vayne.chorus.data.FrontPresence
 import garden.vayne.chorus.data.Group
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.Model
+import garden.vayne.chorus.data.NamedFront
+import garden.vayne.chorus.data.NamedFronts
+import garden.vayne.chorus.data.ResolvedFront
 import garden.vayne.chorus.data.SwitchRow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -97,5 +103,79 @@ class WidgetTilesTest {
         val elapsedMs = (System.nanoTime() - start) / 1_000_000
         assertEquals(500, tiles.size)
         assertTrue("scoped tiles took ${elapsedMs}ms (150ms widget redraw budget)", elapsedMs < 150)
+    }
+
+    @Test
+    fun memberTileCarriesAvatarBlobHash() {
+        val hash = "a".repeat(64)
+        val withAvatar = Model(
+            members = listOf(m("ash").copy(avatarBlob = hash)),
+            groups = emptyList(),
+            membership = emptyMap(),
+            current = emptyList(),
+            since = null,
+            switches = emptyList(),
+        )
+        val tile = widgetTiles(withAvatar, null).single() as WidgetTile.Subject
+        assertEquals(hash, tile.avatarBlob)
+    }
+
+    @Test
+    fun namedFrontSelectionAndPresenceDistinguishLayers() {
+        val bodyId = "00000000-0000-0000-0000-000000000001"
+        val deskId = "00000000-0000-0000-0000-000000000002"
+        val goneId = "00000000-0000-0000-0000-000000000003"
+        val layers = listOf(
+            FrontLayer("core", "Driving", 0, false),
+            FrontLayer("co", "Co-pilot", 1, false),
+        )
+        val bodyOwn = listOf(
+            FrontPresence("member", "ash", "core", true),
+            FrontPresence("member", "kai", "co", false),
+        )
+        val deskOwn = listOf(
+            FrontPresence("member", "rin", "core", true),
+            FrontPresence("member", "june", "co", false),
+        )
+        val fronts = mapOf(
+            bodyId to NamedFront(bodyId, "Body", bodyOwn, null, false, false, null, null, emptyMap()),
+            deskId to NamedFront(deskId, "Desk", deskOwn, null, false, false, null, null, emptyMap()),
+            goneId to NamedFront(goneId, "Old", emptyList(), null, false, true, null, null, emptyMap()),
+        )
+        val resolved = mapOf(
+            bodyId to ResolvedFront(bodyId, "Body", bodyOwn, bodyOwn, null, "ok", null, false, bodyOwn, bodyOwn, emptyMap()),
+            deskId to ResolvedFront(deskId, "Desk", deskOwn, deskOwn, null, "ok", null, false, deskOwn, deskOwn, emptyMap()),
+            goneId to ResolvedFront(goneId, "Old", emptyList(), emptyList(), null, "unavailable", null, true, emptyList(), emptyList(), emptyMap()),
+        )
+        val named = NamedFronts("{}", layers, fronts, resolved, bodyId)
+        val namedModel = model.copy(namedFronts = named, current = bodyOwn.map { it.displayEntry() })
+
+        // Default and deleted fronts fall back to Body.
+        assertEquals(bodyId, widgetFrontId(namedModel, bodyId, null))
+        assertEquals(bodyId, widgetFrontId(namedModel, bodyId, goneId))
+        assertEquals("Body", widgetFrontName(namedModel, bodyId, null))
+        assertEquals(deskId, widgetFrontId(namedModel, bodyId, deskId))
+        assertEquals("Desk", widgetFrontName(namedModel, bodyId, deskId))
+
+        val deskEntries = widgetFrontEntries(namedModel, bodyId, deskId)
+        val presence = frontPresenceBySubject(namedModel, deskEntries)
+        assertEquals(FrontTilePresence(FrontPresenceKind.FRONT, "Driving"), presence["member" to "rin"])
+        assertEquals(FrontTilePresence(FrontPresenceKind.OTHER, "Co-pilot"), presence["member" to "june"])
+        assertNull(presence["member" to "ash"])
+    }
+
+    @Test
+    fun legacyPresenceSeparatesFrontFromCocon() {
+        val legacy = model.copy(
+            current = listOf(
+                Entry("member", "ash", "front", true),
+                Entry("member", "kai", "cocon", false),
+            ),
+        )
+        assertNull(widgetFrontId(legacy, "acct", "anything"))
+        val presence = frontPresenceBySubject(legacy, widgetFrontEntries(legacy, "acct", null))
+        assertEquals(FrontTilePresence(FrontPresenceKind.FRONT, "Fronting"), presence["member" to "ash"])
+        assertEquals(FrontTilePresence(FrontPresenceKind.OTHER, "Co-conscious"), presence["member" to "kai"])
+        assertNull(presence["member" to "rin"])
     }
 }

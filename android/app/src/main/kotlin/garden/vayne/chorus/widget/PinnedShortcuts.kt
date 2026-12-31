@@ -29,14 +29,14 @@ object PinnedShortcuts {
         val manager = ctx.getSystemService(ShortcutManager::class.java) ?: return
         val account = garden.vayne.chorus.data.Chorus.get(ctx).device?.accountId
         val members = members(model, WidgetPins.read(ctx, account), account).take(manager.maxShortcutCountPerActivity)
-        val key = listOf(account.orEmpty()) + members.flatMap { listOf(it.id, it.shownName, it.color, it.glyph) }
+        val key = listOf(account.orEmpty()) + members.flatMap { listOf(it.id, it.shownName, it.color, it.glyph, it.avatarBlob.orEmpty()) }
         if (key == lastKey) return
         try {
             val shortcuts = if (account == null) emptyList() else members.map { member ->
                 ShortcutInfo.Builder(ctx, "member:$account:${member.id}")
                     .setShortLabel(member.shownName.take(20))
                     .setLongLabel("Switch to ${member.shownName}")
-                    .setIcon(Icon.createWithBitmap(Avatars.member(ctx, member.glyph, member.color)))
+                    .setIcon(Icon.createWithBitmap(Avatars.member(ctx, member.glyph, member.color, member.avatarBlob, account)))
                     .setIntent(Intent(ctx, SearchActivity::class.java).setAction(Intent.ACTION_VIEW)
                         .putExtra(EXTRA_MEMBER_ID, member.id).putExtra(EXTRA_ACCOUNT_ID, account))
                     .build()

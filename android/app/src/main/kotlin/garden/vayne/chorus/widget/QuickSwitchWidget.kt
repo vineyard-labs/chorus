@@ -103,8 +103,9 @@ class QuickSwitchWidget : AppWidgetProvider() {
         }
         val subject = model.subject(type, id) ?: return
         val mode = state.mode
-        val label = Front.tap(chorus, subject, mode)
-        Front.undo.value?.let { state.last = WidgetState.LastSwitch(it.opId, label, it.at) }
+        val frontId = widgetFrontId(model, account, state.frontId(widgetId, account))
+        val label = Front.tap(chorus, subject, mode, frontId = frontId)
+        Front.undo.value?.let { state.last = WidgetState.LastSwitch(it.opId, label, it.at, it.frontId ?: frontId) }
         if (mode != Mode.Replace) state.touchMode()
         // leave the folder after a switch so the next glance shows the root again
         state.setFolder(widgetId, null)
@@ -117,7 +118,7 @@ class QuickSwitchWidget : AppWidgetProvider() {
         if (System.currentTimeMillis() - last.at > WidgetState.UNDO_ACCEPT_MS) return
         val chorus = Chorus.get(ctx)
         chorus.awaitModel()
-        Front.retract(chorus, last.opId)
+        Front.retract(chorus, last.opId, frontId = last.frontId)
         Front.dismiss(last.opId)
     }
 
@@ -185,9 +186,15 @@ class QuickSwitchWidget : AppWidgetProvider() {
                 return v
             }
 
-            val front = model.current.filter { model.namedFronts != null || it.level == "front" }
-            val since = model.since?.let { " · " + ago(it).replace("just now", "now") }.orEmpty()
-            v.setTextViewText(R.id.w_front, if (front.isEmpty()) "No one fronting" else model.frontLabel() + since)
+            val account = Chorus.get(ctx).device?.accountId
+            val configuredFrontId = state.frontId(widgetId, account)
+            val resolvedFrontId = widgetFrontId(model, account, configuredFrontId)
+            val entries = widgetFrontEntries(model, account, configuredFrontId)
+            val front = entries.filter { model.namedFronts != null || it.level == "front" }
+            val isBody = model.namedFronts == null || resolvedFrontId == (model.namedFronts.bodyId.ifEmpty { null } ?: account)
+            val since = if (isBody) model.since?.let { " · " + ago(it).replace("just now", "now") }.orEmpty() else ""
+            val frontPrefix = if (!isBody) "${widgetFrontName(model, account, configuredFrontId)}: " else ""
+            v.setTextViewText(R.id.w_front, frontPrefix + (if (front.isEmpty()) "No one fronting" else model.frontLabel(entries) + since))
             val open = PendingIntent.getActivity(
                 ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE,
@@ -241,10 +248,15 @@ class QuickSwitchWidget : AppWidgetProvider() {
             Chorus.get(app).onModel = { m ->
                 PinnedShortcuts.refresh(app, m)
                 // only redraw when something the widget shows changed
-                val key = listOf(m.current, m.members.map { Triple(it.id, it.shownName, it.color to it.glyph) }, m.groups, m.membership, m.switches.size,
+                val key = listOf(m.current, m.members.map { Triple(it.id, it.shownName, Triple(it.color, it.glyph, it.avatarBlob)) }, m.groups, m.membership, m.switches.size,
                     m.namedFronts?.resolved, m.namedFronts?.layers, m.accountPrefs.frontingDisplay, m.states)
                 if (key != lastKey) {
                     lastKey = key
+                    val acct = Chorus.get(app).device?.accountId
+                    val entries = widgetFrontEntries(m, acct, null)
+                    val names = entries.filter { m.namedFronts != null || it.level == "front" }
+                        .mapNotNull { m.subject(it.subjectType, it.subjectId)?.name }
+                    WidgetState(app).saveQsSnapshot(names, m.since)
                     refreshAll(app, m)
                     FrontWidget.refreshAll(app, m)
                     garden.vayne.chorus.data.LockFront.refresh(app, m)

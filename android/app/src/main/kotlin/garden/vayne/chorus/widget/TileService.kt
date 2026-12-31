@@ -16,7 +16,8 @@ class TileService : RemoteViewsService() {
 
     private class Factory(private val ctx: Context, private val widgetId: Int) : RemoteViewsFactory {
         private var tiles: List<WidgetTile> = emptyList()
-        private var here: Set<Pair<String, String>> = emptySet()
+        private var presence: Map<Pair<String, String>, FrontTilePresence> = emptyMap()
+        private var accountId: String? = null
 
         override fun onCreate() = Unit
         override fun onDestroy() = Unit
@@ -24,11 +25,13 @@ class TileService : RemoteViewsService() {
         override fun onDataSetChanged() {
             val model = runBlocking { Chorus.get(ctx).awaitModel() }
             val account = Chorus.get(ctx).device?.accountId
+            accountId = account
             val state = WidgetState(ctx)
             val scope = state.scope(widgetId, account)
             tiles = widgetTiles(model, state.folder(widgetId),
                 pinned = WidgetPins.read(ctx, account), accountId = account, scope = scope)
-            here = model.current.map { it.subjectType to it.subjectId }.toSet()
+            val entries = widgetFrontEntries(model, account, state.frontId(widgetId, account))
+            presence = frontPresenceBySubject(model, entries)
         }
 
         override fun getCount() = tiles.size
@@ -47,11 +50,21 @@ class TileService : RemoteViewsService() {
             val fill = Intent()
             when (val t = tiles.getOrNull(position)) {
                 is WidgetTile.Subject -> {
-                    v.setImageViewBitmap(R.id.t_avatar, Avatars.member(ctx, t.glyph, t.color))
+                    v.setImageViewBitmap(R.id.t_avatar, Avatars.member(ctx, t.glyph, t.color, t.avatarBlob, accountId))
                     v.setTextViewText(R.id.t_name, t.name)
-                    val on = (t.type to t.id) in here
-                    v.setInt(R.id.t_root, "setBackgroundResource", if (on) R.drawable.w_chip_on else R.drawable.w_tile)
-                    v.setContentDescription(R.id.t_root, if (on) "${t.name}, fronting" else t.name)
+                    val p = presence[t.type to t.id]
+                    val bg = when (p?.kind) {
+                        FrontPresenceKind.FRONT -> R.drawable.w_chip_on
+                        FrontPresenceKind.OTHER -> R.drawable.w_tile_cocon
+                        null -> R.drawable.w_tile
+                    }
+                    v.setInt(R.id.t_root, "setBackgroundResource", bg)
+                    val desc = when (p?.kind) {
+                        FrontPresenceKind.FRONT -> "${t.name}, fronting"
+                        FrontPresenceKind.OTHER -> "${t.name}, ${p.layerName}"
+                        null -> t.name
+                    }
+                    v.setContentDescription(R.id.t_root, desc)
                     fill.putExtra(QuickSwitchWidget.EXTRA_TYPE, t.type).putExtra(QuickSwitchWidget.EXTRA_ID, t.id)
                 }
                 is WidgetTile.Folder -> {

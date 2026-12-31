@@ -3,6 +3,7 @@
     android:description="@string/front_widget_description"
     android:initialLayout="@layout/widget_front"
     android:previewLayout="@layout/widget_front"
+    android:configure="garden.vayne.chorus.widget.WidgetConfigureActivity"
     android:minWidth="110dp"
     android:minHeight="110dp"
     android:minResizeWidth="110dp"

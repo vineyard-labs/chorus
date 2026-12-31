@@ -45,27 +45,67 @@ internal class WidgetState(ctx: Context) {
             .remove("folder_$widgetId").apply()
     }
 
-    fun forget(widgetId: Int) {
-        prefs.edit().remove("folder_$widgetId").remove("scope_account_$widgetId")
-            .remove("scope_kind_$widgetId").remove("scope_id_$widgetId").apply()
+    fun frontId(widgetId: Int, accountId: String?): String? {
+        if (prefs.getString("front_account_$widgetId", null) != accountId) return null
+        return prefs.getString("front_id_$widgetId", null)?.takeIf { it.isNotBlank() }
     }
 
-    data class LastSwitch(val opId: String, val label: String, val at: Long)
+    fun setFrontId(widgetId: Int, accountId: String, frontId: String?) {
+        prefs.edit().apply {
+            if (frontId.isNullOrBlank()) {
+                remove("front_account_$widgetId")
+                remove("front_id_$widgetId")
+            } else {
+                putString("front_account_$widgetId", accountId)
+                putString("front_id_$widgetId", frontId)
+            }
+        }.apply()
+    }
+
+    fun forget(widgetId: Int) {
+        prefs.edit().remove("folder_$widgetId").remove("scope_account_$widgetId")
+            .remove("scope_kind_$widgetId").remove("scope_id_$widgetId")
+            .remove("front_account_$widgetId").remove("front_id_$widgetId").apply()
+    }
+
+    data class LastSwitch(val opId: String, val label: String, val at: Long, val frontId: String? = null)
 
     var last: LastSwitch?
         get() {
             val id = prefs.getString("undo_op", null) ?: return null
-            return LastSwitch(id, prefs.getString("undo_label", "").orEmpty(), prefs.getLong("undo_at", 0))
+            return LastSwitch(
+                id,
+                prefs.getString("undo_label", "").orEmpty(),
+                prefs.getLong("undo_at", 0),
+                prefs.getString("undo_front_id", null)?.takeIf { it.isNotBlank() },
+            )
         }
         set(value) {
             prefs.edit().apply {
                 if (value == null) {
-                    remove("undo_op"); remove("undo_label"); remove("undo_at")
+                    remove("undo_op"); remove("undo_label"); remove("undo_at"); remove("undo_front_id")
                 } else {
                     putString("undo_op", value.opId); putString("undo_label", value.label); putLong("undo_at", value.at)
+                    if (value.frontId.isNullOrBlank()) remove("undo_front_id") else putString("undo_front_id", value.frontId)
                 }
             }.commit()
         }
+
+    data class QsSnapshot(val names: List<String>, val sinceMs: Long?)
+
+    fun saveQsSnapshot(names: List<String>, sinceMs: Long?) {
+        prefs.edit().apply {
+            putString("qs_names", names.joinToString("\n"))
+            if (sinceMs == null) remove("qs_since") else putLong("qs_since", sinceMs)
+        }.apply()
+    }
+
+    fun readQsSnapshot(): QsSnapshot {
+        val raw = prefs.getString("qs_names", null).orEmpty()
+        val names = raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+        val since = if (prefs.contains("qs_since")) prefs.getLong("qs_since", 0L).takeIf { it > 0L } else null
+        return QsSnapshot(names, since)
+    }
 
     companion object {
         const val MODE_RESET_MS = 30_000L
