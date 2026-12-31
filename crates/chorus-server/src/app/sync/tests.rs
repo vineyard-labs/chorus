@@ -2575,3 +2575,92 @@ fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
     crate::project::rebuild(&mut conn).unwrap();
     assert_eq!(dump(&conn), live, "a rebuild of what the unit stored agrees");
 }
+
+#[test]
+fn sustained_ordinary_sends_with_access1_peer_skip_notice_queries() {
+    use chorus_core::sync::CAP_ACCESS1;
+    let mut fixture = Fixture::new(&[1, 2], &[(1, 11), (2, 22)]);
+    {
+        let conn = fixture.s.db.write(Class::Ingest);
+        // Upgrade peer 22 to `access1` so `peers.access_devices` is non-empty.
+        let scopes = crate::access::scope::scopes_of(&conn, &id(2)).unwrap();
+        register(
+            &fixture.s,
+            &conn,
+            &fixture.devices[1].queue,
+            &id(2),
+            &id(22),
+            scopes,
+            None,
+            vec![CAP_ACCESS1.into()],
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert!(!fixture.s.peers.lock().unwrap().access_devices.is_empty());
+    }
+    let sp = id(50);
+    let sc = scope(50);
+    let ch = id(51);
+    fixture.grant(1, &sc);
+    fixture.grant(2, &sc);
+    fixture
+        .batch(
+            false,
+            None,
+            vec![
+                (1, 50, "space.create", sp.clone(), serde_json::json!({"kind": "shared", "name": "Club"})),
+                (1, 50, "space.join", sp.clone(), serde_json::json!({"account_id": id(2), "role": "member"})),
+                (
+                    1,
+                    50,
+                    "channel.create",
+                    ch.clone(),
+                    serde_json::json!({"space_id": sp, "kind": "text", "name": "gen"}),
+                ),
+            ],
+        )
+        .unwrap();
+    // Drain setup frames.
+    while fixture.devices[1].rx.try_recv().is_ok() {}
+
+    const N: usize = 200;
+    let queries_before = crate::access::notices::live_query_count();
+    let started = std::time::Instant::now();
+    for i in 0..N {
+        let mut conn = fixture.s.db.write(Class::Ingest);
+        let t = conn.transaction().unwrap();
+        let batch = crate::access::notices::Batch::start();
+        let msg_id = new_id(10 + i as u64, [i as u8; 10]);
+        let acc = apply_at(
+            &t,
+            1,
+            &sc,
+            "message.send",
+            &msg_id,
+            serde_json::json!({"channel_id": ch, "text": format!("msg {i}"), "entities": []}),
+        );
+        let emitted = batch.finish(&t, acc.op.seq, 1000 + i as i64).unwrap();
+        assert!(emitted.is_empty(), "ordinary send must emit no access notices");
+        t.commit().unwrap();
+        fan_out_with(&fixture.s, &conn, &[acc], Some(&id(11)), Some(&emitted)).unwrap();
+    }
+    let elapsed = started.elapsed();
+    let queries_after = crate::access::notices::live_query_count();
+    assert_eq!(
+        queries_after, queries_before,
+        "ordinary sends with an access1 peer connected must never query access_notice"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "{N} sustained ordinary sends with access1 peer took {elapsed:?}"
+    );
+    let got = fixture.frames();
+    let peer_frames = got.get(&id(22)).expect("peer 22 frames");
+    let mut ops_frames = 0;
+    for frame in peer_frames {
+        assert_ne!(frame["t"], "access", "ordinary send must not emit Frame::Access");
+        if frame["t"] == "ops" {
+            ops_frames += 1;
+        }
+    }
+    assert_eq!(ops_frames, N);
+}

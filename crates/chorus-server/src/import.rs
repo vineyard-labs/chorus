@@ -418,6 +418,8 @@ pub fn import_account(
             params![hash, *size as i64, mime, now, b.account],
         )?;
     }
+    let notices_batch = crate::access::notices::Batch::start();
+    let mut last_seq = None;
     {
         // Astra H4: suppress mid-import held validation/quarantine while staging ops, then fold
         // once from the complete imported history and refresh projections before commit.
@@ -453,6 +455,7 @@ pub fn import_account(
             }
             let seq = oplog::insert(&tx, &o, false, true)?;
             o.seq = Some(seq);
+            last_seq = Some(seq);
             project::after_insert(&tx, &o).with_context(|| format!("projecting op {} ({})", o.id, o.kind))?;
         }
     }
@@ -460,9 +463,11 @@ pub fn import_account(
     // (zero effect when no `t_held` or `CAP_IDENT3` off).
     crate::held::fold_after_import(&tx, &b.account)?;
     if opts.check_only {
+        drop(notices_batch);
         tx.rollback()?;
         return Ok(report);
     }
+    let _ = notices_batch.finish(&tx, last_seq, now)?;
     report.invite =
         Some(auth::create_invite(&tx, auth::InviteKind::Device, Some(&b.account), &b.account, 7 * 86_400_000, 1, now)?);
     tx.commit()?;

@@ -1642,6 +1642,7 @@ fn push(
     }
     let batch_started = std::time::Instant::now();
     let t = conn.transaction()?;
+    let notices_batch = crate::access::notices::Batch::start();
     let mut results = Vec::with_capacity(ops.len());
     let mut fresh: Vec<ingest::Accepted> = Vec::new();
     // Creating ops this batch has just answered `later` (they are not stored):
@@ -1686,10 +1687,22 @@ fn push(
             a.op.payload = stored.payload;
         }
     }
+    let emitted_notices = if fresh.is_empty() {
+        drop(notices_batch);
+        Vec::new()
+    } else {
+        let last_seq = fresh.last().and_then(|a| a.op.seq);
+        let at = fresh.last().and_then(|a| a.op.received_at).unwrap_or(now);
+        notices_batch.finish(&t, last_seq, at)?
+    };
     t.commit()?;
     crate::metrics::get().ingest_batch_seconds.since(batch_started);
     send(queue, Frame::Ack { batch, results });
-    let fanned = if fresh.is_empty() { Ok(()) } else { fan_out(s, &conn, &fresh, Some(&sess.device_id)) };
+    let fanned = if fresh.is_empty() {
+        Ok(())
+    } else {
+        fan_out_with(s, &conn, &fresh, Some(&sess.device_id), Some(&emitted_notices))
+    };
     // An account this batch sealed (ENCRYPTION §9.1): close its sockets below the gate, after the
     // batch's own frames (which the fan-out filtered by the new needs), whatever became of them.
     let sealed: BTreeSet<&str> =
@@ -1959,6 +1972,16 @@ pub(crate) fn fan_out(
     accepted: &[ingest::Accepted],
     skip: Option<&str>,
 ) -> anyhow::Result<()> {
+    fan_out_with(s, conn, accepted, skip, None)
+}
+
+fn fan_out_with(
+    s: &AppState,
+    conn: &Connection,
+    accepted: &[ingest::Accepted],
+    skip: Option<&str>,
+    emitted_notices: Option<&[(String, Frame)]>,
+) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let fresh: Vec<Op> = accepted.iter().flat_map(|a| std::iter::once(&a.op).chain(&a.derived)).cloned().collect();
     let fresh = fresh.as_slice();
@@ -1988,20 +2011,35 @@ pub(crate) fn fan_out(
     // ops that change who may view which channel (`access::rights`): connected devices get the scope's
     // digest again, and one that gained or lost a channel repairs by re-pulling (SYNC.md §4.2).
     // Only a rule that names `view`/`history`, or did, can have moved a predicate (D8's audit).
-    let mut rechecked: BTreeSet<&str> = BTreeSet::new();
+    let mut rechecked: BTreeMap<&str, bool> = BTreeMap::new();
     for o in fresh {
-        if crate::digests::rechecking(conn, o)? {
-            rechecked.insert(o.scope.as_str());
+        match crate::digests::rechecking(conn, o)? {
+            crate::digests::Recheck::None => {}
+            crate::digests::Recheck::AccessOnly => {
+                rechecked.entry(o.scope.as_str()).or_insert(false);
+            }
+            crate::digests::Recheck::All => {
+                rechecked.insert(o.scope.as_str(), true);
+            }
         }
     }
     let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     // Include the pushing device, even when its ops echo is skipped.
+    // On a push batch (`emitted_notices = Some`), skip any DB query when no notices were emitted.
     if !peers.access_devices.is_empty() {
-        for (account, frame) in crate::access::notices::live(conn, fresh)? {
+        let owned;
+        let frames: &[(String, Frame)] = match emitted_notices {
+            Some(frames) => frames,
+            None => {
+                owned = crate::access::notices::live(conn, fresh)?;
+                &owned
+            }
+        };
+        for (account, frame) in frames {
             for device in peers.holders(&format!("account:{account}")) {
                 if let Some(p) = peers.get(device)
-                    && p.account == account
+                    && p.account == *account
                     && crate::access::notices::enabled(&p.caps)
                 {
                     p.queue.frame(frame.clone());
@@ -2046,7 +2084,7 @@ pub(crate) fn fan_out(
     }
     // Only the devices that hold a scope this batch carries are considered at all (the index).
     let mut devices: BTreeSet<String> = BTreeSet::new();
-    for scope in deliver.values().map(|o| o.scope.as_str()).chain(rechecked.iter().copied()) {
+    for scope in deliver.values().map(|o| o.scope.as_str()).chain(rechecked.keys().copied()) {
         devices.extend(peers.holders(scope).cloned());
     }
     // Visibility is a fact about (account, gate, op), not about the device asked: decide it once.
@@ -2099,15 +2137,18 @@ pub(crate) fn fan_out(
     // price of an exact digest for a `view`/`history` change. `rechecking` keeps the everyday
     // permission churn (`pin`, `send`, `invite`) out of this path entirely (D8's audit).
     let mut digests: HashMap<(String, bool, String, Option<i64>), chorus_core::sync::Digest> = HashMap::new();
-    for scope in &rechecked {
+    for (&scope, &all_peers) in &rechecked {
         let to = oplog::max_seq(conn, scope)?;
         for device in &devices {
             let Some(p) = peers.get(device) else { continue };
-            if !p.scopes.contains(*scope) || p.paused.contains(*scope) {
+            if !p.scopes.contains(scope)
+                || p.paused.contains(scope)
+                || (!all_peers && !crate::access::notices::enabled(&p.caps))
+            {
                 continue;
             }
             let gated = gates.get(device.as_str()).copied().unwrap_or(true);
-            let key = (p.account.clone(), gated, (*scope).to_string(), p.window);
+            let key = (p.account.clone(), gated, scope.to_string(), p.window);
             let digest = match digests.get(&key) {
                 Some(digest) => *digest,
                 None => {
@@ -2117,7 +2158,7 @@ pub(crate) fn fan_out(
                     digest
                 }
             };
-            p.queue.frame(Frame::Caught { scope: (*scope).into(), to, digest });
+            p.queue.frame(Frame::Caught { scope: scope.into(), to, digest });
         }
     }
     // cross-account read receipts (D-131): live frames only, after the scopes above are current
@@ -2258,10 +2299,16 @@ fn fan_out_reference(
         .iter()
         .map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| 2 * text.len() + 256)))
         .collect();
-    let mut rechecked: BTreeSet<&str> = BTreeSet::new();
+    let mut rechecked: BTreeMap<&str, bool> = BTreeMap::new();
     for o in fresh {
-        if crate::digests::rechecking(conn, o)? {
-            rechecked.insert(o.scope.as_str());
+        match crate::digests::rechecking(conn, o)? {
+            crate::digests::Recheck::None => {}
+            crate::digests::Recheck::AccessOnly => {
+                rechecked.entry(o.scope.as_str()).or_insert(false);
+            }
+            crate::digests::Recheck::All => {
+                rechecked.insert(o.scope.as_str(), true);
+            }
         }
     }
     let mut owed = HeldOwed::new(s, conn, fresh)?;
@@ -2298,10 +2345,12 @@ fn fan_out_reference(
         for (scope, ops) in by_scope {
             queue_scope_ops(p, scope, ops, &weights);
         }
-        for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc) && !p.paused.contains(**sc)) {
+        for (&scope, &_all_peers) in rechecked.iter().filter(|&(&sc, &all)| {
+            p.scopes.contains(sc) && !p.paused.contains(sc) && (all || crate::access::notices::enabled(&p.caps))
+        }) {
             let to = oplog::max_seq(conn, scope)?;
             let digest = crate::digests::digest_for(conn, reader, scope, p.window)?;
-            p.queue.frame(Frame::Caught { scope: (*scope).into(), to, digest });
+            p.queue.frame(Frame::Caught { scope: scope.into(), to, digest });
         }
     }
     reads::relay(conn, &peers.by_device, &mut s.read_sent.lock().unwrap_or_else(|e| e.into_inner()), fresh);

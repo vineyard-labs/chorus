@@ -232,6 +232,57 @@ impl MemStore {
         rows.iter().filter(far).map(|r| r.id.clone()).collect()
     }
 
+    /// [`ClientStore::keep_scope`]: keep confirmed/restoring ops of a lost `space:` scope hidden
+    /// instead of forgetting them when the server has no notice row (e.g. a backup predating a
+    /// grant, or a pre-notice upgrade while this device was offline).
+    pub(super) fn keep_scope_hidden(&mut self, scope: &str, factor: i64) {
+        if !scope.starts_with("space:") {
+            return;
+        }
+        self.look_again();
+        let ids = pick(&self.ops, &|r| r.scope == scope && (r.seq.is_some() || self.is_restoring(&r.id)));
+        for id in ids {
+            self.restoring.remove(&id);
+            self.rejected.remove(&id);
+            self.awaiting_canonical.remove(&id);
+            self.hide(id, factor);
+        }
+    }
+
+    /// [`ClientStore::keep_omitted_channels`]: keep confirmed ops of whole channels omitted from a
+    /// repair of `scope` hidden instead of sweeping them (e.g. a channel loss that predated the
+    /// server's notice log while this device was offline). Single-message omissions inside a still-
+    /// delivered channel are left to [`Self::evict_all_but`].
+    pub(super) fn keep_omitted_channels_hidden(&mut self, scope: &str, keep: &BTreeSet<String>) {
+        if !scope.starts_with("space:") {
+            return;
+        }
+        self.look_again();
+        let mut lost = Lost::default();
+        for r in self.ops.values() {
+            if r.scope == scope
+                && r.kind == "channel.create"
+                && r.seq.is_some()
+                && !keep.contains(&r.id)
+                && let Some(ch) = r.entity()
+            {
+                lost.channels.insert(ch.to_string());
+            }
+        }
+        if lost.channels.is_empty() {
+            return;
+        }
+        let rows: Vec<&Record> = self.ops.values().chain(self.kept.values()).collect();
+        lost.reach(&rows);
+        let ids = pick(&self.ops, &|r| {
+            r.scope == scope && r.seq.is_some() && !keep.contains(&r.id) && !self.is_restoring(&r.id) && lost.has(r)
+        });
+        for id in ids {
+            self.awaiting_canonical.remove(&id);
+            self.hide(id, -1);
+        }
+    }
+
     /// [`ClientStore::evict`]: the server does not send these. One that may be of a lost chat is hidden too.
     pub(super) fn evict_all_but(&mut self, scope: &str, keep: &BTreeSet<String>) {
         self.look_again();

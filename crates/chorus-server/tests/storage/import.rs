@@ -580,3 +580,81 @@ fn a_purged_key_record_exports_and_imports_as_a_tombstone() {
         let _ = std::fs::remove_file(f);
     }
 }
+
+#[test]
+fn import_transaction_emits_no_gone_for_temporary_grant_or_created_denied_channel() {
+    use chorus_server::oplog;
+    let mut a = server("import-notice-tx-src");
+    let now = chorus_server::now_ms();
+    let owner = "0190a1b2-c3d4-7e5f-8a9b-000000000011";
+    let guest = "0190a1b2-c3d4-7e5f-8a9b-000000000022";
+    a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','owner',0)", [owner]).unwrap();
+    a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','guest',0)", [guest]).unwrap();
+    chorus_server::access::scope::grant(&a.conn, owner, &format!("account:{owner}")).unwrap();
+    let space = "0190a1b2-c3d4-7e5f-8a9b-000000000033";
+    let scope = format!("space:{space}");
+    chorus_server::access::scope::grant(&a.conn, owner, &scope).unwrap();
+    let ch_temp = "0190a1b2-c3d4-7e5f-8a9b-000000000044";
+    let ch_denied = "0190a1b2-c3d4-7e5f-8a9b-000000000055";
+    let mk = |seq: u64, kind: &str, entity: &str, payload: serde_json::Value| chorus_core::op::Op {
+        id: chorus_core::id::new_id(seq, [seq as u8; 10]),
+        kind: kind.into(),
+        v: 1,
+        scope: scope.clone(),
+        entity_id: Some(entity.into()),
+        hlc: chorus_core::hlc::Hlc::new(now as u64 + seq, 0, 1),
+        device_at: now + seq as i64,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: chorus_core::time::TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: Some(owner.into()),
+        device_id: Some("dev1".into()),
+        occurred_at: Some(now + seq as i64),
+        received_at: Some(now + seq as i64),
+        unit: Vec::new(),
+    };
+    let ops = [
+        mk(1, "space.create", space, json!({"kind": "shared", "name": "Club"})),
+        mk(2, "channel.create", ch_temp, json!({"space_id": space, "kind": "text", "name": "temp"})),
+        // Temporary guest grant + immediate revoke in the exported history
+        mk(
+            3,
+            "channel.set_permission",
+            ch_temp,
+            json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        ),
+        mk(
+            4,
+            "channel.set_permission",
+            ch_temp,
+            json!({"target_type": "account", "target_id": guest, "allow": [], "deny": ["view"]}),
+        ),
+        // Channel created and immediately denied to everyone
+        mk(5, "channel.create", ch_denied, json!({"space_id": space, "kind": "text", "name": "secret"})),
+        mk(
+            6,
+            "channel.set_permission",
+            ch_denied,
+            json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["view"]}),
+        ),
+    ];
+    for mut o in ops {
+        o.seq = Some(oplog::insert(&a.conn, &o, false, false).unwrap());
+        chorus_server::project::after_insert(&a.conn, &o).unwrap();
+    }
+    let bundle = export(&a, owner, "notice-tx");
+    let mut b = server("import-notice-tx-dst");
+    // Target DB already has the guest account, so any mid-transaction notice would persist for it.
+    b.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','guest',0)", [guest]).unwrap();
+    import::import_account(&b.cfg, &mut b.conn, &bundle, &import::Options::default(), now).unwrap();
+    let notices: i64 = b.conn.query_row("SELECT count(*) FROM access_notice", [], |r| r.get(0)).unwrap();
+    assert_eq!(notices, 0, "import transaction must not persist gone notices for pre-tx unreadable chats");
+    release(b);
+    release(a);
+    let _ = std::fs::remove_file(bundle);
+}

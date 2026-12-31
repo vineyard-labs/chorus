@@ -982,6 +982,9 @@ kept, never deleted. *The server and core support this. No released app states `
 - **A restored server** (`reconcile`) sends its whole list of lost chats in the welcome, and a chat not on it
   is not lost. Nothing of a hidden chat is pushed to it before the chat is back; a restore copy still waiting
   in the outbox when its chat goes (saved before the app closed, say) leaves the outbox and is hidden too.
+  When a restored backup predates a grant or an offline loss predates the server's notice log, the server never
+  enumerates hidden channels to fill gaps; instead, an `access1` device keeps previously synced ops of a lost
+  `space:` scope or a wholly omitted channel hidden in `kept` rather than forgetting or sweeping them.
 - **Order the server owes:** `gone` before the `caught` that no longer counts the chat and before the
   `scope` that removes its space; `back` after neither. In `welcome` the list comes first by itself.
 - **Older and newer apps.** A core from before this stops at a frame type it does not know, so `access` goes

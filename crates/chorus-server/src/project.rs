@@ -110,7 +110,8 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 pub fn after_insert_shifted(conn: &Connection, o: &Op, shifted: bool) -> anyhow::Result<()> {
     let rebuilding = REBUILDING.with(|r| r.get());
     let structure = if rebuilding { None } else { crate::access::chain::structure_of(conn, o)? };
-    let notices = if !rebuilding && crate::digests::before_project(conn, o)? {
+    let vis = if rebuilding { false } else { crate::digests::before_project(conn, o)? };
+    let notices = if !rebuilding && (vis || crate::access::notices::can_change_guest_scope(conn, o)?) {
         crate::access::notices::Change::start(conn, o, structure.is_some())?
     } else {
         None

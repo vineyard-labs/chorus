@@ -353,12 +353,7 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
 /// An override replaces the whole rule of its target. One that takes `view` back names it no more (a channel's
 /// `view` set to "—" again), so what any op of the same rule in the log names counts as well. That answer is the
 /// same before and after the op is projected, and in whatever order the ops of the rule arrive.
-pub(crate) fn permission_moves_visibility(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
-    let perms: &[&str] = match o.kind.as_str() {
-        "channel.set_permission" => &["view"],
-        "space.set_permission" => &["view", "history"],
-        _ => return Ok(true),
-    };
+fn permission_names_any(conn: &Connection, o: &Op, perms: &[&str]) -> rusqlite::Result<bool> {
     let names = |key: &str| {
         let list = o.payload.get(key).and_then(serde_json::Value::as_array);
         list.is_some_and(|list| list.iter().any(|v| v.as_str().is_some_and(|s| perms.contains(&s))))
@@ -387,14 +382,50 @@ pub(crate) fn permission_moves_visibility(conn: &Connection, o: &Op) -> rusqlite
     Ok(false)
 }
 
+pub(crate) fn permission_moves_visibility(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
+    let perms: &[&str] = match o.kind.as_str() {
+        "channel.set_permission" => &["view"],
+        "space.set_permission" => &["view", "history"],
+        _ => return Ok(true),
+    };
+    permission_names_any(conn, o, perms)
+}
+
+/// Which peers need a `caught` digest recheck for an op of a batch:
+/// - `All`: every unpaused peer holding the scope (membership, roles, `view` on a channel, `history` on a space).
+/// - `AccessOnly`: only `access1`-capable peers (`view`-only `space.set_permission`, preserving legacy wire output).
+/// - `None`: no recheck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recheck {
+    None,
+    AccessOnly,
+    All,
+}
+
 /// Whether an op of a batch means the devices holding its scope must check their digest again:
 /// membership, a role definition or assignment, or a permission override whose rule names `view` or
-/// `history`, or did. The fan-out sends those devices a `caught`; the others need nothing.
-pub(crate) fn rechecking(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
+/// `history`, or did. Legacy (non-`access1`) peers keep the pre-D-453 wire sequence for `view`-only
+/// `space.set_permission`.
+pub(crate) fn rechecking(conn: &Connection, o: &Op) -> rusqlite::Result<Recheck> {
     Ok(match o.kind.as_str() {
-        "space.join" | "space.leave" | "space.set_role" | "space.set_roles" => true,
-        "channel.set_permission" | "space.set_permission" => return permission_moves_visibility(conn, o),
-        _ => false,
+        "space.join" | "space.leave" | "space.set_role" | "space.set_roles" => Recheck::All,
+        "channel.set_permission" => {
+            if permission_names_any(conn, o, &["view"])? {
+                Recheck::All
+            } else {
+                Recheck::None
+            }
+        }
+        "space.set_permission" => {
+            if permission_names_any(conn, o, &["history"])? {
+                Recheck::All
+            } else if permission_names_any(conn, o, &["view"])? {
+                Recheck::AccessOnly
+            } else {
+                Recheck::None
+            }
+        }
+        _ => Recheck::None,
     })
 }
 

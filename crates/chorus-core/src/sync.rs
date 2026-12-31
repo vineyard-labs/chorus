@@ -974,6 +974,12 @@ pub trait ClientStore {
     fn settle_kept(&mut self, _scope: &str, _window: Option<i64>) -> bool {
         false
     }
+    /// Keep confirmed/restoring ops of a lost `space:` scope hidden instead of forgetting them
+    /// when the server has no notice row (backup predating a grant, or pre-notice upgrade).
+    fn keep_scope(&mut self, _scope: &str, _factor: i64) {}
+    /// Keep confirmed ops of whole channels omitted from a repair of `scope` hidden instead of
+    /// sweeping them (e.g. a loss that predated the server's notice log while this device was offline).
+    fn keep_omitted_channels(&mut self, _scope: &str, _keep: &BTreeSet<String>) {}
     /// What this device knows about the creating op of `id`'s entity, for an `unknown_parent`
     /// ack on `id` (no default: every store must answer).
     fn parent_state(&self, id: &str) -> ParentState;
@@ -2286,6 +2292,11 @@ impl ClientEngine {
         out.push(Frame::Pull { scope: scope.to_string(), after: 0 }.into());
     }
 
+    /// Whether this device stated `access1` (D-453 lost-chat retention).
+    fn access1(&self) -> bool {
+        self.caps.iter().any(|c| c == CAP_ACCESS1)
+    }
+
     /// A `caught` of a scope with the server's digest: end a repair and compare.
     ///
     /// A repair sweeps (drops what its pull did not deliver: the account no longer sees it) only
@@ -2302,6 +2313,9 @@ impl ClientEngine {
         if let Some(seen) = self.repairing.get(scope) {
             if store.digest_kept(scope, seen) == digest {
                 let seen = self.repairing.remove(scope).unwrap_or_default();
+                if self.access1() {
+                    store.keep_omitted_channels(scope, &seen);
+                }
                 store.evict(scope, &seen);
             } else if store.digest(scope) == digest {
                 self.repairing.remove(scope);
@@ -2412,6 +2426,9 @@ impl ClientEngine {
                 self.returned.clear();
                 // scopes the account lost while this device was away
                 for gone in store.scopes().into_iter().filter(|s| !scopes.contains(s)) {
+                    if self.access1() {
+                        store.keep_scope(&gone, if reconcile { 0 } else { -1 });
+                    }
                     store.forget(&gone);
                 }
                 self.repairing.clear();
@@ -2614,6 +2631,9 @@ impl ClientEngine {
                     self.deferred.remove(r);
                     self.repairing.remove(r);
                     self.repair_attempts.remove(r);
+                    if self.access1() {
+                        store.keep_scope(r, -1);
+                    }
                     store.forget(r);
                 }
                 for a in &add {
@@ -3671,6 +3691,12 @@ impl ClientStore for MemStore {
     }
     fn settle_kept(&mut self, scope: &str, window: Option<i64>) -> bool {
         self.let_go_of_kept(scope, window)
+    }
+    fn keep_scope(&mut self, scope: &str, factor: i64) {
+        self.keep_scope_hidden(scope, factor);
+    }
+    fn keep_omitted_channels(&mut self, scope: &str, keep: &BTreeSet<String>) {
+        self.keep_omitted_channels_hidden(scope, keep);
     }
     fn trim_ids(&mut self, window: i64, ids: &[String]) {
         for id in ids {

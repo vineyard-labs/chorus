@@ -25,7 +25,12 @@ fn notice_budget_and_clock_in_a_fifty_by_two_hundred_space() {
     let mut cursor = 0;
     for (i, at) in [42, 42, 1].into_iter().enumerate() {
         let started = std::time::Instant::now();
-        let change = Change { space: Some("s"), root: Some("c1"), ..Default::default() }.capture(&c).unwrap();
+        let change = Change {
+            filter: Filter { space: Some("s".into()), root: Some("c1".into()), account: None },
+            before: BTreeSet::new(),
+        }
+        .capture(&c)
+        .unwrap();
         assert_eq!(change.before.len(), if i == 1 { 0 } else { 50 });
         c.execute(
             "INSERT OR REPLACE INTO channel_permission(channel_id,target_type,target_id,allow,deny,hlc)
@@ -34,7 +39,8 @@ fn notice_budget_and_clock_in_a_fifty_by_two_hundred_space() {
         )
         .unwrap();
         change.finish(&c, Some(i as i64 + 1), at).unwrap();
-        eprintln!("50 members, 200 channels: {:?}", started.elapsed());
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "single-root 50-member diff took {elapsed:?}");
         let notices = welcome(&c, "a1", &caps).unwrap().0.list();
         assert_eq!(notices.len(), 1);
         assert_eq!(since(&c, "a1", cursor).unwrap(), notices);
@@ -45,6 +51,48 @@ fn notice_budget_and_clock_in_a_fifty_by_two_hundred_space() {
         assert!(welcome(&c, "a1", &[]).unwrap().0.is_empty());
         assert!(welcome(&c, "stranger", &caps).unwrap().0.is_empty());
     }
+}
+
+#[test]
+fn space_wide_permission_change_fifty_by_two_hundred_budget() {
+    let c = club();
+    // Space-wide deny-view to everyone: 50 members × 200 channels = 10,000 pairs.
+    let started = std::time::Instant::now();
+    let change =
+        Change { filter: Filter { space: Some("s".into()), root: None, account: None }, before: BTreeSet::new() }
+            .capture(&c)
+            .unwrap();
+    assert_eq!(change.before.len(), 10_000);
+    c.execute(
+        "INSERT OR REPLACE INTO space_permission(space_id,target_type,target_id,allow,deny,hlc)
+        VALUES ('s','role','everyone','[]','[\"view\"]','1:0:1')",
+        [],
+    )
+    .unwrap();
+    change.finish(&c, Some(1), 100).unwrap();
+    let deny_elapsed = started.elapsed();
+    let gone_rows: i64 = c.query_row("SELECT count(*) FROM access_notice WHERE kind='gone'", [], |r| r.get(0)).unwrap();
+    assert_eq!(gone_rows, 10_000);
+    assert!(deny_elapsed < std::time::Duration::from_secs(10), "50×200 space-wide deny took {deny_elapsed:?}");
+
+    // Reverse: clear the space-wide deny, producing 10,000 `back` rows.
+    let started = std::time::Instant::now();
+    let change =
+        Change { filter: Filter { space: Some("s".into()), root: None, account: None }, before: BTreeSet::new() }
+            .capture(&c)
+            .unwrap();
+    assert_eq!(change.before.len(), 0);
+    c.execute(
+        "INSERT OR REPLACE INTO space_permission(space_id,target_type,target_id,allow,deny,hlc)
+        VALUES ('s','role','everyone','[]','[]','2:0:1')",
+        [],
+    )
+    .unwrap();
+    change.finish(&c, Some(2), 200).unwrap();
+    let restore_elapsed = started.elapsed();
+    let back_rows: i64 = c.query_row("SELECT count(*) FROM access_notice WHERE kind='back'", [], |r| r.get(0)).unwrap();
+    assert_eq!(back_rows, 10_000);
+    assert!(restore_elapsed < std::time::Duration::from_secs(10), "50×200 space-wide restore took {restore_elapsed:?}");
 }
 
 #[test]
