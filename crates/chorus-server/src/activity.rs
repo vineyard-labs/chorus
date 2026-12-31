@@ -19,6 +19,7 @@ use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::holds::{Holds, Part, Unit};
 use crate::push;
 
 pub(crate) fn name_of(conn: &Connection, member: &str) -> anyhow::Result<Option<String>> {
@@ -1307,174 +1308,199 @@ fn refresh_poll_nudge(
 }
 
 /// Deliver due activity notifications; returns the pushes to send after the lock is released.
+/// A failure is the error, after the others were delivered; the worker's way is [`deliver_due`].
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
-    // one lineage handle per account across the batch: delivery writes no remap row
-    crate::access::identity::lineage_scope(|| process_due_scoped(conn, now))
+    let mut pushes = Vec::new();
+    crate::holds::alone(now, |holds| deliver_due(conn, now, holds, &mut pushes))?;
+    Ok(pushes)
 }
 
-fn process_due_scoped(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
-    let mut st = conn.prepare_cached(
-        "SELECT id, recipient_account_id, payload, kind, source_op_id FROM notification
+/// Deliver what is due, each notification whole or not at all, and put the pushes in `pushes`. Those that
+/// `holds` holds back are not read, so they take none of the query's places.
+pub(crate) fn deliver_due(
+    conn: &Connection,
+    now: i64,
+    holds: &mut Holds,
+    pushes: &mut Vec<push::Outbound>,
+) -> anyhow::Result<()> {
+    let held = holds.keys(Part::Activity, now);
+    let but = if held.is_empty() { String::new() } else { format!("AND {}", crate::notifier::NOT_HELD_SQL) };
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT rowid, id, recipient_account_id FROM notification
          WHERE kind IN ('mention', 'dm', 'reply', 'message', 'member_dm', 'own_switch', 'post', 'post_reply', 'poll_nudge', 'alert_request', 'alert_accepted', 'handover')
-           AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1
-         ORDER BY due_at, id LIMIT 500",
-    )?;
-    let rows: Vec<(String, String, String, String, Option<String>)> = st
-        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut pushes = Vec::new();
-    for (id, recipient, payload, kind, source_op_id) in rows {
-        let mut p: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
-        let mut payload_changed = false;
-        // D-449: may it still reach the recipient now (the post, the source chain, the chat's
-        // policy, `access::notify::may`), and under which chat policy?
-        let chat = match crate::access::notify::may(conn, &recipient, &kind, &p, now)? {
-            crate::access::notify::Delivery::Cancel => {
-                conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-                continue;
-            }
-            crate::access::notify::Delivery::Deliver => None,
-            crate::access::notify::Delivery::InChat(channel, policy) => Some((channel, policy)),
+           AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1 {but}
+         ORDER BY due_at, id LIMIT 500"
+    ))?;
+    let row = |r: &rusqlite::Row<'_>| Ok((r.get(1)?, r.get(2)?));
+    let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, row(r)));
+    let rows: Vec<(i64, rusqlite::Result<(String, String)>)> = if held.is_empty() {
+        st.query_map([now], read)?.collect::<Result<_, _>>()?
+    } else {
+        st.query_map(params![now, serde_json::to_string(&held)?], read)?.collect::<Result<_, _>>()?
+    };
+    for (rowid, row) in rows {
+        let Ok((id, recipient)) = row else {
+            crate::notifier::drop_unreadable(conn, Part::Activity, rowid, holds, now)?;
+            continue;
         };
-        // A ping that names the author's members (`title`, `sender`) is decided at delivery, not
-        // copied at enqueue: D-133's sharing rule as it is now, so a share withdrawn in between
-        // never delivers a member's name or avatar, and one restored in between delivers them
-        // (review r4 high 5; `queue` asks the same `ShownSender`).
-        if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm")
-            && let Some(op_id) = source_op_id.as_deref()
-            && let Some(op) = crate::oplog::by_id(conn, op_id)?
-            && let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty())
-        {
-            let space = crate::access::chain::channel_space(conn, channel)?;
-            let kind_now: Option<Option<String>> = match space.as_deref() {
-                Some(sp) => conn
-                    .prepare_cached("SELECT kind FROM space WHERE id = ?1")?
-                    .query_row([sp], |r| r.get(0))
-                    .optional()?,
-                None => None,
-            };
-            let kind_now = kind_now.flatten();
-            let (sender, who, card) =
-                ShownSender::new(&op, space.as_deref(), kind_now.as_deref()).for_recipient(conn, &recipient)?;
-            let meta = load_channel_meta(conn, channel)?;
-            let (title, chat) = chat_visual(conn, &meta, channel, &recipient, op.account_id.as_deref(), &who, &card)?;
-            if p.get("sender") != Some(&sender) || p.get("title").and_then(Value::as_str) != Some(title.as_str()) {
-                p["sender"] = sender;
-                p["title"] = json!(title);
-                p["chat"] = chat;
-                if p.get("_base_title").is_some() {
-                    p["_base_title"] = json!(title);
-                }
-                payload_changed = true;
-            }
+        let unit = Unit { part: Part::Activity, account: &recipient, keys: std::slice::from_ref(&id) };
+        // (one lineage handle per account and alert: delivery writes no remap row)
+        let work = || crate::access::identity::lineage_scope(|| deliver_row(conn, now, &id, &recipient));
+        pushes.extend(holds.run(conn, now, &unit, work)?.into_iter().flatten());
+    }
+    Ok(())
+}
+
+/// Deliver one notification, or cancel it if its recipient may not have it any more. It is read here, in the unit's
+/// own transaction: since the queue was read it can have been purged, over another connection.
+fn deliver_row(conn: &Connection, now: i64, id: &str, recipient: &str) -> anyhow::Result<Vec<push::Outbound>> {
+    let row = conn
+        .prepare_cached(
+            "SELECT payload, kind, source_op_id FROM notification
+             WHERE id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?2",
+        )?
+        .query_row(params![id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((payload, kind, source)): Option<(String, String, Option<String>)> = row else { return Ok(Vec::new()) };
+    let (kind, source_op_id) = (kind.as_str(), source.as_deref());
+    let mut p: Value = serde_json::from_str(&payload)?;
+    anyhow::ensure!(p.is_object(), "notification payload must be a JSON object");
+    let mut payload_changed = false;
+    // D-449: may it still reach the recipient now (the post, the source chain, the chat's
+    // policy, `access::notify::may`), and under which chat policy?
+    let chat = match crate::access::notify::may(conn, recipient, kind, &p, now)? {
+        crate::access::notify::Delivery::Cancel => {
+            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+            return Ok(Vec::new());
         }
-        // Re-filter `poll_nudge` targets against the current `Kept::Members`, and refresh/cancel
-        // kept-chat `title` and `reply_as` (D3 r5 Astra 5, D3 r7 Group D / Astra 7).
-        if let Some((channel, policy)) = chat {
-            match &policy.kept {
-                // `notify::may` cancelled a closed chat already
-                Kept::Closed => {}
-                Kept::Members(kept) => {
-                    if kind == "poll_nudge" {
-                        if !refresh_poll_nudge(
-                            conn,
-                            &recipient,
-                            &channel,
-                            source_op_id.as_deref(),
-                            Some(kept.as_slice()),
-                            now,
-                            &mut p,
-                        )? {
-                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-                            continue;
-                        }
-                        payload_changed = true;
-                    } else if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm") {
-                        let front = fronting(conn, &recipient, &channel, now)?;
-                        let mut wanted = false;
-                        for m in kept.as_slice() {
-                            wanted |= match member_rule(conn, &recipient, m, "dms", now)?.as_str() {
-                                "always" => true,
-                                "fronting" => front.iter().any(|f| f == m),
-                                _ => false,
-                            };
-                        }
-                        if !wanted || !kind_wanted(conn, &recipient, "member_dm")? {
-                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-                            continue;
-                        }
-                        payload_changed |= crate::access::notify::payload(conn, &mut p, &policy)?;
+        crate::access::notify::Delivery::Deliver => None,
+        crate::access::notify::Delivery::InChat(channel, policy) => Some((channel, policy)),
+    };
+    // A ping that names the author's members (`title`, `sender`) is decided at delivery, not
+    // copied at enqueue: D-133's sharing rule as it is now, so a share withdrawn in between
+    // never delivers a member's name or avatar, and one restored in between delivers them
+    // (review r4 high 5; `queue` asks the same `ShownSender`).
+    if matches!(kind, "mention" | "dm" | "reply" | "message" | "member_dm")
+        && let Some(op_id) = source_op_id
+        && let Some(op) = crate::oplog::by_id(conn, op_id)?
+        && let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty())
+    {
+        let space = crate::access::chain::channel_space(conn, channel)?;
+        let kind_now: Option<Option<String>> = match space.as_deref() {
+            Some(sp) => {
+                conn.prepare_cached("SELECT kind FROM space WHERE id = ?1")?.query_row([sp], |r| r.get(0)).optional()?
+            }
+            None => None,
+        };
+        let kind_now = kind_now.flatten();
+        let (sender, who, card) =
+            ShownSender::new(&op, space.as_deref(), kind_now.as_deref()).for_recipient(conn, recipient)?;
+        let meta = load_channel_meta(conn, channel)?;
+        let (title, chat) = chat_visual(conn, &meta, channel, recipient, op.account_id.as_deref(), &who, &card)?;
+        if p.get("sender") != Some(&sender) || p.get("title").and_then(Value::as_str) != Some(title.as_str()) {
+            p["sender"] = sender;
+            p["title"] = json!(title);
+            p["chat"] = chat;
+            if p.get("_base_title").is_some() {
+                p["_base_title"] = json!(title);
+            }
+            payload_changed = true;
+        }
+    }
+    // Re-filter `poll_nudge` targets against the current `Kept::Members`, and refresh/cancel
+    // kept-chat `title` and `reply_as` (D3 r5 Astra 5, D3 r7 Group D / Astra 7).
+    if let Some((channel, policy)) = chat {
+        match &policy.kept {
+            // `notify::may` cancelled a closed chat already
+            Kept::Closed => {}
+            Kept::Members(kept) => {
+                if kind == "poll_nudge" {
+                    if !refresh_poll_nudge(conn, recipient, &channel, source_op_id, Some(kept.as_slice()), now, &mut p)?
+                    {
+                        conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                        return Ok(Vec::new());
                     }
-                }
-                Kept::Open => {
-                    if kind == "poll_nudge" {
-                        if !refresh_poll_nudge(conn, &recipient, &channel, source_op_id.as_deref(), None, now, &mut p)?
-                        {
-                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-                            continue;
-                        }
-                        payload_changed = true;
-                    } else if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm") {
-                        // who an inline reply speaks as is chosen again now, the way `queue` chose
-                        // it, so a remap made, ended or reversed since enqueue is honoured (I3f r2,
-                        // Astra 5). In an open chat only a mention suggests one: derived from the
-                        // original message while the pref is on, and nothing when it is off or the
-                        // message is gone. The queued id is never read through lineage again: it
-                        // is already an heir, and a swap would map it back (I3f r3, Astra r2 5).
-                        let queued = p.get("reply_as").and_then(Value::as_str).map(str::to_string);
-                        let chosen = if reply_as_mentioned_on(conn, &recipient)? {
-                            match source_op_id.as_deref() {
-                                Some(op_id) => match crate::oplog::by_id(conn, op_id)? {
-                                    Some(op) => reply_as_mentioned(conn, &recipient, &op.payload, &policy, now)?,
-                                    None => None,
-                                },
-                                None => None,
-                            }
-                        } else {
-                            None
+                    payload_changed = true;
+                } else if matches!(kind, "mention" | "dm" | "reply" | "message" | "member_dm") {
+                    let front = fronting(conn, recipient, &channel, now)?;
+                    let mut wanted = false;
+                    for m in kept.as_slice() {
+                        wanted |= match member_rule(conn, recipient, m, "dms", now)?.as_str() {
+                            "always" => true,
+                            "fronting" => front.iter().any(|f| f == m),
+                            _ => false,
                         };
-                        if chosen != queued {
-                            match &chosen {
-                                Some(m) => p["reply_as"] = json!(m),
-                                None => {
-                                    if let Some(obj) = p.as_object_mut() {
-                                        obj.remove("reply_as");
-                                    }
-                                }
-                            }
-                            payload_changed = true;
-                        }
+                    }
+                    if !wanted || !kind_wanted(conn, recipient, "member_dm")? {
+                        conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                        return Ok(Vec::new());
                     }
                     payload_changed |= crate::access::notify::payload(conn, &mut p, &policy)?;
                 }
             }
+            Kept::Open => {
+                if kind == "poll_nudge" {
+                    if !refresh_poll_nudge(conn, recipient, &channel, source_op_id, None, now, &mut p)? {
+                        conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                        return Ok(Vec::new());
+                    }
+                    payload_changed = true;
+                } else if matches!(kind, "mention" | "dm" | "reply" | "message" | "member_dm") {
+                    // who an inline reply speaks as is chosen again now, the way `queue` chose
+                    // it, so a remap made, ended or reversed since enqueue is honoured (I3f r2,
+                    // Astra 5). In an open chat only a mention suggests one: derived from the
+                    // original message while the pref is on, and nothing when it is off or the
+                    // message is gone. The queued id is never read through lineage again: it
+                    // is already an heir, and a swap would map it back (I3f r3, Astra r2 5).
+                    let queued = p.get("reply_as").and_then(Value::as_str).map(str::to_string);
+                    let chosen = if reply_as_mentioned_on(conn, recipient)? {
+                        match source_op_id {
+                            Some(op_id) => match crate::oplog::by_id(conn, op_id)? {
+                                Some(op) => reply_as_mentioned(conn, recipient, &op.payload, &policy, now)?,
+                                None => None,
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if chosen != queued {
+                        match &chosen {
+                            Some(m) => p["reply_as"] = json!(m),
+                            None => {
+                                if let Some(obj) = p.as_object_mut() {
+                                    obj.remove("reply_as");
+                                }
+                            }
+                        }
+                        payload_changed = true;
+                    }
+                }
+                payload_changed |= crate::access::notify::payload(conn, &mut p, &policy)?;
+            }
         }
-        if p.get("t").and_then(Value::as_str) == Some("own_switch") {
-            let Some((title, text)) = own_switch_text(conn, &recipient, &p)? else {
-                conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-                continue;
-            };
-            p["title"] = json!(title);
-            p["text"] = json!(text);
-            payload_changed = true;
-        }
-        if let Some(obj) = p.as_object_mut()
-            && obj.remove("_base_title").is_some()
-        {
-            payload_changed = true;
-        }
-        if payload_changed {
-            conn.execute(
-                "UPDATE notification SET payload = ?2 WHERE id = ?1",
-                params![id, serde_json::to_string(&p)?],
-            )?;
-        }
-        conn.execute("UPDATE notification SET delivered_at = ?2 WHERE id = ?1", params![id, now])?;
-        p["id"] = json!(id);
-        let skip = p.as_object_mut().and_then(|m| m.remove("from_device")).and_then(|d| d.as_str().map(String::from));
-        pushes.extend(push::prepare_except(conn, &recipient, &p, skip.as_deref())?);
     }
-    Ok(pushes)
+    if p.get("t").and_then(Value::as_str) == Some("own_switch") {
+        let Some((title, text)) = own_switch_text(conn, recipient, &p)? else {
+            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+            return Ok(Vec::new());
+        };
+        p["title"] = json!(title);
+        p["text"] = json!(text);
+        payload_changed = true;
+    }
+    if let Some(obj) = p.as_object_mut()
+        && obj.remove("_base_title").is_some()
+    {
+        payload_changed = true;
+    }
+    if payload_changed {
+        conn.execute("UPDATE notification SET payload = ?2 WHERE id = ?1", params![id, serde_json::to_string(&p)?])?;
+    }
+    conn.execute("UPDATE notification SET delivered_at = ?2 WHERE id = ?1", params![id, now])?;
+    p["id"] = json!(id);
+    let skip = p.as_object_mut().and_then(|m| m.remove("from_device")).and_then(|d| d.as_str().map(String::from));
+    push::prepare_except(conn, recipient, &p, skip.as_deref())
 }
 
 #[cfg(test)]

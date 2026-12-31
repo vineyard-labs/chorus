@@ -91,7 +91,8 @@ S ─▶ settle ─▶ per-switch ─▶ visible diff for F ─▶ per-member �
 11. **Digest**: if digest-only (ceiling) or chosen (prefs), items go into the next digest instead
     of being delivered. Digest times: hourly, or daily at a time F picks (± random 0–20 min).
     Content: fuzzed, e.g. "Today at Stars: Kai (morning), June & Rin (evening)".
-12. **Max per day**: beyond the limit, items fall into the next digest.
+12. **Max per day**: beyond the limit, items fall into the next digest. An alert that quiet hours held is counted when
+    they end, so several that waited do not go out together over the limit.
 
 ## 3. Ceiling (set by the followed account)
 

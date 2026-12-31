@@ -6,11 +6,13 @@ use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
+use chorus_server::notifier::Worker;
 use chorus_server::{db, follows, ingest, notifier, project};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
 mod extra_delay;
+mod isolation;
 mod random;
 
 const NOW: i64 = 1_790_000_000_000;
@@ -2443,12 +2445,12 @@ fn rows_from_an_older_build_get_the_owners_whole_delay_at_start() {
             )
             .unwrap();
             let old = pending_for(&w, &w.friend);
-            notifier::on_start(&w.c, NOW + 10 * MINUTE).unwrap();
+            assert!(Worker::default().pass(&w.c, NOW + 10 * MINUTE).failed.is_none());
             let new = pending_for(&w, &w.friend);
             assert_eq!((&new[0].0, new[0].1), (&old[0].0, FIRST + HOUR), "named {named} {stacking}");
             let draws = |row: &str| serde_json::from_str::<Value>(row).unwrap()["draws"].clone();
             assert_eq!(draws(&new[0].2), draws(&old[0].2));
-            notifier::on_start(&w.c, NOW + 20 * MINUTE).unwrap();
+            assert!(Worker::default().pass(&w.c, NOW + 20 * MINUTE).failed.is_none());
             assert_eq!(pending_for(&w, &w.friend), new);
             notifier::process_due(&w.c, FIRST + HOUR - 1).unwrap();
             assert!(w.view().is_empty() && w.logged() == 0);

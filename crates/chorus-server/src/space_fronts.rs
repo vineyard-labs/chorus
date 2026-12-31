@@ -10,7 +10,7 @@
 //!   appears), `hidden_subjects`. Names, colours and glyphs are snapshotted when a change is
 //!   queued; no avatars, no states, no times, no history, no stats, no pings.
 //! - **When:** a change is queued as `pending` and becomes the shown `entries` only at `due_at`
-//!   ([`process_due`]): settle (15 s) + the space's own delay (`fronts_delay_min`, default 15;
+//!   ([`reveal_due`]): settle (15 s) + the space's own delay (`fronts_delay_min`, default 15;
 //!   drawn between it and 1.5 times it) + a member's extra delay, counted from when the server
 //!   accepted the change, never from an earlier (offline) switch time. A newer change replaces
 //!   what is pending and is due from its own acceptance, so nothing shows before its delay. As long as
@@ -30,6 +30,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::holds::{Holds, Kept, Part, Unit};
 use crate::notifier::Shown;
 
 /// Default delay of a space's fronting status, minutes (`space_sharing.fronts_delay_min` NULL).
@@ -448,74 +449,110 @@ pub fn affected(o: &chorus_core::op::Op) -> Option<String> {
     }
 }
 
-/// Reveal what is due (from the notifier loop): the shown entries change here and nowhere else.
-/// Re-checks pending entries against the current held publication fold when active (Astra H1).
+/// Reveal what is due: the shown entries change here and nowhere else. A failure is the error, after the
+/// others were revealed; the worker's way is [`reveal_due`].
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<usize> {
+    crate::holds::alone(now, |holds| reveal_due(conn, now, holds))
+}
+
+/// Each account's current publication fold while held review is active (Astra H1), read once per pass.
+type SafeViews = Kept<BTreeMap<String, Option<Vec<Seen>>>>;
+
+/// What one row of the queue holds besides its space and account.
+struct Due {
+    entries: Option<String>,
+    pending: Option<String>,
+    due_at: i64,
+    /// The extra delays that wait.
+    waits: Option<String>,
+}
+
+/// Reveal what is due (from the notifier loop), each account's view in each space whole or not at all.
+/// What `holds` holds back waits. The query has no limit, so it takes nobody's place.
+pub(crate) fn reveal_due(conn: &Connection, now: i64, holds: &mut Holds) -> anyhow::Result<usize> {
     let mut st = conn.prepare_cached(
-        "SELECT space_id, account_id, entries, pending, due_at, waits FROM space_front_view
-         WHERE due_at IS NOT NULL AND due_at <= ?1",
+        "SELECT space_id, account_id FROM space_front_view WHERE due_at IS NOT NULL AND due_at <= ?1",
     )?;
-    // space, account, shown entries, pending entries, due, extra delays that wait
-    type Due = (String, String, Option<String>, Option<String>, i64, Option<String>);
-    let rows: Vec<Due> = st
-        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
-        .collect::<Result<_, _>>()?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let mut safe_views: std::collections::BTreeMap<String, Option<Vec<Seen>>> = std::collections::BTreeMap::new();
+    let whose = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+    let rows: Vec<rusqlite::Result<(String, String)>> =
+        st.query_map([now], |r| Ok(whose(r)))?.collect::<Result<_, _>>()?;
+    let mut safe_views = SafeViews::default();
     let mut revealed = 0usize;
-    for (space_id, account_id, entries_raw, pending_raw, due_at, waits) in rows {
-        // what the space is told now is news no more, even if an undo of a later leave brings it back
-        let still = |shown: &[Seen]| {
-            let waits = waits_in(waits.as_deref()).into_iter().filter(|w| w.due > now && w.is_open(shown));
-            waits_json(&waits.collect::<Vec<_>>())
-        };
-        if !safe_views.contains_key(&account_id) {
-            let safe = if crate::held::load_ledger(conn, &account_id)?.is_some() {
-                Some(view_now(conn, &account_id)?.0)
-            } else {
-                None
-            };
-            safe_views.insert(account_id.clone(), safe);
+    for row in rows {
+        let Ok((space, account)) = row else { continue }; // it names no space or account, so nobody is shown it
+        let key = [format!("{space}|{account}")];
+        if holds.holds(Part::Spaces, &key, now) {
+            continue;
         }
-        if let Some(safe) = safe_views.get(&account_id).and_then(Option::as_ref) {
-            let pend = parse(pending_raw).unwrap_or_default();
-            let narrowed = intersect_shown_with_safe(&pend, safe);
-            let existing = parse(entries_raw);
-            let narrowed_seen = seen_in(&narrowed);
-            let existing_seen = existing.as_deref().map(seen_in);
-            if existing_seen.as_ref() == Some(&narrowed_seen) || (existing.is_none() && narrowed.is_empty()) {
-                conn.execute(
-                    "UPDATE space_front_view SET pending = NULL, due_at = NULL, waits = ?3
-                      WHERE space_id = ?1 AND account_id = ?2",
-                    params![space_id, account_id, still(&narrowed_seen)?],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE space_front_view SET entries = ?3, revealed_at = ?4, pending = NULL, due_at = NULL, waits = ?5
-                     WHERE space_id = ?1 AND account_id = ?2",
-                    params![
-                        space_id,
-                        account_id,
-                        serde_json::to_string(&narrowed)?,
-                        due_at,
-                        still(&narrowed_seen)?
-                    ],
-                )?;
-                revealed += 1;
-            }
-        } else {
-            conn.execute(
-                "UPDATE space_front_view SET entries = pending, revealed_at = due_at, pending = NULL, due_at = NULL,
-                   waits = ?3
-                 WHERE space_id = ?1 AND account_id = ?2",
-                params![space_id, account_id, still(&seen_in(&parse(pending_raw).unwrap_or_default()))?],
-            )?;
-            revealed += 1;
-        }
+        let unit = Unit { part: Part::Spaces, account: &account, keys: &key };
+        let shown = holds.run(conn, now, &unit, || reveal_row(conn, &space, &account, &mut safe_views, now))?;
+        revealed += usize::from(shown == Some(true));
     }
     Ok(revealed)
+}
+
+/// Reveal one row, rechecked against the current held publication fold when that is active (Astra H1).
+/// False: the space knows it already, or it isn't due any more. (It is read in the unit's own transaction: a purge
+/// commits over a connection of its own.)
+fn reveal_row(
+    conn: &Connection,
+    space_id: &str,
+    account_id: &str,
+    safe_views: &mut SafeViews,
+    now: i64,
+) -> anyhow::Result<bool> {
+    let row = conn
+        .prepare_cached(
+            "SELECT entries, pending, due_at, waits FROM space_front_view
+             WHERE space_id = ?1 AND account_id = ?2 AND due_at <= ?3",
+        )?
+        .query_row(params![space_id, account_id, now], |r| {
+            Ok(Due { entries: r.get(0)?, pending: r.get(1)?, due_at: r.get(2)?, waits: r.get(3)? })
+        })
+        .optional()?;
+    let Some(Due { entries: entries_raw, pending: pending_raw, due_at, waits }) = row else { return Ok(false) };
+    // what the space is told now is news no more, even if an undo of a later leave brings it back
+    let still = |shown: &[Seen]| {
+        let waits = waits_in(waits.as_deref()).into_iter().filter(|w| w.due > now && w.is_open(shown));
+        waits_json(&waits.collect::<Vec<_>>())
+    };
+    let safe_views = safe_views.get(conn)?;
+    if !safe_views.contains_key(account_id) {
+        let safe = if crate::held::load_ledger(conn, account_id)?.is_some() {
+            Some(view_now(conn, account_id)?.0)
+        } else {
+            None
+        };
+        safe_views.insert(account_id.to_string(), safe);
+    }
+    if let Some(safe) = safe_views.get(account_id).and_then(Option::as_ref) {
+        let pend = parse(pending_raw).unwrap_or_default();
+        let narrowed = intersect_shown_with_safe(&pend, safe);
+        let existing = parse(entries_raw);
+        let narrowed_seen = seen_in(&narrowed);
+        let existing_seen = existing.as_deref().map(seen_in);
+        if existing_seen.as_ref() == Some(&narrowed_seen) || (existing.is_none() && narrowed.is_empty()) {
+            conn.execute(
+                "UPDATE space_front_view SET pending = NULL, due_at = NULL, waits = ?3
+                  WHERE space_id = ?1 AND account_id = ?2",
+                params![space_id, account_id, still(&narrowed_seen)?],
+            )?;
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE space_front_view SET entries = ?3, revealed_at = ?4, pending = NULL, due_at = NULL, waits = ?5
+             WHERE space_id = ?1 AND account_id = ?2",
+            params![space_id, account_id, serde_json::to_string(&narrowed)?, due_at, still(&narrowed_seen)?],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE space_front_view SET entries = pending, revealed_at = due_at, pending = NULL, due_at = NULL,
+               waits = ?3
+             WHERE space_id = ?1 AND account_id = ?2",
+            params![space_id, account_id, still(&seen_in(&parse(pending_raw).unwrap_or_default()))?],
+        )?;
+    }
+    Ok(true)
 }
 
 /// `GET /spaces/{id}/fronts`: for a present member of a shared space, each *other* account in it

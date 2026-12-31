@@ -1340,6 +1340,29 @@ that later time, and may ping though it was silent. Left for the simpler model.
 - `purge_stores` and `identity_held` leave their databases in `<target>/tmp` (1 to 2 MB each, some thousands after a
   few whole runs). They can be deleted when F: is short.
 
+## The worker's pass: what fails holds back only itself (2026-12-29, Claude Opus 5.6)
+
+- The pass is made of units (`holds.rs`): the repair of one account, one source's releases, one waiting reveal, one summary, one chat alert, one
+  space's view. Each is one savepoint and hands over its pushes only once it is committed. New work in the pass
+  goes through `Holds::run` too: a `?` outside it stops everybody again, which is how one account's failed repair at
+  start used to stop every alert on the server.
+- **A failed reveal must hold the rows after it.** A row says what the friend sees from then on, so a later row of the
+  same friend, account and front that goes first is undone by the failed one when it is tried again. The key is that
+  line, not the row. An account whose repair fails is held with all its switches, those waiting for a summary too.
+- **Held rows have to leave the query, not only the loop.** It reads 500 rows, oldest first: 500 that fail again and again
+  would be all it ever sees.
+- `json_extract` raises an error on a payload that isn't JSON, so one such row fails the whole query. Ask `json_valid` in a
+  `CASE` around it: SQLite promises no order for the terms of an `AND`. A friend's rows are of every account they follow, so
+  a bare one there (`OF_FRONT_SQL`, `OF_TARGET_SQL`) made one broken row everybody's. A `collect` over `r.get(..)?` does the
+  same for a column of the wrong type: read each row's columns into a `Result` of its own.
+- **The queue is read before the units begin.** `purge --online` commits over a connection of its own in between, and the
+  writer's lock does not stop it. So a unit reads its row again, and what is used by several units is a `holds::Kept`, which
+  is dropped when `PRAGMA data_version` says that another connection committed.
+- Whether a failure is the database's own is `ingest::is_transient`, for ops and for the worker. It ends the pass and holds
+  nothing back.
+- An error's text can quote what somebody wrote (serde: `invalid type: string "Kai"`). The worker logs the kind of failure
+  and the account's id, never the text.
+
 ## Access tests that prove nothing (ACCESS-1b stage C, 2026-12-29, Claude Opus 5.6)
 
 - **A chat written with SQL has no recorded root**, and a chat with none shows nobody anything, so every "hidden"

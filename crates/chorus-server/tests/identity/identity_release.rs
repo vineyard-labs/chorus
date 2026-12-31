@@ -2,6 +2,7 @@ use chorus_core::identity::release::PlanInput;
 use chorus_server::{
     db,
     identity_release::{self as journal, Audience},
+    notifier::Worker,
 };
 use rusqlite::Connection;
 
@@ -222,6 +223,44 @@ fn identity_release_atomic_commit_before_emission() {
     assert!(released.actions[0].eligible.contains("r1"));
     assert!(journal::process_due(&c, i64::MAX).unwrap().is_empty());
 }
+/// More sources than a tick reads fail again and again, all due before a healthy one: some when they are released,
+/// some when they are staged again after it. Each goes back whole and is tried again after its pause; the healthy one
+/// has its release in the next tick, and they have theirs once they can.
+#[test]
+fn a_source_whose_release_fails_holds_back_only_itself() {
+    const DUE: i64 = 32_475_000;
+    let c = memory();
+    let bad: Vec<String> = (0..70).map(|i| format!("bad-{i:02}")).collect();
+    for source in bad.iter().map(String::as_str).chain(["good"]) {
+        journal::stage(&c, source, V, case("time-only")).unwrap();
+    }
+    c.execute("UPDATE identity_release_viewer SET due_at = due_at - 1 WHERE source_id <> 'good'", []).unwrap();
+    c.execute_batch(
+        "CREATE TEMP TRIGGER fail BEFORE UPDATE OF released ON identity_release_viewer
+         WHEN OLD.source_id LIKE 'bad-_1' BEGIN SELECT RAISE(ABORT,'stop'); END;
+         INSERT INTO member(id,account_id,created_at) SELECT randomblob(8),source_id,0
+         FROM identity_release_viewer WHERE source_id LIKE 'bad-%' AND source_id NOT LIKE 'bad-_1';",
+    )
+    .unwrap();
+    let released = || {
+        let sql = "SELECT source_id FROM identity_release_viewer WHERE released IS NOT NULL ORDER BY source_id";
+        let mut st = c.prepare(sql).unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let mut worker = Worker::default();
+    let mut tick = |at: i64| assert!(worker.pass(&c, at).failed.is_none());
+    tick(DUE);
+    assert!(released().is_empty(), "the first tick is full of them");
+    tick(DUE + 5_000);
+    assert_eq!(released(), ["good"]);
+    c.execute_batch("DROP TRIGGER fail; DELETE FROM member").unwrap();
+    tick(DUE + 10_000);
+    assert_eq!(released(), ["good"], "their pause isn't over");
+    tick(DUE + 65_000);
+    tick(DUE + 70_000);
+    assert_eq!(released().len(), 71);
+}
+
 #[test]
 fn identity_release_time_only_job_and_restart() {
     let path = std::env::temp_dir().join(format!("release-{}.db", std::process::id()));
@@ -297,4 +336,48 @@ fn later_stored_due_survives_replanning() {
     journal::stage(&c, "s", V, case("time-only")).unwrap();
     assert!(journal::process_due(&c, 39_999_999).unwrap().is_empty());
     assert_eq!(journal::process_due(&c, 40_000_000).unwrap().len(), 1);
+}
+
+#[test]
+fn damaged_key_rows_do_not_block_healthy_sources() {
+    use chorus_server::notifier::Worker;
+
+    let c = memory();
+    // Damaged due row (earliest due_at, non-UTF-8 BLOB audience_id) and damaged parked row.
+    c.execute(
+        "INSERT INTO identity_release_viewer(source_id, audience_id, staged, due_at, needs_restage, quarantined)
+         VALUES ('bad_due', x'ff', '{}', 1, 0, 0)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO identity_release_viewer(source_id, audience_id, staged, due_at, needs_restage, quarantined)
+         VALUES ('bad_parked', x'ff', '{}', NULL, 1, 0)",
+        [],
+    )
+    .unwrap();
+    // Healthy source behind both damaged rows.
+    journal::stage(&c, "good", V, case("time-only")).unwrap();
+
+    let mut worker = Worker::default();
+    let pass = worker.pass(&c, 32_475_000);
+    assert!(pass.failed.is_none(), "damaged keys must not abort the tick");
+
+    let released: Vec<String> = c
+        .prepare("SELECT source_id FROM identity_release_viewer WHERE released IS NOT NULL")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(released, ["good"]);
+
+    let quarantined: i64 = c
+        .query_row(
+            "SELECT count(*) FROM identity_release_viewer WHERE source_id IN ('bad_due', 'bad_parked') AND quarantined = 1 AND needs_restage = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(quarantined, 2, "both damaged rows should be quarantined");
 }

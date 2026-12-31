@@ -572,7 +572,8 @@ pub(crate) fn is_transient(e: &anyhow::Error) -> bool {
                 c.downcast_ref::<rusqlite::Error>(),
                 Some(rusqlite::Error::SqliteFailure(f, _))
                     if matches!(f.code, DiskFull | SystemIoFailure | DatabaseBusy | DatabaseLocked | OutOfMemory
-                        | ReadOnly | DatabaseCorrupt | NotADatabase | CannotOpen | FileLockingProtocolFailed)
+                        | ReadOnly | DatabaseCorrupt | NotADatabase | CannotOpen | FileLockingProtocolFailed
+                        | PermissionDenied | SchemaChanged)
             )
         })
 }

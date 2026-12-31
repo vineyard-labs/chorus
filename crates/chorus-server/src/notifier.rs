@@ -7,9 +7,9 @@
 //!   from what is already revealed or queued, it queues one `notification` row with a randomized
 //!   `due_at` (settle + delay; late arrivals spread over 2 min) and collapses older pending rows.
 //!   An undo takes the rows of what it undoes out again (`undo`): a reveal they had replaced waits again.
-//! - [`process_due`] runs every few seconds. At `due_at` it **reveals** the view (the follower
-//!   view changes only here, §5) and then delivers, holds (quiet hours), queues for a digest, or
-//!   just reveals (silent/muted/filtered).
+//! - [`Worker::pass`] runs every few seconds ([`process_due`] is one such pass by itself). At `due_at` it
+//!   **reveals** the view (the follower view changes only here, §5) and then delivers, holds (quiet hours),
+//!   queues for a digest, or just reveals (silent/muted/filtered). What fails holds back only itself (holds.rs).
 //!
 //! Random draws come from the OS CSPRNG once and are stored in the row, so restarts don't redraw.
 
@@ -30,6 +30,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+use crate::holds::{Holds, Kept, Part, Unit};
+
+mod worker;
+pub use worker::{Pass, Processed, Worker, process_due};
 
 /// A subject as the follower sees it: names are snapshotted when the change is queued.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +62,7 @@ type States = BTreeMap<String, Shared>;
 /// Where a queued switch notification is (`Queued.state`, stored in the row's JSON payload under
 /// these names, so rows written before this type existed read the same).
 ///
-/// Transitions, all in [`process_due`]:
+/// Transitions, all in [`reveal_due`]:
 /// - `pending` → `held` (quiet hours: due again later), `digest` (waits for the day's summary),
 ///   `delivered` (pinged now) or `revealed` (the view changed, nobody pinged; the row is closed
 ///   with `cancelled_at`). Only a `pending` row reveals (NOTIFICATIONS §5): the follower view
@@ -78,7 +83,8 @@ enum QueueState {
     Revealed,
 }
 
-/// SQL for "this switch row is still pending" (`QueueState::Pending` in the payload).
+/// SQL for "this switch row is still pending" (`QueueState::Pending` in the payload). Only of a row whose payload is
+/// known to be JSON ([`OF_FRONT_SQL`]).
 const PENDING_SQL: &str = "json_extract(payload, '$.state') = 'pending'";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1302,13 +1308,19 @@ impl Row {
     }
 }
 
-/// SQL for "a row of this follow (?1 = follower, ?2 = follow) on this front (?3)".
+/// SQL for "a row of this follow (?1 = follower, ?2 = follow) on this front (?3)". `json_extract` fails the whole query on
+/// a payload that is no JSON, and the follower's rows are of all accounts they follow: hence the `CASE`, here, in
+/// [`OF_TARGET_SQL`], and around every additional JSON predicate on `payload` (SQLite does not guarantee `AND` order).
 const OF_FRONT_SQL: &str = "recipient_account_id = ?1 AND kind = 'switch'
-    AND json_extract(payload, '$.follow_id') = ?2 AND coalesce(json_extract(payload, '$.front_id'), '') = ?3";
+    AND CASE WHEN json_valid(payload) THEN
+          json_extract(payload, '$.follow_id') = ?2 AND coalesce(json_extract(payload, '$.front_id'), '') = ?3 END";
+
+/// SQL for "a row that tells ?1 of the account ?2".
+const OF_TARGET_SQL: &str = "recipient_account_id = ?1 AND kind = 'switch'
+    AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.target_account_id') = ?2 END";
 
 /// What a reveal's row says. JSON of a shape this build doesn't know (a newer build's row) is passed over,
-/// and doesn't keep the owner from switching or undoing. A payload that is no JSON at all still does: SQLite
-/// refuses it before, in [`OF_FRONT_SQL`]. Nothing writes one.
+/// and doesn't keep the owner from switching or undoing.
 fn read_row<'a, T: Deserialize<'a>>(id: &str, payload: &'a str) -> Option<T> {
     let read = serde_json::from_str(payload);
     if let Err(e) = &read {
@@ -1322,7 +1334,8 @@ fn read_row<'a, T: Deserialize<'a>>(id: &str, payload: &'a str) -> Option<T> {
 fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row>> {
     let mut st = conn.prepare_cached(&format!(
         "SELECT id, due_at, created_at, payload FROM notification
-         WHERE delivered_at IS NULL AND cancelled_at IS NULL AND {OF_FRONT_SQL} AND {PENDING_SQL}
+         WHERE delivered_at IS NULL AND cancelled_at IS NULL AND {OF_FRONT_SQL}
+           AND CASE WHEN json_valid(payload) THEN {PENDING_SQL} END
          ORDER BY due_at, id"
     ))?;
     let rows = st.query_map(params![f.follower, f.id, front], |r| {
@@ -1344,10 +1357,12 @@ fn told(conn: &Connection, f: &Follow, front: &str, op: &str) -> anyhow::Result<
     let row: Option<(String, String)> = conn
         .prepare_cached(&format!(
             "SELECT id, payload FROM notification WHERE {OF_FRONT_SQL}
-               AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5
-                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.also') WHERE value = ?4))
-               AND (coalesce(json_extract(payload, '$.undone'), 0) = 1
-                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.lost') WHERE key = ?4))
+               AND CASE WHEN json_valid(payload) THEN
+                     (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5
+                      OR EXISTS (SELECT 1 FROM json_each(payload, '$.also') WHERE value = ?4))
+                     AND (coalesce(json_extract(payload, '$.undone'), 0) = 1
+                          OR EXISTS (SELECT 1 FROM json_each(payload, '$.lost') WHERE key = ?4))
+                   END
              ORDER BY rowid DESC LIMIT 1"
         ))?
         .query_row(params![f.follower, f.id, front, cause_of(op), op], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1361,8 +1376,10 @@ fn release_told(conn: &Connection, f: &Follow, front: &str, key: &str) -> anyhow
     Ok(conn
         .prepare_cached(&format!(
             "SELECT EXISTS (SELECT 1 FROM notification WHERE {OF_FRONT_SQL}
-               AND ?4 IN (json_extract(payload, '$.released'), json_extract(payload, '$.cause'))
-               AND coalesce(json_extract(payload, '$.undone'), 0) = 0)"
+               AND CASE WHEN json_valid(payload) THEN
+                     ?4 IN (json_extract(payload, '$.released'), json_extract(payload, '$.cause'))
+                     AND coalesce(json_extract(payload, '$.undone'), 0) = 0
+                   END)"
         ))?
         .query_row(params![f.follower, f.id, front, key], |r| r.get(0))?)
 }
@@ -1403,7 +1420,9 @@ fn waits_on(
     // (only the places are put in order: SQLite would sort the payloads too)
     let mut st = conn.prepare_cached(&format!(
         "SELECT rowid FROM notification
-          WHERE {OF_FRONT_SQL} AND coalesce(json_extract(payload, '$.undone'), 0) = 0 ORDER BY rowid DESC"
+          WHERE {OF_FRONT_SQL}
+            AND CASE WHEN json_valid(payload) THEN coalesce(json_extract(payload, '$.undone'), 0) = 0 END
+          ORDER BY rowid DESC"
     ))?;
     let rows = st.query_map(params![f.follower, f.id, front], |r| r.get(0))?;
     let rows: Vec<i64> = rows.collect::<Result<_, _>>()?;
@@ -1989,19 +2008,6 @@ pub(crate) fn policy_edit(kind: &str, payload: &Value) -> bool {
     }
 }
 
-/// At server start, before the worker's first tick: rows an older build queued get the delay
-/// the rules ask for now. Never sooner than they were, and running it again changes nothing.
-pub fn on_start(conn: &Connection, now: i64) -> anyhow::Result<()> {
-    let accounts: Vec<String> = conn
-        .prepare(&format!(
-            "SELECT DISTINCT json_extract(payload, '$.target_account_id') FROM notification
-             WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND {PENDING_SQL}"
-        ))?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    accounts.iter().try_for_each(|account| on_policy_change(conn, account, now))
-}
-
 /// D-529/D-531: the sharing rules changed. What waits is judged again when it is due; here it can
 /// only be moved later (a longer delay). With nothing waiting only states can change.
 pub fn on_policy_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
@@ -2102,11 +2108,15 @@ fn revoke_ungranted(
         params![follower, target, keep],
     )?;
     conn.execute(
-        "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')),
-           cancelled_at = CASE WHEN delivered_at IS NULL THEN coalesce(cancelled_at, ?4) ELSE cancelled_at END
-         WHERE recipient_account_id = ?1 AND kind = 'switch' AND json_extract(payload, '$.target_account_id') = ?2
-         AND coalesce(json_extract(payload, '$.front_id'), '') NOT IN (SELECT value FROM json_each(?3))
-         AND coalesce(json_extract(payload, '$.undone'), 0) = 0",
+        &format!(
+            "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')),
+               cancelled_at = CASE WHEN delivered_at IS NULL THEN coalesce(cancelled_at, ?4) ELSE cancelled_at END
+             WHERE {OF_TARGET_SQL}
+             AND CASE WHEN json_valid(payload) THEN
+                   coalesce(json_extract(payload, '$.front_id'), '') NOT IN (SELECT value FROM json_each(?3))
+                   AND coalesce(json_extract(payload, '$.undone'), 0) = 0
+                 END"
+        ),
         params![follower, target, keep, now],
     )?;
     Ok(())
@@ -2508,8 +2518,7 @@ fn describe(q: &Queued) -> String {
 
 fn sent_today(conn: &Connection, follower: &str, target: &str, now: i64) -> anyhow::Result<u32> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM notification WHERE recipient_account_id = ?1 AND kind = 'switch'
-         AND json_extract(payload, '$.target_account_id') = ?2 AND delivered_at > ?3",
+        &format!("SELECT COUNT(*) FROM notification WHERE {OF_TARGET_SQL} AND delivered_at > ?3"),
         params![follower, target, now - 86_400_000],
         |r| r.get(0),
     )?)
@@ -2541,209 +2550,368 @@ fn close(conn: &Connection, id: &str, q: &mut Queued, now: i64) -> anyhow::Resul
     Ok(())
 }
 
-/// What one pass produced: rows handled, and encrypted pushes to send once the lock is released.
-#[derive(Default)]
-pub struct Processed {
-    pub handled: usize,
-    pub pushes: Vec<crate::push::Outbound>,
+/// Whose switches wait. A row that can't be read, or names something else, names nobody; it is dropped when it is due.
+fn accounts_with_waiting(conn: &Connection) -> anyhow::Result<BTreeSet<String>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT DISTINCT CASE WHEN json_valid(payload) THEN CASE WHEN {PENDING_SQL}
+                THEN json_extract(payload, '$.target_account_id') END END AS target FROM notification
+         WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND typeof(target) = 'text'"
+    ))?;
+    let mut rows = st.query([])?;
+    let mut accounts = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(target) => {
+                    accounts.insert(target.to_string());
+                }
+                Err(_) => {
+                    tracing::warn!(len = bytes.len(), "a waiting switch's target account is not valid UTF-8; skipped");
+                }
+            },
+            other => {
+                tracing::warn!(kind = ?other.data_type(), "a waiting switch's target account is not text; skipped");
+            }
+        }
+    }
+    Ok(accounts)
 }
 
-/// Reveal and deliver everything due at `now`.
-pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
-    let mut pushes = Vec::new();
-    let mut st = conn.prepare_cached(
-        "SELECT id, recipient_account_id, payload, due_at FROM notification
-         WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1 ORDER BY due_at, id LIMIT 500",
-    )?;
-    let rows: Vec<(String, String, String, i64)> =
-        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+/// One account's rules, states and past: read once per pass, whoever follows it.
+type Rules = Kept<BTreeMap<String, (Sharing, StateCtx, PastFronts)>>;
+
+/// The key of a row that has no id to be held back by.
+fn nameless(rowid: i64) -> String {
+    format!("row {rowid}")
+}
+
+/// SQL for "nor is the row itself held back", with the list in ?2.
+pub(crate) const NOT_HELD_SQL: &str = "coalesce(id, '') NOT IN (SELECT value FROM json_each(?2))
+    AND 'row ' || rowid NOT IN (SELECT value FROM json_each(?2))";
+
+/// A due row whose own columns can't be read tells nobody anything: it leaves the queue, as one with a payload that
+/// can't be read does.
+pub(crate) fn drop_unreadable(
+    conn: &Connection,
+    part: Part,
+    rowid: i64,
+    holds: &mut Holds,
+    now: i64,
+) -> anyhow::Result<()> {
+    let keys = [nameless(rowid)];
+    holds.run(conn, now, &Unit { part, account: "", keys: &keys }, || {
+        tracing::warn!(rowid, "a row of the queue can't be read; dropped");
+        conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE rowid = ?1", params![rowid, now])?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// The payload of a row as it is now, in the unit's own transaction. `None`: it is not due any more. The queue was read
+/// before, and a purge commits over a connection of its own.
+fn still_due(conn: &Connection, id: &str, now: i64) -> anyhow::Result<Option<String>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT payload FROM notification
+             WHERE id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?2",
+        )?
+        .query_row(params![id, now], |r| r.get(0))
+        .optional()?)
+}
+
+/// The reveals of one front of one account to one follower: they go out in order, so one that is held back
+/// holds the ones after it.
+fn line_of(follower: &str, q: &Queued) -> String {
+    format!("{follower}|{}|{}", q.target_account_id, q.front_id)
+}
+
+/// Reveal and deliver the switches due at `now`, each whole or not at all, and put their pushes in `pushes`.
+/// Not those of `unrepaired` accounts, nor what `holds` holds back: the query leaves both out, so that they
+/// take none of its places.
+fn reveal_due(
+    conn: &Connection,
+    now: i64,
+    unrepaired: Vec<String>,
+    holds: &mut Holds,
+    pushes: &mut Vec<crate::push::Outbound>,
+) -> anyhow::Result<usize> {
+    let mut held = holds.keys(Part::Switches, now);
+    held.extend(unrepaired);
+    // (a row that can't be read names no account and no line)
+    let but = if held.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "AND {NOT_HELD_SQL}
+             AND CASE WHEN json_valid(payload) THEN
+                   coalesce(json_extract(payload, '$.target_account_id'), '') NOT IN (SELECT value FROM json_each(?2))
+                   AND recipient_account_id || '|' || coalesce(json_extract(payload, '$.target_account_id'), '') || '|'
+                     || coalesce(json_extract(payload, '$.front_id'), '') NOT IN (SELECT value FROM json_each(?2))
+                 ELSE 1 END"
+        )
+    };
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT rowid, id, recipient_account_id, payload, due_at FROM notification
+         WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1 {but}
+         ORDER BY due_at, id LIMIT 500"
+    ))?;
+    type Due = (String, String, rusqlite::Result<String>, i64);
+    let row = |r: &rusqlite::Row<'_>| Ok((r.get(1)?, r.get(2)?, r.get(3), r.get(4)?));
+    let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, row(r)));
+    let rows: Vec<(i64, rusqlite::Result<Due>)> = if held.is_empty() {
+        st.query_map([now], read)?.collect::<Result<_, _>>()?
+    } else {
+        st.query_map(params![now, serde_json::to_string(&held)?], read)?.collect::<Result<_, _>>()?
+    };
     let n = rows.len();
-    // each account's rules, states and past are read once per tick, whoever follows it
-    let mut sharing: BTreeMap<String, (Sharing, StateCtx, PastFronts)> = BTreeMap::new();
-    let mut digests: BTreeMap<(String, String), Vec<(String, Queued)>> = BTreeMap::new();
-    for (id, follower, payload, due_at) in rows {
+    let mut rules = Rules::default();
+    let mut digests: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for (rowid, row) in rows {
+        let Ok((id, follower, payload, due_at)) = row else {
+            drop_unreadable(conn, Part::Switches, rowid, holds, now)?;
+            continue;
+        };
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(err) => {
+                let unit = Unit { part: Part::Switches, account: &follower, keys: std::slice::from_ref(&id) };
+                holds.run(conn, now, &unit, || Err::<(), _>(err.into()))?;
+                continue;
+            }
+        };
+        let Ok(q) = serde_json::from_str::<Queued>(&payload) else {
+            let unit = Unit { part: Part::Switches, account: &follower, keys: std::slice::from_ref(&id) };
+            holds.run(conn, now, &unit, || cancel(conn, &id, now))?;
+            continue;
+        };
+        let account = q.target_account_id.clone();
+        let keys = [line_of(&follower, &q), account.clone()];
+        if holds.holds(Part::Switches, &keys, now) {
+            continue; // one before it failed in this pass
+        }
         // how late the tick is picking this one up (metrics.rs)
         crate::metrics::get().notify_lag.observe(((now - due_at).max(0) as u64) * 1000);
-        let Ok(mut q) = serde_json::from_str::<Queued>(&payload) else {
-            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-            continue;
-        };
-        // the follow ended (or was never accepted) since this was queued: drop it silently
-        let Some((Follow { prefs, .. }, ceiling, buckets)) = follow_of(conn, &q)? else {
-            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-            continue;
-        };
-        if !q.front_id.is_empty() && !ceiling.fronts.contains(&q.front_id) {
-            // the grant was revoked since this was queued (D-084): reveal nothing more
-            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+        let [line, _] = keys;
+        if q.state == QueueState::Digest {
+            digests.entry((follower, account)).or_default().push((id, line));
             continue;
         }
-        if q.state == QueueState::Pending {
-            // §5: the follower view changes here and only here
-            let target = q.target_account_id.clone();
-            if !sharing.contains_key(&target) {
-                let loaded = (Sharing::load(conn, &target)?, StateCtx::load(conn, &target)?, PastFronts::default());
-                sharing.insert(target.clone(), loaded);
-            }
-            let (s, member_states, past) = sharing.get_mut(&target).expect("loaded above");
-            let audience = s.audience(&ceiling, &buckets);
-            let live = if q.states.is_empty() {
-                States::new()
-            } else {
-                let viewer = crate::profiles::Viewer::of(conn, &follower, &target)?;
-                member_states.visible(conn, s, &q.front_id, &viewer, &ceiling)?
-            };
-            let before = revealed(conn, &follower, &target, &q.front_id)?;
-            (q.view, q.states) = s.seen_now(conn, &q, &audience, &live, &before, past)?;
-            if s.published.is_some() && !q.front_id.is_empty() {
-                // Astra H2 / Opus L1: always re-source the front name from the current safe
-                // publication fold at delivery so a restored rename cannot leak via queued text.
-                q.front_name = s.safe_front_name(&q.front_id);
-            }
-            if q.view == before.view && q.states == before.states {
-                // switched back, or everything new in it is hidden now: nothing to tell, nor that
-                // something waited
-                close(conn, &id, &mut q, now)?;
-                continue;
-            }
-            let shown: Vec<Shown> = q
-                .view
-                .iter()
-                .map(|s| -> anyhow::Result<Shown> {
-                    let (name, color, glyph) = match s {
-                        Seen::Subject { subject_id, .. } => {
-                            q.names.get(subject_id).cloned().unwrap_or(("Someone".into(), None, None))
-                        }
-                        Seen::Someone { .. } => ("Someone".into(), None, None),
-                    };
-                    let avatar_blob = match s {
-                        Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => conn
-                            .query_row("SELECT avatar_blob FROM member WHERE id = ?1", [subject_id], |r| {
-                                r.get::<_, Option<String>>(0)
-                            })
-                            .optional()?
-                            .flatten(),
-                        _ => None,
-                    };
-                    let state = match s {
-                        Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
-                            q.states.get(subject_id).cloned()
-                        }
-                        _ => None,
-                    };
-                    Ok(Shown { seen: s.clone(), name, color, glyph, avatar_blob, state })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            if q.view == before.view {
-                // D-138: only states changed. The entries change; the time shown, the history log
-                // and the inbox don't.
-                conn.execute(
-                    "UPDATE follower_front_view SET entries = ?4, revealed_at = ?5
-                     WHERE follower_account_id = ?1 AND target_account_id = ?2 AND front_id = ?3",
-                    params![follower, q.target_account_id, q.front_id, serde_json::to_string(&shown)?, now],
-                )?;
-                (q.state_only, q.revealed_at) = (true, Some(now));
-                close(conn, &id, &mut q, now)?;
-                continue;
-            }
-            if q.state_only && q.notify == Notify::Silent {
-                q.occurred_at = now; // someone was hidden meanwhile: when a state changed says nothing of that
-            }
-            q.revealed_at = Some(now);
-            // the alert: what is new to the follower, less what they don't want to hear about
-            let groups = groups(conn, &target)?;
-            let diff = notify::diff(&before.view, &q.view, &audience, &prefs, &groups);
-            (q.diff_arrived, q.diff_left) = (diff.arrived, diff.left);
-            q.diff_left.retain(|e| !matches!(e, Seen::Subject { subject_id, .. } if s.absent.contains(subject_id)));
-            for (id, name) in before.names {
-                q.names.entry(id).or_insert(name);
-            }
-            let (at, tz_offset_min, alert) = q.says();
-            let shown_since = notify::displayed(at, now, ceiling.time, tz_offset_min, before.since, q.draws.jitter);
-            conn.execute(
-                "INSERT INTO follower_front_view
-                   (follower_account_id, target_account_id, front_id, front_name, entries, displayed_since, revealed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT (follower_account_id, target_account_id, front_id)
-                 DO UPDATE SET front_name = excluded.front_name, entries = excluded.entries,
-                   displayed_since = excluded.displayed_since, revealed_at = excluded.revealed_at",
-                params![
-                    follower,
-                    q.target_account_id,
-                    q.front_id,
-                    q.front_name,
-                    serde_json::to_string(&shown)?,
-                    shown_since.at,
-                    now
-                ],
-            )?;
-            // …and the history/stats log grows here and only here (§5 rule 4); avatars stay out,
-            // since blob access follows the *current* view
-            // and states (D-138) stay out too: history is who was shown, not how they were
-            let logged: Vec<Shown> =
-                shown.iter().cloned().map(|s| Shown { avatar_blob: None, state: None, ..s }).collect();
-            conn.execute(
-                "INSERT INTO follower_front_log (follower_account_id, target_account_id, front_id, revealed_at, displayed, entries)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    follower,
-                    q.target_account_id,
-                    q.front_id,
-                    now,
-                    serde_json::to_string(&shown_since)?,
-                    serde_json::to_string(&logged)?
-                ],
-            )?;
-            q.displayed = Some(shown_since);
-            q.text = Some(describe(&q));
-            let diff_empty = q.diff_arrived.is_empty() && q.diff_left.is_empty();
-            let route = notify::route(&RouteIn {
-                due_at: now,
-                notify: alert,
-                diff_empty,
-                sent_today: sent_today(conn, &follower, &q.target_account_id, now)?,
-                tz_offset_min,
-                // one stable spread per (follower, account), so a day's items share one digest
-                digest_draw: digest_draw(&follower, &q.target_account_id),
-                ceiling: &ceiling,
-                prefs: &prefs,
-            });
-            match route {
-                Route::Deliver { at } if at <= now => pushes.extend(deliver(conn, &id, &follower, &mut q, now)?),
-                Route::Deliver { at } => hold(conn, &id, &mut q, QueueState::Held, at)?,
-                Route::Digest { at } => hold(conn, &id, &mut q, QueueState::Digest, at)?,
-                Route::RevealOnly => close(conn, &id, &mut q, now)?,
-            }
-        } else {
-            if q.state == QueueState::Digest {
-                digests.entry((follower.clone(), q.target_account_id.clone())).or_default().push((id, q));
-            } else {
-                // held by quiet hours: its time has come
-                pushes.extend(deliver(conn, &id, &follower, &mut q, now)?);
-            }
-        }
+        let unit = Unit { part: Part::Switches, account: &account, keys: &[line] };
+        let work = || match still_due(conn, &id, now)? {
+            Some(now_there) if now_there == payload => handle(conn, &id, &follower, q, &mut rules, now),
+            Some(changed) => handle(conn, &id, &follower, serde_json::from_str(&changed)?, &mut rules, now),
+            None => Ok(Vec::new()),
+        };
+        pushes.extend(holds.run(conn, now, &unit, work)?.into_iter().flatten());
     }
     // §2.11: everything due for one (follower, account) digest goes out as one summary
-    for ((follower, _), mut items) in digests {
-        let Some((first_id, _)) = items.first().cloned() else { continue };
-        let text = digest_text(&items);
-        let (_, head) = items.last_mut().expect("non-empty");
-        let mut summary = head.clone();
-        summary.text = Some(text);
-        for (id, _) in &items {
-            if *id != first_id {
-                conn.execute(
-                    "UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1",
-                    params![id, now, first_id],
-                )?;
-            }
-        }
-        pushes.extend(deliver(conn, &first_id, &follower, &mut summary, now)?);
+    for ((follower, account), items) in digests {
+        // (each line once: a failure of the summary is one failure of each)
+        let (ids, lines): (Vec<String>, BTreeSet<String>) = items.into_iter().unzip();
+        let keys: Vec<String> = lines.into_iter().collect();
+        let unit = Unit { part: Part::Switches, account: &account, keys: &keys };
+        pushes.extend(holds.run(conn, now, &unit, || summarize(conn, &follower, &ids, now))?.into_iter().flatten());
     }
-    pushes.extend(crate::activity::process_due(conn, now)?);
-    // fronting status shared with spaces (D-133): its own reveals, no pings
-    crate::space_fronts::process_due(conn, now)?;
-    Ok(Processed { handled: n, pushes })
+    Ok(n)
+}
+
+fn cancel(conn: &Connection, id: &str, now: i64) -> anyhow::Result<()> {
+    conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+    Ok(())
+}
+
+/// The follow a due row reaches its follower by, with what it lets them see. `None`: the row is dropped silently, as the
+/// follow ended (or was never accepted) since it was queued, or the grant of its front was revoked (D-084).
+fn reach(
+    conn: &Connection,
+    id: &str,
+    q: &Queued,
+    now: i64,
+) -> anyhow::Result<Option<(Follow, Ceiling, BTreeSet<String>)>> {
+    let by = follow_of(conn, q)?.filter(|(_, c, _)| q.front_id.is_empty() || c.fronts.contains(&q.front_id));
+    if by.is_none() {
+        cancel(conn, id, now)?;
+    }
+    Ok(by)
+}
+
+/// Send the rows `ids` as one summary, in the first one's row.
+fn summarize(
+    conn: &Connection,
+    follower: &str,
+    ids: &[String],
+    now: i64,
+) -> anyhow::Result<Vec<crate::push::Outbound>> {
+    let mut items: Vec<(String, Queued)> = Vec::new();
+    for id in ids {
+        let Some(payload) = still_due(conn, id, now)? else { continue };
+        let q: Queued = serde_json::from_str(&payload)?;
+        if reach(conn, id, &q, now)?.is_some() {
+            items.push((id.clone(), q));
+        }
+    }
+    let (Some((first_id, _)), Some((_, head))) = (items.first(), items.last()) else { return Ok(Vec::new()) };
+    let mut summary = head.clone();
+    summary.text = Some(digest_text(&items));
+    for (id, _) in &items[1..] {
+        conn.execute(
+            "UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1",
+            params![id, now, first_id],
+        )?;
+    }
+    deliver(conn, first_id, follower, &mut summary, now)
+}
+
+/// Everything one due row asks for: its reveal, and its alert, now or later.
+fn handle(
+    conn: &Connection,
+    id: &str,
+    follower: &str,
+    mut q: Queued,
+    rules: &mut Rules,
+    now: i64,
+) -> anyhow::Result<Vec<crate::push::Outbound>> {
+    let Some((Follow { prefs, .. }, ceiling, buckets)) = reach(conn, id, &q, now)? else { return Ok(Vec::new()) };
+    if q.state == QueueState::Pending {
+        // §5: the follower view changes here and only here
+        let target = q.target_account_id.clone();
+        let rules = rules.get(conn)?;
+        if !rules.contains_key(&target) {
+            let load = || Ok((Sharing::load(conn, &target)?, StateCtx::load(conn, &target)?, PastFronts::default()));
+            rules.insert(target.clone(), load().map_err(crate::holds::of_account)?);
+        }
+        let (s, member_states, past) = rules.get_mut(&target).expect("loaded above");
+        let audience = s.audience(&ceiling, &buckets);
+        let live = if q.states.is_empty() {
+            States::new()
+        } else {
+            let viewer = crate::profiles::Viewer::of(conn, follower, &target)?;
+            member_states.visible(conn, s, &q.front_id, &viewer, &ceiling)?
+        };
+        let before = revealed(conn, follower, &target, &q.front_id)?;
+        (q.view, q.states) = s.seen_now(conn, &q, &audience, &live, &before, past)?;
+        if s.published.is_some() && !q.front_id.is_empty() {
+            // Astra H2 / Opus L1: always re-source the front name from the current safe
+            // publication fold at delivery so a restored rename cannot leak via queued text.
+            q.front_name = s.safe_front_name(&q.front_id);
+        }
+        if q.view == before.view && q.states == before.states {
+            // switched back, or everything new in it is hidden now: nothing to tell, nor that
+            // something waited
+            close(conn, id, &mut q, now)?;
+            return Ok(Vec::new());
+        }
+        let shown: Vec<Shown> = q
+            .view
+            .iter()
+            .map(|s| -> anyhow::Result<Shown> {
+                let (name, color, glyph) = match s {
+                    Seen::Subject { subject_id, .. } => {
+                        q.names.get(subject_id).cloned().unwrap_or(("Someone".into(), None, None))
+                    }
+                    Seen::Someone { .. } => ("Someone".into(), None, None),
+                };
+                let avatar_blob = match s {
+                    Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => conn
+                        .query_row("SELECT avatar_blob FROM member WHERE id = ?1", [subject_id], |r| {
+                            r.get::<_, Option<String>>(0)
+                        })
+                        .optional()?
+                        .flatten(),
+                    _ => None,
+                };
+                let state = match s {
+                    Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
+                        q.states.get(subject_id).cloned()
+                    }
+                    _ => None,
+                };
+                Ok(Shown { seen: s.clone(), name, color, glyph, avatar_blob, state })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        if q.view == before.view {
+            // D-138: only states changed. The entries change; the time shown, the history log
+            // and the inbox don't.
+            conn.execute(
+                "UPDATE follower_front_view SET entries = ?4, revealed_at = ?5
+                 WHERE follower_account_id = ?1 AND target_account_id = ?2 AND front_id = ?3",
+                params![follower, q.target_account_id, q.front_id, serde_json::to_string(&shown)?, now],
+            )?;
+            (q.state_only, q.revealed_at) = (true, Some(now));
+            close(conn, id, &mut q, now)?;
+            return Ok(Vec::new());
+        }
+        if q.state_only && q.notify == Notify::Silent {
+            q.occurred_at = now; // someone was hidden meanwhile: when a state changed says nothing of that
+        }
+        q.revealed_at = Some(now);
+        // the alert: what is new to the follower, less what they don't want to hear about
+        let groups = groups(conn, &target)?;
+        let diff = notify::diff(&before.view, &q.view, &audience, &prefs, &groups);
+        (q.diff_arrived, q.diff_left) = (diff.arrived, diff.left);
+        q.diff_left.retain(|e| !matches!(e, Seen::Subject { subject_id, .. } if s.absent.contains(subject_id)));
+        for (id, name) in before.names {
+            q.names.entry(id).or_insert(name);
+        }
+        let (at, tz_offset_min, _) = q.says();
+        let shown_since = notify::displayed(at, now, ceiling.time, tz_offset_min, before.since, q.draws.jitter);
+        conn.execute(
+            "INSERT INTO follower_front_view
+               (follower_account_id, target_account_id, front_id, front_name, entries, displayed_since, revealed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (follower_account_id, target_account_id, front_id)
+             DO UPDATE SET front_name = excluded.front_name, entries = excluded.entries,
+               displayed_since = excluded.displayed_since, revealed_at = excluded.revealed_at",
+            params![
+                follower,
+                q.target_account_id,
+                q.front_id,
+                q.front_name,
+                serde_json::to_string(&shown)?,
+                shown_since.at,
+                now
+            ],
+        )?;
+        // …and the history/stats log grows here and only here (§5 rule 4); avatars stay out,
+        // since blob access follows the *current* view
+        // and states (D-138) stay out too: history is who was shown, not how they were
+        let logged: Vec<Shown> = shown.iter().cloned().map(|s| Shown { avatar_blob: None, state: None, ..s }).collect();
+        conn.execute(
+            "INSERT INTO follower_front_log (follower_account_id, target_account_id, front_id, revealed_at, displayed, entries)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                follower,
+                q.target_account_id,
+                q.front_id,
+                now,
+                serde_json::to_string(&shown_since)?,
+                serde_json::to_string(&logged)?
+            ],
+        )?;
+        q.displayed = Some(shown_since);
+        q.text = Some(describe(&q));
+    }
+    // Route using current time, preferences/mutes, and committed daily count (keeping any prior reveal and displayed time).
+    let (_, tz_offset_min, alert) = q.says();
+    let diff_empty = q.diff_arrived.is_empty() && q.diff_left.is_empty();
+    let route = notify::route(&RouteIn {
+        due_at: now,
+        notify: alert,
+        diff_empty,
+        sent_today: sent_today(conn, follower, &q.target_account_id, now)?,
+        tz_offset_min,
+        // one stable spread per (follower, account), so a day's items share one digest
+        digest_draw: digest_draw(follower, &q.target_account_id),
+        ceiling: &ceiling,
+        prefs: &prefs,
+    });
+    match route {
+        Route::Deliver { at } if at <= now => return deliver(conn, id, follower, &mut q, now),
+        Route::Deliver { at } => hold(conn, id, &mut q, QueueState::Held, at)?,
+        Route::Digest { at } => hold(conn, id, &mut q, QueueState::Digest, at)?,
+        Route::RevealOnly => close(conn, id, &mut q, now)?,
+    }
+    Ok(Vec::new())
 }
 
 fn digest_draw(follower: &str, target: &str) -> u64 {
@@ -2914,7 +3082,7 @@ fn source_available(conn: &Connection, recipient: &str, kind: &str, p: &Value) -
 fn switch_items(conn: &Connection, follower: &str, after: i64, limit: i64) -> anyhow::Result<Vec<Value>> {
     let mut st = conn.prepare_cached(
         "SELECT n.id, n.payload, n.delivered_at, a.id, a.handle, a.display_name FROM notification n
-         JOIN account a ON a.id = json_extract(n.payload, '$.target_account_id')
+         JOIN account a ON a.id = CASE WHEN json_valid(n.payload) THEN json_extract(n.payload, '$.target_account_id') END
          WHERE n.recipient_account_id = ?1 AND n.kind = 'switch' AND n.delivered_at > ?3
          ORDER BY n.delivered_at DESC, n.id DESC LIMIT ?2",
     )?;
