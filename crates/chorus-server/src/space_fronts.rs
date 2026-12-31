@@ -48,6 +48,26 @@ fn sharing_spaces(conn: &Connection, account: &str) -> anyhow::Result<Vec<(Strin
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Present readers of the very spaces used for the front strip, with each space's delay.
+pub(crate) fn sharing_readers(
+    conn: &Connection,
+    owner: &str,
+    reader: Option<&str>,
+) -> anyhow::Result<Vec<(String, DelayRange)>> {
+    let mut out = Vec::new();
+    let mut st = conn.prepare_cached(
+        "SELECT account_id FROM space_member WHERE space_id=?1 AND is_present
+        AND (?2 IS NULL OR account_id=?2)",
+    )?;
+    for (space, minutes) in sharing_spaces(conn, owner)? {
+        let delay = space_delay(minutes);
+        for id in st.query_map(params![space, reader], |r| r.get(0))? {
+            out.push((id?, delay));
+        }
+    }
+    Ok(out)
+}
+
 /// The view a space may have of `account`'s Body front now (see the module docs).
 fn view_now(conn: &Connection, account: &str) -> anyhow::Result<(Vec<Seen>, notify::Ceiling)> {
     let mut ceiling = notify::effective_ceiling(&crate::notifier::default_ceiling(conn, account)?, &[], &json!({}));
@@ -78,10 +98,14 @@ fn shown(conn: &Connection, account: &str, view: &[Seen]) -> anyhow::Result<Vec<
         .collect())
 }
 
+fn space_delay(delay_min: i64) -> DelayRange {
+    DelayRange { min_s: delay_min * 60, max_s: delay_min * 90 }
+}
+
 /// When a change that the server took in at `now` may show: the space's whole delay later.
 fn reveal_at(ceiling: &notify::Ceiling, delay_min: i64, how: Notify, member_extra: &[DelayRange], now: i64) -> i64 {
     let mut c = ceiling.clone();
-    c.delay = DelayRange { min_s: delay_min * 60, max_s: delay_min * 90 };
+    c.delay = space_delay(delay_min);
     c.allow_now = false;
     notify::due_at(
         &c,

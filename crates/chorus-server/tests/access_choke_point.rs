@@ -1142,6 +1142,11 @@ const RULES: &[Rule] = &[
                 reason: "`notify_member:<id>` fallback through lineage ancestors",
             },
             FnAllow {
+                file: "crates/chorus-server/src/remap/share/settle.rs",
+                func: "valid",
+                reason: "D-567: revalidate the exact projection in each share transaction, without a cached lineage",
+            },
+            FnAllow {
                 file: "crates/chorus-server/src/access/identity.rs",
                 func: "load_config",
                 reason: "the Config loader reads the account's lineage through `remap::load`",
