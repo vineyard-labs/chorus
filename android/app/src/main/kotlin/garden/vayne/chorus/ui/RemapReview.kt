@@ -176,6 +176,7 @@ internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPrev
         }
     }
     item { FormNote("Friends keep seeing the names as they were recorded.") }
+    if (RemapShare.isOneToOnePreview(p)) item { FormNote(RemapShare.PREVIEW_NOTE) }
     item(key = "more") { MoreRemap { OtherChanges(model, d, p, ::chat, update) } }
 }
 
