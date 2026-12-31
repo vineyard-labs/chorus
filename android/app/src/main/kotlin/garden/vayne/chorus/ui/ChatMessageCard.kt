@@ -125,6 +125,7 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     linked: ((String) -> ChatMessage?)? = null,
     /** Just jumped to: a moment's ring. */
     flash: Boolean = false,
+    searchMatch: Boolean = false,
     /** What a handover carries besides its text: its checklist and "waiting for next switch" (D-132). */
     extras: (@Composable () -> Unit)? = null,
     /** Ours only (D-131): [Ticks.PENDING], [Ticks.SAVED] or [Ticks.READ]. */
@@ -229,7 +230,9 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
                 else Modifier.background(if (own) p.accentSoft else p.surface2, bubble))
             .then(if (settled) Modifier.semantics { customActions = listOf(CustomAccessibilityAction("Reply") { onReply(); true }) } else Modifier)
             .then(if (selected) Modifier.border(2.dp, p.accent, RoundedCornerShape(16.dp))
-                else if (ring.value > 0f) Modifier.border(2.dp, p.accent.copy(alpha = ring.value), RoundedCornerShape(16.dp)) else Modifier)
+                else if (searchMatch || ring.value > 0f) Modifier.border(2.dp,
+                    p.accent.copy(alpha = maxOf(ring.value, if (searchMatch) .55f else 0f)), RoundedCornerShape(16.dp))
+                else Modifier)
             .then(if (interactive) Modifier.combinedClickable(onClick = { if (selecting) onSelect?.invoke() },
                 onClickLabel = if (selecting) "Select message" else null,
                 onLongClick = if (selecting && onSelect != null) onSelect else openActions,
@@ -350,9 +353,7 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             }
             if (linked != null) ChatLinkEmbeds(message.text, message.entities, chorus, model, linked,
                 ::nameIn, onJump.takeIf { interactive })
-            for (attachment in message.attachments) {
-                ChatAttachmentView(attachment, chorus, authors, message.occurredAt)
-            }
+            ChatAttachmentList(message.attachments, chorus, authors, message.occurredAt)
             // The composer's acting speaker when ChatSpeaker.acting lets it act here (R2c H1 M2).
             PollCard(chorus, model, message.id, garden.vayne.chorus.data.Polls.chatMember(model, voterId),
                 definition=model.polls.polls[message.id] ?: message.poll, remoteTally=message.pollTally,

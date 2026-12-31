@@ -12,6 +12,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -157,7 +158,7 @@ private data class ChatPaneSnapshot(val channel: garden.vayne.chorus.data.ChatCh
     val parentChannel: garden.vayne.chorus.data.ChatChannel?, val reading: ChatReadingPosition)
 
 /** Local chat view: internal channels, shared spaces and account DMs use the same projection. */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     requestedChannel: String? = null, searchHit: SearchDocument? = null,
@@ -178,7 +179,6 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val chatRefresh = rememberDeviceChatRevision(model)
     val heldMessages by chorus.heldMessages.collectAsState()
     val syncStatus by chorus.status.collectAsState()
-    var searchHere by rememberSaveable { mutableStateOf(false) }
     var infoOpen by rememberSaveable { mutableStateOf(false) }
     var readerOpen by remember { mutableStateOf(false) }
     var conversationOpen by rememberSaveable { mutableStateOf(false) }
@@ -474,10 +474,43 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         }
     }
     val locked = channel != null && !shownNow(channel.id)
-    val shownMessages = if (locked) emptyList() else history.messages(model,model.chatMessages[channel?.id].orEmpty()).filter {
-        (loadedHistory==null || jumpVisibility.message(it)) &&
-        space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds, model) &&
-            accountVisible(it, space.kind, chorus.device?.accountId.orEmpty()) && (clearedAt == null || it.occurredAt > clearedAt)
+    var searchHere by remember(channel?.id, jumpSession, viewingAs, locked, conversationOpen) { mutableStateOf(false) }
+    var timelineLimit by remember(channel?.id, jumpSession, viewingAs, locked) { mutableStateOf(100) }
+    fun openInlineSearch() {
+        timelineLimit = Int.MAX_VALUE
+        jumpTo = null
+        history.latest()
+        searchHere = true
+    }
+    // Reverse layout keeps the newest item at zero. Increasing the suffix leaves existing keys
+    // and indices in place. A search reads the entire local channel once, including older hits.
+    val live = model.chatMessages[channel?.id].orEmpty()
+    val requestLimit = timelineLimit
+    var retryPage by remember(channel?.id, jumpSession) { mutableStateOf(0) }
+    var pageFailed by remember(channel?.id, jumpSession, locked, viewingAs) { mutableStateOf(false) }
+    var page by remember(model, channel?.id, jumpSession, viewingAs, locked) {
+        mutableStateOf<garden.vayne.chorus.data.ChannelWindow?>(null)
+    }
+    var loadingPage by remember { mutableStateOf(false) }
+    LaunchedEffect(model, channel?.id, jumpSession, viewingAs, locked, requestLimit, history.target, retryPage) {
+        if (channel == null || space == null || locked || requestLimit == 100 || history.target != null) return@LaunchedEffect
+        pageFailed = false
+        loadingPage = true
+        try {
+            page = chorus.stageWindow(channel.id, requestLimit, space.kind, model.current, viewingAs)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { pageFailed = true }
+        finally { loadingPage = false }
+    }
+    val localRows = page?.messages ?: live
+    val moreLocal = history.target == null && (page?.hasOlder ?: (live.size >= 100)) &&
+        (clearedAt == null || (localRows.firstOrNull()?.occurredAt ?: Long.MAX_VALUE) > clearedAt)
+    val shownMessages = remember(locked, loadedHistory, localRows, model, space, viewingAs, clearedAt, jumpVisibility) {
+        if (locked) emptyList() else history.messages(model, localRows).filter {
+            (loadedHistory == null || jumpVisibility.message(it)) &&
+                space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds, model) &&
+                accountVisible(it, space.kind, chorus.device?.accountId.orEmpty()) && (clearedAt == null || it.occurredAt > clearedAt)
+        }
     }
     // Notes (F5.19): All, #tags most used first, #from chats; core finds the tags
     var noteFilter by rememberSaveable(channel?.id) { mutableStateOf("") }
@@ -502,7 +535,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         val c = channel; val s = space
         value = messages
         if (!locked && c != null && s != null && (infoOpen || expanded)) {
-            value = chorus.stageWindow(c.id, 10_000, s.kind, model.current, viewingAs).messages
+            value = chorus.stageWindow(c.id, Int.MAX_VALUE, s.kind, model.current, viewingAs).messages
                 .filter { clearedAt == null || it.occurredAt > clearedAt }
         }
     }
@@ -1033,13 +1066,6 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     }
     val partnerFront = dmPartner?.let { other -> chorus.device?.let { friendViews[garden.vayne.chorus.data.FriendFronts.key(it.accountId, other.id)] } }
         ?.let { garden.vayne.chorus.data.FriendFronts.line(it.frontNames) }
-    if (searchHere && channel != null) {
-        androidx.activity.compose.BackHandler { searchHere = false }
-        ContentSearch(chorus, model, syncStatus == garden.vayne.chorus.data.Status.Live,
-            onClose = {searchHere=false}, onOpenMessage = {jumpTo=it.id; searchHere=false},
-            onOpenPost = {}, channelId = channel.id)
-        return@ChorusScene
-    }
     Row(Modifier.fillMaxSize().background(p.bg).imePadding()) {
         if (arrangingPins) ArrangePins(listRows.filter { it.pinned }, if (expanded) Modifier.width(wide.listDp.dp) else Modifier.weight(1f),
             { arrangingPins = false }) { savePins(it); arrangingPins = false }
@@ -1070,7 +1096,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             onNewShared = { error = null; newChat = "shared" })
         if (expanded) VerticalDivider(Modifier.fillMaxHeight(), color = p.line)
         if (pane == "info" && !expanded && channel != null && space != null && (!paneLocked || closedForUs != null)) {
-            ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { infoOpen = false; searchHere = true },
+            ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { infoOpen = false; openInlineSearch() },
                 { infoOpen = false }, model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), ::setNotify,
                 onShowMessage = { infoOpen = false; jumpTo = it }, modifier = Modifier.weight(1f), title = infoTitle(channel, space),
                 subtitle = infoSubtitle(channel, space), connections = connections, foreign = shownAuthors + privateCards,
@@ -1107,7 +1133,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     else normalSubtitle,
                     color = if (typingLabel != null || syncStatus != Status.Live) p.accent else p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2)
             }
-            ChatIconButton(R.drawable.ic_search, "Search this chat", { searchHere = true })
+            if (!paneLocked && !searchHere) ChatIconButton(R.drawable.ic_search, "Search this chat", ::openInlineSearch)
             ChatIconButton(R.drawable.ic_more, "Conversation options") { headerMenu = true }
             MenuDrawer(headerMenu, { headerMenu = false }, channel?.name ?: "Chats",
                 specialLine ?: space?.let { spaceLabel(it, directory[it.id], chorus.device?.accountId.orEmpty()) }) {
@@ -1269,11 +1295,27 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         }
         val listMotion = rememberChorusMotion()
         // without `history` the server sends nothing from before we joined: mark where what we hold starts (D-133).
-        // The chat never pages back to the server, so there is no older page to hold back.
+        val nearStart by remember(listState, messages.size) {
+            androidx.compose.runtime.derivedStateOf {
+                (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= messages.size - 8
+            }
+        }
+        LaunchedEffect(currentPane, nearStart, moreLocal, loadingPage, page, searchHere) {
+            if (currentPane && nearStart && moreLocal && !loadingPage && !searchHere && !paneLocked &&
+                (timelineLimit == 100 || page != null && page!!.messages.size == timelineLimit)) timelineLimit += 100
+        }
+        if (pageFailed && history.target == null) TextButton(onClick = { retryPage++ }) {
+            Text("Could not load older messages · Retry")
+        }
+        val matches = if (currentPane && searchHere && !paneLocked) {
+            BackHandler { searchHere = false }
+            InlineChatSearch(messages, loadingPage, listMotion, listState, { flashId = it },
+                onClose = { searchHere = false }, onFull = { searchHere = false; onSearch() })
+        } else emptySet()
         val atHistoryStart = remember(panePerms, messages, model.searchMessages) {
             SpacePerms.historyStarts(panePerms, channel.id, messages, model.searchMessages)
         }
-        val historyStart = atHistoryStart && channel.kind != "thread" && !paneLocked
+        val historyStart = !moreLocal && atHistoryStart && channel.kind != "thread" && !paneLocked
         // Appearance › Density (F10.2): Compact draws messages closer together
         val compact = garden.vayne.chorus.designsystem.LocalChorusAppearance.current.compact
         if (noteTags != null && (noteTags.chips.isNotEmpty() || shownMessages.any { it.forwardOf != null }))
@@ -1336,7 +1378,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                             }
                         }
                     } },
-                    onJump = { target -> showMessage(target, message.id) }, flash = message.id == flashId,
+                    onJump = { target -> showMessage(target, message.id) }, flash = message.id == flashId, searchMatch = message.id in matches,
                     onProfile = { account, id -> onOpenProfile(if (account == null || account == chorus.device?.accountId) id else "$account $id") },
                     linked = { id -> garden.vayne.chorus.data.ChatOrganize.actionMessage(model, id, viewingAs, chorus.device?.accountId.orEmpty()) })
                 for (marker in timelinePlan.after) TimelineMarker(marker)
@@ -1355,6 +1397,11 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         Text(ChatThreads.repliesLabel(messages.size), color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp,
                             modifier = Modifier.background(p.surface, RoundedCornerShape(20.dp)).padding(horizontal = 12.dp, vertical = 4.dp))
                     }
+                }
+            }
+            if (loadingPage) item(key = "loading-history") {
+                Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.CircularProgressIndicator(Modifier.size(20.dp), color = p.accent, strokeWidth = 2.dp)
                 }
             }
             if (historyStart) item(key = "history-start") {
@@ -1579,7 +1626,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     !paneLocked &&
                     (if (draft.isBlank()) author?.id?.let { exclusionGuard.canSpeak(channel, it) } == true
                         else currentPreview?.authors?.all { exclusionGuard.canSpeak(channel, it) } == true)
-            fun sendNow() {
+            fun sendNow(nextSwitch: Boolean = handoverNext) {
                 stopTyping?.invoke()
                 val owner = chorus.editorOwner
                 val speakerId = author?.id
@@ -1599,7 +1646,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 val checklistSnapshot = checklist.toList()
                 val checklistReadySnapshot = checklistReady
                 val handoverSnapshot = handoverMode
-                val handoverNextSnapshot = handoverNext
+                val handoverNextSnapshot = nextSwitch
                 val pollOnSnapshot = pollOn && gates.poll
                 val pollOptionsSnapshot = pollOptions.toList()
                 val pollMultipleSnapshot = pollMultiple
@@ -1876,8 +1923,19 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         }
                     })
                 val canSend = sendable(attachments.isNotEmpty())
+                var sendMenu by remember(channel.id) { mutableStateOf(false) }
+                MenuDrawer(sendMenu && canSend, { sendMenu = false }, "Send options") {
+                    MenuRow("Send now", R.drawable.ic_send, subtitle = audienceLabel) { sendMenu = false; sendNow(false) }
+                    if (handoverMode) MenuRow("At next switch", R.drawable.ic_switch_arrows) {
+                        sendMenu = false; sendNow(true)
+                    }
+                    MenuRow(if (cw.isBlank()) "Add content warning" else "Edit content warning", R.drawable.ic_format_eye_off) {
+                        sendMenu = false; attachPage = "cw"; moreOpen = true
+                    }
+                }
                 Box(modifier = Modifier.size(48.dp).clip(CircleShape).background(if (canSend) p.accent else p.surface2)
-                        .clickable(enabled = canSend) { sendNow() }
+                        .combinedClickable(enabled = canSend, onClick = { sendNow() },
+                            onLongClickLabel = "Send options", onLongClick = { sendMenu = true })
                         .wrapContentSize(Alignment.Center)
                         .semantics { contentDescription = if (busy) "Sending message" else if (aside) "Send as aside" else "Send to $audienceLabel" },
                     contentAlignment = Alignment.Center) { ChatIcon(R.drawable.ic_send, tint = if (canSend) p.onAccent else p.ink3) }
@@ -1889,7 +1947,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     }
         if (expanded && channel != null && space != null && (!paneLocked || closedForUs != null)) {
             VerticalDivider(Modifier.fillMaxHeight(), color = p.line)
-            ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { searchHere = true },
+            ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { openInlineSearch() },
                 notifyLevel = model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), onNotify = ::setNotify,
                 onShowMessage = { jumpTo = it }, modifier = Modifier.width(wide.infoDp.dp), title = infoTitle(channel, space),
                 subtitle = infoSubtitle(channel, space), connections = connections, foreign = shownAuthors + privateCards,
@@ -2044,4 +2102,78 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 }
             })
     }
+}
+
+
+internal fun chatMatches(messages: List<ChatMessage>, query: String): List<String> {
+    val term = query.trim()
+    if (term.isEmpty()) return emptyList()
+    return messages.asReversed().filter { it.text.contains(term, ignoreCase = true) }.map { it.id }
+}
+
+internal fun chatDayStart(time: Long): Long = java.util.Calendar.getInstance().apply {
+    timeInMillis = time
+    set(java.util.Calendar.HOUR_OF_DAY, 0)
+    set(java.util.Calendar.MINUTE, 0)
+    set(java.util.Calendar.SECOND, 0)
+    set(java.util.Calendar.MILLISECOND, 0)
+}.timeInMillis
+
+internal fun chatDateTarget(messages: List<ChatMessage>, time: Long): String? {
+    val start = chatDayStart(time)
+    return messages.firstOrNull { it.occurredAt >= start }?.id
+}
+
+@Composable
+private fun InlineChatSearch(messages: List<ChatMessage>, loading: Boolean, motion: Boolean,
+    list: androidx.compose.foundation.lazy.LazyListState, flash: (String) -> Unit,
+    onClose: () -> Unit, onFull: () -> Unit): Set<String> {
+    val p = LocalChorusPalette.current
+    val ctx = LocalContext.current
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var query by remember { mutableStateOf("") }
+    var calendar by remember { mutableStateOf(false) }
+    var dateTarget by remember { mutableStateOf<String?>(null) }
+    val hits = remember(messages, query) { chatMatches(messages, query) }
+    var chosen by remember(query) { mutableStateOf<String?>(null) }
+    val index = hits.indexOf(chosen).coerceAtLeast(0)
+    val target = dateTarget ?: hits.getOrNull(index)
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(target, loading) {
+        if (target == null || loading) return@LaunchedEffect
+        val at = messages.asReversed().indexOfFirst { it.id == target }
+        if (at < 0) return@LaunchedEffect
+        val offset = -list.layoutInfo.viewportSize.height / 3
+        if (motion) list.animateScrollToItem(at, offset) else list.scrollToItem(at, offset)
+        flash(target)
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        androidx.compose.material3.OutlinedTextField(query, { query = it; dateTarget = null },
+            Modifier.weight(1f).focusRequester(focus), singleLine = true, placeholder = { Text("Search this chat") })
+        ChatIconButton(R.drawable.ic_clock, "Jump to date") { calendar = true }
+        ChatIconButton(R.drawable.ic_close, "Close search", onClose)
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(when {
+            loading -> "Searching…"
+            hits.isNotEmpty() -> "${index + 1} of ${hits.size}"
+            query.isNotBlank() -> "No matches"
+            else -> ""
+        }, Modifier.weight(1f), color = p.ink2, fontSize = 13.sp)
+        for (older in listOf(true, false)) {
+            androidx.compose.material3.IconButton(enabled = hits.isNotEmpty(), onClick = {
+                chosen = hits[(index + (if (older) 1 else hits.size - 1)) % hits.size]
+            }, modifier = Modifier.semantics { contentDescription = if (older) "Older match" else "Newer match" }) {
+                Text(if (older) "↑" else "↓", fontSize = 22.sp)
+            }
+        }
+        TextButton(onClick = onFull) { Text("All chats") }
+    }
+    if (calendar && !loading) DateTimeDrawer(chatDayStart(System.currentTimeMillis()), { time ->
+        calendar = false
+        val id = chatDateTarget(messages, time)
+        if (id == null) android.widget.Toast.makeText(ctx, "No messages on or after this date.", android.widget.Toast.LENGTH_SHORT).show()
+        else { query = ""; dateTarget = id }
+    }, { calendar = false }, title = "Jump to date")
+    return remember(hits) { hits.toSet() }
 }

@@ -1,6 +1,15 @@
 package garden.vayne.chorus.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -136,6 +145,15 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
     onNewShared: (() -> Unit)? = null) {
     val p = LocalChorusPalette.current
     val folders = model.accountPrefs.chatFolders
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember(ctx) { ctx.getSharedPreferences("chat_unread", android.content.Context.MODE_PRIVATE) }
+    val markerKey = "${model.viewerAccountId}:${if (model.accountPrefs.readPerMember) readerId else ""}"
+    var markers by remember(markerKey) { mutableStateOf(prefs.getStringSet(markerKey, emptySet()).orEmpty().toSet()) }
+    fun mark(id: String, unread: Boolean) {
+        markers = if (unread) markers + id else markers - id
+        prefs.edit().putStringSet(markerKey, markers).apply()
+    }
+    val markedRows = rows.map { if (it.channel.id in markers && it.unread == 0) it.copy(unread = 1) else it }
     // which folder is open stays on this device; a hidden or deleted one falls back to the first shown
     var chosenFolder by rememberSaveable { mutableStateOf("all") }
     val folder = chosenFolder.takeIf { it in folders.visibleFor(model.isPerson) } ?: folders.visibleFor(model.isPerson).firstOrNull()
@@ -146,10 +164,10 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
     var rowMenu by remember { mutableStateOf<String?>(null) }
     // archived chats wait under "Archived chats" (overflow menu) until a new message brings them back
     var showArchived by rememberSaveable { mutableStateOf(false) }
-    val archivedRows = rows.filter { it.archived }
+    val archivedRows = markedRows.filter { it.archived }
     val archiveView = showArchived && archivedRows.isNotEmpty()
     androidx.activity.compose.BackHandler(archiveView) { showArchived = false }
-    val listed = if (archiveView) archivedRows else rows.filter { !it.archived }
+    val listed = if (archiveView) archivedRows else markedRows.filter { !it.archived }
     // a shared space with several channels is one entry, like a Telegram forum; opening it lists its
     // channels (owner, 2026-11-06). Archived chats stay flat.
     var openSpace by rememberSaveable { mutableStateOf<String?>(null) }
@@ -162,6 +180,11 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
     // a person's internal space is only Notes: it names nothing here (D-093)
     val system = model.spaces.firstOrNull { it.kind == "internal" && it.id !in model.personHomes }?.name?.takeUnless { it == "Home" }
     val visibleFolders = folders.visibleFor(model.isPerson)
+    val pages = if (archiveView || inside != null || visibleFolders.isEmpty()) listOf(null) else visibleFolders
+    val pager = key(pages) { rememberPagerState(initialPage = pages.indexOf(folder).coerceAtLeast(0)) { pages.size } }
+    val scope = rememberCoroutineScope()
+    val motion = rememberChorusMotion()
+    LaunchedEffect(pager, pager.settledPage) { pages.getOrNull(pager.settledPage)?.let { chosenFolder = it } }
     Column(modifier.fillMaxHeight().background(p.bg)) {
         Row(Modifier.fillMaxWidth().background(p.surface).padding(start = if (archiveView) 4.dp else 16.dp), verticalAlignment = Alignment.CenterVertically) {
             if (archiveView) ChatIconButton(R.drawable.ic_back, "Back to chats") { showArchived = false }
@@ -224,7 +247,12 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
                 indicator = { positions -> TabRowDefaults.SecondaryIndicator(Modifier.tabIndicatorOffset(positions[selectedIndex]), color = p.accent) }) {
                 for (candidate in visibleFolders) {
                     val inFolder = listed.filter { inFolder(folders, candidate, it) }
-                    Tab(selected = folder == candidate, onClick = { chosenFolder = candidate }, text = {
+                    Tab(selected = folder == candidate, onClick = {
+                        scope.launch {
+                            val page = visibleFolders.indexOf(candidate)
+                            if (motion) pager.animateScrollToPage(page) else pager.scrollToPage(page)
+                        }
+                    }, text = {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(ChatFolders.label(folders, candidate), fontSize = 13.sp, lineHeight = 18.sp, color = if (folder == candidate) p.ink else p.ink3,
                                 maxLines = 1)
@@ -236,54 +264,69 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
             }
         }
         Box(Modifier.weight(1f)) {
-            val filtered = inside ?: listed.filter { archiveView || folder == null || inFolder(folders, folder, it) }
-            val entries: List<Any> = if (archiveView || inside != null) filtered
-                else ChatOrganize.withSpaces(filtered, model.accountPrefs.chatPins, { it.channel.id }, { it.latest?.occurredAt ?: 0L },
-                    { it.title }, { it.unread }, { it.muted }, { r -> if (r.grouped) r.space.id to r.space.name else null })
-            // a chat that moves to the top (pinned, or a new message) is shown, not left just above the
-            // view: lazy lists keep the old first row in place
-            val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-            val motion = rememberChorusMotion()
-            val first = entries.firstOrNull()?.let { (it as? ChatOrganize.SpaceEntry<*>)?.spaceId ?: (it as ChatListRow).channel.id }
-            LaunchedEffect(first) { if (listState.firstVisibleItemIndex <= 1) listState.scrollToItem(0) }
-            LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 88.dp)) {
-                items(entries, key = { (it as? ChatOrganize.SpaceEntry<*>)?.let { e -> "space:${e.spaceId}" } ?: (it as ChatListRow).channel.id }) { entry ->
-                    // a chat that moves (a new message, a pin) glides to its place
-                    val rowMotion = Modifier.animateItem(fadeInSpec = if (motion) ChorusMotion.tween(true) else null,
-                        placementSpec = if (motion) ChorusMotion.settle() else null, fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)
-                    @Suppress("UNCHECKED_CAST")
-                    if (entry is ChatOrganize.SpaceEntry<*>) { Box(rowMotion) { SpaceEntryRow(entry as ChatOrganize.SpaceEntry<ChatListRow>, folders.compact,
-                        onOpen = { openSpace = entry.spaceId }, onAction = onSpaceAction) }; return@items }
-                    val row = entry as ChatListRow
-                    val peer = row.peer(model, readerId)
-                    Box(rowMotion) { Row(Modifier.fillMaxWidth().background(if (selected == row.channel.id) p.accentSoft else if (row.pinned) p.surface else p.bg)
-                        .combinedClickable(onClick = { onOpen(row) }, onLongClick = onRowAction?.let { { rowMenu = row.channel.id } },
-                            onLongClickLabel = "Chat actions").heightIn(min = if (folders.compact) 56.dp else 70.dp)
-                            .padding(horizontal = 12.dp, vertical = if (folders.compact) 4.dp else 8.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        ChatRowBody(model, row, peer, folders.compact, if (inside != null) row.channel.name else row.title, previews[row.channel.id])
-                    }
-                    if (onRowAction != null) MenuDrawer(rowMenu == row.channel.id, { rowMenu = null }, row.title,
-                        leading = { ChatRowDisc(row, 40.dp) }) {
-                        MenuRow(if (row.pinned) "Unpin" else "Pin to top", if (row.pinned) R.drawable.ic_unpin else R.drawable.ic_pin) {
-                            rowMenu = null; onRowAction(row, "pin")
-                        }
-                        if (row.pinned && pinnedCount > 1) MenuRow("Arrange pinned chats", R.drawable.ic_grip) { rowMenu = null; onRowAction(row, "arrange") }
-                        if (onFolders != null) MenuRow("Folders…", R.drawable.ic_folder) { rowMenu = null; foldersFor = row }
-                        MenuRow(if (row.muted) "Unmute" else "Mute", if (row.muted) R.drawable.ic_bell else R.drawable.ic_bell_off) {
-                            rowMenu = null; onRowAction(row, "mute")
-                        }
-                        MenuRow(if (row.archived) "Unarchive" else "Archive", R.drawable.ic_archive) { rowMenu = null; onRowAction(row, "archive") }
-                        MenuRow(if (row.channel.special != null) "Move to Trash" else if (row.space.kind == "internal") "Delete chat" else "Clear chat", R.drawable.ic_delete, danger = true) {
-                            rowMenu = null; onRowAction(row, "remove")
+            HorizontalPager(pager, Modifier.fillMaxSize(), key = { pages[it] ?: "single" }) { index ->
+                val pageFolder = pages[index]
+                val filtered = inside ?: listed.filter { archiveView || pageFolder == null || inFolder(folders, pageFolder, it) }
+                val entries: List<Any> = if (archiveView || inside != null) filtered
+                    else ChatOrganize.withSpaces(filtered, model.accountPrefs.chatPins, { it.channel.id }, { it.latest?.occurredAt ?: 0L },
+                        { it.title }, { it.unread }, { it.muted }, { r -> if (r.grouped) r.space.id to r.space.name else null })
+                // a chat that moves to the top (pinned, or a new message) is shown, not left just above the
+                // view: lazy lists keep the old first row in place
+                val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                val first = entries.firstOrNull()?.let { (it as? ChatOrganize.SpaceEntry<*>)?.spaceId ?: (it as ChatListRow).channel.id }
+                LaunchedEffect(first) { if (listState.firstVisibleItemIndex <= 1) listState.scrollToItem(0) }
+                LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 88.dp)) {
+                    if (!archiveView && inside == null && (pageFolder == null || pageFolder == "all") && archivedRows.isNotEmpty()) {
+                        item(key = "archived-chats") {
+                            Row(Modifier.fillMaxWidth().clickable { showArchived = true }.heightIn(min = 48.dp).padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                ChatIcon(R.drawable.ic_archive, tint = p.ink3)
+                                Text("Archived chats (${archivedRows.size})", color = p.ink2, fontSize = 14.sp)
+                            }
                         }
                     }
+                    items(entries, key = { (it as? ChatOrganize.SpaceEntry<*>)?.let { e -> "space:${e.spaceId}" } ?: (it as ChatListRow).channel.id }) { entry ->
+                        // a chat that moves (a new message, a pin) glides to its place
+                        val rowMotion = Modifier.animateItem(fadeInSpec = if (motion) ChorusMotion.tween(true) else null,
+                            placementSpec = if (motion) ChorusMotion.settle() else null, fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)
+                        @Suppress("UNCHECKED_CAST")
+                        if (entry is ChatOrganize.SpaceEntry<*>) { Box(rowMotion) { SpaceEntryRow(entry as ChatOrganize.SpaceEntry<ChatListRow>, folders.compact,
+                            onOpen = { openSpace = entry.spaceId }, onAction = onSpaceAction) }; return@items }
+                        val row = entry as ChatListRow
+                        val peer = row.peer(model, readerId)
+                        SwipeChatRow(rowMotion, row, motion, onRowAction) { handle ->
+                            Row(Modifier.fillMaxWidth().background(if (selected == row.channel.id) p.accentSoft else if (row.pinned) p.surface else p.bg)
+                                .combinedClickable(onClick = { if (row.channel.id in markers) mark(row.channel.id, false); onOpen(row) }, onLongClick = onRowAction?.let { { rowMenu = row.channel.id } },
+                                    onLongClickLabel = "Chat actions").heightIn(min = if (folders.compact) 56.dp else 70.dp)
+                                    .padding(horizontal = 12.dp, vertical = if (folders.compact) 4.dp else 8.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                ChatRowBody(model, row, peer, folders.compact, if (inside != null) row.channel.name else row.title, previews[row.channel.id], avatarModifier = handle)
+                            }
+                            if (onRowAction != null && pager.currentPage == index) MenuDrawer(rowMenu == row.channel.id, { rowMenu = null }, row.title,
+                                leading = { ChatRowDisc(row, 40.dp) }) {
+                                MenuRow(if (row.pinned) "Unpin" else "Pin to top", if (row.pinned) R.drawable.ic_unpin else R.drawable.ic_pin) {
+                                    rowMenu = null; onRowAction(row, "pin")
+                                }
+                                if (row.pinned && pinnedCount > 1) MenuRow("Arrange pinned chats", R.drawable.ic_grip) { rowMenu = null; onRowAction(row, "arrange") }
+                                if (onFolders != null) MenuRow("Folders…", R.drawable.ic_folder) { rowMenu = null; foldersFor = row }
+                                val marked = row.channel.id in markers
+                                MenuRow(if (marked) "Clear unread reminder" else "Mark as unread", R.drawable.ic_chat,
+                                    subtitle = "On this device") { rowMenu = null; mark(row.channel.id, !marked) }
+                                MenuRow(if (row.muted) "Unmute" else "Mute", if (row.muted) R.drawable.ic_bell else R.drawable.ic_bell_off) {
+                                    rowMenu = null; onRowAction(row, "mute")
+                                }
+                                MenuRow(if (row.archived) "Unarchive" else "Archive", R.drawable.ic_archive) { rowMenu = null; onRowAction(row, "archive") }
+                                MenuRow(if (row.channel.special != null) "Move to Trash" else if (row.space.kind == "internal") "Delete chat" else "Clear chat", R.drawable.ic_delete, danger = true) {
+                                    rowMenu = null; onRowAction(row, "remove")
+                                }
+                            }
+                        }
+                        HorizontalDivider(Modifier.padding(start = if (folders.compact) 64.dp else 72.dp), color = p.line, thickness = .5.dp)
                     }
-                    HorizontalDivider(Modifier.padding(start = if (folders.compact) 64.dp else 72.dp), color = p.line, thickness = .5.dp)
-                }
-                if (entries.isEmpty()) item {
-                    EmptyState(R.drawable.ic_chat, "No chats yet", action = if (onNew != null) "New message" else onNewChannel?.let { "New channel" },
-                        onAction = onNew ?: onNewChannel)
+                    if (entries.isEmpty()) item {
+                        EmptyState(R.drawable.ic_chat, "No chats yet", action = if (onNew != null) "New message" else onNewChannel?.let { "New channel" },
+                            onAction = onNew ?: onNewChannel)
+                    }
                 }
             }
             val shared = onNewShared != null && NewChat.startFrom(folder, folders) == "shared"
@@ -330,11 +373,11 @@ internal fun ChatFoldersDrawer(title: String, channel: ChatChannel, space: ChatS
  * accent), the time and the unread count. */
 @Composable
 internal fun RowScope.ChatRowBody(model: Model, row: ChatListRow, peer: Member?, compact: Boolean, title: String,
-    special: String? = null, context: String? = null) {
+    special: String? = null, context: String? = null, avatarModifier: Modifier = Modifier) {
     val p = LocalChorusPalette.current
     val direct = row.channel.isMemberDm && row.space.kind == "internal"
     // a DM's disc shows who it is with
-    ChatRowDisc(row, if (compact) 40.dp else 48.dp, peer)
+    Box(avatarModifier) { ChatRowDisc(row, if (compact) 40.dp else 48.dp, peer) }
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (row.latest?.id in model.polls.polls) ChatIcon(R.drawable.ic_poll)
@@ -486,3 +529,47 @@ internal fun unreadMentionIds(messages: List<ChatMessage>, unread: Set<String>, 
 
 internal fun nextMention(ids: List<String>, previous: String?): String? =
     ids.getOrNull(ids.indexOf(previous) + 1) ?: ids.firstOrNull()
+
+
+// Only drags starting on the avatar belong to the row. The rest of the row pages folders.
+internal fun chatSwipeAction(distance: Float, threshold: Float): String? = when {
+    distance >= threshold -> "pin"
+    distance <= -threshold -> "mute"
+    else -> null
+}
+
+@Composable
+private fun SwipeChatRow(modifier: Modifier, row: ChatListRow, motion: Boolean,
+    onAction: ((ChatListRow, String) -> Unit)?, content: @Composable (Modifier) -> Unit) {
+    val threshold = with(LocalDensity.current) { 64.dp.toPx() }
+    val haptic = LocalHapticFeedback.current
+    val invoke by rememberUpdatedState(onAction)
+    val current by rememberUpdatedState(row)
+    var drag by remember { mutableStateOf(0f) }
+    val shift by androidx.compose.animation.core.animateFloatAsState(drag,
+        animationSpec = if (motion && drag == 0f) ChorusMotion.settle() else androidx.compose.animation.core.snap(),
+        label = "Chat action")
+    val handle = if (onAction == null) Modifier else Modifier.pointerInput(row.channel.id, threshold) {
+        detectHorizontalDragGestures(onDragCancel = { drag = 0f }, onDragEnd = {
+            val action = chatSwipeAction(drag, threshold)
+            drag = 0f
+            if (action != null) {
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                invoke?.invoke(current, action)
+            }
+        }) { change, delta ->
+            change.consume()
+            drag = (drag + delta).coerceIn(-threshold * 1.25f, threshold * 1.25f)
+        }
+    }
+    val p = LocalChorusPalette.current
+    Box(modifier.background(p.accentSoft)) {
+        if (shift != 0f) Box(Modifier.align(if (shift > 0) Alignment.CenterStart else Alignment.CenterEnd).padding(16.dp)) {
+            val icon = if (shift > 0) {
+                if (row.pinned) R.drawable.ic_unpin else R.drawable.ic_pin
+            } else if (row.muted) R.drawable.ic_bell else R.drawable.ic_bell_off
+            ChatIcon(icon, tint = if (kotlin.math.abs(shift) >= threshold) p.accent else p.ink3)
+        }
+        Box(Modifier.offset { IntOffset(shift.roundToInt(), 0) }) { content(handle) }
+    }
+}
