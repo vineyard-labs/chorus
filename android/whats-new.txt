@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-Member counts now count only who is fronting or co-conscious
-In Advanced: pick what counts as fronting and what a subsystem opens
-When a lineage ends, a maintainer can keep its private chats open
+Chat: inline editing, photo albums, swipeable folders, inline search and history paging
+Journal: swipeable feeds, pull-to-refresh, inline replies and collapsing profile headers
+Fronting & Members: grid view, insights breakdown, inline switch notes, photo widgets and Quick Settings tile
