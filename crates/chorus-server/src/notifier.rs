@@ -2853,7 +2853,7 @@ fn handle(
         for (id, name) in before.names {
             q.names.entry(id).or_insert(name);
         }
-        let (at, tz_offset_min, alert) = q.says();
+        let (at, tz_offset_min, _) = q.says();
         let shown_since = notify::displayed(at, now, ceiling.time, tz_offset_min, before.since, q.draws.jitter);
         conn.execute(
             "INSERT INTO follower_front_view
