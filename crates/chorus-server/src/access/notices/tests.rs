@@ -41,15 +41,16 @@ fn notice_budget_and_clock_in_a_fifty_by_two_hundred_space() {
         change.finish(&c, Some(i as i64 + 1), at).unwrap();
         let elapsed = started.elapsed();
         assert!(elapsed < std::time::Duration::from_secs(2), "single-root 50-member diff took {elapsed:?}");
-        let notices = welcome(&c, "a1", &caps).unwrap().0.list();
+        let empty = std::collections::BTreeMap::new();
+        let notices = welcome(&c, "a1", &caps, &empty, false, 100).unwrap().0.list();
         assert_eq!(notices.len(), 1);
         assert_eq!(since(&c, "a1", cursor).unwrap(), notices);
-        cursor = welcome(&c, "a1", &caps).unwrap().1.unwrap();
+        cursor = welcome(&c, "a1", &caps, &empty, false, 100).unwrap().1.unwrap();
         assert!(since(&c, "a1", cursor).unwrap().is_empty());
         assert_eq!(notices[0].since, 42 + i as i64);
         assert_eq!(notices[0].state, if i == 1 { "back" } else { "gone" });
-        assert!(welcome(&c, "a1", &[]).unwrap().0.is_empty());
-        assert!(welcome(&c, "stranger", &caps).unwrap().0.is_empty());
+        assert!(welcome(&c, "a1", &[], &empty, false, 100).unwrap().0.is_empty());
+        assert!(welcome(&c, "stranger", &caps, &empty, false, 100).unwrap().0.is_empty());
     }
 }
 

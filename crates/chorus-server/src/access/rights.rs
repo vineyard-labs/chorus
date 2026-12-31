@@ -147,11 +147,12 @@ pub fn can(conn: &Connection, account: &str, channel: &str, perm: &str) -> rusql
         .query_row(params![account, channel], |r| r.get(0))
 }
 
-/// SQL boolean: may the account use the whole-space permission `perm` (`invite`, `history`) in the
-/// space (SQL expressions)? Only the space levels count; there is no `view` requirement. Aliases
-/// differ from [`can_sql`]'s so the two can nest.
+/// SQL boolean: may the account use the whole-space permission `perm` (`invite`, `history`, or
+/// space-level `view` when no channel row exists yet) in the space (SQL expressions)? Only the
+/// space levels count; there is no `view` requirement. Aliases differ from [`can_sql`]'s so the
+/// two can nest.
 pub fn can_space_sql(account: &str, space: &str, perm: &str) -> String {
-    assert!(SPACE_ONLY.contains(&perm), "not a space permission: {perm}");
+    assert!(SPACE_ONLY.contains(&perm) || perm == "view", "not a space permission: {perm}");
     let sp =
         |list: &str, t: &str, id: &str| override_sql("space_permission", "space_id", "perm_ss.id", list, t, id, perm);
     format!(
@@ -179,6 +180,13 @@ pub fn can_space_sql(account: &str, space: &str, perm: &str) -> String {
         all_allow = sp("allow", "role", "'everyone'"),
         base = base_sql("perm_ssm.role", "perm_ss.roles", perm),
     )
+}
+
+/// Space-level `view` eligibility for an account in `space` without a channel row (used by
+/// `access::notices::welcome` on `reconcile` so members can restore post-backup channels while
+/// guests cannot).
+pub(crate) fn can_space_view(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<bool> {
+    can_space(conn, account, space, "view")
 }
 
 /// [`can_space_sql`] for one account and space.

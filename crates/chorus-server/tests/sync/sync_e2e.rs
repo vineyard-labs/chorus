@@ -386,6 +386,7 @@ async fn bad_token_is_refused() {
         window: None,
         fence: None,
         caps: Vec::new(),
+        known_channels: Default::default(),
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
     let Some(Ok(Message::Text(t))) = ws.next().await else { panic!("no reply") };
@@ -6103,13 +6104,19 @@ async fn a_push_from_an_older_tab_generation_is_refused() {
 
 /// Helper: drain all incoming frames on `d` until quiet, feeding each to `d.engine`, and return them.
 async fn drain_frames(d: &mut Device, quiet: Duration) -> Vec<Frame> {
+    drain_with_outbound(d, quiet).await.0
+}
+
+/// Helper: drain all incoming frames on `d` until quiet, returning `(incoming, outbound)`.
+async fn drain_with_outbound(d: &mut Device, quiet: Duration) -> (Vec<Frame>, Vec<Frame>) {
     let mut got = Vec::new();
+    let mut outbound = Vec::new();
     loop {
         let ws = d.ws.as_mut().unwrap();
         let msg = match tokio::time::timeout(quiet, ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => t,
             Ok(Some(Ok(_))) => continue,
-            _ => return got,
+            _ => return (got, outbound),
         };
         let f: Frame = serde_json::from_str(&msg).unwrap();
         if let Frame::Error { message, .. } = &f {
@@ -6117,6 +6124,7 @@ async fn drain_frames(d: &mut Device, quiet: Duration) -> Vec<Frame> {
         }
         got.push(f.clone());
         let out = d.engine.on_frame(&mut d.store, f);
+        outbound.extend(out.iter().cloned());
         d.send(out).await;
     }
 }
@@ -6469,8 +6477,12 @@ async fn reconcile_after_backup_predating_first_grant_keeps_messages_hidden() {
     let space_id = home.strip_prefix("space:").unwrap().to_string();
     let kai = new_id(1, [123; 10]);
     let ch = new_id(12, [1; 10]);
+    let ch_unseen = new_id(12, [9; 10]);
     phone.create("member.create", &owner_acct, &kai, json!({"name": "Kai"})).await;
     phone.create("channel.create", &home, &ch, json!({"space_id": space_id, "kind": "text", "name": "priv"})).await;
+    phone
+        .create("channel.create", &home, &ch_unseen, json!({"space_id": space_id, "kind": "text", "name": "unseen"}))
+        .await;
     phone.drain(Q).await;
 
     // Backup BEFORE guest has EVER had the space or channel.
@@ -6520,7 +6532,16 @@ async fn reconcile_after_backup_predating_first_grant_keeps_messages_hidden() {
         })
         .expect("reconcile welcome");
     assert!(welcome.0, "must be a reconcile welcome");
-    assert!(welcome.1.is_empty(), "server must never enumerate hidden channels to fill gaps");
+    assert!(
+        welcome.1.iter().any(|n| n.channel == ch && n.state == "gone"),
+        "known channel must get authoritative gone notice: {:?}",
+        welcome.1
+    );
+    assert!(
+        welcome.1.iter().all(|n| n.channel != ch_unseen),
+        "server must never enumerate unseen channels: {:?}",
+        welcome.1
+    );
     assert!(!welcome.2.contains(&home), "restored backup has no grant for guest");
 
     let shown =
@@ -6530,6 +6551,394 @@ async fn reconcile_after_backup_predating_first_grant_keeps_messages_hidden() {
         guest_dev.store.kept.contains_key(&sent),
         "previously synced message must be kept hidden on the access1 device, not evicted"
     );
+}
+
+/// D-453 B2 Round 2 High 1: backup has channel A granted to guest in space S (so S survives restore),
+/// plus channel B (not yet granted) and unseen channel U. After backup, grant B in S and sync B.
+/// Restore backup: space S survives with no pre-existing notice for B. On `reconcile`, the server
+/// answers current channel eligibility for the device's already-known channels (without enumerating U)
+/// so outbound pushes from `Welcome` onward contain ZERO ops from B.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_retained_space_never_pushes_restore_copies_from_lost_channel() {
+    let s = start_file("access-reconcile-retained-space").await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 151, "owner6").await;
+    let guest = enrol(&s, auth::InviteKind::Person, None, 152, "guest6").await;
+    let mut phone = Device::new(&owner, 151);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let mut guest_dev = Device::new(&guest, 152);
+    guest_dev.engine.caps.push(chorus_core::sync::CAP_ACCESS1.into());
+    guest_dev.connect(&s).await;
+    guest_dev.drain(Q).await;
+
+    let owner_acct = phone.scope("account:");
+    let home = phone.scope("space:");
+    let space_id = home.strip_prefix("space:").unwrap().to_string();
+    let guest_id = guest["account_id"].as_str().unwrap().to_string();
+    let kai = new_id(1, [153; 10]);
+    let ch_a = new_id(15, [1; 10]);
+    let ch_b = new_id(15, [2; 10]);
+    let ch_unseen = new_id(15, [3; 10]);
+    phone.create("member.create", &owner_acct, &kai, json!({"name": "Kai"})).await;
+    phone.create("channel.create", &home, &ch_a, json!({"space_id": space_id, "kind": "text", "name": "chan-a"})).await;
+    let create_b = phone
+        .create("channel.create", &home, &ch_b, json!({"space_id": space_id, "kind": "text", "name": "chan-b"}))
+        .await;
+    phone
+        .create("channel.create", &home, &ch_unseen, json!({"space_id": space_id, "kind": "text", "name": "unseen"}))
+        .await;
+    // Guest has view on A BEFORE the backup, so space S survives restore.
+    phone
+        .create(
+            "channel.set_permission",
+            &home,
+            &ch_a,
+            json!({"target_type": "account", "target_id": guest_id, "allow": ["view"], "deny": []}),
+        )
+        .await;
+    let msg_a_id = new_id(15, [4; 10]);
+    let msg_a = phone
+        .create(
+            "message.send",
+            &home,
+            &msg_a_id,
+            json!({"channel_id": ch_a, "authors": [kai], "text": "in A", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+    guest_dev.drain(Q).await;
+    assert!(guest_dev.store.ops.contains_key(&msg_a));
+
+    // Backup with guest having A in space S, NOT B, and NO access_notice rows.
+    let backups = common::TestDir::new("access-retained-space-backup");
+    let backup = chorus_server::backup::create(&s.state.cfg, Some(backups.path())).unwrap();
+
+    // After backup: grant B in the SAME space S, post in B, and sync B to guest.
+    phone
+        .create(
+            "channel.set_permission",
+            &home,
+            &ch_b,
+            json!({"target_type": "account", "target_id": guest_id, "allow": ["view"], "deny": []}),
+        )
+        .await;
+    let msg_b_id = new_id(15, [5; 10]);
+    let msg_b = phone
+        .create(
+            "message.send",
+            &home,
+            &msg_b_id,
+            json!({"channel_id": ch_b, "authors": [kai], "text": "in B after backup", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+    guest_dev.drain(Q).await;
+    assert!(guest_dev.store.ops.contains_key(&msg_b));
+    assert!(guest_dev.store.ops.contains_key(&create_b));
+
+    // Restore the backup: space S survives in guest's scopes, no prior notice for B exists.
+    guest_dev.disconnect();
+    guest_dev.engine = ClientEngine::new(guest["device_id"].as_str().unwrap());
+    guest_dev.engine.caps.push(chorus_core::sync::CAP_ACCESS1.into());
+    let mut cfg = s.state.cfg.clone();
+    cfg.server.data_dir = backups.join("restored");
+    chorus_server::backup::restore(&backup, &cfg.server.data_dir).unwrap();
+    let conn = db::open(&cfg.db_path()).unwrap();
+    let restored = serve_file(conn, cfg, backups).await;
+
+    guest_dev.connect(&restored).await;
+    let (incoming, outbound) = drain_with_outbound(&mut guest_dev, Q).await;
+    let welcome = incoming
+        .iter()
+        .find_map(|f| match f {
+            Frame::Welcome { reconcile, access, scopes, .. } => Some((*reconcile, access.list(), scopes.clone())),
+            _ => None,
+        })
+        .expect("reconcile welcome");
+    assert!(welcome.0, "must be a reconcile welcome");
+    assert!(welcome.2.contains(&home), "space S must survive restore in guest scopes");
+    assert!(
+        welcome.1.iter().any(|n| n.channel == ch_b && n.state == "gone"),
+        "welcome must establish gone for known lost channel B: {:?}",
+        welcome.1
+    );
+    assert!(
+        welcome.1.iter().all(|n| n.channel != ch_unseen),
+        "welcome must never enumerate unseen channel U: {:?}",
+        welcome.1
+    );
+
+    // Inspect EVERY outbound push from Welcome onward: ZERO ops from B may be pushed.
+    let pushed_b: Vec<&Op> = outbound
+        .iter()
+        .filter_map(|f| match f {
+            Frame::Push { ops, .. } => Some(ops.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|o| {
+            o.id == create_b
+                || o.id == msg_b
+                || o.entity_id.as_deref() == Some(ch_b.as_str())
+                || o.payload.get("channel_id").and_then(|v| v.as_str()) == Some(ch_b.as_str())
+        })
+        .collect();
+    assert!(pushed_b.is_empty(), "must push ZERO ops from lost channel B on reconcile, got: {pushed_b:?}");
+
+    // Channel A remains visible; channel B is hidden and kept.
+    let proj = model::project(guest_dev.store.visible());
+    let msgs = proj.rows.get("message").expect("messages table");
+    assert!(msgs.contains_key(&msg_a_id), "retained channel A must stay shown");
+    assert!(!msgs.contains_key(&msg_b_id), "lost channel B must not be shown");
+    assert!(guest_dev.store.kept.contains_key(&msg_b), "lost channel B message must be kept hidden");
+    assert!(guest_dev.store.access.get(&ch_b).copied().unwrap_or(0) > 0, "persistent loss state recorded for B");
+}
+
+/// D-453 B2 Round 2 High 2: pre-0053 offline upgrade (empty `access_notice` log) for BOTH an
+/// own-created channel and an other-created channel with mixed authors, a pending draft, reopen
+/// from saved state, and clean restoration on re-grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_0053_upgrade_offline_creator_and_non_creator_with_draft_reopen_and_regrant() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 161, "owner7").await;
+    let member = enrol(&s, auth::InviteKind::Person, None, 162, "member7").await;
+    let mut phone = Device::new(&owner, 161);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let mut member_dev = Device::new(&member, 162);
+    member_dev.engine.caps.push(chorus_core::sync::CAP_ACCESS1.into());
+    member_dev.connect(&s).await;
+    member_dev.drain(Q).await;
+
+    let http = reqwest::Client::new();
+    let post = async |path: &str, who: &Value, body: Value| -> String {
+        let url = format!("http://{}/api/v1{path}", s.base);
+        let r = http.post(url).bearer_auth(who["session"].as_str().unwrap()).json(&body).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let owner_acct = phone.scope("account:");
+    let kai = new_id(1, [163; 10]);
+    phone.create("member.create", &owner_acct, &kai, json!({"name": "Kai"})).await;
+    let follow = post("/follows", &member, json!({"target": "owner7"})).await;
+    phone.drain(Q).await;
+    phone.create("follow.accept", &owner_acct, &follow, json!({})).await;
+    phone.drain(Q).await;
+    let club =
+        post("/spaces", &owner, json!({"kind": "shared", "name": "Club", "accounts": [member["account_id"]]})).await;
+    let scope = format!("space:{club}");
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+
+    // Promote member to admin so they can create `ch_own`, then demote back to `member`.
+    let member_id = member["account_id"].as_str().unwrap().to_string();
+    phone.create("space.set_role", &scope, &club, json!({"account_id": member_id, "role": "admin"})).await;
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+
+    // Channel 1: created by MEMBER; Channel 2: created by OWNER; Channel 3: unseen by member.
+    let ch_own = new_id(16, [1; 10]);
+    let ch_other = new_id(16, [2; 10]);
+    let ch_unseen = new_id(16, [3; 10]);
+    member_dev
+        .create("channel.create", &scope, &ch_own, json!({"space_id": club, "kind": "text", "name": "own-ch"}))
+        .await;
+    phone
+        .create("channel.create", &scope, &ch_other, json!({"space_id": club, "kind": "text", "name": "other-ch"}))
+        .await;
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+    phone.create("space.set_role", &scope, &club, json!({"account_id": member_id, "role": "member"})).await;
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+
+    // Mixed authors in BOTH channels.
+    let own_by_member_id = new_id(16, [10; 10]);
+    let own_by_member = member_dev
+        .create(
+            "message.send",
+            &scope,
+            &own_by_member_id,
+            json!({"channel_id": ch_own, "authors": [], "text": "member in own-ch", "entities": []}),
+        )
+        .await;
+    let own_by_owner_id = new_id(16, [11; 10]);
+    let own_by_owner = phone
+        .create(
+            "message.send",
+            &scope,
+            &own_by_owner_id,
+            json!({"channel_id": ch_own, "authors": [kai], "text": "owner in own-ch", "entities": []}),
+        )
+        .await;
+    let other_by_member_id = new_id(16, [12; 10]);
+    let other_by_member = member_dev
+        .create(
+            "message.send",
+            &scope,
+            &other_by_member_id,
+            json!({"channel_id": ch_other, "authors": [], "text": "member in other-ch", "entities": []}),
+        )
+        .await;
+    let other_by_owner_id = new_id(16, [13; 10]);
+    let other_by_owner = phone
+        .create(
+            "message.send",
+            &scope,
+            &other_by_owner_id,
+            json!({"channel_id": ch_other, "authors": [kai], "text": "owner in other-ch", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+    for op_id in [&own_by_member, &own_by_owner, &other_by_member, &other_by_owner] {
+        assert!(member_dev.store.ops.contains_key(op_id));
+    }
+
+    // Member goes offline and drafts a pending message in each channel.
+    member_dev.disconnect();
+    let draft_own_id = new_id(16, [14; 10]);
+    let draft_own = member_dev.queue(
+        "message.send",
+        &scope,
+        &draft_own_id,
+        json!({"channel_id": ch_own, "authors": [], "text": "draft in own-ch", "entities": []}),
+    );
+    let draft_other_id = new_id(16, [15; 10]);
+    let draft_other = member_dev.queue(
+        "message.send",
+        &scope,
+        &draft_other_id,
+        json!({"channel_id": ch_other, "authors": [], "text": "draft in other-ch", "entities": []}),
+    );
+
+    // While member is offline: owner creates an unseen hidden channel and denies view on both known channels.
+    phone
+        .create("channel.create", &scope, &ch_unseen, json!({"space_id": club, "kind": "text", "name": "secret"}))
+        .await;
+    for ch in [&ch_own, &ch_other, &ch_unseen] {
+        phone
+            .create(
+                "channel.set_permission",
+                &scope,
+                ch,
+                json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["view"]}),
+            )
+            .await;
+    }
+    phone.drain(Q).await;
+
+    // Simulate pre-0053 upgrade: empty `access_notice` table.
+    {
+        let c = s.state.db.lock().unwrap();
+        c.execute("DELETE FROM access_notice", []).unwrap();
+    }
+
+    // Member reconnects after upgrade (non-reconcile).
+    member_dev.connect(&s).await;
+    let frames = drain_frames(&mut member_dev, Q).await;
+    let welcome_access = frames
+        .iter()
+        .find_map(|f| match f {
+            Frame::Welcome { reconcile, access, .. } => {
+                assert!(!reconcile, "must be a non-reconcile reconnect");
+                Some(access.list())
+            }
+            _ => None,
+        })
+        .expect("welcome");
+    assert!(
+        welcome_access.iter().any(|n| n.channel == ch_own && n.state == "gone"),
+        "own-created channel must get gone notice: {welcome_access:?}"
+    );
+    assert!(
+        welcome_access.iter().any(|n| n.channel == ch_other && n.state == "gone"),
+        "other-created channel must get gone notice: {welcome_access:?}"
+    );
+    assert!(
+        welcome_access.iter().all(|n| n.channel != ch_unseen),
+        "unseen channel must never be enumerated: {welcome_access:?}"
+    );
+
+    // Also queue a fresh unsent draft while lost (not yet pushed) to verify pending draft hiding.
+    let offline_draft_own_id = new_id(16, [16; 10]);
+    let offline_draft_own = member_dev.queue(
+        "message.send",
+        &scope,
+        &offline_draft_own_id,
+        json!({"channel_id": ch_own, "authors": [], "text": "unsent draft in own-ch", "entities": []}),
+    );
+    let offline_draft_other_id = new_id(16, [17; 10]);
+    let offline_draft_other = member_dev.queue(
+        "message.send",
+        &scope,
+        &offline_draft_other_id,
+        json!({"channel_id": ch_other, "authors": [], "text": "unsent draft in other-ch", "entities": []}),
+    );
+
+    let check_hidden = |store: &MemStore, label: &str| {
+        assert!(store.access.get(&ch_own).copied().unwrap_or(0) > 0, "{label}: persistent loss for ch_own");
+        assert!(store.access.get(&ch_other).copied().unwrap_or(0) > 0, "{label}: persistent loss for ch_other");
+        for op_id in [&own_by_member, &own_by_owner, &other_by_member, &other_by_owner] {
+            assert!(store.kept.contains_key(op_id), "{label}: mixed-author op {op_id} must be kept, not evicted");
+            assert!(store.shown(op_id).is_none(), "{label}: mixed-author op {op_id} must be hidden");
+        }
+        for draft in [&draft_own, &draft_other, &offline_draft_own, &offline_draft_other] {
+            assert!(store.shown(draft).is_none(), "{label}: pending draft {draft} must be hidden");
+        }
+        let proj = model::project(store.visible());
+        let msgs = proj.rows.get("message");
+        for msg_id in [
+            &own_by_member_id,
+            &own_by_owner_id,
+            &other_by_member_id,
+            &other_by_owner_id,
+            &draft_own_id,
+            &draft_other_id,
+            &offline_draft_own_id,
+            &offline_draft_other_id,
+        ] {
+            assert!(
+                !msgs.is_some_and(|m| m.contains_key(msg_id)),
+                "{label}: message {msg_id} must not appear in projection"
+            );
+        }
+    };
+    check_hidden(&member_dev.store, "after reconnect");
+
+    // Reopen from persisted metadata + stored rows (ops + kept) via Replica::restore.
+    let meta: MemStore = serde_json::from_str(&serde_json::to_string(&member_dev.store).unwrap()).unwrap();
+    let saved_rows: Vec<Op> =
+        member_dev.store.ops.values().chain(member_dev.store.kept.values()).map(|r| r.op().clone()).collect();
+    let reopened = chorus_core::replica::Replica::restore(
+        member["device_id"].as_str().unwrap(),
+        162,
+        Some(meta),
+        saved_rows,
+        None,
+    );
+    check_hidden(&reopened.store, "after reopen");
+
+    // Re-grant view on BOTH channels: member receives live `back` and cleanly restores all 4 messages.
+    for ch in [&ch_own, &ch_other] {
+        phone
+            .create(
+                "channel.set_permission",
+                &scope,
+                ch,
+                json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": []}),
+            )
+            .await;
+    }
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+
+    assert!(member_dev.store.access.get(&ch_own).copied().unwrap_or(0) < 0, "ch_own must be back");
+    assert!(member_dev.store.access.get(&ch_other).copied().unwrap_or(0) < 0, "ch_other must be back");
+    let proj = model::project(member_dev.store.visible());
+    let msgs = proj.rows.get("message").expect("messages table after re-grant");
+    for msg_id in [&own_by_member_id, &own_by_owner_id, &other_by_member_id, &other_by_owner_id] {
+        assert!(msgs.contains_key(msg_id), "message {msg_id} must be cleanly restored after re-grant");
+    }
 }
 
 /// D-453 B2 Finding 3b: pre-0053 upgrade with an offline `access1` device (empty `access_notice` table)

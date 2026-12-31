@@ -2579,88 +2579,219 @@ fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
 #[test]
 fn sustained_ordinary_sends_with_access1_peer_skip_notice_queries() {
     use chorus_core::sync::CAP_ACCESS1;
-    let mut fixture = Fixture::new(&[1, 2], &[(1, 11), (2, 22)]);
+    const N: usize = 200;
+
+    let run = |caps: Vec<String>| -> std::time::Duration {
+        let mut fixture = Fixture::new(&[1, 2], &[(1, 11), (2, 22)]);
+        {
+            let conn = fixture.s.db.write(Class::Ingest);
+            let scopes = crate::access::scope::scopes_of(&conn, &id(2)).unwrap();
+            register(
+                &fixture.s,
+                &conn,
+                &fixture.devices[1].queue,
+                &id(2),
+                &id(22),
+                scopes,
+                None,
+                caps.clone(),
+                &std::sync::atomic::AtomicBool::new(false),
+            );
+            assert_eq!(!fixture.s.peers.lock().unwrap().access_devices.is_empty(), !caps.is_empty());
+        }
+        let sp = id(50);
+        let sc = scope(50);
+        let ch = id(51);
+        fixture.grant(1, &sc);
+        fixture.grant(2, &sc);
+        fixture
+            .batch(
+                false,
+                None,
+                vec![
+                    (1, 50, "space.create", sp.clone(), serde_json::json!({"kind": "shared", "name": "Club"})),
+                    (1, 50, "space.join", sp.clone(), serde_json::json!({"account_id": id(2), "role": "member"})),
+                    (
+                        1,
+                        50,
+                        "channel.create",
+                        ch.clone(),
+                        serde_json::json!({"space_id": sp, "kind": "text", "name": "gen"}),
+                    ),
+                ],
+            )
+            .unwrap();
+        while fixture.devices[1].rx.try_recv().is_ok() {}
+
+        let queries_before = crate::access::notices::live_query_count();
+        let started = std::time::Instant::now();
+        for i in 0..N {
+            let mut conn = fixture.s.db.write(Class::Ingest);
+            let t = conn.transaction().unwrap();
+            let batch = crate::access::notices::Batch::start();
+            let msg_id = new_id(10 + i as u64, [i as u8; 10]);
+            let acc = apply_at(
+                &t,
+                1,
+                &sc,
+                "message.send",
+                &msg_id,
+                serde_json::json!({"channel_id": ch, "text": format!("msg {i}"), "entities": []}),
+            );
+            let emitted = batch.finish(&t, acc.op.seq, 1000 + i as i64).unwrap();
+            assert!(emitted.is_empty(), "ordinary send must emit no access notices");
+            t.commit().unwrap();
+            fan_out_with(&fixture.s, &conn, &[acc], Some(&id(11)), Some(&emitted)).unwrap();
+        }
+        let elapsed = started.elapsed();
+        let queries_after = crate::access::notices::live_query_count();
+        assert_eq!(queries_after, queries_before, "ordinary sends must never query access_notice");
+        let got = fixture.frames();
+        let peer_frames = got.get(&id(22)).expect("peer 22 frames");
+        let mut ops_frames = 0;
+        for frame in peer_frames {
+            assert_ne!(frame["t"], "access", "ordinary send must not emit Frame::Access");
+            if frame["t"] == "ops" {
+                ops_frames += 1;
+            }
+        }
+        assert_eq!(ops_frames, N);
+        elapsed
+    };
+
+    let baseline = run(Vec::new());
+    let with_access1 = run(vec![CAP_ACCESS1.into()]);
+    eprintln!("D-453 B2 sustained {N} ordinary sends: baseline={baseline:?}, with_access1={with_access1:?}");
+    assert!(baseline < std::time::Duration::from_secs(5), "{N} baseline sends took {baseline:?}");
+    assert!(
+        with_access1 < std::time::Duration::from_secs(5),
+        "{N} sustained ordinary sends with access1 peer took {with_access1:?}"
+    );
+}
+
+/// D-453 B2 Round 2 Medium 3: end-to-end 50-member × 200-channel space-wide permission change
+/// exercising real ingest, transaction batching (`Batch`), digest invalidation/recheck, commit,
+/// and live `Frame::Access` + `Frame::Caught` delivery to connected `access1` and legacy peers.
+#[test]
+fn space_wide_permission_change_fifty_by_two_hundred_e2e_budget() {
+    use chorus_core::sync::CAP_ACCESS1;
+    // Account 1 = owner, accounts 2..=51 = 50 non-owner members (50 × 200 = 10,000 affected pairs).
+    let accounts: Vec<u8> = (1..=51).collect();
+    let mut fixture = Fixture::new(&accounts, &[(1, 101), (2, 102), (3, 103)]);
+    let sp = id(200);
+    let sc = scope(200);
+    for &a in &accounts {
+        fixture.grant(a, &sc);
+    }
+    // Peer 102 (member 2) states `access1`; peer 103 (member 3) is legacy.
     {
         let conn = fixture.s.db.write(Class::Ingest);
-        // Upgrade peer 22 to `access1` so `peers.access_devices` is non-empty.
         let scopes = crate::access::scope::scopes_of(&conn, &id(2)).unwrap();
         register(
             &fixture.s,
             &conn,
             &fixture.devices[1].queue,
             &id(2),
-            &id(22),
+            &id(102),
             scopes,
             None,
             vec![CAP_ACCESS1.into()],
             &std::sync::atomic::AtomicBool::new(false),
         );
-        assert!(!fixture.s.peers.lock().unwrap().access_devices.is_empty());
     }
-    let sp = id(50);
-    let sc = scope(50);
-    let ch = id(51);
-    fixture.grant(1, &sc);
-    fixture.grant(2, &sc);
-    fixture
-        .batch(
-            false,
-            None,
-            vec![
-                (1, 50, "space.create", sp.clone(), serde_json::json!({"kind": "shared", "name": "Club"})),
-                (1, 50, "space.join", sp.clone(), serde_json::json!({"account_id": id(2), "role": "member"})),
-                (
-                    1,
-                    50,
-                    "channel.create",
-                    ch.clone(),
-                    serde_json::json!({"space_id": sp, "kind": "text", "name": "gen"}),
-                ),
-            ],
-        )
-        .unwrap();
-    // Drain setup frames.
-    while fixture.devices[1].rx.try_recv().is_ok() {}
 
-    const N: usize = 200;
-    let queries_before = crate::access::notices::live_query_count();
-    let started = std::time::Instant::now();
-    for i in 0..N {
+    // Create the space, join 50 members, and create 200 channels through real ingest.
+    let mut setup: Vec<TestOp> = Vec::with_capacity(1 + 50 + 200);
+    setup.push((1, 200, "space.create", sp.clone(), serde_json::json!({"kind": "shared", "name": "Club"})));
+    for a in 2..=51u8 {
+        setup.push((1, 200, "space.join", sp.clone(), serde_json::json!({"account_id": id(a), "role": "member"})));
+    }
+    for c in 0..200u16 {
+        let mut r = [0u8; 10];
+        r[0..2].copy_from_slice(&c.to_be_bytes());
+        r[9] = 0xCC;
+        let ch_id = new_id(20 + c as u64, r);
+        setup.push((
+            1,
+            200,
+            "channel.create",
+            ch_id,
+            serde_json::json!({"space_id": sp, "kind": "text", "name": format!("ch-{c}")}),
+        ));
+    }
+    fixture.batch(false, None, setup).unwrap();
+    // Prime digests for member 2 and member 3 so digest invalidation + recompute is exercised.
+    {
+        let conn = fixture.s.db.write(Class::Ingest);
+        let _ = crate::digests::digest_in(&conn, &id(2), &sc, None).unwrap();
+        let _ = crate::digests::digest_in(&conn, &id(3), &sc, None).unwrap();
+    }
+    // Drain setup frames.
+    for dev in &mut fixture.devices {
+        while dev.rx.try_recv().is_ok() {}
+    }
+
+    // 1. Space-wide deny `view` for `everyone` (10,000 `gone` rows + digest recheck + live delivery).
+    let deny_started = std::time::Instant::now();
+    {
         let mut conn = fixture.s.db.write(Class::Ingest);
         let t = conn.transaction().unwrap();
         let batch = crate::access::notices::Batch::start();
-        let msg_id = new_id(10 + i as u64, [i as u8; 10]);
         let acc = apply_at(
             &t,
             1,
             &sc,
-            "message.send",
-            &msg_id,
-            serde_json::json!({"channel_id": ch, "text": format!("msg {i}"), "entities": []}),
+            "space.set_permission",
+            &sp,
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["view"]}),
         );
-        let emitted = batch.finish(&t, acc.op.seq, 1000 + i as i64).unwrap();
-        assert!(emitted.is_empty(), "ordinary send must emit no access notices");
+        let emitted = batch.finish(&t, acc.op.seq, 5000).unwrap();
+        assert_eq!(emitted.len(), 10_000, "50 members × 200 channels must emit 10,000 gone notices");
         t.commit().unwrap();
-        fan_out_with(&fixture.s, &conn, &[acc], Some(&id(11)), Some(&emitted)).unwrap();
+        fan_out_with(&fixture.s, &conn, &[acc], Some(&id(101)), Some(&emitted)).unwrap();
     }
-    let elapsed = started.elapsed();
-    let queries_after = crate::access::notices::live_query_count();
-    assert_eq!(
-        queries_after, queries_before,
-        "ordinary sends with an access1 peer connected must never query access_notice"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "{N} sustained ordinary sends with access1 peer took {elapsed:?}"
-    );
-    let got = fixture.frames();
-    let peer_frames = got.get(&id(22)).expect("peer 22 frames");
-    let mut ops_frames = 0;
-    for frame in peer_frames {
-        assert_ne!(frame["t"], "access", "ordinary send must not emit Frame::Access");
-        if frame["t"] == "ops" {
-            ops_frames += 1;
-        }
+    let deny_elapsed = deny_started.elapsed();
+
+    let got_deny = fixture.frames();
+    let access_deny = got_deny.get(&id(102)).expect("access1 peer frames on deny");
+    let access_gone_count = access_deny.iter().filter(|f| f["t"] == "access" && f["state"] == "gone").count();
+    let caught_pos = access_deny.iter().position(|f| f["t"] == "caught").expect("access1 peer gets Caught");
+    let last_access_pos =
+        access_deny.iter().rposition(|f| f["t"] == "access").expect("access1 peer gets Access frames");
+    assert_eq!(access_gone_count, 200, "access1 peer must receive 200 gone frames");
+    assert!(last_access_pos < caught_pos, "all 200 gone frames must arrive before Caught");
+
+    let legacy_deny = got_deny.get(&id(103)).expect("legacy peer frames on deny");
+    assert!(legacy_deny.iter().all(|f| f["t"] != "access"), "legacy peer must receive 0 Access frames");
+    assert!(legacy_deny.iter().all(|f| f["t"] != "caught"), "legacy peer must receive 0 Caught on view-only change");
+
+    // 2. Reverse: clear the space-wide deny (10,000 `back` rows + digest recheck + live delivery).
+    let restore_started = std::time::Instant::now();
+    {
+        let mut conn = fixture.s.db.write(Class::Ingest);
+        let t = conn.transaction().unwrap();
+        let batch = crate::access::notices::Batch::start();
+        let acc = apply_at(
+            &t,
+            1,
+            &sc,
+            "space.set_permission",
+            &sp,
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": []}),
+        );
+        let emitted = batch.finish(&t, acc.op.seq, 6000).unwrap();
+        assert_eq!(emitted.len(), 10_000, "50 members × 200 channels must emit 10,000 back notices");
+        t.commit().unwrap();
+        fan_out_with(&fixture.s, &conn, &[acc], Some(&id(101)), Some(&emitted)).unwrap();
     }
-    assert_eq!(ops_frames, N);
+    let restore_elapsed = restore_started.elapsed();
+
+    let got_restore = fixture.frames();
+    let access_restore = got_restore.get(&id(102)).expect("access1 peer frames on restore");
+    let access_back_count = access_restore.iter().filter(|f| f["t"] == "access" && f["state"] == "back").count();
+    assert_eq!(access_back_count, 200, "access1 peer must receive 200 back frames");
+
+    eprintln!("D-453 B2 50×200 e2e space.set_permission: deny={deny_elapsed:?}, restore={restore_elapsed:?}");
+    assert!(deny_elapsed < std::time::Duration::from_secs(10), "50×200 e2e deny took {deny_elapsed:?}");
+    assert!(restore_elapsed < std::time::Duration::from_secs(10), "50×200 e2e restore took {restore_elapsed:?}");
 }

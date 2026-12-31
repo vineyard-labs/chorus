@@ -502,6 +502,23 @@ impl MemStore {
     pub(super) fn is_lost(&self, o: &Op) -> bool {
         self.lost.has(o)
     }
+
+    /// Confirmed, kept, or restoring channel and thread IDs this device already holds in `space:`
+    /// scopes, grouped by `space_id` (sorted and deduplicated). Excludes unsent local drafts so a
+    /// brand-new offline `channel.create` is never marked lost before it is pushed.
+    pub(super) fn known_space_channels(&self) -> BTreeMap<String, Vec<String>> {
+        let mut by_space: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in self.ops.values().chain(self.kept.values()) {
+            if !(r.seq.is_some() || self.is_restoring(&r.id)) {
+                continue;
+            }
+            let Some(space) = r.scope.strip_prefix("space:") else { continue };
+            if let Some(ch) = about(r).0.filter(|c| !c.is_empty()) {
+                by_space.entry(space.to_string()).or_default().insert(ch.to_string());
+            }
+        }
+        by_space.into_iter().map(|(s, chs)| (s, chs.into_iter().collect())).collect()
+    }
 }
 
 #[cfg(test)]

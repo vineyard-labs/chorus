@@ -317,13 +317,90 @@ pub(crate) fn welcome(
     conn: &Connection,
     account: &str,
     caps: &[String],
+    known_channels: &std::collections::BTreeMap<String, Vec<String>>,
+    reconcile: bool,
+    now: i64,
 ) -> rusqlite::Result<(AccessNotices, Option<i64>)> {
     if !enabled(caps) {
         return Ok((AccessNotices::default(), None));
     }
+    let mut notices = since(conn, account, 0)?;
+    if !known_channels.is_empty() {
+        let mut latest: std::collections::HashMap<String, (String, i64)> =
+            notices.iter().map(|n| (n.channel.clone(), (n.state.clone(), n.since))).collect();
+        let vis_sql = format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM channel c
+                JOIN scope_access sa ON sa.account_id=?1 AND sa.scope='space:' || c.space_id
+                WHERE c.id=?2 AND c.space_id=?3 AND {}
+            )",
+            sync_visible_channel_sql("?1"),
+        );
+        let mut vis_stmt = conn.prepare_cached(&vis_sql)?;
+        let mut exists_stmt =
+            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM channel WHERE id=?1 AND space_id=?2)")?;
+        let mut insert_stmt = conn.prepare_cached(
+            "INSERT INTO access_notice(account_id,channel_id,space_id,kind,at,seq)
+            SELECT ?1,?2,?3,'gone',max(1,?4,coalesce(prev.at,0)+1),NULL
+            FROM account a LEFT JOIN access_notice prev ON prev.rowid=(
+              SELECT rowid FROM access_notice WHERE account_id=?1 AND channel_id=?2 ORDER BY at DESC LIMIT 1)
+            WHERE a.id=?1 AND prev.kind IS NOT 'gone'
+            RETURNING at",
+        )?;
+        let mut checked = BTreeSet::new();
+        for (space, channels) in known_channels {
+            if space.trim().is_empty() {
+                continue;
+            }
+            let mut space_view: Option<bool> = None;
+            for ch in channels {
+                if ch.trim().is_empty() || !checked.insert((space.as_str(), ch.as_str())) {
+                    continue;
+                }
+                if latest.get(ch).is_some_and(|(state, _)| state == "gone") {
+                    continue;
+                }
+                let visible: bool = vis_stmt.query_row(params![account, ch, space], |r| r.get(0))?;
+                if visible {
+                    continue;
+                }
+                let exists: bool = exists_stmt.query_row(params![ch, space], |r| r.get(0))?;
+                let since_at = if exists {
+                    match insert_stmt.query_row(params![account, ch, space, now], |r| r.get::<_, i64>(0)).optional()? {
+                        Some(at) => at,
+                        None => continue,
+                    }
+                } else {
+                    if reconcile {
+                        let may_view = match space_view {
+                            Some(v) => v,
+                            None => {
+                                let v = super::rights::can_space_view(conn, account, space)?;
+                                space_view = Some(v);
+                                v
+                            }
+                        };
+                        if may_view {
+                            continue;
+                        }
+                    }
+                    let prev_at = latest.get(ch).map_or(0, |(_, at)| *at);
+                    now.max(1).max(prev_at + 1)
+                };
+                notices.retain(|n| n.channel != *ch);
+                notices.push(AccessNotice {
+                    channel: ch.clone(),
+                    space: space.clone(),
+                    state: "gone".into(),
+                    since: since_at,
+                });
+                latest.insert(ch.clone(), ("gone".into(), since_at));
+            }
+        }
+    }
     // Only used during this connection's initial catch-up, never persisted.
     let cursor = conn.query_row("SELECT coalesce(max(rowid),0) FROM access_notice", [], |r| r.get(0))?;
-    Ok((since(conn, account, 0)?.into(), Some(cursor)))
+    Ok((notices.into(), Some(cursor)))
 }
 
 pub(crate) fn frame(n: AccessNotice) -> Frame {

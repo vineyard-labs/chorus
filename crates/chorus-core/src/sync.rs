@@ -258,6 +258,11 @@ pub enum Frame {
         /// compares it with what the device's account needs ([`gates_met`]). Empty: nothing.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         caps: Vec<String>,
+        /// Channels this `access1` device already holds locally, grouped by `space_id` (D-453,
+        /// SYNC §6.5), so the server can answer current view eligibility for them without
+        /// enumerating unseen chats. Omitted for non-`access1` devices.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        known_channels: BTreeMap<String, Vec<String>>,
     },
     Welcome {
         server_time: i64,
@@ -980,6 +985,11 @@ pub trait ClientStore {
     /// Keep confirmed ops of whole channels omitted from a repair of `scope` hidden instead of
     /// sweeping them (e.g. a loss that predated the server's notice log while this device was offline).
     fn keep_omitted_channels(&mut self, _scope: &str, _keep: &BTreeSet<String>) {}
+    /// Channels this device already holds locally, grouped by `space_id`, so an `access1` device
+    /// can ask the server for current view eligibility on `Hello` without enumerating unseen chats.
+    fn known_channels(&self) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::new()
+    }
     /// What this device knows about the creating op of `id`'s entity, for an `unknown_parent`
     /// ack on `id` (no default: every store must answer).
     fn parent_state(&self, id: &str) -> ParentState;
@@ -1699,6 +1709,7 @@ impl ClientEngine {
             window: self.window,
             fence: self.fence,
             caps: self.caps.clone(),
+            known_channels: if self.access1() { store.known_channels() } else { BTreeMap::new() },
         }
     }
 
@@ -3697,6 +3708,9 @@ impl ClientStore for MemStore {
     }
     fn keep_omitted_channels(&mut self, scope: &str, keep: &BTreeSet<String>) {
         self.keep_omitted_channels_hidden(scope, keep);
+    }
+    fn known_channels(&self) -> BTreeMap<String, Vec<String>> {
+        self.known_space_channels()
     }
     fn trim_ids(&mut self, window: i64, ids: &[String]) {
         for id in ids {

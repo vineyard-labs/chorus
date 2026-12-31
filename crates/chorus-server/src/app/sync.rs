@@ -408,10 +408,10 @@ impl SocketSession {
             return Ok(SocketStep::Close);
         }
         match (&self.me, frame) {
-            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, fence, caps, .. }) => {
+            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, fence, caps, known_channels, .. }) => {
                 self.window = window;
                 let caps = crate::accounts::known_caps(&caps);
-                let h = HelloIn { epoch, cursors, clock, outbox, window, fence, caps };
+                let h = HelloIn { epoch, cursors, clock, outbox, window, fence, caps, known_channels };
                 match hello_start(s, queue, &token, &h, &self.gone) {
                     Ok(HelloStart::Ready { session, gated, catchup }) => {
                         if self.gone.load(Acquire) {
@@ -1277,6 +1277,8 @@ struct HelloIn {
     /// What the device's core states (`hello.caps`, ENCRYPTION §9.1), of what this server knows
     /// (`accounts::known_caps`).
     caps: Vec<String>,
+    /// Channels this `access1` device already holds locally, grouped by `space_id` (D-453).
+    known_channels: BTreeMap<String, Vec<String>>,
 }
 
 fn hello_start(
@@ -1324,10 +1326,12 @@ fn hello_start(
         rusqlite::params![who.device_id, offset, serde_json::to_string(&h.caps).map_err(anyhow::Error::from)?],
     )?;
     let scopes = crate::access::scope::scopes_of(&conn, &who.account_id)?;
-    let (access, notice_cursor) = crate::access::notices::welcome(&conn, &who.account_id, &h.caps)?;
     let max_seq: BTreeMap<String, i64> =
         scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
     let server_epoch = s.epoch(&conn);
+    let reconcile = should_reconcile(h.epoch.as_deref(), &server_epoch, &scopes, &h.cursors, &max_seq);
+    let (access, notice_cursor) =
+        crate::access::notices::welcome(&conn, &who.account_id, &h.caps, &h.known_channels, reconcile, now)?;
     let session = ingest::Session {
         caps: h.caps.clone(),
         account_id: who.account_id.clone(),
@@ -1353,7 +1357,7 @@ fn hello_start(
     // A restore hello (the epoch moved), an unbound nonempty cursor on a retained scope, or
     // cursors past what the log has only asks for reconciliation: its subsequent Pulls carry the
     // history. Only scopes the account still holds count (d2b item 3).
-    if should_reconcile(h.epoch.as_deref(), &server_epoch, &scopes, &h.cursors, &max_seq) {
+    if reconcile {
         send(
             queue,
             Frame::Welcome {
