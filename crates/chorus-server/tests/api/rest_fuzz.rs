@@ -635,7 +635,12 @@ async fn every_route_survives_what_callers_can_throw_at_it() {
                     *statuses.entry(status.as_u16()).or_insert(0usize) += 1;
                     if status.is_server_error() {
                         let text = resp.text().await.unwrap_or_default();
-                        problems.push(format!("{}: {status} {}", what(), &text[..text.len().min(300)]));
+                        let switched_off = status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            && template == "/api/v1/remaps/{id}/sharing"
+                            && text.contains("\"not_on_this_server_yet\"");
+                        if !switched_off {
+                            problems.push(format!("{}: {status} {}", what(), &text[..text.len().min(300)]));
+                        }
                         break 'request;
                     }
                     let streaming = resp

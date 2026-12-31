@@ -24,8 +24,8 @@ use chorus_server::{
     access::read::CurrentView, api_data, backup, config::Config, db, export_job, exports, import, ingest, messages,
     purge,
 };
-use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const NOW: i64 = 1_790_000_000_000;
@@ -114,12 +114,14 @@ impl Kind {
             "identity_companion_stage",
             "front_held",
             "identity_ledger_win",
+            "remap_share",
+            "remap_share_reader",
         ];
         match self {
             Kind::Post => fronts.contains(&table),
             Kind::Member => table == "post_revision",
             // the rows of what applied: such a change has none, and the rule is there in case
-            Kind::Held => table == "identity_ledger_win",
+            Kind::Held => matches!(table, "identity_ledger_win" | "remap_share" | "remap_share_reader"),
             _ => false,
         }
     }
@@ -447,6 +449,18 @@ fn world() -> World {
     }))
     .unwrap();
     w.c.execute("INSERT INTO identity_baseline_hidden VALUES(?1,'relation',?2)", [A, B]).unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO remap_share(account_id,remap_id,revision,state,from_id,to_id,audience,changed_at)
+         VALUES (?1,'zqxremap','rev1','on',?2,?3,'{\"mode\":\"friends\"}',0)",
+        params![A, KAI2, KAI],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO remap_share_reader(account_id,remap_id,reader_id,accepted_at,draws,due_at,released_at)
+         VALUES (?1,'zqxremap',?2,0,'[0.5]',1,1)",
+        params![A, B],
+    );
     identity_release::stage(&w.c, A, Audience::Viewer(B), candidate.clone()).unwrap();
     identity_release::stage(&w.c, A, Audience::Space(SHARED), candidate).unwrap();
     identity_release::stage_manifest(&w.c, A, "header", &[&w.member_op, "zqxomember"]).unwrap();
@@ -3211,7 +3225,11 @@ fn every_file_the_server_writes_is_registered() {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
-            if p.is_dir() { walk(&p, out) } else { out.push(p) }
+            if p.is_dir() {
+                walk(&p, out)
+            } else {
+                out.push(p)
+            }
         }
     }
     let mut all = Vec::new();

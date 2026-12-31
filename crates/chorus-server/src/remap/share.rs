@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chorus_core::identity::held::Ledger;
 use chorus_core::identity::lineage::{Past, Remap, RemapMode};
 use chorus_core::op::Op;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// Master switch (A12): off until round 8 flips it. When `true`, `CHORUS_REMAP_SHARING=off` turns
 /// it off; the environment variable can never turn it on.
@@ -44,8 +44,7 @@ pub const PURGE_SHARE_OP: &str = "DELETE FROM remap_share
        OR to_id IN (SELECT id FROM temp.purge_entity)";
 pub const PURGE_SHARE_HELD: &str = "DELETE FROM remap_share
     WHERE remap_id IN (SELECT entity_id FROM op WHERE id IN (SELECT id FROM temp.purge_op) AND kind = 'remap.create')";
-pub const PURGE_READER_ACCOUNT: &str =
-    "DELETE FROM remap_share_reader WHERE account_id = ?1 OR reader_id = ?1";
+pub const PURGE_READER_ACCOUNT: &str = "DELETE FROM remap_share_reader WHERE account_id = ?1 OR reader_id = ?1";
 pub const PURGE_READER_OP: &str = "DELETE FROM remap_share_reader
     WHERE NOT EXISTS (
         SELECT 1 FROM remap_share s
@@ -124,7 +123,7 @@ pub struct ListResponse {
 pub enum ShareError {
     SwitchedOff,
     NotFound,
-    Changed(Item),
+    Changed(Box<Item>),
     BadAudience,
     CannotShare(String),
     Internal(anyhow::Error),
@@ -244,9 +243,8 @@ fn parse_audience(raw: &Value) -> Result<Value, ShareError> {
 /// Verify that every bucket in a canonicalized audience exists, is not deleted, and belongs to `account`.
 fn check_buckets(conn: &Connection, account: &str, audience: &Value) -> Result<(), ShareError> {
     let Some(ids) = audience.get("bucket_ids").and_then(Value::as_array) else { return Ok(()) };
-    let mut st = conn.prepare_cached(
-        "SELECT 1 FROM bucket WHERE id = ?1 AND account_id = ?2 AND deleted_at IS NULL",
-    )?;
+    let mut st =
+        conn.prepare_cached("SELECT 1 FROM bucket WHERE id = ?1 AND account_id = ?2 AND deleted_at IS NULL")?;
     for id in ids {
         let Some(bid) = id.as_str() else { return Err(ShareError::BadAudience) };
         let ok = st.query_row(params![bid, account], |_| Ok(())).optional()?.is_some();
@@ -333,32 +331,32 @@ fn check_remap(
     Ok((from_id.clone(), to_id.clone()))
 }
 
-fn build_item(
-    conn: &Connection,
-    account: &str,
-    remap_id: &str,
-    remap: Option<&Remap>,
-    ledger: Option<&Ledger>,
-    shares: &BTreeMap<String, ShareRow>,
-    branch: &str,
+struct ItemCtx<'a> {
+    conn: &'a Connection,
+    account: &'a str,
+    ledger: Option<&'a Ledger>,
+    shares: &'a BTreeMap<String, ShareRow>,
+    branch: &'a str,
     enabled: bool,
     now: i64,
-) -> Item {
-    let row = shares.get(remap_id);
+}
+
+fn build_item(ctx: &ItemCtx<'_>, remap_id: &str, remap: Option<&Remap>) -> Item {
+    let row = ctx.shares.get(remap_id);
     let state = match row.map(|r| r.state.as_str()) {
         Some("on") => "on",
         _ => "off",
     };
-    let expect = expect_for(row, branch);
+    let expect = expect_for(row, ctx.branch);
     let audience = if state == "on" {
         row.and_then(|r| r.audience.as_deref()).and_then(|s| serde_json::from_str::<Value>(s).ok())
     } else {
         None
     };
-    let (can_share, reason) = if !enabled {
+    let (can_share, reason) = if !ctx.enabled {
         (false, Some(ERR_SWITCHED_OFF.into()))
     } else {
-        match check_remap(conn, account, remap, ledger, shares, now) {
+        match check_remap(ctx.conn, ctx.account, remap, ctx.ledger, ctx.shares, ctx.now) {
             Ok(_) => (true, None),
             Err(msg) => (false, Some(msg)),
         }
@@ -372,15 +370,16 @@ pub fn list(conn: &Connection, account: &str, now: i64) -> anyhow::Result<ListRe
     let (lineage, ledger) = super::load_with_held(conn, account)?;
     let shares = load_share_rows(conn, account)?;
     let branch = crate::backup::branch(conn)?;
+    let ctx = ItemCtx { conn, account, ledger: ledger.as_ref(), shares: &shares, branch: &branch, enabled, now };
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
     for r in &lineage.remaps {
         seen.insert(r.id.as_str());
-        items.push(build_item(conn, account, &r.id, Some(r), ledger.as_ref(), &shares, &branch, enabled, now));
+        items.push(build_item(&ctx, &r.id, Some(r)));
     }
     for id in shares.keys() {
         if !seen.contains(id.as_str()) {
-            items.push(build_item(conn, account, id, None, ledger.as_ref(), &shares, &branch, enabled, now));
+            items.push(build_item(&ctx, id, None));
         }
     }
     Ok(ListResponse { mode: if enabled { "on" } else { "off" }, items })
@@ -412,8 +411,17 @@ pub fn put(
     // 3. expect differs (or missing)
     let current_expect = expect_for(row, &branch);
     if expect != Some(current_expect.as_str()) {
-        let item = build_item(&tx, account, remap_id, remap, ledger.as_ref(), &shares, &branch, true, now);
-        return Err(ShareError::Changed(item));
+        let ctx = ItemCtx {
+            conn: &tx,
+            account,
+            ledger: ledger.as_ref(),
+            shares: &shares,
+            branch: &branch,
+            enabled: true,
+            now,
+        };
+        let item = build_item(&ctx, remap_id, remap);
+        return Err(ShareError::Changed(Box::new(item)));
     }
     // 4..11. remap & member eligibility
     let (from_id, to_id) = match check_remap(&tx, account, remap, ledger.as_ref(), &shares, now) {
@@ -487,7 +495,16 @@ pub fn stop(conn: &Connection, account: &str, remap_id: &str, now: i64) -> Resul
             audience: None,
         },
     );
-    Ok(build_item(&conn, account, remap_id, remap, ledger.as_ref(), &shares, &branch, is_enabled(), now))
+    let ctx = ItemCtx {
+        conn,
+        account,
+        ledger: ledger.as_ref(),
+        shares: &shares,
+        branch: &branch,
+        enabled: is_enabled(),
+        now,
+    };
+    Ok(build_item(&ctx, remap_id, remap))
 }
 
 fn end_live(conn: &Connection, account: &str, remap_id: &str, now: i64) -> anyhow::Result<()> {

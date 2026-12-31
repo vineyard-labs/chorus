@@ -26,7 +26,11 @@ pub(crate) enum Failure {
 }
 
 pub(crate) fn classify(error: &anyhow::Error) -> Failure {
-    if crate::db::is_busy(error) { Failure::Busy } else { Failure::Internal }
+    if crate::db::is_busy(error) {
+        Failure::Busy
+    } else {
+        Failure::Internal
+    }
 }
 
 /// The error frame a sync socket sends before it closes on `error`; logs it.
@@ -55,6 +59,16 @@ pub(crate) fn api(error: &anyhow::Error) -> ApiError {
             ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error".into())
         }
     }
+}
+
+/// A feature that is switched off on this server (API.md, I3x A4/A12): 503 with `retry: false`.
+pub(crate) fn switched_off(code: &'static str, message: impl Into<String>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({"error": {"code": code, "message": message.into(), "retry": false}})),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

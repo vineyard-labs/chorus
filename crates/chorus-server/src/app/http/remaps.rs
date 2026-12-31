@@ -19,12 +19,7 @@ fn no_store(mut res: Response) -> Response {
 
 fn share_error_response(e: ShareError) -> Response {
     let res = match e {
-        ShareError::SwitchedOff => ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "not_on_this_server_yet",
-            share::ERR_SWITCHED_OFF.into(),
-        )
-        .into_response(),
+        ShareError::SwitchedOff => crate::app::failure::switched_off("not_on_this_server_yet", share::ERR_SWITCHED_OFF),
         ShareError::NotFound => {
             ApiError(StatusCode::NOT_FOUND, "not_found", share::ERR_NOT_FOUND.into()).into_response()
         }
@@ -43,9 +38,7 @@ fn share_error_response(e: ShareError) -> Response {
         ShareError::BadAudience => {
             ApiError(StatusCode::BAD_REQUEST, "bad_request", share::ERR_BAD_AUDIENCE.into()).into_response()
         }
-        ShareError::CannotShare(msg) => {
-            ApiError(StatusCode::UNPROCESSABLE_ENTITY, "cannot_share", msg).into_response()
-        }
+        ShareError::CannotShare(msg) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, "cannot_share", msg).into_response(),
         ShareError::Internal(err) => super::internal(&err).into_response(),
     };
     no_store(res)

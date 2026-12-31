@@ -171,8 +171,7 @@ fn two_restores_of_one_backup_clear_shares_and_diverge_revisions() {
     backup::check_restorable(&snap, dir.path()).unwrap();
     let live_conn = db::open(&cfg.db_path()).unwrap();
     assert_eq!(share_state(&live_conn, &acct, &r_live).unwrap().0, "on");
-    let live_readers: i64 =
-        live_conn.query_row("SELECT count(*) FROM remap_share_reader", [], |r| r.get(0)).unwrap();
+    let live_readers: i64 = live_conn.query_row("SELECT count(*) FROM remap_share_reader", [], |r| r.get(0)).unwrap();
     assert_eq!(live_readers, 1, "backup::verify must not touch live DB");
     drop(live_conn);
 
@@ -217,13 +216,8 @@ fn archive_delete_reverse_end_sharing_and_undoing_does_not_restart() {
     push(&w.conn, &w.s1, simple_remap(&w.s1, 40, &rid, &w.kit, &w.kb, T - 1000), T, false);
 
     let share_now = |conn: &Connection, now: i64| {
-        let exp = share::list(conn, &w.acct, now)
-            .unwrap()
-            .items
-            .into_iter()
-            .find(|i| i.remap_id == rid)
-            .unwrap()
-            .expect;
+        let exp =
+            share::list(conn, &w.acct, now).unwrap().items.into_iter().find(|i| i.remap_id == rid).unwrap().expect;
         share::put(conn, &w.acct, &rid, Some(&exp), &json!({"mode": "friends"}), now).unwrap()
     };
 
@@ -319,13 +313,7 @@ fn refusals_one_by_one_and_exact_sentences() {
     push(&w.conn, &w.s1, mk_op(&w.s1, 39, "member.archive", 1, Some(&wren_arch), 0, json!({})), T, false);
 
     let get_expect = |rid: &str| {
-        share::list(&w.conn, &w.acct, T)
-            .unwrap()
-            .items
-            .into_iter()
-            .find(|i| i.remap_id == rid)
-            .unwrap()
-            .expect
+        share::list(&w.conn, &w.acct, T).unwrap().items.into_iter().find(|i| i.remap_id == rid).unwrap().expect
     };
 
     // #1: switched off
@@ -393,7 +381,10 @@ fn refusals_one_by_one_and_exact_sentences() {
     let exp = get_expect(&r_end);
     match share::put(&w.conn, &w.acct, &r_end, Some(&exp), &json!({"mode": "friends"}), T).unwrap_err() {
         share::ShareError::CannotShare(m) => {
-            assert_eq!(m, "Only a remap where one member became one other member, with no end date, can be shared for now.")
+            assert_eq!(
+                m,
+                "Only a remap where one member became one other member, with no end date, can be shared for now."
+            )
         }
         other => panic!("expected shape refusal, got {other:?}"),
     }
@@ -481,15 +472,8 @@ fn refusals_one_by_one_and_exact_sentences() {
     push(&w.conn, &w.s1, bucket_op(&w.s1, 69, &b_del, "Close"), T, false);
     push(&w.conn, &w.s1, mk_op(&w.s1, 70, "bucket.delete", 1, Some(&b_del), 0, json!({})), T, false);
     for bid in [&uid(998), &b_del] {
-        match share::put(
-            &w.conn,
-            &w.acct,
-            &r_ok1,
-            Some(&exp_edit),
-            &json!({"mode": "buckets", "bucket_ids": [bid]}),
-            T,
-        )
-        .unwrap_err()
+        match share::put(&w.conn, &w.acct, &r_ok1, Some(&exp_edit), &json!({"mode": "buckets", "bucket_ids": [bid]}), T)
+            .unwrap_err()
         {
             share::ShareError::CannotShare(m) => {
                 assert_eq!(m, "That bucket doesn’t exist anymore. Choose another one.")
@@ -519,7 +503,8 @@ fn purge_member_remap_account_and_no_export() {
 
     let mut seq = 1u64;
     let mut make_pair = |conn: &Connection, m1: &str, m2: &str, rid: &str| -> (String, String, String) {
-        let op_from = push(conn, &s, mk_op(&s, seq, "member.create", 1, Some(m1), 0, json!({"name": "From"})), T, false);
+        let op_from =
+            push(conn, &s, mk_op(&s, seq, "member.create", 1, Some(m1), 0, json!({"name": "From"})), T, false);
         seq += 1;
         let op_to = push(conn, &s, mk_op(&s, seq, "member.create", 1, Some(m2), 0, json!({"name": "To"})), T, false);
         seq += 1;
@@ -571,8 +556,9 @@ fn purge_member_remap_account_and_no_export() {
     // 4. Purge reader account -> reader rows go, share 104 stays.
     purge::run(&cfg, &mut conn, &purge::Target::Account(reader.clone()), "test").unwrap();
     assert!(share_state(&conn, &acct, &uid(104)).is_some());
-    let rem_readers: i64 =
-        conn.query_row("SELECT count(*) FROM remap_share_reader WHERE reader_id = ?1", [&reader], |r| r.get(0)).unwrap();
+    let rem_readers: i64 = conn
+        .query_row("SELECT count(*) FROM remap_share_reader WHERE reader_id = ?1", [&reader], |r| r.get(0))
+        .unwrap();
     assert_eq!(rem_readers, 0);
 
     // 5. Purge owner account -> share 104 goes.
@@ -757,10 +743,8 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     assert_eq!(b_put_foreign.status(), StatusCode::NOT_FOUND);
     assert_eq!(b_put_foreign.text().await.unwrap(), b_put_ghost.text().await.unwrap());
 
-    let b_del_foreign =
-        client.delete(format!("{base}/remaps/{rid}/sharing")).bearer_auth(&tok_b).send().await.unwrap();
-    let b_del_ghost =
-        client.delete(format!("{base}/remaps/{ghost}/sharing")).bearer_auth(&tok_b).send().await.unwrap();
+    let b_del_foreign = client.delete(format!("{base}/remaps/{rid}/sharing")).bearer_auth(&tok_b).send().await.unwrap();
+    let b_del_ghost = client.delete(format!("{base}/remaps/{ghost}/sharing")).bearer_auth(&tok_b).send().await.unwrap();
     assert_eq!(b_del_foreign.status(), StatusCode::NOT_FOUND);
     assert_eq!(b_del_foreign.text().await.unwrap(), b_del_ghost.text().await.unwrap());
 
@@ -792,15 +776,8 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
         let c = state.db.write(chorus_server::metrics::Class::RestWrite);
         accounts::resume(&c, &acct_a, chorus_server::now_ms()).unwrap();
     }
-    let list: Value = client
-        .get(format!("{base}/remaps/sharing"))
-        .bearer_auth(&tok_a)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let list: Value =
+        client.get(format!("{base}/remaps/sharing")).bearer_auth(&tok_a).send().await.unwrap().json().await.unwrap();
     assert_eq!(list["mode"], "on");
     let exp = list["items"][0]["expect"].as_str().unwrap().to_string();
     let put_ok: Value = client
