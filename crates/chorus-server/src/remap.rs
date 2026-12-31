@@ -277,13 +277,15 @@ pub(crate) fn has_owned_create(conn: &Connection, account: &str, remap_id: &str)
 }
 
 /// Owned remaps loaded for [`share`] and [`load`]: decoded [`Lineage`], optional held [`Ledger`],
-/// plus every owned create id (`op_id IS NOT NULL`) and the subset whose projection rows could not
-/// be decoded cleanly (e.g. `NULL` or non-integer `effective_at`).
+/// plus every owned create id (`op_id IS NOT NULL`), the subset whose projection rows could not be
+/// decoded cleanly (e.g. `NULL` or non-integer `effective_at`), and the first decode error seen
+/// (including rows whose id itself could not be decoded).
 pub(crate) struct LoadedRemaps {
     pub lineage: Lineage,
     pub ledger: Option<chorus_core::identity::held::Ledger>,
     pub owned_ids: std::collections::BTreeSet<String>,
     pub damaged_ids: std::collections::BTreeSet<String>,
+    pub decode_error: Option<rusqlite::Error>,
 }
 
 /// All projected creates for `account` (including held/excluded ones), plus the held ledger if
@@ -292,12 +294,19 @@ pub(crate) struct LoadedRemaps {
 pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result<LoadedRemaps> {
     let mut owned_ids = std::collections::BTreeSet::new();
     let mut damaged_ids = std::collections::BTreeSet::new();
+    let mut decode_error: Option<rusqlite::Error> = None;
     let mut remaps = Vec::new();
     {
         let mut st = conn.prepare_cached(REMAPS)?;
         let mut rows = st.query([account])?;
         while let Some(r) = rows.next()? {
-            let Ok(id) = r.get::<_, String>(0) else { continue };
+            let id = match r.get::<_, String>(0) {
+                Ok(id) => id,
+                Err(err) => {
+                    decode_error.get_or_insert(err);
+                    continue;
+                }
+            };
             owned_ids.insert(id.clone());
             let decoded = (|| -> rusqlite::Result<RemapRow> {
                 let json = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -327,7 +336,8 @@ pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result
             })();
             match decoded {
                 Ok(row) => remaps.push(row),
-                Err(_) => {
+                Err(err) => {
+                    decode_error.get_or_insert(err);
                     damaged_ids.insert(id);
                 }
             }
@@ -338,7 +348,13 @@ pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result
         let mut st = conn.prepare_cached(REMAP_ENTRIES)?;
         let mut rows = st.query([account])?;
         while let Some(r) = rows.next()? {
-            let Ok(remap_id) = r.get::<_, String>(0) else { continue };
+            let remap_id = match r.get::<_, String>(0) {
+                Ok(id) => id,
+                Err(err) => {
+                    decode_error.get_or_insert(err);
+                    continue;
+                }
+            };
             let decoded = (|| -> rusqlite::Result<EntryRow> {
                 Ok(EntryRow {
                     remap_id: remap_id.clone(),
@@ -352,7 +368,8 @@ pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result
             })();
             match decoded {
                 Ok(e) => entries.push(e),
-                Err(_) => {
+                Err(err) => {
+                    decode_error.get_or_insert(err);
                     damaged_ids.insert(remap_id);
                 }
             }
@@ -363,7 +380,13 @@ pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result
         let mut st = conn.prepare_cached(REMAP_MEMBERS)?;
         let mut rows = st.query([account])?;
         while let Some(r) = rows.next()? {
-            let Ok(remap_id) = r.get::<_, String>(0) else { continue };
+            let remap_id = match r.get::<_, String>(0) {
+                Ok(id) => id,
+                Err(err) => {
+                    decode_error.get_or_insert(err);
+                    continue;
+                }
+            };
             let decoded = (|| -> rusqlite::Result<MemberRow> {
                 Ok(MemberRow {
                     remap_id: remap_id.clone(),
@@ -375,7 +398,8 @@ pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result
             })();
             match decoded {
                 Ok(m) => members.push(m),
-                Err(_) => {
+                Err(err) => {
+                    decode_error.get_or_insert(err);
                     damaged_ids.insert(remap_id);
                 }
             }
@@ -386,14 +410,26 @@ pub(crate) fn load_with_held(conn: &Connection, account: &str) -> anyhow::Result
     }
     let lineage = lineage::from_rows(&remaps, &entries, &members);
     let ledger = crate::held::load_ledger(conn, account)?;
-    Ok(LoadedRemaps { lineage, ledger, owned_ids, damaged_ids })
+    Ok(LoadedRemaps { lineage, ledger, owned_ids, damaged_ids, decode_error })
 }
 
 /// The account's lineage from its remap rows: the server's one SQL read of `remap_entry` and
 /// `remap_member`, handed to `lineage::from_rows` and filtered through `held::Ledger::filter_lineage`
 /// (D-443, D-544). A row whose create has not arrived is left out.
+///
+/// Unlike [`load_with_held`] (used by [`share`]), ordinary identity reads never accept an
+/// incomplete lineage: any damaged or undecodable projection row returns an error.
 pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
-    let LoadedRemaps { lineage, ledger, .. } = load_with_held(conn, account)?;
+    let LoadedRemaps { lineage, ledger, damaged_ids, decode_error, .. } = load_with_held(conn, account)?;
+    if let Some(err) = decode_error {
+        return Err(anyhow::Error::from(err).context(format!(
+            "damaged remap projection for account {account} ({} damaged remap(s))",
+            damaged_ids.len()
+        )));
+    }
+    if !damaged_ids.is_empty() {
+        anyhow::bail!("damaged remap projection for account {account}: {} damaged remap(s)", damaged_ids.len());
+    }
     match ledger {
         Some(ledger) => Ok(ledger.filter_lineage(lineage)),
         None => Ok(lineage),

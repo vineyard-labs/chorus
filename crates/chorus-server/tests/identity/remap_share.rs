@@ -12,7 +12,7 @@ use chorus_core::time::ClockSample;
 use chorus_server::app::Shared;
 use chorus_server::config::Config;
 use chorus_server::ingest::Session;
-use chorus_server::remap::share;
+use chorus_server::remap::{self, share};
 use chorus_server::{accounts, auth, backup, db, exports, ingest, project, purge};
 use p256::pkcs8::EncodePublicKey as _;
 use reqwest::StatusCode;
@@ -1079,4 +1079,62 @@ fn damaged_projection_allows_stop_and_refuses_put() {
             .unwrap();
         assert_eq!(rem_readers, 0, "Stop with switch off must clear readers even when target row is corrupt");
     }
+}
+
+/// R1 Astra round-2 finding: ordinary `remap::load` must return `Err` on a damaged remap
+/// (including non-integer/NULL `effective_at` or an undecodable row ID) rather than silently
+/// returning an incomplete lineage, while sharing `GET` still lists the damaged create, `PUT`
+/// refuses with 422 (`ERR_DAMAGED`), and `DELETE` (Stop) succeeds.
+#[test]
+fn ordinary_remap_load_fails_on_damaged_projection_while_sharing_stays_tolerant() {
+    let _on = share::enable_for_test();
+    let w = system("ordinary_load_damaged");
+    let rid = uid(220);
+    push(&w.conn, &w.s1, simple_remap(&w.s1, 40, &rid, &w.kit, &w.kb, T - 1000), T, false);
+
+    // Baseline: ordinary load succeeds and contains the remap.
+    let ok = remap::load(&w.conn, &w.acct).expect("healthy remap loads cleanly");
+    assert_eq!(ok.remaps.len(), 1);
+    assert_eq!(ok.remaps[0].id, rid);
+
+    // Corrupt `effective_at` to a non-integer value: ordinary `remap::load` must fail.
+    w.conn.execute("UPDATE remap SET effective_at = 'not-an-int' WHERE id = ?1", [&rid]).unwrap();
+    assert!(
+        remap::load(&w.conn, &w.acct).is_err(),
+        "ordinary remap::load must return Err on damaged effective_at instead of incomplete lineage"
+    );
+
+    // Sharing GET still lists the damaged create, PUT refuses with 422, and Stop succeeds.
+    let list = share::list(&w.conn, &w.acct, T + 1).expect("sharing GET stays tolerant");
+    let item = list.items.iter().find(|i| i.remap_id == rid).expect("damaged create stays listed");
+    assert!(!item.can_share);
+    assert_eq!(item.reason.as_deref(), Some(share::ERR_DAMAGED));
+
+    match share::put(&w.conn, &w.acct, &rid, Some(&item.expect), &json!({"mode": "friends"}), T + 2).unwrap_err() {
+        share::ShareError::CannotShare(msg) => assert_eq!(msg, share::ERR_DAMAGED),
+        other => panic!("expected CannotShare(ERR_DAMAGED), got {other:?}"),
+    }
+
+    let stopped = share::stop(&w.conn, &w.acct, &rid, T + 3).expect("Stop succeeds on damaged remap");
+    assert_eq!(stopped.state, "off");
+    assert_ne!(stopped.expect, item.expect);
+
+    // Restore `effective_at` and test an undecodable row ID (BLOB in `remap.id`): ordinary
+    // `remap::load` must also fail instead of silently skipping the row.
+    w.conn.execute("UPDATE remap SET effective_at = ?2 WHERE id = ?1", params![rid, T - 1000]).unwrap();
+    assert!(remap::load(&w.conn, &w.acct).is_ok());
+    w.conn
+        .execute(
+            "INSERT INTO remap (id, account_id, effective_at, scope, created_at, hlc, op_id)
+             VALUES (X'ff', ?1, ?2, 'partial', ?2, '0-0-0', 'op-blob')",
+            params![w.acct, T - 1000],
+        )
+        .unwrap();
+    assert!(
+        remap::load(&w.conn, &w.acct).is_err(),
+        "ordinary remap::load must return Err when a row id is undecodable"
+    );
+    // Sharing GET still works and lists the healthy remap.
+    let list2 = share::list(&w.conn, &w.acct, T + 4).expect("sharing GET tolerates undecodable row id");
+    assert!(list2.items.iter().any(|i| i.remap_id == rid));
 }
