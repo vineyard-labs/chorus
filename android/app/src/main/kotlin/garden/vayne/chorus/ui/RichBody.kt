@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -73,6 +74,34 @@ internal fun spokenMentions(text: AnnotatedString): String? {
     return mentions.fold(text.text) { said, m -> said.replaceRange(m.end, m.end, " (${m.item})") }
 }
 
+// Fold the masked, annotated body so subsequent entities keep their original IDs.
+internal fun foldQuotes(body: AnnotatedString, expanded: List<Int>, indicator: SpanStyle): AnnotatedString {
+    val quotes = body.getStringAnnotations("expandable", 0, body.length)
+    if (quotes.isEmpty()) return body
+    return buildAnnotatedString {
+        var cursor = 0
+        for (q in quotes.sortedBy { it.start }) {
+            if (q.start < cursor) continue
+            var cut = q.start
+            var lines = 1
+            while (cut < q.end && cut - q.start < 180) {
+                if (body[cut] == '\n' && ++lines > 3) break
+                cut += Character.charCount(body.text.codePointAt(cut))
+            }
+            if (cut >= q.end) continue
+            append(body.subSequence(cursor, q.start))
+            val open = q.start in expanded
+            append(body.subSequence(q.start, if (open) q.end else cut))
+            val marker = length
+            append(if (open) "  Show less" else "…  Show more")
+            addStyle(indicator, marker, length)
+            addStringAnnotation("expandable", q.item, marker, length)
+            cursor = q.end
+        }
+        append(body.subSequence(cursor, body.length))
+    }
+}
+
 /** Render the core's entities rather than reparsing Markdown. Hidden spoiler characters are
  * replaced before accessibility/selection sees them; links inside hidden spoilers cannot open. */
 @Composable
@@ -104,7 +133,10 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
             }
         }
     }
-    val annotated = remember(prepared, emojiRuns, p, reads) {
+    val openProfile by rememberUpdatedState(LocalOpenProfile.current)
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var expanded by rememberSaveable(text, entities) { mutableStateOf(listOf<Int>()) }
+    val full = remember(prepared, emojiRuns, p, reads, style) {
         val ranges = prepared.spans
         buildAnnotatedString {
             var at = 0
@@ -125,7 +157,9 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
                         "italic" -> SpanStyle(fontStyle = FontStyle.Italic)
                         "underline" -> SpanStyle(textDecoration = TextDecoration.Underline)
                         "strikethrough" -> SpanStyle(textDecoration = TextDecoration.LineThrough)
-                        "code", "pre" -> SpanStyle(fontFamily = FontFamily.Monospace, background = p.surface2)
+                        "mention" -> SpanStyle(color = p.accent, fontWeight = FontWeight.Medium)
+                        "pre" -> SpanStyle(fontFamily = FontFamily.Monospace, color = p.ink, background = p.surface3)
+                        "code" -> SpanStyle(fontFamily = FontFamily.Monospace, background = p.surface2)
                         "blockquote", "expandable_blockquote" -> SpanStyle(color = p.ink2, fontStyle = FontStyle.Italic)
                         "url", "text_link" -> SpanStyle(color = p.accent, textDecoration = TextDecoration.Underline)
                         // D-134: posts and entries only; the level decides the size
@@ -138,7 +172,15 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
                         addStringAnnotation("quote", "", r.start, r.end)
                         addStyle(ParagraphStyle(textIndent = TextIndent(14.sp, 14.sp)), r.start, r.end)
                     }
-                    if (r.type == "mention" && reads != null) r.memberId?.let(reads)?.let { addStringAnnotation("mention", it, r.start, r.end) }
+                    if (r.type == "pre")
+                        addStyle(ParagraphStyle(textIndent = TextIndent(10.sp, 10.sp), lineHeight = 1.5.em), r.start, r.end)
+                    if (r.type == "expandable_blockquote" && (r.end - r.start > 180 ||
+                            prepared.text.substring(r.start, r.end).count { it == '\n' } >= 3))
+                        addStringAnnotation("expandable", r.start.toString(), r.start, r.end)
+                    if (r.type == "mention") r.memberId?.let { id ->
+                        addStringAnnotation("profile", id, r.start, r.end)
+                        reads?.invoke(id)?.let { addStringAnnotation("mention", it, r.start, r.end) }
+                    }
                     if (r.type == "url" || r.type == "text_link") {
                         val link = if (r.type == "url") text.substring(r.start, r.end) else r.url.orEmpty()
                         if (link.startsWith("https://") || link.startsWith("http://") || link.startsWith("mailto:"))
@@ -147,6 +189,10 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
                 }
             }
         }
+    }
+    val annotated = remember(full, expanded, p) { foldQuotes(full, expanded, SpanStyle(color = p.accent, fontSize = 0.9.em)) }
+    fun toggleQuote(id: Int) {
+        expanded = if (id in expanded) expanded - id else expanded + id
     }
     val plainClick by rememberUpdatedState(onPlainClick)
     val longClick by rememberUpdatedState(onLongClick)
@@ -161,7 +207,20 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
                 val link = annotated.getStringAnnotations("link", offset, offset).firstOrNull()
                 val mention = annotated.getStringAnnotations("mention", offset, offset).firstOrNull()
                 if (link != null) { if (!openOwn(link.item)) runCatching { uri.openUri(link.item) } }
-                else if (mention != null) hint = mention else plainClick()
+                else {
+                    val profile = annotated.getStringAnnotations("profile", offset, offset).firstOrNull()
+                    val quote = annotated.getStringAnnotations("expandable", offset, offset).firstOrNull()
+                    val open = openProfile
+                    when {
+                        profile != null && open != null -> {
+                            mention?.let { android.widget.Toast.makeText(context, it.item, android.widget.Toast.LENGTH_SHORT).show() }
+                            open(profile.item)
+                        }
+                        mention != null -> hint = mention
+                        quote != null -> toggleQuote(quote.item.toInt())
+                        else -> plainClick()
+                    }
+                }
             }
     }
     val rule = p.accent
@@ -178,9 +237,14 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
             onClick("Message actions") { plainClick(); true }
             onLongClick("Message actions") { longClick?.invoke(); true }
         }
-        customActions = annotated.getStringAnnotations(0, annotated.length).filter { it.tag != "mention" }.distinctBy { it.tag to it.item }.map { annotation ->
-            CustomAccessibilityAction(when (annotation.tag) { "spoiler" -> "Reveal or hide spoiler"; else -> "Open ${annotation.item}" }) {
-                activate(annotation.start); true
+        customActions = annotated.getStringAnnotations(0, annotated.length).filter { it.tag in setOf("spoiler", "link", "profile", "expandable") }.distinctBy { it.tag to it.item }.map { annotation ->
+            CustomAccessibilityAction(when (annotation.tag) {
+                "spoiler" -> "Reveal or hide spoiler"
+                "profile" -> "Open profile for " + annotated.text.substring(annotation.start, annotation.end)
+                "expandable" -> if (annotation.item.toInt() in expanded) "Collapse quote" else "Expand quote"
+                else -> "Open ${annotation.item}" }) {
+                if (annotation.tag == "expandable") toggleQuote(annotation.item.toInt()) else activate(annotation.start)
+                true
             }
         }
     }.pointerInput(annotated, onLongClick != null, onDoubleClick != null) {

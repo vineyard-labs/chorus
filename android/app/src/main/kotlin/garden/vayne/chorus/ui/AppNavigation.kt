@@ -3,6 +3,7 @@ package garden.vayne.chorus.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -70,17 +71,21 @@ internal fun MoreScreen(chorus: Chorus, model: Model, bar: List<String>, unread:
             verticalAlignment = Alignment.CenterVertically) {
             reader?.let { ChatAvatar(it, 32.dp); Spacer(Modifier.width(10.dp)) }
             Column(Modifier.weight(1f)) {
-                Text("More", color = p.ink, fontSize = 18.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold)
+                Text("More", color = p.ink, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
                 listOfNotNull(owner, reader?.takeIf { !person }?.let { "reading as ${it.shownName}" }).joinToString(" · ").takeIf { it.isNotEmpty() }?.let {
                     Text(it, color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             BarIcon(R.drawable.ic_search, "Search", p.ink, onClick = routes.onSearch)
         }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+        val list = rememberLazyListState()
+        val retap = LocalTabRetap.current
+        val initial = remember { retap }
+        LaunchedEffect(retap) { if (retap != initial) list.scrollToItem(0) }
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
             item { SectionLabel("Go to", Modifier.padding(horizontal = 12.dp)) }
             fun shown(key: String) = key !in bar
-            item { NavRow("Home", R.drawable.ic_home) { routes.go("Today") } }
+            if (shown("Today")) item { NavRow("Home", R.drawable.ic_home) { routes.go("Today") } }
             if (!person && shown("Home")) item { NavRow(model.words.fronting.cap(), AppIcon.Front.resource, front.joinToString(", ").takeIf { it.isNotEmpty() }) { routes.go("Home") } }
             if (!person && shown("Members")) item {
                 NavRow("Members", R.drawable.ic_users, countLine(model.listed(model.active).size, "member", model.groups.size, "group")) { routes.go("Members") }
@@ -98,6 +103,7 @@ internal fun MoreScreen(chorus: Chorus, model: Model, bar: List<String>, unread:
             }
             item { NavRow("Appearance", R.drawable.ic_type, appearanceSummary(appearance.mode, appearance.accent, appearance.spacing)) {
                 routes.onSettings(SettingsPage.Appearance) } }
+            item { NavRow("Advanced", R.drawable.ic_sliders, "Chat and notifications") { routes.onSettings(SettingsPage.Advanced) } }
             item { NavRow("Notification settings", R.drawable.ic_bell) { routes.onSettings(SettingsPage.Notifications) } }
             if (!person) item { NavRow("Privacy and sharing", R.drawable.ic_shield) { routes.onSettings(SettingsPage.Privacy) } }
             item { NavRow("Your data and devices", R.drawable.ic_down) { routes.onSettings(SettingsPage.Data) } }
@@ -116,3 +122,6 @@ internal fun MoreScreen(chorus: Chorus, model: Model, bar: List<String>, unread:
 internal fun countLine(a: Int, aWord: String, b: Int, bWord: String): String? =
     listOfNotNull(a.takeIf { it > 0 }?.let { "$it $aWord${if (it == 1) "" else "s"}" },
         b.takeIf { it > 0 }?.let { "$it $bWord${if (it == 1) "" else "s"}" }).joinToString(" · ").takeIf { it.isNotEmpty() }
+
+/** Per-destination counter. React to changes since entering the screen. */
+internal val LocalTabRetap = compositionLocalOf { 0 }

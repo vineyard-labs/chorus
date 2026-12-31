@@ -35,11 +35,10 @@ internal fun appearanceSummary(mode: ThemeMode, accent: ChorusAccent, spacing: S
     listOf(if (mode == ThemeMode.System) "Device" else mode.label, accent.label.lowercase(), spacing.label.lowercase()).joinToString(" · ")
 
 /**
- * F10.2 Appearance, on this device: a live preview, theme, accent, and the reading rows; the rest of
- * the Advanced settings sit behind the last row. Every choice applies at once; the check goes back.
+ * F10.2 Appearance, on this device: a live preview, theme, accent, and the reading rows. Every choice applies at once; the check goes back.
  */
 @Composable
-internal fun AppearanceScreen(model: Model, onBack: () -> Unit, onAdvanced: () -> Unit) {
+internal fun AppearanceScreen(model: Model, onBack: () -> Unit) {
     val p = LocalChorusPalette.current
     val a = LocalChorusAppearance.current
     var picking by remember { mutableStateOf<String?>(null) }
@@ -59,7 +58,6 @@ internal fun AppearanceScreen(model: Model, onBack: () -> Unit, onAdvanced: () -
             ToggleRow("Member colours in chat", a.memberColours) { a.update(a.copy(memberColours = it)) }
             NavRow("Text size", value = a.textSize.label, chevron = false) { picking = "text" }
             NavRow("Density", value = a.spacing.label, chevron = false) { picking = "density" }
-            NavRow("Advanced", R.drawable.ic_sliders, onClick = onAdvanced)
         }
     }
     ChoiceDrawer(picking == "text", "Text size", TextSize.entries, a.textSize, { it.label },

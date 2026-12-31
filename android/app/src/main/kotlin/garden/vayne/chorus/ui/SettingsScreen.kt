@@ -41,7 +41,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.util.Calendar
 
-/** The pages under More's *Settings* (F10.1); a path like `Appearance>Advanced` is one stack. */
+/** The pages under More's *Settings* (F10.1); a path like `Data>Trash` is one stack. */
 internal enum class SettingsPage(val title: String) {
     Appearance("Appearance"), Advanced("Advanced"), Notifications("Notification settings"), Privacy("Privacy and sharing"),
     Data("Your data and devices"), System("System settings"), Trash("Trash"), Device("On this device"), Issues("Sync issues"),
@@ -57,7 +57,7 @@ internal fun SettingsScreen(chorus: Chorus, model: Model, page: SettingsPage, on
     routes: SettingsRoutes) {
     val p = LocalChorusPalette.current
     when (page) {
-        SettingsPage.Appearance -> AppearanceScreen(model, onBack) { onOpen(SettingsPage.Advanced) }
+        SettingsPage.Appearance -> AppearanceScreen(model, onBack)
         SettingsPage.Trash -> TrashScreen(chorus, model, onBack)
         SettingsPage.Device -> OnThisDeviceScreen(chorus, onBack)
         SettingsPage.Issues -> SyncIssuesScreen(chorus, model, onBack)

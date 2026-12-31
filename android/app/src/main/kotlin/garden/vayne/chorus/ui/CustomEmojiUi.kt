@@ -121,8 +121,6 @@ internal fun EmojiTray(custom: List<CustomEmoji>, unicode: List<String>, onUnico
     }
 }
 
-private fun Modifier.fillMaxWidth(): Modifier = this.then(Modifier.fillMaxWidth())
-
 /** `:name` typed in the composer: the live emoji that match, one tap completes it. */
 @Composable
 internal fun EmojiSuggestions(matches: List<CustomEmoji>, onPick: (CustomEmoji) -> Unit) {

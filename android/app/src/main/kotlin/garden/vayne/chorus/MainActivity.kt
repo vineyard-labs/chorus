@@ -494,12 +494,24 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                 else if (t == Tab.Fronting && waiting > 0) garden.vayne.chorus.ui.WaitingBadge(waiting) { ChorusIcon(t.icon, HeldUi.badgeLabel(waiting)) }
                 else ChorusIcon(t.icon)
             }
-            fun select(t: Tab) { tab = t; historyWaiting = 0L; settingsOpen = false; searchOpen = false; insightsOpen = false; frontsOpen = false; layersFront = null }
             // Front history belongs to Fronting (F3.7) when Fronting is on the bar; settings and insights are More's pages (F10.1)
             fun barSelected(t: Tab) = (t == activeTab || (t == Tab.Fronting && activeTab == Tab.History) ||
-                (t == Tab.More && activeTab !in destinations && activeTab != Tab.Home && !(activeTab == Tab.History && Tab.Fronting in destinations))) &&
+                (t == Tab.More && activeTab !in destinations && !(activeTab == Tab.History && Tab.Fronting in destinations))) &&
                 !settingsOpen && !searchOpen && !insightsOpen && !frontsOpen ||
                 t == Tab.More && (settingsOpen || insightsOpen) && !searchOpen
+            val retaps = remember { androidx.compose.runtime.mutableStateMapOf<Tab, Int>() }
+            fun select(t: Tab) {
+                if (barSelected(t)) retaps[t] = (retaps[t] ?: 0) + 1
+                tab = t
+                historyWaiting = 0L
+                settingsOpen = false
+                settingsPath = ""
+                searchOpen = false
+                insightsOpen = false
+                frontsOpen = false
+                layersFront = null
+                editingBar = false
+            }
             // the 56 dp icon rail (F5.21) stands in for the bottom bar from 840 dp: same destinations, order and badges
             if (expanded && !chatStageCapture) Column(
                 Modifier.width(garden.vayne.chorus.ui.WideLayout.RAIL.dp).fillMaxHeight().background(p.surface)
@@ -594,6 +606,7 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                 else androidx.compose.animation.Crossfade(targetState = activeTab,
                     animationSpec = androidx.compose.animation.core.tween(if (motion) 120 else 0), label = "Main destination") { shownTab ->
                 destinationState.SaveableStateProvider(shownTab.name) {
+                androidx.compose.runtime.CompositionLocalProvider(garden.vayne.chorus.ui.LocalTabRetap provides (retaps[shownTab] ?: 0)) {
                 when (shownTab) {
                     Tab.Home -> garden.vayne.chorus.ui.HomeScreen(chorus, model, garden.vayne.chorus.ui.HomeRoutes(
                         onSearch = { searchSection = "Messages"; searchOpen = true },
@@ -656,6 +669,7 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                     Tab.More -> MoreScreen(chorus, model, destinations.filter { it != Tab.More }.map { it.key }, unread, garden.vayne.chorus.ui.MoreRoutes(
                         go = { key -> Tab.of(key)?.let { tab = it } }, onInsights = { insightsOpen = true }, onSettings = { openSettings(it) },
                         onSearch = { searchSection = "Messages"; searchOpen = true }, onEditBar = { editingBar = true }))
+                }
                 }
                 }
                 }
