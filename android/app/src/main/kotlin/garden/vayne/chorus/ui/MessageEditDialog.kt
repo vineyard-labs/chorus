@@ -6,6 +6,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import garden.vayne.chorus.designsystem.R
+import garden.vayne.chorus.designsystem.LocalChorusPalette
 import androidx.compose.ui.unit.dp
 import garden.vayne.chorus.data.*
 import kotlinx.coroutines.Dispatchers
@@ -13,7 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun MessageEditDialog(chorus: Chorus, model: Model, id: String, viewingAs: String? = null,
+internal fun MessageEditComposer(chorus: Chorus, model: Model, id: String, viewingAs: String? = null,
     ancestors: Map<String, ChatMessage> = emptyMap(), onDone: () -> Unit) {
     val account = chorus.device?.accountId
     val owner = chorus.editorOwner
@@ -63,13 +66,26 @@ internal fun MessageEditDialog(chorus: Chorus, model: Model, id: String, viewing
             finally { busy = false }
         }
     }
-    Drawer(::close, "Edit message", if (controllers.size > 1) "Each part keeps its original speaker." else null, dismissible = !busy, footer = {
-        DrawerButton("Save", ::save, enabled = controllers.any { it.value.text.isNotBlank() }, busy = busy)
-    }) {
-        for ((i, controller) in controllers.withIndex()) {
-            RichEditorField(controller, if (controllers.size == 1) "Message" else "Part ${i + 1} · " +
-                original.segments[i].authors.map { model.member(it)?.shownName ?: "Someone" }.joinToString(" & "),
-                enabled = !busy, minLines = 2, maxLines = 6)
+    val p = LocalChorusPalette.current
+    androidx.activity.compose.BackHandler { close() }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Edit message", color = p.accent, style = MaterialTheme.typography.labelMedium)
+                Text(spoilerPreview(ChatPresentation.preview(original)), color = p.ink2, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            }
+            ChatIconButton(R.drawable.ic_close, "Cancel edit", ::close)
+            IconButton(onClick = ::save, enabled = !busy && controllers.any { it.value.text.isNotBlank() }) {
+                ChatIcon(R.drawable.ic_check, "Save edit", tint = p.accent)
+            }
+        }
+        Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+            for ((i, controller) in controllers.withIndex()) {
+                RichEditorField(controller, if (controllers.size == 1) "Message" else "Part ${i + 1} · " +
+                    original.segments[i].authors.joinToString(" & ") { model.member(it)?.shownName ?: "Someone" },
+                    enabled = !busy, minLines = 1, maxLines = 4, formatting = true)
+            }
         }
         (error ?: editor.error)?.let { FormNote(it, warning = true) }
     }

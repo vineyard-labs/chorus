@@ -65,6 +65,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -511,9 +515,11 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val catchUp = remember(openingRead, messages) { openingRead.copy(unreadIds = messages.filter { it.id in openingRead.unreadIds }.mapTo(linkedSetOf()) { it.id }) }
     val unreadCount = if (!model.isPerson && model.accountPrefs.readPerMember && readerName != null) catchUp.unreadIds.size else 0
     val firstUnread = catchUp.firstUnread.takeIf { unreadCount > 0 }
-    val unreadMentions = remember(messages, catchUp, readerId, model.accountPrefs.readPerMember) {
-        if (!model.accountPrefs.readPerMember || readerId.isNullOrEmpty()) emptyList() else messages.filter { it.id in catchUp.unreadIds && ChatPresentation.mentionsMember(it, readerId) }
+    val unreadMentions = remember(messages, catchUp, readerId, model.accountPrefs.readPerMember, model.members) {
+        val readers = if (model.accountPrefs.readPerMember) listOfNotNull(readerId) else model.ownMembers.map { it.id }
+        unreadMentionIds(messages, catchUp.unreadIds, readers)
     }
+    var lastMention by remember(openingRead, channel?.id, readerId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(channel?.id, space?.id, messages.lastOrNull()?.id, readMarks, model.answers, chatRefresh,
         model.current, model.accountPrefs.readPerMember, chorus.device?.accountId, staging,
@@ -683,88 +689,69 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     }
     // a snapshot plus copies of its files in the target scope, then the reader follows it there
     // several messages as one bundle (D-048), each still ours to see when it goes
-    fun forwardBundle(items: List<ChatMessage>, row: ChatListRow, comment: String = "", showAuthors: Boolean = true) {
-        val live = chorus.model.value
-        val account = chorus.device?.accountId.orEmpty()
+    fun forwardBundle(items: List<ChatMessage>, targets: List<ChatListRow>, comment: String, showAuthors: Boolean) {
+        if (busy || items.isEmpty() || targets.isEmpty()) return
         val owner = chorus.editorOwner
-        fun stillHere(m: List<ChatMessage>) = m.all { ChatOrganize.actionMessage(chorus.model.value, it.id, viewingAs, account) == it } &&
-            ChatOrganize.shown(chorus.model.value, viewingAs)(row.channel.id)
-        if (items.isEmpty() || !stillHere(items)) { bundleForward = emptyList(); error = "These messages or that chat are no longer available."; return }
-        val from = live.channels.firstOrNull { it.id == items.first().channelId } ?: return
         val speaker = replySpeakerId ?: run { error = "Choose who is speaking first."; return }
-        if (busy) return
         busy = true; error = null
         actions.launch {
             try {
-                val scope = "space:${row.space.id}"
                 chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
-                    check(items.all { ChatOrganize.actionMessage(latest, it.id, viewingAs, acct) == it }) {
-                        "These messages or that chat are no longer available."
+                    val from = latest.channels.first { it.id == items.first().channelId }
+                    val shown = ChatOrganize.shown(latest, viewingAs)
+                    check(items.all { ChatOrganize.actionMessage(latest, it.id, viewingAs, acct) == it } &&
+                        targets.all { shown(it.channel.id) && it.channel in latest.channels }) {
+                        "These messages or chats are no longer available."
                     }
-                    val ids = ArrayList<String>()
                     val ops = ArrayList<ChatManage.QueuedOp>()
-                    for (a in items.flatMap { it.attachments }) {
-                        val id = chorus.newId()
-                        ids += id
-                        ops += ChatManage.attachmentOp(id, ChatForward.attachmentCopy(a), scope)
+                    for (row in targets) {
+                        val scope = "space:${row.space.id}"
+                        val ids = items.flatMap { it.attachments }.map { attachment ->
+                            val id = chorus.newId()
+                            ops += ChatManage.attachmentOp(id, ChatForward.attachmentCopy(attachment), scope)
+                            id
+                        }
+                        val source = ChatForward.sourceName(from, row.space.id)
+                        ops += if (items.size == 1) ChatManage.checkedMessageOp(latest, acct, chorus.newId(),
+                            ChatForward.payload(row.channel.id, speaker, items.single(), source, ids, comment, showAuthors),
+                            scope, viewingAs, exclusionAncestors, quotedIds = listOf(items.single().id), forward = true)
+                        else ChatManage.checkedMessageOp(latest, acct, chorus.newId(),
+                            ChatForward.bundle(row.channel.id, speaker, items, source, ids, comment, showAuthors),
+                            scope, viewingAs, exclusionAncestors, quotedIds = items.map { it.id }, forward = true)
                     }
-                    ops += ChatManage.checkedMessageOp(latest, acct, chorus.newId(),
-                        ChatForward.bundle(row.channel.id, speaker, items, ChatForward.sourceName(from, row.space.id), ids, comment, showAuthors),
-                        scope, viewingAs, exclusionAncestors, quotedIds = items.map { it.id }, forward = true)
                     ops to Unit
                 }
                 bundleForward = emptyList()
-                openChat(row)
-                history.sent(); jumpTo = null; followNext = true
-            } catch (e: Exception) { error = e.message ?: "Could not forward the messages." }
-            finally { busy = false }
-        }
-    }
-    fun forward(message: ChatMessage, row: ChatListRow, comment: String = "", showAuthors: Boolean = true) {
-        val live = chorus.model.value
-        val owner = chorus.editorOwner
-        val current = ChatOrganize.actionMessage(live, message.id, viewingAs, chorus.device?.accountId.orEmpty())
-        if (current != message || !ChatOrganize.shown(live, viewingAs)(row.channel.id)) {
-            forwarding = null; error = "This message or chat is no longer available."
-            return
-        }
-        val from = live.channels.firstOrNull { it.id == message.channelId } ?: return
-        val speaker = replySpeakerId ?: run { error = "Choose who is speaking first."; return }
-        if (busy) return
-        busy = true; error = null
-        actions.launch {
-            try {
-                val scope = "space:${row.space.id}"
-                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
-                    check(ChatOrganize.actionMessage(latest, message.id, viewingAs, acct) == message) {
-                        "This message or chat is no longer available."
-                    }
-                    val ids = ArrayList<String>()
-                    val ops = ArrayList<ChatManage.QueuedOp>()
-                    for (a in message.attachments) {
-                        val id = chorus.newId()
-                        ids += id
-                        ops += ChatManage.attachmentOp(id, ChatForward.attachmentCopy(a), scope)
-                    }
-                    ops += ChatManage.checkedMessageOp(latest, acct, chorus.newId(),
-                        ChatForward.payload(row.channel.id, speaker, message, ChatForward.sourceName(from, row.space.id), ids, comment, showAuthors),
-                        scope, viewingAs, exclusionAncestors, quotedIds = listOf(message.id), forward = true)
-                    ops to Unit
-                }
                 forwarding = null
-                openChat(row)
-                history.sent(); jumpTo = null; followNext = true
-            } catch (e: Exception) { error = e.message ?: "Could not forward the message." }
+                targets.singleOrNull()?.let { openChat(it); history.sent(); jumpTo = null; followNext = true }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.message ?: "Could not forward the messages." }
             finally { busy = false }
         }
     }
-    fun delete(message: ChatMessage, restore: Boolean = false) {
+    fun delete(items: List<ChatMessage>, restore: Boolean = false) {
         val home = space ?: return
+        val owner = chorus.editorOwner
+        val account = chorus.device?.accountId ?: return
         actions.launch {
+            var completed = 0
             try {
-                chorus.create(if (restore) "message.restore" else "message.delete", message.id, JSONObject(), scope = "space:${home.id}")
-                undoDelete = if (restore) null else message
-            } catch (e: Exception) { error = e.message ?: if (restore) "Could not restore the message." else "Could not delete the message." }
+                for (message in items) {
+                    if (!restore) check(message.accountId == account && message.id !in chorus.heldMessages.value &&
+                        ChatOrganize.actionMessage(chorus.model.value, message.id, viewingAs, account) == message) {
+                        "Selection changed. Select the messages again."
+                    }
+                    chorus.create(if (restore) "message.restore" else "message.delete", message.id, JSONObject(),
+                        scope = "space:${home.id}", expectedEditorOwner = owner)
+                    completed++
+                    if (!restore) selectedIds = selectedIds - message.id
+                }
+                undoDelete = if (restore) null else items.singleOrNull()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                val reason = e.message ?: if (restore) "Could not restore the message." else "Could not delete the message."
+                error = if (completed > 0) "Deleted $completed of ${items.size}. $reason" else reason
+            }
         }
     }
     LaunchedEffect(undoDelete) { if (undoDelete != null) { delay(8_000); undoDelete = null } }
@@ -1151,6 +1138,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         }
         var pinStep by remember(channel?.id) { mutableStateOf(0) }
         if (pins.isNotEmpty()) {
+            var pinsOpen by remember(channel?.id) { mutableStateOf(false) }
             val shown = pins[pins.size - 1 - pinStep % pins.size]
             Row(Modifier.fillMaxWidth().background(p.surface).clickable(onClickLabel = "Show pinned message") {
                 jumpTo = shown.id; pinStep = (pinStep + 1) % pins.size
@@ -1161,7 +1149,15 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         color = p.accent, fontSize = 12.sp, lineHeight = 16.sp)
                     Text(spoilerPreview(ChatPresentation.preview(shown)), color = p.ink2, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1)
                 }
-                ChatIcon(R.drawable.ic_pin, tint = p.ink3)
+                ChatIconButton(R.drawable.ic_pin, "Pinned messages") { pinsOpen = true }
+            }
+            if (pinsOpen) Drawer({ pinsOpen = false }, "Pinned messages", pins.size.toString()) {
+                for (pin in pins.asReversed()) Column(Modifier.fillMaxWidth().clickable {
+                    pinsOpen = false; jumpTo = pin.id
+                }.padding(vertical = 10.dp)) {
+                    Text(ChatPresentation.dateLabel(pin.occurredAt), color = p.ink3, fontSize = 12.sp)
+                    Text(spoilerPreview(ChatPresentation.preview(pin)), color = p.ink, maxLines = 2)
+                }
             }
             HorizontalDivider(color = p.line)
         }
@@ -1203,6 +1199,10 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             modifier = Modifier.clickable { pendingPrivateReply = null }.heightIn(min = 48.dp).wrapContentSize(Alignment.CenterStart).padding(horizontal = 16.dp))
         // A reversed list keeps its place on the message that was newest, so a new one would land
         // just out of view: follow it while the reader is at (or near) the bottom, and after sending.
+        fun deletable(message: ChatMessage) = senderAccount.isNotEmpty() && message.accountId == senderAccount &&
+            heldMessages[message.id] == null
+        val composerFocus = remember(channel.id) { androidx.compose.ui.focus.FocusRequester() }
+        var focusReply by remember(channel.id) { mutableStateOf(0) }
         val listState = snapshot.reading.list
         val newest = messages.lastOrNull()?.id
         // replies to a message in another chat (Reply in…) show it, if we may see that chat
@@ -1307,15 +1307,14 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     onPin = if (heldMessages[message.id] == null) ({ pin(message, acting) }) else null,
                     thread = threads[message.id],
                     onThread = if (channel.kind != "thread" && heldMessages[message.id] == null) ({ openThread(message) }) else null,
-                    onDelete = if (chorus.device?.accountId?.let { it == message.accountId } == true &&
-                        heldMessages[message.id] == null) ({ deleting = message }) else null,
+                    onDelete = if (deletable(message)) ({ deleting = message }) else null,
                     onReact = { emoji, change, together -> react(message, emoji, change, together) },
                     reactors = reactors, here = reactionFront,
                     showSender = groupStart, showAvatar = groupEnd, onStage = { stageSelection = listOf(message.id); staging = true },
                     quote = message.replyTo?.let { id -> messages.find { it.id == id } ?: everywhere[id] },
                     quoteElsewhere = message.replyTo?.let { id -> everywhere[id]?.takeIf { it.channelId != message.channelId } }
                         ?.let { q -> model.channels.find { it.id == q.channelId }?.name },
-                    onReply = { replyTo = message.id; carriedReply = null },
+                    onReply = { editingMessageId = null; replyTo = message.id; carriedReply = null; focusReply++ },
                     onQuote = if (heldMessages[message.id] == null) ({ quotePicking = message; selectedIds = emptyList() }) else null,
                     onReplyIn = if (heldMessages[message.id] == null) ({ replyIn = message }) else null,
                     selecting = selectedIds.isNotEmpty(), selected = message.id in selectedIds,
@@ -1366,14 +1365,15 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 Text("No messages here yet.", color = p.ink2, modifier = Modifier.padding(16.dp))
             }
         }
+        ScrollingChatDate(listState, messages, listMotion, Modifier.align(Alignment.TopCenter))
         val returnTo = garden.vayne.chorus.data.ChatJump.back(jumpBack, messages.mapTo(HashSet()) { it.id })
-        androidx.compose.animation.AnimatedVisibility(history.target != null || jumpTo != null || listState.firstVisibleItemIndex > 1 || unreadCount > 0 || returnTo != null,
+        androidx.compose.animation.AnimatedVisibility(history.target != null || jumpTo != null || listState.firstVisibleItemIndex > 1 || unreadCount > 0 || unreadMentions.isNotEmpty() || returnTo != null,
             Modifier.align(Alignment.BottomEnd),
             enter = if (listMotion) fadeIn(ChorusMotion.tween(true, ChorusMotion.Quick)) + scaleIn(ChorusMotion.pop(), .6f) else EnterTransition.None,
             exit = if (listMotion) fadeOut(ChorusMotion.tween(true, ChorusMotion.Quick)) + scaleOut(ChorusMotion.tween(true, ChorusMotion.Quick), .6f) else ExitTransition.None) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (unreadMentions.isNotEmpty()) ChatJumpButton("@", unreadMentions.size, "${unreadMentions.size} unread mentions for $readerName") {
-                actions.launch { val at = messages.asReversed().indexOfFirst { it.id == unreadMentions.last().id }; if (at >= 0) listState.animateScrollToItem(at) }
+            if (unreadMentions.isNotEmpty()) ChatJumpButton("@", unreadMentions.size, "${unreadMentions.size} unread mentions${readerName?.let { " for $it" }.orEmpty()}") {
+                nextMention(unreadMentions, lastMention)?.let { lastMention = it; jumpTo = it }
             }
             ChatJumpButton(null, unreadCount, if (returnTo != null) "Back to where you jumped from"
                 else if (unreadCount > 0) "Jump to latest message · $unreadCount unread" else "Jump to latest message") {
@@ -1386,18 +1386,46 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         Presence(undoDelete) { gone ->
             Row(Modifier.fillMaxWidth().background(p.surface2).padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Message deleted", color = p.ink, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.weight(1f))
-                TextButton(onClick = { delete(gone, restore = true) }) { Text("Undo") }
+                TextButton(onClick = { delete(listOf(gone), restore = true) }) { Text("Undo") }
             }
         }
+        var confirmDelete by remember(channel.id) { mutableStateOf<List<ChatMessage>>(emptyList()) }
         Presence(selectedIds.takeIf { it.isNotEmpty() }) { chosen ->
             val picked = messages.filter { it.id in chosen }
-            Row(Modifier.fillMaxWidth().background(p.surface2).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            val ready = picked.isNotEmpty() && picked.size == chosen.size
+            Row(Modifier.fillMaxWidth().background(p.surface2).horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 ChatIconButton(R.drawable.ic_close, "Cancel selection") { selectedIds = emptyList() }
-                Text("${picked.size} selected", color = p.ink, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                TextButton(enabled = picked.isNotEmpty(), onClick = { quoting = picked; quotePart = null; selectedIds = emptyList() }) { Text("Quote") }
-                TextButton(enabled = picked.isNotEmpty(), onClick = { bundleForward = picked; selectedIds = emptyList() }) { Text("Forward") }
+                Text("${picked.size}", color = p.ink, fontSize = 15.sp)
+                if (ready) {
+                    ChatIconButton(R.drawable.ic_format_quote, "Quote") { quoting = picked; quotePart = null; selectedIds = emptyList() }
+                    ChatIconButton(R.drawable.ic_forward, "Forward") { bundleForward = picked; selectedIds = emptyList() }
+                    ChatIconButton(R.drawable.ic_copy, "Copy") {
+                        val text = picked.joinToString("\n") { message ->
+                            val name = model.authorText(message) { model.member(it)?.shownName ?: shownAuthors[it]?.name ?: model.memberName(it) }
+                            "$name: ${message.text.ifBlank { ChatPresentation.preview(message) }}"
+                        }
+                        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Messages", text))
+                        selectedIds = emptyList()
+                    }
+                    ChatIconButton(R.drawable.ic_camera, "Stage") {
+                        stageSelection = picked.map { it.id }; selectedIds = emptyList(); staging = true
+                    }
+                    if (picked.all(::deletable)) ChatIconButton(R.drawable.ic_delete, "Delete") { confirmDelete = picked }
+                }
             }
         }
+        if (confirmDelete.isNotEmpty()) ConfirmDrawer("Delete ${confirmDelete.size} messages?", null, "Delete", {
+            delete(confirmDelete)
+            confirmDelete = emptyList()
+        }, { confirmDelete = emptyList() }, danger = true)
+        val edit = editingMessageId?.let { ChatOrganize.actionMessage(model, it, viewingAs, senderAccount) }
+        if (edit != null && edit.channelId == channel.id && currentPane) {
+            androidx.compose.runtime.key(edit.id) {
+                MessageEditComposer(chorus, model, edit.id, viewingAs, exclusionAncestors) { editingMessageId = null }
+            }
+        } else {
         // F5.16: who reads what's written here, and the one-tap aside (F5.4)
         if (ChatAside.offered(space.kind, model.isPerson) && gates.aside) {
             val on = audience == "system_only"
@@ -1421,6 +1449,16 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         // Composer: one line (who's speaking, the text, options, send); options open above it
         Column(Modifier.fillMaxWidth().background(p.surface).padding(horizontal = 12.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+            LaunchedEffect(focusReply) {
+                if (focusReply > 0 && replyTo != null && currentPane) {
+                    composerFocus.requestFocus()
+                    keyboard?.show()
+                }
+            }
+            val stopTyping = if (currentPane && actingId != null && (space.kind == "internal" || model.accountPrefs.shareTyping))
+                ObserveChatTyping(chorus, channel.id, actingId, if (audience == "all") "all" else "system", paneComposer.text)
+            else null
             val author = replySpeakerId?.let { id -> ownSenders.find { it.id == id } ?: model.member(id) }
             // The last preview stays up while the next one is parsed, so the "As …" line and the send
             // button don't blink on every keystroke; sending parses the draft again itself.
@@ -1498,7 +1536,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             }
             val target = messages.find { it.id == replyTo } ?: carriedReply?.takeIf { it.id == replyTo }
             Presence(target) { target ->
-                Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(10.dp)).padding(start = 12.dp),
+                Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(10.dp))
+                    .clickable(onClickLabel = "Show original message") { showMessage(target.id) }.padding(start = 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChatIcon(R.drawable.ic_reply, tint = p.accent)
                     Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
@@ -1541,6 +1580,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     (if (draft.isBlank()) author?.id?.let { exclusionGuard.canSpeak(channel, it) } == true
                         else currentPreview?.authors?.all { exclusionGuard.canSpeak(channel, it) } == true)
             fun sendNow() {
+                stopTyping?.invoke()
                 val owner = chorus.editorOwner
                 val speakerId = author?.id
                 val targetChannelId = channel.id
@@ -1771,7 +1811,6 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     }
                 }
             }
-            val composerFocus = remember { androidx.compose.ui.focus.FocusRequester() }
             if (handoverMode) {
                 LaunchedEffect(handoverCompose) {
                     if (handoverCompose == null) return@LaunchedEffect
@@ -1793,6 +1832,11 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     onChecklist = { checklistOpen = !checklistOpen; if (checklistOpen && checklist.isEmpty()) checklist = listOf("") },
                     onNextSwitch = { handoverNext = !handoverNext })
             }
+            var input by remember(paneComposer) { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
+            val value = if (input.text == draft) input else TextFieldValue(draft, TextRange(draft.length))
+            fun updateInput(next: TextFieldValue) { input = next; draft = next.text }
+            var formatting by remember(paneComposer) { mutableStateOf(false) }
+            if (formatting || !value.selection.collapsed) JournalFormatToolbar(value, !busy, onChange = ::updateInput)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 var authorsOpen by remember { mutableStateOf(false) }
@@ -1810,7 +1854,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     if (authorsOpen) SendAsSheet(model, channel.id, ownSenders, author?.id,
                         onChoose = { selectedAuthor = it; authorsOpen = false }, onDismiss = { authorsOpen = false })
                 }
-                BasicTextField(draft, { draft = it }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                BasicTextField(value, ::updateInput, modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                     .focusRequester(composerFocus)
                     .background(p.surface2, RoundedCornerShape(24.dp))
                     .then(if (aside) Modifier.dashedBorder(1.dp, p.accent, RoundedCornerShape(24.dp)) else Modifier)
@@ -1827,6 +1871,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                                     color = p.ink3, style = MaterialTheme.typography.bodyLarge)
                                 inner()
                             }
+                            ChatIconButton(R.drawable.ic_format_bold, "Formatting") { formatting = !formatting }
                             ChatIconButton(R.drawable.ic_attach, "Attach photos or files, or add a poll, warning or audience") { attachPage = ""; moreOpen = true }
                         }
                     })
@@ -1837,6 +1882,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         .semantics { contentDescription = if (busy) "Sending message" else if (aside) "Send as aside" else "Send to $audienceLabel" },
                     contentAlignment = Alignment.Center) { ChatIcon(R.drawable.ic_send, tint = if (canSend) p.onAccent else p.ink3) }
             }
+        }
         }
         }
         }
@@ -1898,10 +1944,6 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         if (forwarding != null && forwardableMessage == null) forwarding = null
         if (deleting != null && ChatOrganize.actionMessage(model, deleting?.id, viewingAs, chorus.device?.accountId.orEmpty()) == null) deleting = null
     }
-    editingMessageId?.takeIf { editableMessage != null }?.let { id ->
-        MessageEditDialog(chorus, model, id, viewingAs, ancestors = exclusionAncestors) { editingMessageId = null }
-    }
-    // the red card (F5.20) when a copy leaves where it was written; who is on the other side
     fun forwardWarning(items: List<ChatMessage>, row: ChatListRow): Pair<String, String>? {
         val source = space ?: return null
         val from = channel ?: return null
@@ -1919,7 +1961,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     forwarding?.takeIf { forwardableMessage != null }?.let { message ->
         ForwardSheet(listRows, model, forwardSpeaker, busy, onDismiss = { forwarding = null }, exclude = message.channelId,
             warning = { forwardWarning(listOf(message), it) },
-            onSend = { row, comment, showAuthors -> forward(message, row, comment, showAuthors) })
+            onSend = { row, comment, showAuthors -> forwardBundle(listOf(message), row, comment, showAuthors) })
     }
     // Quote: pick a part of the text (long-press to select), or all of it (SPEC §5.3 partial quotes)
     quotePicking?.let { message ->
@@ -1955,7 +1997,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         onSend = { row, comment, showAuthors -> forwardBundle(bundleForward, row, comment, showAuthors) })
     deleting?.takeIf { ChatOrganize.actionMessage(model, it.id, viewingAs, chorus.device?.accountId.orEmpty()) != null }?.let { message ->
         ConfirmDrawer("Delete this message?", null, "Delete",
-            { deleting = null; delete(message) }, { deleting = null }, danger = true)
+            { deleting = null; delete(listOf(message)) }, { deleting = null }, danger = true)
     }
     if (notifyOpen && channel != null && space != null) {
         val level = model.accountPrefs.channelNotify(channel.id, space.kind, channel.special)

@@ -95,14 +95,7 @@ import org.json.JSONObject
 
 // One message in the timeline: its bubble, actions and reactions.
 
-/** The small "edited" beside a bubble, on the side away from the avatar. */
-@Composable
-private fun EditedMark() {
-    Text("edited", color = LocalChorusPalette.current.ink3, fontSize = 11.sp, lineHeight = 14.sp,
-        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp))
-}
-
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors: Map<String, ForeignAuthor>,
     chorus: Chorus, unseenBy: List<String>, held: HeldMessage?, actingMemberId: String?, onReply: () -> Unit,
@@ -175,12 +168,12 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     val ctx = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val settled = interactive && held == null
-    val swipe = rememberReplySwipe(settled) { onReply() }
+    val swipe = rememberReplySwipe(settled && !selecting) { onReply() }
     var hearts by remember(message.id) { mutableStateOf(0) }
     // everything about a reaction here reads this one list
     fun counts(emoji: String): List<Counted> = ReactionCounts.countsOf(chips, emoji)
     fun chosen(emoji: String) = ReactionCounts.countOf(counts(emoji), actingMemberId) != null
-    val mayReact = settled && onReact != null
+    val mayReact = settled && !selecting && onReact != null
     // our count there goes whoever it was recorded with, or the acting member's is added; true: added
     fun tap(emoji: String): Boolean {
         val change = ReactionCounts.tap(counts(emoji), actingMemberId ?: return false)
@@ -199,7 +192,7 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     }) else null
     Box(Modifier.fillMaxWidth().swipeToReply(swipe)) {
     if (swipe.active) ReplySwipeHint(swipe)
-    Row(Modifier.fillMaxWidth().graphicsLayer { translationX = swipe.translation }.padding(start = if (own) 36.dp else 0.dp),
+    Row(Modifier.fillMaxWidth().graphicsLayer { translationX = swipe.translation }.padding(start = if (own) 36.dp else 0.dp, end = if (own) 0.dp else 36.dp),
         horizontalArrangement = if (own) Arrangement.End else Arrangement.Start, verticalAlignment = Alignment.Bottom) {
         if (!own) {
             Box(Modifier.width(28.dp), contentAlignment = Alignment.BottomCenter) {
@@ -214,24 +207,31 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             }
             Spacer(Modifier.width(8.dp))
         }
-        // "edited" stays in sight beside the bubble; the time waits in the actions (owner, 2026-11-02)
-        val edited = held == null && message.edited
-        if (own && edited) EditedMark()
+        if (selecting && onSelect != null) {
+            Box(Modifier.size(36.dp).clickable(onClick = onSelect).semantics {
+                this.selected = selected
+                contentDescription = "Select message"
+            }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(20.dp).border(1.dp, if (selected) p.accent else p.ink3, CircleShape)
+                    .background(if (selected) p.accent else Color.Transparent, CircleShape), contentAlignment = Alignment.Center) {
+                    if (selected) Glyph(R.drawable.ic_check, p.onAccent, 14.dp)
+                }
+            }
+        }
         Box(Modifier.weight(1f, fill = false)) {
         val bubble = RoundedCornerShape(
             topStart = if (!own && !showSender) 6.dp else 16.dp, topEnd = if (own && !showSender) 6.dp else 16.dp,
-            bottomEnd = if (own && showAvatar) 6.dp else 16.dp, bottomStart = if (!own && showAvatar) 6.dp else 16.dp)
+            bottomEnd = if (own && showAvatar) 4.dp else 16.dp, bottomStart = if (!own && showAvatar) 4.dp else 16.dp)
         Column(Modifier.widthIn(min = 64.dp, max = 360.dp)
-            .then(if (chips.isNotEmpty()) Modifier.width(IntrinsicSize.Max) else Modifier).heightIn(min = 48.dp)
+            .then(if (chips.isNotEmpty()) Modifier.width(IntrinsicSize.Max) else Modifier)
             // an aside (F5.4): only our system sees it, so it is drawn apart, a dashed accent outline
             .then(if (aside) Modifier.background(p.accent.copy(alpha = .06f), bubble).dashedBorder(1.dp, p.accent.copy(alpha = .7f), bubble)
                 else Modifier.background(if (own) p.accentSoft else p.surface2, bubble))
             .then(if (settled) Modifier.semantics { customActions = listOf(CustomAccessibilityAction("Reply") { onReply(); true }) } else Modifier)
             .then(if (selected) Modifier.border(2.dp, p.accent, RoundedCornerShape(16.dp))
                 else if (ring.value > 0f) Modifier.border(2.dp, p.accent.copy(alpha = ring.value), RoundedCornerShape(16.dp)) else Modifier)
-            // a tap or long press opens the actions, which also show the time and edit history (owner, 2026-11-02)
-            .then(if (interactive) Modifier.combinedClickable(onClick = { if (selecting && onSelect != null) onSelect() else menuOpen = true },
-                onClickLabel = "Message actions",
+            .then(if (interactive) Modifier.combinedClickable(onClick = { if (selecting) onSelect?.invoke() },
+                onClickLabel = if (selecting) "Select message" else null,
                 onLongClick = if (selecting && onSelect != null) onSelect else openActions,
                 onLongClickLabel = "Message actions", onDoubleClick = heart) else Modifier)
             .padding(horizontal = 11.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -273,8 +273,8 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             }
             if (item.text.isNotBlank() && (message.cw == null || revealed)) RichBody(item.text, item.entities,
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
-                onPlainClick = { if (interactive) { if (selecting && onSelect != null) onSelect() else menuOpen = true } },
-                onLongClick = if (settled) openActions else null, onDoubleClick = heart)
+                onPlainClick = { if (interactive && selecting) onSelect?.invoke() },
+                onLongClick = if (selecting) onSelect else if (settled) openActions else null, onDoubleClick = heart)
         }
         // what it quotes: part of one message or a bundle (SPEC §5.3), shown as the snapshot it carries
         if (message.cw == null || revealed) for (item in message.quote) {
@@ -317,11 +317,37 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             Text("Content warning: ${message.cw} · ${if (revealed) "Hide" else "Show"}", color = p.accent,
                 modifier = Modifier.clickable { revealed = !revealed }.heightIn(min = 48.dp).wrapContentSize(Alignment.CenterStart))
         }
+        val shownTick = tick.takeIf { own && held == null }
+        @Composable fun Stamp() {
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                val time = remember(message.occurredAt) { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(message.occurredAt)) }
+                Text(if (held == null && message.edited) "edited · $time" else time,
+                    color = p.ink3, fontSize = 11.sp, lineHeight = 14.sp)
+                if (message.pinned) androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_pin), "Pinned",
+                    Modifier.size(14.dp), tint = p.ink3)
+                if (held != null) ChatIcon(R.drawable.ic_history, "Message held for slow mode")
+                if (shownTick != null) androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(
+                    when (shownTick) { Ticks.PENDING -> R.drawable.ic_clock; Ticks.READ -> R.drawable.ic_read; else -> R.drawable.ic_check }),
+                    when (shownTick) { Ticks.PENDING -> "Waiting to sync"; Ticks.READ -> "Read"; else -> "Sent" },
+                    Modifier.size(14.dp), tint = if (shownTick == Ticks.READ) p.accent else p.ink3)
+            }
+        }
+        val inlineStamp = chips.isEmpty() && message.text.isNotBlank() && message.forward.isEmpty() &&
+            message.attachments.isEmpty() && message.poll == null && model.polls.polls[message.id] == null &&
+            extras == null && thread == null && message.cw == null && "://" !in message.text
         if (message.cw == null || revealed) {
-            if (message.text.isNotBlank() && message.text != message.forward.joinToString("\n") { it.text })
-                RichBody(message.text, message.entities, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
-                    onPlainClick = { if (interactive) { if (selecting && onSelect != null) onSelect() else menuOpen = true } },
-                    onLongClick = if (settled) openActions else null, onDoubleClick = heart, reads = mentionReads)
+            if (message.text.isNotBlank() && message.text != message.forward.joinToString("\n") { it.text }) {
+                @Composable fun Body() {
+                    RichBody(message.text, message.entities, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
+                        onPlainClick = { if (interactive && selecting) onSelect?.invoke() },
+                        onLongClick = if (selecting) onSelect else if (settled) openActions else null, onDoubleClick = heart, reads = mentionReads)
+                }
+                if (inlineStamp) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Body()
+                    Box(Modifier.align(Alignment.Bottom)) { Stamp() }
+                } else Body()
+            }
             if (linked != null) ChatLinkEmbeds(message.text, message.entities, chorus, model, linked,
                 ::nameIn, onJump.takeIf { interactive })
             for (attachment in message.attachments) {
@@ -346,24 +372,16 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             }
             Text(ChatThreads.repliesLabel(thread.replies), color = p.accent, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
         }
-        val shownTick = tick.takeIf { own && held == null }
-        if (chips.isNotEmpty() || message.pinned || held != null || shownTick != null) Row(Modifier.then(if (chips.isNotEmpty()) Modifier.fillMaxWidth() else Modifier.align(Alignment.End)),
+        if (!inlineStamp) Row(Modifier.then(if (chips.isNotEmpty()) Modifier.fillMaxWidth() else Modifier.align(Alignment.End)),
             horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (chips.isNotEmpty()) ReactionChips(chips, ::chosen, Modifier.weight(1f),
                 { id -> model.member(id)?.shownName ?: foreignAuthors[id]?.name ?: "Someone" },
                 { emoji: String -> tap(emoji); Unit }.takeIf { mayReact && actingMemberId != null }, holdReaction)
-            if (message.pinned) androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_pin), "Pinned",
-                Modifier.size(14.dp), tint = p.ink3)
-            if (held != null) ChatIcon(R.drawable.ic_history, "Message held for slow mode")
-            if (shownTick != null) androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(
-                when (shownTick) { Ticks.PENDING -> R.drawable.ic_clock; Ticks.READ -> R.drawable.ic_read; else -> R.drawable.ic_check }),
-                when (shownTick) { Ticks.PENDING -> "Waiting to sync"; Ticks.READ -> "Read"; else -> "Sent" },
-                Modifier.size(14.dp), tint = if (shownTick == Ticks.READ) p.accent else p.ink3)
+            Stamp()
         }
         }
         HeartPop(hearts, Modifier.align(Alignment.Center))
         }
-        if (!own && edited) EditedMark()
     }
     }
     manyEmoji?.let { emoji ->
@@ -527,7 +545,7 @@ private fun ReactionChips(chips: List<Chip>, isMine: (String) -> Boolean, modifi
             val mine = isMine(emoji)
             var who by remember(emoji) { mutableStateOf(false) }
             val names = counts.map { ReactionCounts.name(it, nameOf) }
-            Box(Modifier.heightIn(min = 48.dp).combinedClickable(
+            Box(Modifier.heightIn(min = 34.dp).combinedClickable(
                 onClickLabel = if (mine) "Remove your reaction" else "Add this reaction",
                 onClick = { if (onToggle != null) onToggle(emoji) else who = true },
                 onLongClick = { if (onHold != null) onHold(emoji) else who = true },
@@ -537,7 +555,7 @@ private fun ReactionChips(chips: List<Chip>, isMine: (String) -> Boolean, modifi
                 Text("$emoji ${counts.size}", color = if (mine) p.accent else p.ink2, fontSize = 13.sp, lineHeight = 18.sp,
                     modifier = Modifier.background(if (mine) p.accentSoft else p.surface3, RoundedCornerShape(12.dp))
                         .then(if (mine) Modifier.border(1.dp, p.accent, RoundedCornerShape(12.dp)) else Modifier)
-                        .padding(horizontal = 8.dp, vertical = 2.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp))
                 MenuDrawer(who, { who = false }, "Reacted with $emoji", "${counts.size} ${if (counts.size == 1) "reaction" else "reactions"}") {
                     for (name in names) Text(name, color = p.ink, fontSize = 16.sp, lineHeight = 22.sp,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp))

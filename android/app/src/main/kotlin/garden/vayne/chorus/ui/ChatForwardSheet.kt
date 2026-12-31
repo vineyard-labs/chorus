@@ -42,16 +42,16 @@ internal fun ForwardSheet(rows: List<ChatListRow>, model: Model, speaker: Member
     /** title and text of the red card for a chat, or null when nothing leaves. */
     warning: (ChatListRow) -> Pair<String, String>? = { null },
     onPick: ((ChatListRow) -> Unit)? = null,
-    onSend: (ChatListRow, String, Boolean) -> Unit = { _, _, _ -> }) {
+    onSend: (List<ChatListRow>, String, Boolean) -> Unit = { _, _, _ -> }) {
     val p = LocalChorusPalette.current
     var query by rememberSaveable { mutableStateOf("") }
-    var chosenId by rememberSaveable { mutableStateOf<String?>(null) }
+    var chosenIds by rememberSaveable { mutableStateOf<Set<String>>(emptySet()) }
     var comment by rememberSaveable { mutableStateOf("") }
     var showAuthors by rememberSaveable { mutableStateOf(true) }
     val shown = remember(rows, query, exclude) {
         forwardDestinations(rows, query, exclude)
     }
-    val chosen = rows.find { it.channel.id == chosenId }
+    val chosen = rows.filter { it.channel.id in chosenIds && it.channel.id != exclude }.distinctBy { it.channel.id }
     Drawer(onDismiss, dismissible = !busy, footer = if (onPick != null) null else ({
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             speaker?.let { ChatAvatar(it, 36.dp) }
@@ -62,10 +62,10 @@ internal fun ForwardSheet(rows: List<ChatListRow>, model: Model, speaker: Member
                     textStyle = TextStyle(color = p.ink, fontSize = 15.sp, lineHeight = 20.sp),
                     modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Comment" })
             }
-            val ready = chosen != null && !busy
+            val ready = chosen.isNotEmpty() && chosen.size == chosenIds.size && !busy
             Box(Modifier.size(44.dp).clip(CircleShape).background(if (ready) p.accent else p.surface3)
-                .clickable(enabled = ready, role = Role.Button, onClickLabel = "Forward") { chosen?.let { onSend(it, comment, showAuthors) } }
-                .semantics { contentDescription = "Forward" }, contentAlignment = Alignment.Center) {
+                .clickable(enabled = ready, role = Role.Button, onClickLabel = "Forward") { onSend(chosen, comment, showAuthors) }
+                .semantics { contentDescription = "Forward to ${chosen.size} chats" }, contentAlignment = Alignment.Center) {
                 Glyph(R.drawable.ic_send, if (ready) p.onAccent else p.ink3, 20.dp)
             }
         }
@@ -81,14 +81,16 @@ internal fun ForwardSheet(rows: List<ChatListRow>, model: Model, speaker: Member
             }
         }
         for (line in shown.chunked(4)) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (row in line) ForwardFace(row, model, row.channel.id == chosenId, Modifier.weight(1f), enabled = !busy) {
-                if (onPick != null) onPick(row) else chosenId = if (chosenId == row.channel.id) null else row.channel.id
+            for (row in line) ForwardFace(row, model, row.channel.id in chosenIds, Modifier.weight(1f), enabled = !busy) {
+                if (onPick != null) onPick(row) else chosenIds = if (row.channel.id in chosenIds)
+                    chosenIds - row.channel.id else chosenIds + row.channel.id
             }
             repeat(4 - line.size) { Spacer(Modifier.weight(1f)) }
         }
         if (shown.isEmpty()) EmptyState(R.drawable.ic_search, "No chats found")
         if (onPick == null) {
-            chosen?.let(warning)?.let { (title, text) -> FormNote(text, R.drawable.ic_globe, warning = true, title = title) }
+            if (chosen.isNotEmpty()) Text(chosen.joinToString(", ", transform = ::forwardTitle), color = p.accent)
+            for (target in chosen) warning(target)?.let { (title, text) -> FormNote(text, R.drawable.ic_globe, warning = true, title = title) }
             Row(Modifier.fillMaxWidth().clickable(role = Role.Switch) { showAuthors = !showAuthors }.heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("Show who originally wrote it", color = p.ink, fontSize = 15.sp, modifier = Modifier.weight(1f))
@@ -113,7 +115,7 @@ internal fun forwardTitle(row: ChatListRow): String = if (notes(row) != null) Ch
 @Composable
 private fun ForwardFace(row: ChatListRow, model: Model, chosen: Boolean, modifier: Modifier, enabled: Boolean, onClick: () -> Unit) {
     val p = LocalChorusPalette.current
-    Column(modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick)
+    Column(modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = enabled, role = Role.Checkbox, onClick = onClick)
         .semantics { selected = chosen }.padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(Modifier.size(60.dp)) {

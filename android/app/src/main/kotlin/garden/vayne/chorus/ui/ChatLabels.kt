@@ -10,6 +10,12 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.animation.*
+import androidx.compose.foundation.lazy.LazyListState
+import garden.vayne.chorus.data.ChatMessage
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.selected
@@ -64,3 +70,23 @@ internal fun TimelineMarker(marker: ChatPresentation.TimelineMarker) {
 }
 
 internal fun notifyLabel(level: String) = when (level) { "all" -> "All messages"; "mentions" -> "Mentions only"; else -> "Off (muted)" }
+
+@Composable
+internal fun ScrollingChatDate(state: LazyListState, messages: List<ChatMessage>, motion: Boolean, modifier: Modifier) {
+    val at by remember(state, messages) {
+        derivedStateOf {
+            val top = state.layoutInfo.visibleItemsInfo.lastOrNull { it.index < messages.size }
+            top?.let { messages[messages.lastIndex - it.index].occurredAt }
+        }
+    }
+    val p = LocalChorusPalette.current
+    AnimatedVisibility(state.isScrollInProgress && at != null, modifier.padding(top = 6.dp),
+        enter = if (motion) fadeIn(ChorusMotion.tween(true, ChorusMotion.Quick)) else EnterTransition.None,
+        exit = if (motion) fadeOut(ChorusMotion.tween(true)) else ExitTransition.None) {
+        at?.let {
+            Text(ChatPresentation.dateLabel(it), color = p.ink2, fontSize = 12.sp, lineHeight = 16.sp,
+                modifier = Modifier.background(p.surface2.copy(alpha = .94f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 12.dp, vertical = 5.dp))
+        }
+    }
+}

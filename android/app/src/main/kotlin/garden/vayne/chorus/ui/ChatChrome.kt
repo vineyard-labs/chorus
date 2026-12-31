@@ -36,6 +36,7 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.flow.drop
 
 /** A dashed [color] outline along [shape] (F5.4/F5.16 asides: the composer and their bubbles). */
 internal fun Modifier.dashedBorder(width: Dp, color: Color, shape: androidx.compose.ui.graphics.Shape): Modifier = drawWithContent {
@@ -448,3 +449,40 @@ internal fun ChatJumpButton(symbol: String?, count: Int, label: String, onClick:
         if (count > 0) Box(Modifier.align(Alignment.TopEnd)) { ChatCount(count, true) }
     }
 }
+
+/** A restored draft is silent. The socket owns throttling and the server expires idle starts. */
+@Composable
+internal fun ObserveChatTyping(chorus: Chorus, channelId: String, speakerId: String, audience: String,
+    text: State<String>): () -> Unit {
+    val session = remember(chorus, channelId, speakerId, audience, text) {
+        ChatTypingSession { start -> chorus.sendTyping(channelId, speakerId, audience, start = start) }
+    }
+    DisposableEffect(session) { onDispose { session.stop() } }
+    LaunchedEffect(session) {
+        snapshotFlow { text.value }.drop(1).collect { session.changed(it) }
+    }
+    return session::stop
+}
+
+internal class ChatTypingSession(private val send: (Boolean) -> Unit) {
+    private var started = false
+    fun changed(text: String) {
+        if (text.isBlank()) return stop()
+        started = true
+        send(true)
+    }
+    fun stop() {
+        if (started) send(false)
+        started = false
+    }
+}
+
+internal fun unreadMentionIds(messages: List<ChatMessage>, unread: Set<String>, readers: List<String>): List<String> =
+    messages.mapNotNull { message ->
+        message.id.takeIf { it in unread && readers.any { id ->
+            id.isNotEmpty() && id in message.entities && ChatPresentation.mentionsMember(message, id)
+        } }
+    }
+
+internal fun nextMention(ids: List<String>, previous: String?): String? =
+    ids.getOrNull(ids.indexOf(previous) + 1) ?: ids.firstOrNull()
