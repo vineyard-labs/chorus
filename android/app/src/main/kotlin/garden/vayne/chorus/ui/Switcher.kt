@@ -42,7 +42,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -87,6 +89,7 @@ fun Switcher(chorus: Chorus, model: Model, frontId: String? = null, addTo: Strin
     search: Boolean = false, onClose: () -> Unit) {
     val p = LocalChorusPalette.current
     val ctx = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val actions = rememberCoroutineScope()
     val named = model.namedFronts
     val accountId = chorus.device?.accountId.orEmpty()
@@ -119,6 +122,7 @@ fun Switcher(chorus: Chorus, model: Model, frontId: String? = null, addTo: Strin
     val subjects = remember(model, query) { switchSubjects(model, query, accountId, WidgetPins.read(ctx, accountId)) }
 
     fun tap(s: Subject, layer: String? = null) {
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         val i = placed.indexOfFirst { it.subjectType == s.type && it.subjectId == s.id }
         val ids = cycle.map { it.id }
         if (i < 0) {
@@ -199,8 +203,11 @@ fun Switcher(chorus: Chorus, model: Model, frontId: String? = null, addTo: Strin
                 }) { tap(s) })
             }
         }
-        // a handover is for the note to whoever comes next: it stays in sight
+        // a handover is for the note to whoever comes next; otherwise keep a compact front note visible in both modes
         if (handover && !add) ChorusField(note, { note = it }, Modifier.fillMaxWidth(), label = { Text("Handover note for whoever's next") })
+        else ChorusField(note, { note = it }, Modifier.fillMaxWidth(), singleLine = true,
+            placeholder = { Text(if (add) "Front note… (saved when replacing)" else "Front note…") },
+            leadingIcon = { Glyph(R.drawable.ic_pencil, p.ink3, 16.dp) })
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClickLabel = "Change when and how") { options = true }
             .padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Glyph(R.drawable.ic_clock, p.ink2, 18.dp)

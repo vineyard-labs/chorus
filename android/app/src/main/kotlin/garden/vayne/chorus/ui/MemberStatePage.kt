@@ -80,7 +80,7 @@ fun MemberStatePage(chorus: Chorus, model: Model, s: Subject, onClose: () -> Uni
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize().background(p.bg).imePadding()) {
-            SubpageBar("${s.name}’s state", null, onClose) { BarIcon(R.drawable.ic_check, "Set state", if (ready) p.accent else p.ink3, onClick = ::set) }
+            SubpageBar("${s.name}’s status", null, onClose) { BarIcon(R.drawable.ic_check, "Set status", if (ready) p.accent else p.ink3, onClick = ::set) }
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     Avatar(s.glyph, s.color, 56.dp, avatarBlob = s.avatarBlob, ring = false)
@@ -115,10 +115,11 @@ fun MemberStatePage(chorus: Chorus, model: Model, s: Subject, onClose: () -> Uni
                 SectionLabel("Options")
                 FormCard {
                     ToggleRow("Clear when ${s.name} stops fronting", clear) { clear = it }
+                    FormDivider()
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("Who sees this", color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, modifier = Modifier.weight(1f))
-                        AudienceChip("State", audience, own = true, buckets = model.sharingBuckets, onChange = { audience = it ?: Audience.PRIVATE },
+                        AudienceChip("Status", audience, own = true, buckets = model.sharingBuckets, onChange = { audience = it ?: Audience.PRIVATE },
                             looks = model.bucketLooks)
                     }
                 }
@@ -126,7 +127,7 @@ fun MemberStatePage(chorus: Chorus, model: Model, s: Subject, onClose: () -> Uni
             }
             Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 DrawerButton("Clear", { write(null) }, ButtonKind.Neutral, enabled = current != null, modifier = Modifier.weight(.3f))
-                DrawerButton("Set state", ::set, enabled = ready, busy = busy, modifier = Modifier.weight(.7f))
+                DrawerButton("Set status", ::set, enabled = ready, busy = busy, modifier = Modifier.weight(.7f))
             }
         }
     }

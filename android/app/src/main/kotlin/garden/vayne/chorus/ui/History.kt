@@ -4,10 +4,13 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,11 +39,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -73,8 +78,18 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
 
+import org.json.JSONObject
+
 /** A stretch of one subject on one layer, for the lane timeline. */
-private data class Span(val type: String, val id: String, val layer: String, val start: Long, val end: Long?)
+private data class Span(val type: String, val id: String, val layer: String, val start: Long, val end: Long?, val note: String? = null)
+
+private suspend fun amendNote(chorus: Chorus, opId: String, note: String, frontId: String?) {
+    val target = frontId ?: chorus.device?.accountId?.takeIf { chorus.model.value.namedFronts != null }
+    val trimmed = note.trim()
+    val payload = JSONObject().put("target_op_id", opId).put("note", if (trimmed.isEmpty()) JSONObject.NULL else trimmed)
+    if (target == null) chorus.create("front.amend", chorus.newId(), payload)
+    else chorus.create("front.change", target, payload.put("action", "amend"))
+}
 
 private enum class Zoom(val label: String, val days: Int) { Day("Day", 1), Week("Week", 7), Month("Month", 30) }
 
@@ -132,11 +147,13 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
             .map { FrontState(it.id, it.occurredAt, it.entries.map { e -> e.displayEntry() }) }
         else model.switches.filter { !it.retracted }.map { FrontState(it.id, it.occurredAt, it.resultingFront) }
     }
-    val spans = remember(model.frontIntervals, history, configured, lineage) {
-        if (configured) history?.intervals.orEmpty().let { lineage?.named(it) ?: it }.map { Span(it.presence.subjectType, it.presence.subjectId, it.presence.layerId, it.startAt, it.endAt) }
-        else model.readIntervals.map { Span(it.subjectType, it.subjectId, it.level, it.startAt, it.endAt) }
-    }
     val saved: List<SwitchRow> = if (configured) history?.saved.orEmpty() else model.switches
+    val spans = remember(model.frontIntervals, history, configured, lineage, saved) {
+        val raw = if (configured) history?.intervals.orEmpty().let { lineage?.named(it) ?: it }.map { Span(it.presence.subjectType, it.presence.subjectId, it.presence.layerId, it.startAt, it.endAt) }
+        else model.readIntervals.map { Span(it.subjectType, it.subjectId, it.level, it.startAt, it.endAt) }
+        val notesByStart = saved.filter { !it.retracted && !it.note.isNullOrBlank() }.associate { it.occurredAt to it.note }
+        raw.map { s -> notesByStart[s.start]?.let { s.copy(note = it) } ?: s }
+    }
     val lines = remember(states, order, lineage) {
         FrontStory.lines(states, order, scene.all.lastOrNull { !it.separate }?.id, { layerOf(it)?.name ?: it }, name) { t, id, at ->
             lineage?.subject(t, id, at)?.ids ?: listOf(id)
@@ -168,12 +185,33 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
         try { block(); error = null } catch (e: Exception) { error = e.message ?: "Could not save the change. Try again." } finally { pending = null }
     }
     var retiming by remember { mutableStateOf<SwitchRow?>(null) }
+    var editingNote by remember { mutableStateOf<SwitchRow?>(null) }
+    var noteDraft by remember { mutableStateOf("") }
     fun editTime(row: SwitchRow) { retiming = row }
+    fun editNote(row: SwitchRow) { noteDraft = row.note.orEmpty(); editingNote = row }
     retiming?.let { row ->
         DateTimeDrawer(row.occurredAt, { t ->
             retiming = null
             act(row.id) { Front.amendTime(chorus, row.id, t, frontId = front.takeIf { configured }) }
         }, { retiming = null }, "When it happened")
+    }
+    editingNote?.let { row ->
+        Drawer({ editingNote = null }, "Edit note", footer = {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!row.note.isNullOrBlank()) DrawerButton("Clear", {
+                    editingNote = null
+                    act(row.id) { amendNote(chorus, row.id, "", front.takeIf { configured }) }
+                }, ButtonKind.Neutral, modifier = Modifier.weight(.35f))
+                DrawerButton("Save", {
+                    val text = noteDraft
+                    editingNote = null
+                    act(row.id) { amendNote(chorus, row.id, text, front.takeIf { configured }) }
+                }, modifier = Modifier.weight(if (!row.note.isNullOrBlank()) .65f else 1f))
+            }
+        }) {
+            ChorusField(noteDraft, { noteDraft = it }, Modifier.fillMaxWidth(), label = { Text("Note") },
+                placeholder = { Text("Optional context for this switch…") }, minLines = 2, maxLines = 5)
+        }
     }
     acting?.let { line ->
         val row = savedFor(line)
@@ -182,6 +220,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
             if (row == null && configured) "Comes from ${frontName(named?.fronts?.get(front))}" else null).joinToString(" · ")) {
             noteOf(line)?.let { RecordedAs(it, model, Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
             MenuRow("Edit time", R.drawable.ic_clock, enabled = row != null) { acting = null; row?.let(::editTime) }
+            MenuRow("Edit note", R.drawable.ic_pencil, enabled = row != null) { acting = null; row?.let(::editNote) }
             MenuRow("Undo this switch", R.drawable.ic_history, enabled = row != null) {
                 acting = null; row?.let { r -> act(r.id) { Front.retract(chorus, r.id, frontId = front.takeIf { configured }) } }
             }
@@ -190,7 +229,10 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
     var entry by remember { mutableStateOf<SwitchRow?>(null) }
     entry?.let { row ->
         MenuDrawer(true, { entry = null }, DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(row.occurredAt)), row.note) {
-            if (!row.retracted) MenuRow("Edit time", R.drawable.ic_clock) { entry = null; editTime(row) }
+            if (!row.retracted) {
+                MenuRow("Edit time", R.drawable.ic_clock) { entry = null; editTime(row) }
+                MenuRow("Edit note", R.drawable.ic_pencil) { entry = null; editNote(row) }
+            }
             MenuRow(if (row.retracted) "Redo this switch" else "Undo this switch", if (row.retracted) R.drawable.ic_restore else R.drawable.ic_history) {
                 entry = null; act(row.id) { Front.retract(chorus, row.id, redo = row.retracted, frontId = front.takeIf { configured }) }
             }
@@ -316,6 +358,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
 }
 
 /** The lane timeline: one row per member, bars styled by layer, a now line and a legend (F3.7). */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Lanes(model: Model, spans: List<Span>, scene: FrontScene, from: Long, to: Long, now: Long, zoom: Zoom,
     onPrev: () -> Unit, onNext: () -> Unit, canNext: Boolean) {
@@ -328,7 +371,10 @@ private fun Lanes(model: Model, spans: List<Span>, scene: FrontScene, from: Long
         val b = minOf(to, ((visible.maxOf { minOf(it.end ?: now, to) } - from + 3 * hour - 1) / (3 * hour)) * 3 * hour + from)
         if (b - a < 6 * hour) maxOf(from, minOf(a, b - 6 * hour)) to maxOf(b, a + 6 * hour).coerceAtMost(to) else a to b
     }
-    val who = visible.groupBy { it.type to it.id }.entries.sortedBy { (_, v) -> v.minOf { it.start } }.take(12)
+    val allWho = visible.groupBy { it.type to it.id }.entries.sortedBy { (_, v) -> v.minOf { it.start } }
+    var showAllMembers by remember(from, to) { mutableStateOf(false) }
+    val who = if (showAllMembers || allWho.size <= 12) allWho else allWho.take(12)
+    var selected by remember(from, to) { mutableStateOf<Span?>(null) }
     val ticks = when (zoom) {
         Zoom.Day -> generateSequence(start) { it + 3 * 3_600_000L }.takeWhile { it <= end }.toList()
         Zoom.Week -> generateSequence(start) { it + 86_400_000L }.takeWhile { it < end }.toList()
@@ -337,14 +383,17 @@ private fun Lanes(model: Model, spans: List<Span>, scene: FrontScene, from: Long
     val tickFmt = when (zoom) { Zoom.Day -> SimpleDateFormat("HH", Locale.getDefault()); Zoom.Week -> SimpleDateFormat("EEE", Locale.getDefault())
         Zoom.Month -> SimpleDateFormat("d MMM", Locale.getDefault()) }
     val styleOf = { layer: String -> scene.all.firstOrNull { it.id == layer }?.style ?: FrontingDisplay.Style.Faint }
+    val timeFmt = remember(zoom) { if (zoom == Zoom.Day) DateFormat.getTimeInstance(DateFormat.SHORT) else SimpleDateFormat("EEE HH:mm", Locale.getDefault()) }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.width(96.dp)) {
-                Row {
-                    Text("‹", color = p.accent, fontSize = 18.sp, modifier = Modifier.clickable(onClick = onPrev).padding(horizontal = 8.dp)
-                        .semantics { contentDescription = "Earlier" })
-                    if (canNext) Text("›", color = p.accent, fontSize = 18.sp, modifier = Modifier.clickable(onClick = onNext).padding(horizontal = 8.dp)
-                        .semantics { contentDescription = "Later" })
+            Row(Modifier.width(96.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClickLabel = "Earlier", onClick = onPrev)
+                    .semantics { contentDescription = "Earlier" }, contentAlignment = Alignment.Center) {
+                    Glyph(R.drawable.ic_chevron_right, p.accent, 20.dp, modifier = Modifier.rotate(180f))
+                }
+                if (canNext) Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClickLabel = "Later", onClick = onNext)
+                    .semantics { contentDescription = "Later" }, contentAlignment = Alignment.Center) {
+                    Glyph(R.drawable.ic_chevron_right, p.accent, 20.dp)
                 }
             }
             androidx.compose.foundation.layout.BoxWithConstraints(Modifier.weight(1f).height(16.dp)) {
@@ -356,6 +405,27 @@ private fun Lanes(model: Model, spans: List<Span>, scene: FrontScene, from: Long
                 }
             }
         }
+        selected?.let { iv ->
+            val s = model.subject(iv.type, iv.id)
+            val layer = scene.all.firstOrNull { it.id == iv.layer }
+            val endAt = iv.end ?: now
+            val dur = FrontingDisplay.duration((endAt - iv.start).coerceAtLeast(0L))
+            val endLabel = if (iv.end == null) "now" else timeFmt.format(Date(endAt))
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Avatar(s?.glyph ?: "·", s?.color ?: "#A09184", 26.dp, avatarBlob = s?.avatarBlob, ring = false)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(s?.name ?: "Someone", color = p.ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (layer != null) LayerTag(layer.name, layerInk(layer.style, parseHex(layer.color), p), fontSize = 10)
+                    }
+                    Text("${timeFmt.format(Date(iv.start))} – $endLabel · $dur", color = p.ink2, fontSize = 12.sp)
+                    iv.note?.takeIf { it.isNotBlank() }?.let { Text(it, color = p.ink3, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                }
+                Box(Modifier.size(32.dp).clip(CircleShape).clickable(onClickLabel = "Close detail") { selected = null },
+                    contentAlignment = Alignment.Center) { Glyph(R.drawable.ic_close, p.ink3, 14.dp) }
+            }
+        }
         if (who.isEmpty()) Text("No one was here in this time.", color = p.ink3, fontSize = 13.sp)
         who.forEach { (key, mine) ->
             val s = model.subject(key.first, key.second)
@@ -365,9 +435,21 @@ private fun Lanes(model: Model, spans: List<Span>, scene: FrontScene, from: Long
                     Text(s?.name ?: "Someone", color = p.ink, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 }
                 val tone = tonesOf(s?.color ?: "#A09184").ring
-                Canvas(Modifier.weight(1f).height(22.dp)) {
+                val totalSpan = (end - start).toFloat().coerceAtLeast(1f)
+                Canvas(Modifier.weight(1f).height(24.dp).pointerInput(mine, start, end, now) {
+                    detectTapGestures { tap ->
+                        val frac = (tap.x / size.width).coerceIn(0f, 1f)
+                        val tappedAt = start + (frac * totalSpan).toLong()
+                        val hit = mine.firstOrNull { iv -> tappedAt in maxOf(iv.start, start)..minOf(iv.end ?: now, end) }
+                            ?: mine.minByOrNull { iv ->
+                                val mid = (maxOf(iv.start, start) + minOf(iv.end ?: now, end)) / 2
+                                kotlin.math.abs(mid - tappedAt)
+                            }
+                        selected = if (hit == selected) null else hit
+                    }
+                }) {
                     drawRoundRect(p.surface2, cornerRadius = CornerRadius(4.dp.toPx()))
-                    val span = (end - start).toFloat()
+                    val span = totalSpan
                     mine.forEach { iv ->
                         val x0 = ((maxOf(iv.start, start) - start) / span * size.width).coerceIn(0f, size.width)
                         val x1 = ((minOf(iv.end ?: now, end) - start) / span * size.width).coerceIn(0f, size.width)
@@ -381,6 +463,7 @@ private fun Lanes(model: Model, spans: List<Span>, scene: FrontScene, from: Long
                             FrontingDisplay.Style.Faint -> drawRoundRect(tone, Offset(x0 + 1, 1f), Size(w - 2, size.height - 2), r,
                                 style = Stroke(1.2.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx()))))
                         }
+                        if (selected == iv) drawRoundRect(p.ink, Offset(x0, 0f), Size(w, size.height), r, style = Stroke(1.5.dp.toPx()))
                     }
                     if (now in start..end) {
                         val x = (now - start) / span * size.width
@@ -389,8 +472,14 @@ private fun Lanes(model: Model, spans: List<Span>, scene: FrontScene, from: Long
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally)) {
-            scene.all.filter { !it.separate }.take(3).forEach { l ->
+        if (allWho.size > 12) {
+            Text(if (showAllMembers) "Show fewer members" else "Show all ${allWho.size} members",
+                color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { showAllMembers = !showAllMembers }.padding(horizontal = 6.dp, vertical = 4.dp))
+        }
+        FlowRow(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            scene.all.filter { !it.separate }.forEach { l ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     val ink = layerInk(l.style, null, p)
                     Box(Modifier.size(14.dp, 10.dp).clip(RoundedCornerShape(3.dp)).background(when (l.style) {

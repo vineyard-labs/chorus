@@ -1,10 +1,13 @@
 package garden.vayne.chorus.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,10 +32,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,7 +46,6 @@ import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.NamedHistory
 import garden.vayne.chorus.data.Subject
 import garden.vayne.chorus.data.memberName
-import garden.vayne.chorus.designsystem.HankenGrotesk
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import java.text.DateFormat
@@ -60,6 +59,7 @@ import org.json.JSONObject
  * written as history only: the stretch starts at From and, unless something was already recorded
  * in between, the earlier state comes back at Until, so who's fronting now never changes.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LogPastSwitch(chorus: Chorus, model: Model, initialFront: String, history: NamedHistory?, onClose: () -> Unit) {
     val p = LocalChorusPalette.current
@@ -149,6 +149,20 @@ fun LogPastSwitch(chorus: Chorus, model: Model, initialFront: String, history: N
                 Spacer(Modifier.fillMaxWidth().height(1.dp).background(p.line))
                 PastRow(R.drawable.ic_clock, "Until", label(until)) { pick("until") }
             }
+            val lastSwitch = states.maxOfOrNull { it.first }?.takeIf { it < until }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickTimeChip("15m ago") {
+                    val t = System.currentTimeMillis() - 15 * 60_000L
+                    from = t
+                    if (until <= t) until = System.currentTimeMillis()
+                }
+                QuickTimeChip("1h ago") {
+                    val t = System.currentTimeMillis() - 3_600_000L
+                    from = t
+                    if (until <= t) until = System.currentTimeMillis()
+                }
+                if (lastSwitch != null) QuickTimeChip("Since last") { from = lastSwitch }
+            }
             SectionLabel("Who was there")
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface)) {
                 who.forEachIndexed { i, e -> androidx.compose.runtime.key(e.subjectType, e.subjectId) {
@@ -189,11 +203,9 @@ fun LogPastSwitch(chorus: Chorus, model: Model, initialFront: String, history: N
                 }
             }
             SectionLabel("Note")
-            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).background(p.surface).padding(14.dp)) {
-                if (note.isEmpty()) Text("Quiet morning, woke up early.", color = p.ink3, fontSize = 15.sp)
-                BasicTextField(note, { note = it }, textStyle = TextStyle(color = p.ink, fontSize = 15.sp, fontFamily = HankenGrotesk),
-                    cursorBrush = SolidColor(p.accent), modifier = Modifier.fillMaxWidth())
-            }
+            ChorusField(note, { note = it }, Modifier.fillMaxWidth(),
+                placeholder = { Text("Quiet morning, woke up early.") },
+                minLines = 2, maxLines = 4)
             error?.let { Text(it, color = p.danger) }
             Box(Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(14.dp)).background(if (busy) p.surface3 else p.accent)
                 .clickable(enabled = !busy, role = Role.Button) { save() }.padding(vertical = 14.dp), contentAlignment = Alignment.Center) {
@@ -202,6 +214,14 @@ fun LogPastSwitch(chorus: Chorus, model: Model, initialFront: String, history: N
             Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+@Composable
+private fun QuickTimeChip(label: String, onClick: () -> Unit) {
+    val p = LocalChorusPalette.current
+    Text(label, color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+        modifier = Modifier.clip(CircleShape).background(p.surface).border(1.dp, p.line, CircleShape)
+            .clickable(role = Role.Button, onClick = onClick).padding(horizontal = 12.dp, vertical = 6.dp))
 }
 
 @Composable

@@ -52,7 +52,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -132,6 +134,7 @@ internal class HomeRoutes(
 internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
     val p = LocalChorusPalette.current
     val ctx = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val chatRefresh = rememberDeviceChatRevision(model)
     val status by chorus.status.collectAsState()
     val live = status == Status.Live
@@ -257,9 +260,13 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
         for (m in own) MenuRow(m.shownName, selected = m.id == reader?.id, leading = { ChatAvatar(m, 32.dp) }) { readAs = false; chosenReader = m.id }
     }
 
-    fun quickTap(s: Subject) = actions.launch {
-        try { Front.tap(chorus, s, Mode.Replace, if (named != null) bodyId else null); error = null }
-        catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message }
+    var quickMode by rememberSaveable(accountId) { mutableStateOf(Mode.Replace) }
+    fun quickTap(s: Subject) {
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        actions.launch {
+            try { Front.tap(chorus, s, quickMode, if (named != null) bodyId else null); error = null }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message }
+        }
     }
 
     Box(Modifier.fillMaxSize().background(p.bg)) {
@@ -299,9 +306,15 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
                         })
                     } }
                     "quick_switch" -> {
+                        val frontingIds = entries.filter { it.subjectType == "member" }.map { it.subjectId }.toSet()
                         item(key = "quick_head") { HomeHeader("Quick switch", "Edit") { pins = true } }
                         item(key = "quick") {
-                            QuickSwitchRow(model, own, WidgetPins.read(ctx, accountId), onTap = ::quickTap, onMore = { switcher = true })
+                            QuickSwitchRow(model, own, WidgetPins.read(ctx, accountId), frontingIds, quickMode,
+                                onToggleMode = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    quickMode = if (quickMode == Mode.Replace) Mode.Add else Mode.Replace
+                                },
+                                onTap = ::quickTap, onMore = { switcher = true })
                         }
                     }
                     "waiting" -> {
@@ -381,7 +394,7 @@ private fun HomeTitleRow(reader: Member?, subtitle: String, onReader: (() -> Uni
             Spacer(Modifier.width(10.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text("Home", color = p.ink, fontSize = 18.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold)
+            Text("Home", color = p.ink, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
             Text(subtitle, color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         BarIcon(R.drawable.ic_sliders, "Home sections", p.ink, onClick = onSections)
@@ -453,6 +466,17 @@ private fun FrontingNowCard(model: Model, scene: FrontScene, entries: List<Entry
                     FrontSwap(model, scene.frontId, entries, e) { x -> model.subject(x.subjectType, x.subjectId)?.let(onFace) }
                 }
             }
+            if (here.size > 12) {
+                val extra = here.size - 12
+                Column(Modifier.width(64.dp).clip(RoundedCornerShape(12.dp)).clickable(onClickLabel = "See $extra more fronting", onClick = onSwitch)
+                    .semantics { contentDescription = "$extra more fronting" }, horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.size(64.dp).clip(CircleShape).background(p.surface2).border(1.dp, p.line, CircleShape),
+                        contentAlignment = Alignment.Center) {
+                        Text("+$extra", color = p.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text("more", color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp))
+                }
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             HomeButton("Switch", R.drawable.ic_switch_arrows, p.accent, p.onAccent, Modifier.weight(1f), onSwitch)
@@ -494,30 +518,62 @@ private fun PresenceFace(s: Subject, layer: SceneLayer, onClick: () -> Unit) {
 /** F0.1 (b): one tap switches to someone; holding one, or Everyone, opens the whole switch sheet. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun QuickSwitchRow(model: Model, own: List<Member>, pins: List<String>, onTap: (Subject) -> Unit, onMore: () -> Unit) {
+private fun QuickSwitchRow(model: Model, own: List<Member>, pins: List<String>, frontingIds: Set<String>, mode: Mode,
+    onToggleMode: () -> Unit, onTap: (Subject) -> Unit, onMore: () -> Unit) {
     val p = LocalChorusPalette.current
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)) {
-        val fit = ((maxWidth + 6.dp) / 62.dp).toInt().coerceAtLeast(2) - 1
-        val ids = HomeDashboard.quickSwitch(own.map { it.id }, pins, model.recents(40), fit)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (id in ids) model.subject("member", id)?.let { s ->
-                QuickFace(s.name, { Avatar(s.glyph, s.color, 40.dp, avatarBlob = s.avatarBlob, ring = false) },
-                    Modifier.combinedClickable(onClickLabel = "Switch to ${s.name}", onLongClickLabel = "Switch…", onLongClick = onMore) { onTap(s) })
+    val cofront = mode == Mode.Add
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.clip(CircleShape).background(if (cofront) p.accentSoft else p.surface2)
+                .border(1.dp, if (cofront) p.accent else p.line, CircleShape)
+                .clickable(role = Role.Button, onClickLabel = "Switch quick-tap mode", onClick = onToggleMode)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Glyph(if (cofront) R.drawable.ic_plus else R.drawable.ic_switch_arrows, if (cofront) p.accent else p.ink2, 12.dp)
+                Text(if (cofront) "Co-front" else "Replace", color = if (cofront) p.accent else p.ink2, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
-            QuickFace("Everyone", {
-                Box(Modifier.size(40.dp).background(p.surface2, CircleShape), contentAlignment = Alignment.Center) { Glyph(R.drawable.ic_users, p.ink2, 20.dp) }
-            }, Modifier.clickable(onClickLabel = "Switch…", onClick = onMore), muted = true)
+            Text(if (cofront) "Tap adds to front" else "Tap replaces front", color = p.ink3, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val fit = ((maxWidth + 6.dp) / 62.dp).toInt().coerceAtLeast(2) - 1
+            val ids = HomeDashboard.quickSwitch(own.map { it.id }, pins, model.recents(40), fit)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (id in ids) model.subject("member", id)?.let { s ->
+                    val isFronting = id in frontingIds
+                    QuickFace(s.name, {
+                        Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                            Box(if (isFronting) Modifier.size(44.dp).clip(CircleShape).border(2.dp, p.accent, CircleShape) else Modifier.size(44.dp),
+                                contentAlignment = Alignment.Center) {
+                                Avatar(s.glyph, s.color, if (isFronting) 36.dp else 40.dp, avatarBlob = s.avatarBlob, ring = false)
+                            }
+                            if (isFronting) Box(Modifier.align(Alignment.BottomEnd).size(12.dp).clip(CircleShape).background(p.accent).border(1.5.dp, p.bg, CircleShape))
+                        }
+                    },
+                        Modifier.combinedClickable(
+                            onClickLabel = if (cofront) "Add ${s.name} to front" else "Switch to ${s.name}",
+                            onLongClickLabel = "Switch…",
+                            onLongClick = onMore
+                        ) { onTap(s) },
+                        active = isFronting)
+                }
+                QuickFace("Everyone", {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(40.dp).background(p.surface2, CircleShape), contentAlignment = Alignment.Center) { Glyph(R.drawable.ic_users, p.ink2, 20.dp) }
+                    }
+                }, Modifier.clickable(onClickLabel = "Switch…", onClick = onMore), muted = true)
+            }
         }
     }
 }
 
 @Composable
-private fun QuickFace(name: String, face: @Composable () -> Unit, modifier: Modifier, muted: Boolean = false) {
+private fun QuickFace(name: String, face: @Composable () -> Unit, modifier: Modifier, muted: Boolean = false, active: Boolean = false) {
     val p = LocalChorusPalette.current
     Column(Modifier.width(56.dp).clip(RoundedCornerShape(12.dp)).then(modifier).padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         face()
-        Text(name, color = if (muted) p.ink3 else p.ink2, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        Text(name, color = when { active -> p.accent; muted -> p.ink3; else -> p.ink2 }, fontSize = 11.sp, lineHeight = 14.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center)
     }
 }

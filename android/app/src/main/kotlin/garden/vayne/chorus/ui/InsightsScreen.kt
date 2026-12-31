@@ -3,19 +3,26 @@ package garden.vayne.chorus.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -38,6 +45,7 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import java.time.Instant
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +71,7 @@ internal fun InsightsScreen(chorus: Chorus, model: Model, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val actions = rememberCoroutineScope()
     var range by rememberSaveable { mutableStateOf(InsightRange.Week) }
+    var periodOffset by rememberSaveable { mutableIntStateOf(0) }
     var selectedFront by rememberSaveable { mutableStateOf("") }
     var layerId by rememberSaveable { mutableStateOf("front") }
     var own by rememberSaveable { mutableStateOf(false) }
@@ -102,21 +111,35 @@ internal fun InsightsScreen(chorus: Chorus, model: Model, onClose: () -> Unit) {
         }
     }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
-    val calculationRequest = remember(history, layerId, own, range, now, model.systemZone,
+    val zone = remember(model.systemZone) {
+        runCatching { ZoneId.of(model.systemZone ?: ZoneId.systemDefault().id) }.getOrElse { ZoneId.systemDefault() }
+    }
+    val periodEnd = remember(now, periodOffset, range, zone) {
+        if (periodOffset == 0) now
+        else Instant.ofEpochMilli(now).atZone(zone).minusDays(periodOffset.toLong() * range.days).toInstant().toEpochMilli()
+    }
+    val periodLabel = remember(periodEnd, periodOffset, range, zone) {
+        if (periodOffset == 0) "This ${range.noun}"
+        else {
+            val endDate = Instant.ofEpochMilli(periodEnd).atZone(zone).toLocalDate()
+            val startDate = endDate.minusDays(range.days.toLong() - 1)
+            val fmt = DateTimeFormatter.ofPattern(if (range == InsightRange.Year) "MMM yyyy" else "d MMM", Locale.getDefault())
+            "${startDate.format(fmt)} – ${endDate.format(fmt)}"
+        }
+    }
+    val calculationRequest = remember(history, layerId, own, range, periodEnd, model.systemZone,
         if (configured) null else model.frontIntervals, if (configured) null else model.switches, model.lineage) { Any() }
     val calculation by key(calculationRequest) { produceState<Result<InsightsSnapshot>?>(null) {
         if (!configured || history != null) value = withContext(Dispatchers.Default) {
-            runCatching { InsightsData.snapshot(model, range.days, now, history = history, layerId = layerId, own = own) }
+            runCatching { InsightsData.snapshot(model, range.days, periodEnd, history = history, layerId = layerId, own = own) }
         }
     } }
     val data = calculation?.getOrNull()
+    val membersById = remember(model.members) { model.members.associateBy { it.id } }
     val names = remember(model.members) { model.members.associate { it.id to it.shownName } }
     val colors = remember(model.members) { model.members.associate { member ->
         member.id to runCatching { Color(android.graphics.Color.parseColor(member.color)) }.getOrDefault(Color(0xFFA09184))
     } }
-    val zone = remember(model.systemZone) {
-        runCatching { ZoneId.of(model.systemZone ?: ZoneId.systemDefault().id) }.getOrElse { ZoneId.systemDefault() }
-    }
     val tables = remember(data, names, configured, front, layerId, own) { data?.let { tables(it, names, configured, front, layerId, own) } }
     fun download(t: InsightTable) { csvPending = t.csv(); saveCsv.launch(t.filename) }
 
@@ -130,7 +153,40 @@ internal fun InsightsScreen(chorus: Chorus, model: Model, onClose: () -> Unit) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item(key = "range") {
-                Segmented(InsightRange.entries.map { it.label }, range.ordinal, accent = true) { range = InsightRange.entries[it] }
+                Segmented(InsightRange.entries.map { it.label }, range.ordinal, accent = true) {
+                    range = InsightRange.entries[it]
+                    periodOffset = 0
+                }
+            }
+            item(key = "period") {
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(cardColor()).padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(44.dp).clip(CircleShape).clickable(role = Role.Button, onClickLabel = "Previous ${range.noun}") { periodOffset++ }
+                        .semantics { contentDescription = "Previous ${range.noun}" }, contentAlignment = Alignment.Center) {
+                        Glyph(R.drawable.ic_chevron_right, p.accent, 20.dp, modifier = Modifier.rotate(180f))
+                    }
+                    Text(periodLabel, color = p.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
+                    val canNext = periodOffset > 0
+                    Box(Modifier.size(44.dp).clip(CircleShape)
+                        .clickable(enabled = canNext, role = Role.Button, onClickLabel = "Next ${range.noun}") {
+                            periodOffset = (periodOffset - 1).coerceAtLeast(0)
+                        }.semantics { contentDescription = "Next ${range.noun}" }, contentAlignment = Alignment.Center) {
+                        Glyph(R.drawable.ic_chevron_right, if (canNext) p.accent else p.ink3.copy(alpha = .4f), 20.dp)
+                    }
+                }
+            }
+            if (configured && (fronts.size > 1 || layers.size > 1)) item(key = "scope_chips") {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (fronts.size > 1) {
+                        val label = fronts.find { it.first == front }?.second ?: front
+                        FilterChipPill("Front: $label") { choosing = "front" }
+                    }
+                    if (layers.size > 1) {
+                        val label = layers.find { it.first == layerId }?.second ?: layerId
+                        FilterChipPill("Layer: $label") { choosing = "layer" }
+                    }
+                }
             }
             exportError?.let { item(key = "error") { Text(it, color = p.danger, fontSize = 14.sp) } }
             when {
@@ -140,10 +196,15 @@ internal fun InsightsScreen(chorus: Chorus, model: Model, onClose: () -> Unit) {
                 calculation?.isFailure == true -> item(key = "failed") {
                     Text(calculation?.exceptionOrNull()?.message ?: "Could not calculate insights.", color = p.danger, fontSize = 14.sp)
                 }
-                data == null -> item(key = "loading") { Box(Modifier.fillMaxWidth().height(320.dp)) }
+                data == null -> item(key = "loading") {
+                    Box(Modifier.fillMaxWidth().height(320.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = p.accent, trackColor = p.surface3, modifier = Modifier.size(32.dp), strokeWidth = 3.dp)
+                    }
+                }
                 else -> {
                     item(key = "stats") { StatTiles(data, range, names) }
                     item(key = "chart") { FrontChart(data, range, zone, names, colors) }
+                    item(key = "breakdown") { MemberBreakdownCard(data, membersById, names, colors) }
                     item(key = "buttons") {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             InsightButton("View data", R.drawable.ic_format_list_ul, Modifier.weight(1f)) { table = tables?.first() }
@@ -207,7 +268,54 @@ private fun StatTile(label: String, value: String, line: String?, modifier: Modi
     }
 }
 
-/** Front time as stacked columns in member colours, labels under them and a legend (F9.1). */
+@Composable
+private fun FilterChipPill(text: String, onClick: () -> Unit) {
+    val p = LocalChorusPalette.current
+    Row(Modifier.clip(CircleShape).background(p.surface).border(1.dp, p.line, CircleShape)
+        .clickable(role = Role.Button, onClick = onClick).padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(text, color = p.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Glyph(R.drawable.ic_chevron_down, p.ink3, 14.dp)
+    }
+}
+
+/** Ranked member breakdown with avatar, horizontal progress bar, exact hours and % share. */
+@Composable
+private fun MemberBreakdownCard(data: InsightsSnapshot, members: Map<String, garden.vayne.chorus.data.Member>,
+    names: Map<String, String>, colors: Map<String, Color>) {
+    val p = LocalChorusPalette.current
+    val totals = remember(data) {
+        data.daily.groupBy { it.memberId }
+            .map { (id, rows) -> id to rows.sumOf { it.seconds } }
+            .sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
+    }
+    if (totals.isEmpty()) return
+    val maxSeconds = totals.first().second.coerceAtLeast(1L)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardColor()).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Member breakdown", color = p.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        totals.forEach { (id, seconds) ->
+            val m = members[id]
+            val hours = "%.1f h".format(Locale.ROOT, seconds / 3600.0)
+            val pct = InsightsData.share(data, id)
+            val barColor = colors[id] ?: p.accent
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Avatar(m?.glyph ?: "·", m?.color ?: "#A09184", 24.dp, avatarBlob = m?.avatarBlob, ring = false)
+                    Text(names[id] ?: "Someone", color = p.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(hours, color = p.ink2, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("$pct%", color = p.ink3, fontSize = 12.sp, modifier = Modifier.widthIn(min = 34.dp), textAlign = TextAlign.End)
+                }
+                Box(Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(p.surface3)) {
+                    Box(Modifier.fillMaxWidth((seconds.toFloat() / maxSeconds).coerceIn(0f, 1f)).fillMaxHeight().clip(CircleShape).background(barColor))
+                }
+            }
+        }
+    }
+}
+
+/** Front time as stacked columns in member colours, Y-axis ticks/gridlines, tap-to-inspect and legend (F9.1). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FrontChart(data: InsightsSnapshot, range: InsightRange, zone: ZoneId, names: Map<String, String>, colors: Map<String, Color>) {
@@ -215,22 +323,55 @@ private fun FrontChart(data: InsightsSnapshot, range: InsightRange, zone: ZoneId
     val columns = remember(data, range, zone) { InsightsData.columns(data, range, zone) }
     val order = remember(data) { InsightsData.memberOrder(data) }
     val max = columns.maxOfOrNull { it.total }?.coerceAtLeast(1) ?: 1
+    val maxHours = max / 3600.0
+    val tickTop = "%.0fh".format(Locale.ROOT, maxHours.coerceAtLeast(1.0))
+    val tickMid = "%.0fh".format(Locale.ROOT, (maxHours / 2.0).coerceAtLeast(0.5))
+    var selectedIdx by remember(data, range) { mutableStateOf<Int?>(null) }
     val title = when (range) { InsightRange.Week -> "Front time by day"; InsightRange.Month -> "Front time by week"; InsightRange.Year -> "Front time by month" }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardColor()).padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(title, color = p.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             Text("hours", color = p.ink3, fontSize = 11.sp)
         }
-        Spacer(Modifier.height(10.dp))
-        val gap = if (columns.size > 8) 4.dp else 10.dp
-        Row(Modifier.fillMaxWidth().height(140.dp), horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Bottom) {
-            columns.forEach { column -> StackedColumn(column, max, colors, Modifier.weight(1f)) }
+        selectedIdx?.let { idx -> columns.getOrNull(idx) }?.let { col ->
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(p.surface2).padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${col.label}: ${InsightsData.duration(col.total)}", color = p.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                val breakdown = col.parts.take(3).joinToString(" · ") { (id, s) -> "${names[id] ?: "Someone"} ${InsightsData.duration(s, short = true)}" }
+                if (breakdown.isNotEmpty()) Text(breakdown, color = p.ink3, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            }
         }
         Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-            columns.forEach { column ->
-                Text(column.label, color = p.ink3, fontSize = if (range == InsightRange.Month) 10.sp else 11.sp, textAlign = TextAlign.Center,
-                    maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, modifier = Modifier.weight(1f))
+        val gap = if (columns.size > 8) 4.dp else 10.dp
+        Row(Modifier.fillMaxWidth().height(140.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.width(30.dp).fillMaxHeight(), verticalArrangement = Arrangement.SpaceBetween, horizontalAlignment = Alignment.End) {
+                Text(tickTop, color = p.ink3, fontSize = 10.sp)
+                Text(tickMid, color = p.ink3, fontSize = 10.sp)
+                Text("0h", color = p.ink3, fontSize = 10.sp)
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val line = p.line
+                    drawLine(line, Offset(0f, 0f), Offset(size.width, 0f), 0.75.dp.toPx())
+                    drawLine(line, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 0.75.dp.toPx())
+                    drawLine(line, Offset(0f, size.height), Offset(size.width, size.height), 0.75.dp.toPx())
+                }
+                Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Bottom) {
+                    columns.forEachIndexed { idx, column ->
+                        StackedColumn(column, max, colors, selected = selectedIdx == idx,
+                            modifier = Modifier.weight(1f).clickable { selectedIdx = if (selectedIdx == idx) null else idx })
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth().padding(start = 36.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
+            columns.forEachIndexed { idx, column ->
+                Text(column.label, color = if (selectedIdx == idx) p.accent else p.ink3,
+                    fontSize = if (range == InsightRange.Month) 10.sp else 11.sp,
+                    fontWeight = if (selectedIdx == idx) FontWeight.SemiBold else FontWeight.Normal,
+                    textAlign = TextAlign.Center, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, modifier = Modifier.weight(1f))
             }
         }
         if (order.isNotEmpty()) {
@@ -248,10 +389,12 @@ private fun FrontChart(data: InsightsSnapshot, range: InsightRange, zone: ZoneId
 }
 
 @Composable
-private fun StackedColumn(column: InsightColumn, max: Long, colors: Map<String, Color>, modifier: Modifier) {
+private fun StackedColumn(column: InsightColumn, max: Long, colors: Map<String, Color>, selected: Boolean, modifier: Modifier) {
     val p = LocalChorusPalette.current
     val hours = "%.1f".format(Locale.ROOT, column.total / 3600.0)
-    Column(modifier.fillMaxHeight().semantics { contentDescription = "${column.label}: $hours hours" }
+    Column(modifier.fillMaxHeight().clip(RoundedCornerShape(4.dp))
+        .then(if (selected) Modifier.background(p.accentSoft.copy(alpha = 0.5f)) else Modifier)
+        .semantics { contentDescription = "${column.label}: $hours hours" }
         .padding(horizontal = 3.dp), verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.Bottom)) {
         if (column.total == 0L) Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(p.surface3))
         // largest member at the bottom, as the legend reads

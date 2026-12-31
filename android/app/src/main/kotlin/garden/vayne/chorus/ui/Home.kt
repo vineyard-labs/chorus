@@ -205,7 +205,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     rowMenu?.let { s ->
         val front = frontName(named?.fronts?.get(frontId))
         MenuDrawer(true, { rowMenu = null }, s.name) {
-            if (s.type == "member") MenuRow("Set state", R.drawable.ic_emoji) { rowMenu = null; stateFor = s }
+            if (s.type == "member") MenuRow("Set status", R.drawable.ic_emoji) { rowMenu = null; stateFor = s }
             MenuRow("Move to another layer", R.drawable.ic_switch_arrows) { rowMenu = null; placing = s }
             MenuRow("Remove from $front", R.drawable.ic_delete, danger = true) {
                 rowMenu = null
@@ -306,7 +306,9 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
                 val sizeMotion = if (rememberChorusMotion()) ChorusMotion.settle<androidx.compose.ui.unit.IntSize>() else androidx.compose.animation.core.snap()
                 Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp).animateContentSize(sizeMotion), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (view.preset == Preset.Simple) {
-                        SimpleCard(model, scene, frontSince, ::lineFor, ::took, ::open, ::options, time, swap)
+                        SimpleCard(model, scene, frontSince, ::lineFor, ::took, ::open, ::options, time, swap,
+                            frontLabel = frontName(front), onSwitch = { switcher = "" }, onLayers = { onLayers(frontId) },
+                            onHistory = { onHistory(frontId) }, onFronts = onFronts)
                         if (!display.hintDismissed) Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(16.dp)).padding(12.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Glyph(R.drawable.ic_layers, p.accent, 18.dp)
@@ -548,9 +550,11 @@ private fun OtherFrontRow(model: Model, f: NamedFront, accountId: String, onClic
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SimpleCard(model: Model, scene: FrontScene, since: Long?, line: (Entry) -> String?, took: (Entry) -> String?,
-    open: (Entry) -> Unit, options: (Entry) -> Unit, time: DateFormat, swap: @Composable (Entry) -> Unit) {
+    open: (Entry) -> Unit, options: (Entry) -> Unit, time: DateFormat, swap: @Composable (Entry) -> Unit,
+    frontLabel: String = "Front", onSwitch: () -> Unit = {}, onLayers: () -> Unit = {}, onHistory: () -> Unit = {}, onFronts: () -> Unit = {}) {
     val p = LocalChorusPalette.current
     var more by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
     val inner = scene.innermost
     val rest = scene.all.filter { it.id != inner?.id && !it.hidden }.flatMap { l -> l.entries.map { it to l } }
     Column(Modifier.fillMaxWidth().background(p.surface, RoundedCornerShape(22.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -559,6 +563,14 @@ private fun SimpleCard(model: Model, scene: FrontScene, since: Long?, line: (Ent
             Glyph(R.drawable.ic_target, p.accent, 18.dp)
             Text("${inner?.name ?: "Fronting"} now", color = p.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             since?.let { Text("since ${time.format(Date(it))}", color = p.ink3, fontSize = 12.sp) }
+            Box(Modifier.size(32.dp).clip(CircleShape).clickable { menu = true }.semantics { contentDescription = "$frontLabel options" },
+                contentAlignment = Alignment.Center) { Glyph(R.drawable.ic_more_vert, p.ink3, 20.dp) }
+            MenuDrawer(menu, { menu = false }, frontLabel, "${scene.here} here") {
+                MenuRow("Switch…", R.drawable.ic_swap) { menu = false; onSwitch() }
+                MenuRow("Layers & display", R.drawable.ic_layers) { menu = false; onLayers() }
+                MenuRow("Front history", R.drawable.ic_history) { menu = false; onHistory() }
+                MenuRow("Manage fronts", R.drawable.ic_sliders) { menu = false; onFronts() }
+            }
         }
         val fronting = inner?.entries.orEmpty()
         if (fronting.isEmpty()) Text("No one in ${inner?.name ?: "front"}", color = p.ink2, fontSize = 13.sp, modifier = Modifier.padding(8.dp))
