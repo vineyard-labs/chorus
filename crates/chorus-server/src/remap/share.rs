@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod rights;
 mod settle;
-pub use rights::{SharedName, names};
 use rights::{Live, rights};
+pub use rights::{SharedName, names};
 pub use settle::minute_pass;
 use settle::settle;
 
