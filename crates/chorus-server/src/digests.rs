@@ -344,37 +344,47 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
 }
 
 /// Whether a permission override op names a permission that a visibility predicate reads: `view`
-/// on a channel (`can_sql`), `history` on a space (the history rule). A guest's `history` on a channel (D-454)
-/// counts only in a rule that also allows `view`, so `view` finds it. Every other permission -
-/// `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside`, `invite` - is not read by
-/// `access::read` or `access::rights`'s predicates, so an override naming only those moves nothing.
+/// on a channel (`can_sql`), `view` or `history` on a space (`can_sql` and the history rule). A
+/// guest's `history` on a channel (D-454) counts only in a rule that also allows `view`, so `view`
+/// finds it. Every other permission - `send`, `react`, `thread`, `pin`, `manage`, `attach`,
+/// `poll`, `aside`, `invite` - is not read by `access::read` or `access::rights`'s predicates, so
+/// an override naming only those moves nothing.
 ///
 /// An override replaces the whole rule of its target. One that takes `view` back names it no more (a channel's
 /// `view` set to "—" again), so what any op of the same rule in the log names counts as well. That answer is the
 /// same before and after the op is projected, and in whatever order the ops of the rule arrive.
 pub(crate) fn permission_moves_visibility(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
-    let perm = match o.kind.as_str() {
-        "channel.set_permission" => "view",
-        "space.set_permission" => "history",
+    let perms: &[&str] = match o.kind.as_str() {
+        "channel.set_permission" => &["view"],
+        "space.set_permission" => &["view", "history"],
         _ => return Ok(true),
     };
     let names = |key: &str| {
         let list = o.payload.get(key).and_then(serde_json::Value::as_array);
-        list.is_some_and(|list| list.iter().any(|v| v.as_str() == Some(perm)))
+        list.is_some_and(|list| list.iter().any(|v| v.as_str().is_some_and(|s| perms.contains(&s))))
     };
     if names("allow") || names("deny") {
         return Ok(true);
     }
     let text = |key: &str| o.payload.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
-    conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(
         "SELECT EXISTS(
              SELECT 1 FROM op
               WHERE entity_id = ?1 AND kind = ?2
                 AND json_extract(payload, '$.target_type') = ?3 AND json_extract(payload, '$.target_id') = ?4
                 AND (EXISTS(SELECT 1 FROM json_each(op.payload, '$.allow') WHERE value = ?5)
                   OR EXISTS(SELECT 1 FROM json_each(op.payload, '$.deny') WHERE value = ?5)))",
-    )?
-    .query_row(params![o.entity().unwrap_or(""), o.kind, text("target_type"), text("target_id"), perm], |r| r.get(0))
+    )?;
+    for &perm in perms {
+        if stmt
+            .query_row(params![o.entity().unwrap_or(""), o.kind, text("target_type"), text("target_id"), perm], |r| {
+                r.get(0)
+            })?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether an op of a batch means the devices holding its scope must check their digest again:
@@ -403,16 +413,16 @@ pub(crate) fn scope_changing(o: &Op) -> bool {
 }
 
 /// Called after insertion but BEFORE changing projections, in the same accept savepoint.
-pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     if !visibility_changing(conn, o)? {
-        return Ok(());
+        return Ok(false);
     }
     // The witness is deliberately NOT narrowed: a snapshot's digest could be invalidated by any
     // of these ops, and discarding a draft is always safe. Only the rows are narrowed.
     change_visibility_version(conn)?;
     let n = invalidate(conn, o)?;
     metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
-    Ok(())
+    Ok(true)
 }
 
 /// The rows one visibility-changing op can actually affect, and nothing else. A dropped row is

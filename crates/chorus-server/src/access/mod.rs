@@ -19,6 +19,7 @@ pub mod export;
 pub mod identity;
 pub mod item;
 pub mod let_in;
+pub(crate) mod notices;
 pub mod notify;
 pub mod read;
 pub mod redact;

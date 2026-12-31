@@ -110,9 +110,11 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 pub fn after_insert_shifted(conn: &Connection, o: &Op, shifted: bool) -> anyhow::Result<()> {
     let rebuilding = REBUILDING.with(|r| r.get());
     let structure = if rebuilding { None } else { crate::access::chain::structure_of(conn, o)? };
-    if !rebuilding {
-        crate::digests::before_project(conn, o)?;
-    }
+    let notices = if !rebuilding && crate::digests::before_project(conn, o)? {
+        crate::access::notices::Change::start(conn, o, structure.is_some())?
+    } else {
+        None
+    };
     project_insert(conn, o, None)?;
     if !rebuilding {
         if shifted {
@@ -124,6 +126,9 @@ pub fn after_insert_shifted(conn: &Connection, o: &Op, shifted: bool) -> anyhow:
         // instead (they are derived, and the generation token changes at its end).
         crate::access::identity::after_project(conn, o)?;
         crate::digests::after_project(conn, o)?;
+        if let Some(change) = notices {
+            change.finish(conn, o.seq, o.received_at.unwrap_or_else(crate::now_ms))?;
+        }
     }
     Ok(())
 }

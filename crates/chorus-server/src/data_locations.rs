@@ -657,6 +657,14 @@ pub const TABLES: &[Table] = &[
         export: None,
     },
     Table {
+        name: "access_notice",
+        content: &[],
+        plain: &[("account_id", ACCOUNT_ID), ("channel_id", ID), ("space_id", ID), ("kind", "gone or back")],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM access_notice WHERE account_id = ?1" }]),
+        unreached: &[],
+        export: None,
+    },
+    Table {
         name: "scope_access",
         content: &[],
         plain: &[("account_id", ACCOUNT_ID), ("scope", "a scope name")],

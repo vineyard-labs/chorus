@@ -77,6 +77,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0051_purged_ledger", include_str!("../migrations/0051_purged_ledger.sql")),
     // D-454 (ACCESS §4.4). Filled from the log: [`crate::access::let_in::migrate`].
     ("0052_let_in", include_str!("../migrations/0052_let_in.sql")),
+    ("0053_access_notice", include_str!("../migrations/0053_access_notice.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.

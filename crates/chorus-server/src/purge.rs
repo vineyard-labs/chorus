@@ -314,6 +314,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     let (ids, pending) = {
         // chosen under the write lock, so nothing arriving meanwhile is missed
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let notices = crate::access::notices::Change::purge(&tx)?;
         anyhow::ensure!(!pending(&tx)?, "another purge is still finishing; retry after it clears");
         let ids = ops_for(&tx, target)?;
         if ids.is_empty() && account.is_none() {
@@ -383,6 +384,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
         project::rebuild_within_with_held(&tx, &set, PURGED, Some(&held_pre))?;
         crate::held::narrow_after_purge(&tx, crate::now_ms())?;
+        notices.finish(&tx, None, pending.at)?;
         tx.commit()?;
         (ids, pending)
     };

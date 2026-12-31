@@ -1018,6 +1018,13 @@ pub(crate) fn place_waiting_on(conn: &Connection, message_id: &str) -> rusqlite:
     Ok(())
 }
 
+/// Whether any thread channel names `message_id` as its parent. Used by `access::notices` to skip
+/// diffing `Receive` sets on ordinary messages that have no waiting thread.
+pub(crate) fn has_waiting_thread(conn: &Connection, message_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM channel WHERE parent_message_id = ?1)")?
+        .query_row([message_id], |r| r.get(0))
+}
+
 /// The structural links of the entity an op stores, as projected now: a channel's
 /// `(space_id, kind, parent_message_id)`, a message's `channel_id` (row only; a purged tombstone never
 /// changes). `None` when the op is not a channel or message write, or its row does not exist yet.
