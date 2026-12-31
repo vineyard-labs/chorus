@@ -337,22 +337,33 @@ private fun StateTile(st: CustomState, size: Dp) {
     }
 }
 
-/** Make or change a custom front: a name, a line about it and a colour; removing one keeps its history. */
+private val STATE_ICONS = listOf("🌀", "🌫️", "😶", "⚡", "💤", "🌊", "🔥", "🌙", "⭐", "🫶", "🛡️", "🎭")
+
+/** Make or change a custom front: a name, a line about it, an icon/emoji and a colour; removing one keeps its history. */
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 private fun StateDrawer(chorus: Chorus, st: CustomState?, onDismiss: () -> Unit) {
+    val p = LocalChorusPalette.current
     val scope = rememberCoroutineScope()
     var name by rememberSaveable(st?.id) { mutableStateOf(st?.name.orEmpty()) }
     var about by rememberSaveable(st?.id) { mutableStateOf(st?.description.orEmpty()) }
     var color by rememberSaveable(st?.id) { mutableStateOf(st?.color) }
+    var icon by rememberSaveable(st?.id) { mutableStateOf(st?.icon?.takeIf { it != "?" }.orEmpty()) }
     var removing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    Drawer(onDismiss, st?.name ?: "New custom front", footer = {
+    val preview = CustomState(st?.id.orEmpty(), name, about.ifBlank { null }, color, icon.ifBlank { null })
+    Drawer(onDismiss, st?.name ?: "New custom front", leading = { StateTile(preview, 40.dp) }, footer = {
         DrawerButton(if (st == null) "Add" else "Save", enabled = name.isNotBlank(), onClick = {
             val payload = JSONObject()
             if (st == null || name.trim() != st.name) payload.put("name", name.trim())
             if (about.trim() != st?.description.orEmpty()) payload.put("description", about.trim().ifEmpty { JSONObject.NULL })
             if (color != st?.color) color?.let { payload.put("color", it) }
-            if (st == null) payload.put("icon", "?")
+            val nextIcon = icon.trim()
+            if (st == null) {
+                if (nextIcon.isNotEmpty()) payload.put("icon", nextIcon)
+            } else if (nextIcon != st.icon?.takeIf { it != "?" }.orEmpty()) {
+                payload.put("icon", nextIcon.ifEmpty { JSONObject.NULL })
+            }
             chorus.send(scope, { error = it }, "Could not save that. Try again.") {
                 if (st == null) create("state.create", newId(), payload) else if (payload.length() > 0) create("state.set", st.id, payload)
                 onDismiss()
@@ -361,6 +372,22 @@ private fun StateDrawer(chorus: Chorus, st: CustomState?, onDismiss: () -> Unit)
     }) {
         ChorusField(name, { name = it.take(40) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Name") })
         ChorusField(about, { about = it.take(200) }, Modifier.fillMaxWidth(), label = { Text("Description") })
+        Text("Icon", color = p.ink3, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (emoji in STATE_ICONS) {
+                val chosen = icon == emoji
+                Box(Modifier.size(40.dp).clip(RoundedCornerShape(10.dp))
+                    .background(if (chosen) p.accentSoft else p.surface2)
+                    .border(if (chosen) 1.5.dp else 1.dp, if (chosen) p.accent else p.line, RoundedCornerShape(10.dp))
+                    .clickable(role = Role.RadioButton) { icon = if (chosen) "" else emoji }
+                    .semantics { contentDescription = "Icon $emoji${if (chosen) ", chosen" else ""}" },
+                    contentAlignment = Alignment.Center) {
+                    Text(emoji, fontSize = 18.sp)
+                }
+            }
+        }
+        ChorusField(icon, { icon = it.take(4) }, Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("Custom emoji or symbol") }, placeholder = { Text("Optional") })
         Swatches(color) { color = it }
         if (st != null) MenuRow("Remove ${st.name}", R.drawable.ic_delete, danger = true) { removing = true }
         error?.let { FormNote(it, warning = true) }

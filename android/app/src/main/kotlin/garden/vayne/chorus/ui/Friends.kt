@@ -155,6 +155,7 @@ internal fun SharedMember.subject() = Subject("member", name, name, color ?: "#A
  * from there what we share with them (F7.9), a bucket (F7.10) and their notifications (F7.12).
  * Everything about other accounts is the server's filtered view, read when the screen opens.
  */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) -> Unit, onReplyPost: (garden.vayne.chorus.data.ReplyLaunch) -> Unit,
     onFocusedRoute: (Boolean) -> Unit = {},
@@ -166,6 +167,7 @@ internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) ->
     var refresh by remember { mutableStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     // a friend's shared members (D-101), as their pages need them
     val members = remember { mutableStateMapOf<String, List<JSONObject>>() }
     // routes over the tabs, newest last: friend:<account>, share:<follow>, notify:<follow>,
@@ -191,7 +193,7 @@ internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) ->
             error = null
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { error = e.message ?: "Couldn’t load your friends." }
-        finally { loading = false }
+        finally { loading = false; refreshing = false }
     }
     fun reload() { refresh++ }
     fun act(failure: String, block: suspend () -> Unit) {
@@ -264,7 +266,13 @@ internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) ->
         if (loading && !data.loaded) LinearProgressIndicator(Modifier.fillMaxWidth())
         val now = remember(data) { System.currentTimeMillis() }
         val q = query.trim().lowercase()
-        val rows = data.rows.filter { q.isEmpty() || it.account.shownName.lowercase().contains(q) || it.account.handle.orEmpty().lowercase().contains(q) }
+        val rows = data.rows.filter { r ->
+            q.isEmpty() ||
+                r.account.shownName.lowercase().contains(q) ||
+                r.account.handle.orEmpty().lowercase().contains(q) ||
+                r.view?.entries.orEmpty().any { e -> e.name.lowercase().contains(q) }
+        }
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(refreshing, { refreshing = true; refresh++ }, Modifier.weight(1f)) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             error?.let { item(key = "error") { Text(it, color = p.danger, fontSize = 13.sp, modifier = Modifier.padding(16.dp)) } }
             when (tabs[tab]) {
@@ -284,6 +292,7 @@ internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) ->
                 "Sharing" -> sharingItems(model, data.followers, onBucket = { push("bucket:$it") }, onNewBucket = { push("bucket:") },
                     onAdvanced = { push("advanced") }, chorus = chorus)
             }
+        }
         }
     }
 

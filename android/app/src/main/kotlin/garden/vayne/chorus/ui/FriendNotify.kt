@@ -27,6 +27,7 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.util.Calendar
 import java.util.TimeZone
 
 private fun JSONObject.text(key: String) = optString(key).takeIf { has(key) && !isNull(key) && it.isNotBlank() }
@@ -140,18 +141,30 @@ internal fun FriendNotifyPage(chorus: Chorus, model: Model, f: FollowInfo, cache
         var from by remember { mutableStateOf(quiet?.first ?: "23:00") }
         var to by remember { mutableStateOf(quiet?.second ?: "08:00") }
         var hold by remember { mutableStateOf(Friends.quietHold(prefs)) }
+        var picking by remember { mutableStateOf<String?>(null) }
         val ok = Friends.CLOCK.matches(from) && Friends.CLOCK.matches(to)
         Drawer({ quietOpen = false }, "Quiet hours", footer = {
             DrawerButton("Save", { save(Friends.withQuiet(prefs, if (on) from to to else null, hold)); quietOpen = false }, enabled = !on || ok)
         }) {
             FormCard { ToggleRow("Quiet hours", on) { on = it } }
             if (on) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    ChorusField(from, { from = it.take(5) }, Modifier.weight(1f), singleLine = true, label = { Text("From (HH:MM)") }, isError = !Friends.CLOCK.matches(from))
-                    ChorusField(to, { to = it.take(5) }, Modifier.weight(1f), singleLine = true, label = { Text("Until (HH:MM)") }, isError = !Friends.CLOCK.matches(to))
+                FormCard {
+                    FormValueRow("From", from) { picking = "from" }
+                    FormDivider()
+                    FormValueRow("Until", to) { picking = "until" }
                 }
                 Segmented(listOf("Hold until morning", "Skip them"), if (hold) 0 else 1, accent = true) { hold = it == 0 }
             }
+        }
+        picking?.let { which ->
+            val (h, m) = (if (which == "from") from else to).split(':').map { it.toIntOrNull() ?: 0 }
+            val initial = Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, h); set(Calendar.MINUTE, m) }.timeInMillis
+            DateTimeDrawer(initial, { t ->
+                val c = Calendar.getInstance().apply { timeInMillis = t }
+                val text = "%02d:%02d".format(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
+                if (which == "from") from = text else to = text
+                picking = null
+            }, { picking = null }, title = if (which == "from") "From" else "Until", timeOnly = true)
         }
     }
     MenuDrawer(muteOpen, { muteOpen = false }, "Mute $name") {
@@ -164,10 +177,22 @@ internal fun FriendNotifyPage(chorus: Chorus, model: Model, f: FollowInfo, cache
     }
     if (digestOpen) {
         var at by remember { mutableStateOf(Friends.digestTime(prefs)) }
+        var picking by remember { mutableStateOf(false) }
         Drawer({ digestOpen = false }, "Daily summary at", "Your time", footer = {
             DrawerButton("Save", { save(Friends.withDigestTime(prefs, at)); digestOpen = false }, enabled = Friends.CLOCK.matches(at))
         }) {
-            ChorusField(at, { at = it.take(5) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Time (HH:MM)") }, isError = !Friends.CLOCK.matches(at))
+            FormCard {
+                FormValueRow("Time", at) { picking = true }
+            }
+        }
+        if (picking) {
+            val (h, m) = at.split(':').map { it.toIntOrNull() ?: 0 }
+            val initial = Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, h); set(Calendar.MINUTE, m) }.timeInMillis
+            DateTimeDrawer(initial, { t ->
+                val c = Calendar.getInstance().apply { timeInMillis = t }
+                at = "%02d:%02d".format(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
+                picking = false
+            }, { picking = false }, title = "Daily summary at", timeOnly = true)
         }
     }
 }

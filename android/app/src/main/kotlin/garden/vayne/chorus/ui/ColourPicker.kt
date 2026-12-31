@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.designsystem.LocalChorusPalette
@@ -85,40 +86,42 @@ internal fun ColourPicker(initial: String, onDismiss: () -> Unit, onApply: (Stri
     }
     val swatches = listOf("#42A397", "#86BFA5", "#6D9ED2", "#A58BCC", "#D08EA4", "#C0694E", "#E0B560", "#B1ACA1")
     val recent = remember { prefs.getString("recent", "").orEmpty().split(',').mapNotNull(ColourValue::normalize).distinct().take(8) }
-    Drawer(onDismiss, "Choose colour") {
-
-        run {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                // Actual identity preview, with the shared core's theme-aware contrast adaptation.
-                val tones = tonesOf(current)
-                Row(Modifier.fillMaxWidth().background(tones.tint, RoundedCornerShape(16.dp)).padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Avatar("A", current, 44.dp)
-                    Text(current, color = tones.name, style = MaterialTheme.typography.titleMedium)
-                }
-                ColourSwatches(swatches, current, ::choose)
-                if (recent.isNotEmpty()) ColourSwatches(recent, current, ::choose)
-                Box(Modifier.fillMaxWidth().height(10.dp).background(Brush.horizontalGradient(listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)), CircleShape))
-                ColourSlider("Hue", hue, 0f..360f, "${hue.roundToInt()} degrees") { hue = it; hex = ColourValue.hex(it, saturation, brightness) }
-                Box(Modifier.fillMaxWidth().height(8.dp).background(Brush.horizontalGradient(listOf(ColourValue.rgb(ColourValue.hex(hue, 0f, brightness)), ColourValue.rgb(ColourValue.hex(hue, 1f, brightness)))), CircleShape))
-                ColourSlider("Saturation", saturation, 0f..1f, "${(saturation * 100).roundToInt()} percent") { saturation = it; hex = ColourValue.hex(hue, it, brightness) }
-                ColourSlider("Brightness", brightness, 0f..1f, "${(brightness * 100).roundToInt()} percent") { brightness = it; hex = ColourValue.hex(hue, saturation, it) }
-                ChorusField(hex, { raw ->
-                    hex = raw.take(7)
-                    ColourValue.normalize(hex)?.let { choose(it) }
-                }, label = { Text("Hex colour") }, singleLine = true,
-                    isError = ColourValue.normalize(hex) == null, modifier = Modifier.fillMaxWidth())
-                Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = ColourValue.normalize(hex) != null, onClick = {
-                    prefs.edit().putString("recent", (listOf(current) + recent).distinct().take(8).joinToString(",")).apply()
-                    onApply(current)
-                }) { Text("Apply colour") }
+    Drawer(onDismiss, "Choose colour", footer = {
+        DrawerButton("Apply colour", enabled = ColourValue.normalize(hex) != null, onClick = {
+            prefs.edit().putString("recent", (listOf(current) + recent).distinct().take(8).joinToString(",")).apply()
+            onApply(current)
+        })
+    }) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Actual identity preview, with the shared core's theme-aware contrast adaptation.
+            val tones = tonesOf(current)
+            Row(Modifier.fillMaxWidth().background(tones.tint, RoundedCornerShape(16.dp)).padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Avatar("A", current, 44.dp)
+                Text(current, color = tones.name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             }
+            ColourSwatches(swatches, current, ::choose)
+            if (recent.isNotEmpty()) {
+                Text("Recent", color = p.ink3, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 4.dp))
+                ColourSwatches(recent, current, ::choose)
+            }
+            Box(Modifier.fillMaxWidth().height(10.dp).background(Brush.horizontalGradient(listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)), CircleShape))
+            ColourSlider("Hue", hue, 0f..360f, "${hue.roundToInt()} degrees") { hue = it; hex = ColourValue.hex(it, saturation, brightness) }
+            Box(Modifier.fillMaxWidth().height(8.dp).background(Brush.horizontalGradient(listOf(ColourValue.rgb(ColourValue.hex(hue, 0f, brightness)), ColourValue.rgb(ColourValue.hex(hue, 1f, brightness)))), CircleShape))
+            ColourSlider("Saturation", saturation, 0f..1f, "${(saturation * 100).roundToInt()} percent") { saturation = it; hex = ColourValue.hex(hue, it, brightness) }
+            ColourSlider("Brightness", brightness, 0f..1f, "${(brightness * 100).roundToInt()} percent") { brightness = it; hex = ColourValue.hex(hue, saturation, it) }
+            ChorusField(hex, { raw ->
+                hex = raw.take(7)
+                ColourValue.normalize(hex)?.let { choose(it) }
+            }, label = { Text("Hex colour") }, singleLine = true,
+                isError = ColourValue.normalize(hex) == null, modifier = Modifier.fillMaxWidth())
         }
     }
 }
 
 @Composable
 private fun ColourSwatches(values: List<String>, selected: String, choose: (String) -> Unit) {
+    val p = LocalChorusPalette.current
     // Four columns keep every target at least 48dp on narrow phones and large text.
     values.chunked(4).forEach { row ->
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -130,7 +133,7 @@ private fun ColourSwatches(values: List<String>, selected: String, choose: (Stri
                     role = Role.Button
                 }.clickable { choose(value) }, contentAlignment = Alignment.Center) {
                     Box(Modifier.size(34.dp).background(ColourValue.rgb(value), CircleShape)
-                        .border(if (chosen) 3.dp else 1.dp, if (chosen) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline, CircleShape))
+                        .border(if (chosen) 3.dp else 1.dp, if (chosen) p.ink else p.line, CircleShape))
                 }
             }
             repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -140,10 +143,12 @@ private fun ColourSwatches(values: List<String>, selected: String, choose: (Stri
 
 @Composable
 private fun ColourSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, spokenValue: String, change: (Float) -> Unit) {
+    val p = LocalChorusPalette.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        Text(spokenValue, style = MaterialTheme.typography.bodySmall)
+        Text(label, Modifier.weight(1f), color = p.ink, fontSize = 14.sp)
+        Text(spokenValue, color = p.ink3, fontSize = 12.sp)
     }
     Slider(value = value, onValueChange = change, valueRange = range,
+        colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent, inactiveTrackColor = p.surface3),
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics { contentDescription = label; stateDescription = spokenValue })
 }

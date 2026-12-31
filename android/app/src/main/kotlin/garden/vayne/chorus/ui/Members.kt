@@ -41,8 +41,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import garden.vayne.chorus.data.Audience
 import garden.vayne.chorus.data.Blobs
 import garden.vayne.chorus.data.Chorus
+import garden.vayne.chorus.data.Front
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.MemberDirectory
 import garden.vayne.chorus.data.dualSwaps
@@ -50,6 +52,7 @@ import garden.vayne.chorus.data.listed
 import garden.vayne.chorus.data.MemberFolder
 import garden.vayne.chorus.data.MemberListPrefs
 import garden.vayne.chorus.data.MemberOrdering
+import garden.vayne.chorus.data.Mode
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.ProfilePresentation
 import garden.vayne.chorus.data.Subsystems
@@ -58,10 +61,41 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.Locale
 
 private const val ALL = "all"
 private const val FRONTING = "fronting"
 private const val ARCHIVED = "archived"
+private const val ROLE_PREFIX = "role:"
+
+/** How the Members list is ordered; device-local pref so no wire/schema change is needed. */
+internal enum class MemberSort(val key: String, val label: String) {
+    Custom("custom", "Custom"),
+    Name("name", "A–Z"),
+    Recent("recent", "Recently fronted"),
+    Fronting("fronting", "Fronting first");
+
+    companion object {
+        fun of(key: String?): MemberSort = entries.firstOrNull { it.key == key } ?: Custom
+    }
+}
+
+/** Pure ordering helper for Members directory (Custom, A–Z, Recently fronted, Fronting first). */
+internal fun sortMembers(members: List<Member>, sort: MemberSort, fronting: Set<String>, lastFronted: Map<String, Long>): List<Member> = when (sort) {
+    MemberSort.Custom -> MemberOrdering.ordered(members)
+    MemberSort.Name -> members.sortedWith(compareBy({ it.shownName.lowercase(Locale.ROOT) }, { it.id }))
+    MemberSort.Recent -> members.sortedWith(
+        compareByDescending<Member> { if (it.id in fronting) Long.MAX_VALUE else lastFronted[it.id] ?: Long.MIN_VALUE }
+            .thenBy { it.shownName.lowercase(Locale.ROOT) }
+            .thenBy { it.id }
+    )
+    MemberSort.Fronting -> members.sortedWith(
+        compareByDescending<Member> { it.id in fronting }
+            .thenBy { it.sortKey.orEmpty() }
+            .thenBy { it.shownName.lowercase(Locale.ROOT) }
+            .thenBy { it.id }
+    )
+}
 
 /**
  * Members (UI21, Figma F4.1, F4.4): a title row with the system and a count, tabs Members ·
@@ -83,7 +117,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     var creatingGroup by rememberSaveable { mutableStateOf(false) }
     var creatingState by rememberSaveable { mutableStateOf(false) }
     var profile by rememberSaveable { mutableStateOf<String?>(null) }
-    // All · Fronting · Archived · a group (opened from the Groups rows)
+    // All · Fronting · Archived · a group id · "role:<role>"
     var filter by rememberSaveable { mutableStateOf(ALL) }
     var reordering by rememberSaveable { mutableStateOf(false) }
     var viewing by rememberSaveable { mutableStateOf(false) }
@@ -93,6 +127,8 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     var picked by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var rolesFor by rememberSaveable { mutableStateOf<String?>(null) }
     var groupsFor by rememberSaveable { mutableStateOf<String?>(null) }
+    var bulkArchive by remember { mutableStateOf(false) }
+    var bulkNotice by remember { mutableStateOf<String?>(null) }
     // posts opened from a profile, newline-separated: the last is shown; back returns to the one before
     var postTrail by rememberSaveable { mutableStateOf("") }
     val openPosts = postTrail.split('\n').filter { it.isNotEmpty() }
@@ -130,43 +166,94 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     fun file(ids: List<String>, folder: String?) = write("Could not move them. Try again.") {
         for (id in ids) if (settings.folderOf[id] != folder) chorus.create("pref.set", null, MemberListPrefs.filePayload(id, folder))
     }
+    fun addToGroup(ids: List<String>, groupId: String) = write("Could not add them to the group. Try again.") {
+        val current = model.membership[groupId].orEmpty()
+        for (id in ids) if (id !in current) chorus.create("group.add_member", groupId, JSONObject().put("member_id", id))
+    }
+    fun setVisibility(ids: List<String>, audience: Audience) = write("Could not update visibility. Try again.") {
+        val json = audience.toJson()
+        for (id in ids) chorus.create("member.set", id, JSONObject().put("visibility", json))
+    }
+    fun archiveMany(ids: List<String>, restore: Boolean) = write(if (restore) "Could not restore them. Try again." else "Could not archive them. Try again.") {
+        val op = if (restore) "member.unarchive" else "member.archive"
+        for (id in ids) chorus.create(op, id, JSONObject())
+    }
+    fun quickFront(m: Member, mode: Mode) {
+        val subject = model.subject("member", m.id) ?: return
+        scope.launch {
+            try { bulkNotice = Front.tap(chorus, subject, mode); error = null }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { error = "Could not update front. Try again." }
+        }
+    }
 
-    // folded-up folders are this device's own choice
+    // folded-up folders, grid mode and sort order are this device's own choices
     val local = remember { ctx.getSharedPreferences("chorus.members", 0) }
     var collapsed by remember { mutableStateOf(local.getStringSet("collapsed", emptySet()).orEmpty()) }
+    var gridMode by remember { mutableStateOf(local.getBoolean("grid", false)) }
+    var sortMode by remember { mutableStateOf(MemberSort.of(local.getString("sort", MemberSort.Custom.key))) }
     fun toggleCollapsed(id: String) {
         collapsed = if (id in collapsed) collapsed - id else collapsed + id
         local.edit().putStringSet("collapsed", collapsed).apply()
     }
+    fun updateGridMode(on: Boolean) {
+        gridMode = on
+        local.edit().putBoolean("grid", on).apply()
+    }
+    fun updateSortMode(next: MemberSort) {
+        sortMode = next
+        local.edit().putString("sort", next.key).apply()
+    }
 
     val account = chorus.device?.accountId
-    // a group filter whose group has gone falls back to everyone
-    if (filter != ALL && filter != FRONTING && filter != ARCHIVED && model.group(filter) == null) filter = ALL
     val archived = filter == ARCHIVED
+    val activeEligible = remember(model.members, account) { MemberOrdering.eligible(model.members, account, false) }
+    val availableRoles = remember(settings, activeEligible) {
+        val fromField = settings.roleField?.choices.orEmpty()
+        val fromRoster = activeEligible.flatMap { settings.roles(it.id) }
+        (fromField + fromRoster).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    }
+    // a group or role filter that has gone falls back to everyone
+    if (filter != ALL && filter != FRONTING && filter != ARCHIVED) {
+        val valid = if (filter.startsWith(ROLE_PREFIX)) filter.removePrefix(ROLE_PREFIX) in availableRoles else model.group(filter) != null
+        if (!valid) filter = ALL
+    }
     val fronting = remember(model.current, model.identityProjection) { MemberDirectory.frontingIds(model) }
+    val lastFronted = remember(model.frontIntervals) {
+        val map = HashMap<String, Long>()
+        for (iv in model.frontIntervals) {
+            if (iv.subjectType != "member") continue
+            val ts = iv.endAt ?: Long.MAX_VALUE
+            val prev = map[iv.subjectId]
+            if (prev == null || ts > prev) map[iv.subjectId] = ts
+        }
+        map
+    }
     // the front layer's own name for the pill ("Steering"), for those in front only
     val layers = remember(fronting, model.current, model.namedFronts, model.frontIntervals) {
         fronting.mapNotNull { id -> ProfilePresentation.frontStatus(model, id)?.let { id to it.layer } }.toMap()
     }
     val eligible = remember(model.members, account, archived) { MemberOrdering.eligible(model.members, account, archived) }
-    val filtered = when (filter) {
-        ALL, ARCHIVED -> eligible
-        FRONTING -> eligible.filter { it.id in fronting }
+    val roleFilter = filter.takeIf { it.startsWith(ROLE_PREFIX) }?.removePrefix(ROLE_PREFIX)
+    val filtered = when {
+        filter == ALL || filter == ARCHIVED -> eligible
+        filter == FRONTING -> eligible.filter { it.id in fronting }
+        roleFilter != null -> eligible.filter { settings.roles(it.id).any { r -> r.equals(roleFilter, ignoreCase = true) } }
         else -> eligible.filter { model.membership[filter]?.contains(it.id) == true }
     }
     val searched = if (query.isBlank() || tab != 0) null else filtered.mapNotNull { m ->
         fuzzy(query, listOfNotNull(m.name, m.displayName, m.pronouns, *m.sigils.toTypedArray(), *settings.roles(m.id).toTypedArray()).joinToString(" "))?.let { it to m }
     }.sortedWith(compareBy<Pair<Int, Member>> { it.first }
-        .thenBy { it.second.shownName.lowercase(java.util.Locale.ROOT) }.thenBy { it.second.id }).map { it.second }
-    // folders only for the plain list of everyone active; searches, filters and the flat view are one list
-    val foldered = !view.flat && searched == null && filter == ALL
+        .thenBy { it.second.shownName.lowercase(Locale.ROOT) }.thenBy { it.second.id }).map { it.second }
+    // folders only for the plain Custom-sorted list of everyone active; grid, sorts, searches and filters are flat
+    val foldered = !view.flat && !gridMode && sortMode == MemberSort.Custom && searched == null && filter == ALL
     // one of each dual shows, with "⇄" to the others (IDENTITY §5.4.1); a search and Select show and count everyone
     val everyone = selecting || searched != null
     val rows = MemberDirectory.shown(model, filtered, selecting)
     val counts = remember(model.members, fronting, model.duals, account, everyone) { MemberDirectory.counts(model, account, everyone) }
     val sections = if (foldered) MemberListPrefs.sections(rows, settings.folders, settings.folderOf)
         .filter { s -> s.folder != null || s.members.isNotEmpty() || settings.folders.isEmpty() }
-        else listOf(garden.vayne.chorus.data.MemberSection(null, searched ?: MemberOrdering.ordered(rows)))
+        else listOf(garden.vayne.chorus.data.MemberSection(null, searched ?: sortMembers(rows, sortMode, fronting, lastFronted)))
     val shownCount = sections.sumOf { it.members.size }
     // the status line under each name (IDENTITY §5.9); "Set status" in a row's menu works for any member, fronting or not
     val statuses = rememberStatusLines(chorus, model)
@@ -185,6 +272,13 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                 placeholder = { Text(when (tab) { 1 -> "Search groups"; 2 -> "Search custom fronts"; else -> "Search members" }) })
         }
         error?.let { Text(it, color = p.danger, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+        bulkNotice?.let { note ->
+            Row(Modifier.fillMaxWidth().background(p.accentSoft).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(note, color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                Text("Dismiss", color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { bulkNotice = null }.padding(horizontal = 8.dp, vertical = 4.dp))
+            }
+        }
         // no labelled returns out of the inline Column: the release dexer can't take them (NOTES, Android)
         if (tab == 1) GroupsTab(chorus, model, query, creatingGroup, { creatingGroup = it }, onOpen = { profile = it })
         else if (tab == 2) CustomFrontsTab(chorus, model, query, creatingState, { creatingState = it })
@@ -196,8 +290,16 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                     Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CountChip("All", counts.all, filter == ALL) { filter = ALL }
                         if (counts.fronting > 0 || filter == FRONTING) CountChip("Fronting", counts.fronting, filter == FRONTING) { filter = if (filter == FRONTING) ALL else FRONTING }
+                        for (g in model.groups) {
+                            val c = activeEligible.count { model.membership[g.id]?.contains(it.id) == true }
+                            if (c > 0 || filter == g.id) CountChip(g.name, c, filter == g.id) { filter = if (filter == g.id) ALL else g.id }
+                        }
+                        for (r in availableRoles) {
+                            val rf = ROLE_PREFIX + r
+                            val c = activeEligible.count { settings.roles(it.id).any { role -> role.equals(r, ignoreCase = true) } }
+                            if (c > 0 || filter == rf) CountChip(r, c, filter == rf) { filter = if (filter == rf) ALL else rf }
+                        }
                         if (counts.archived > 0 || archived) CountChip("Archived", counts.archived, archived) { filter = if (archived) ALL else ARCHIVED }
-                        model.group(filter)?.let { g -> CountChip(g.name, MemberDirectory.shown(model, filtered, everyone).size, true) { filter = ALL } }
                     }
                     BarIcon(R.drawable.ic_sliders, "How the list looks", p.ink2) { viewing = true }
                 }
@@ -223,7 +325,10 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                     }
                 } else if (s.members.isNotEmpty()) item(key = "label") {
                     Text(when { query.isNotBlank() -> "Results"; archived -> "Archived"; filter == FRONTING -> "Fronting"
-                        else -> model.group(filter)?.let(model::groupPath) ?: "All members" },
+                        roleFilter != null -> roleFilter
+                        filter != ALL -> model.group(filter)?.let(model::groupPath) ?: "Filtered"
+                        sortMode != MemberSort.Custom -> sortMode.label
+                        else -> "All members" },
                         color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp))
                 }
@@ -231,18 +336,46 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                 if (folder != null && s.members.isEmpty()) item(key = "empty:${folder.id}") {
                     Text("Empty", color = p.ink3, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 }
-                items(s.members, key = { it.id }) { m ->
-                    // opening a folder fades its members in; moving one glides it
-                    Box(Modifier.animateItem(fadeInSpec = if (motion) ChorusMotion.tween(true) else null,
-                        placementSpec = if (motion) ChorusMotion.settle() else null,
-                        fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)) {
-                    MemberRow(chorus, model, m, layers[m.id], statuses[m.id], onStatus = { statusFor = m.id },
-                        selecting = selecting, picked = m.id in picked, foldered = foldered,
-                        onOpen = { if (selecting) picked = if (m.id in picked) picked - m.id else picked + m.id else profile = m.id },
-                        onMove = { file(listOf(m.id), it) }, onNewFolder = { newFolderFor = listOf(m.id) },
-                        onRoles = { rolesFor = m.id }, onGroups = { groupsFor = m.id }, onSelect = { selecting = true; picked = listOf(m.id) },
-                        onProfile = { profile = it },
-                        onRestore = { write("Could not restore ${m.shownName}. Try again.") { chorus.create("member.unarchive", m.id, JSONObject()) } })
+                if (gridMode) {
+                    val pairs = s.members.chunked(2)
+                    items(pairs, key = { pair -> "grid:${pair.joinToString(":") { it.id }}" }) { pair ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            for (m in pair) Box(Modifier.weight(1f)) {
+                                MemberGridCard(chorus, model, m, layers[m.id], statuses[m.id],
+                                    inFront = m.id in fronting,
+                                    onStatus = { statusFor = m.id },
+                                    selecting = selecting, picked = m.id in picked, foldered = foldered,
+                                    onOpen = { if (selecting) picked = if (m.id in picked) picked - m.id else picked + m.id else profile = m.id },
+                                    onSwitchIn = { quickFront(m, Mode.Replace) },
+                                    onCoFront = { quickFront(m, Mode.Add) },
+                                    onRemoveFront = { quickFront(m, Mode.Remove) },
+                                    onMove = { file(listOf(m.id), it) }, onNewFolder = { newFolderFor = listOf(m.id) },
+                                    onRoles = { rolesFor = m.id }, onGroups = { groupsFor = m.id },
+                                    onSelect = { selecting = true; picked = listOf(m.id) },
+                                    onRestore = { write("Could not restore ${m.shownName}. Try again.") { chorus.create("member.unarchive", m.id, JSONObject()) } })
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                } else {
+                    items(s.members, key = { it.id }) { m ->
+                        // opening a folder fades its members in; moving one glides it
+                        Box(Modifier.animateItem(fadeInSpec = if (motion) ChorusMotion.tween(true) else null,
+                            placementSpec = if (motion) ChorusMotion.settle() else null,
+                            fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)) {
+                        MemberRow(chorus, model, m, layers[m.id], statuses[m.id],
+                            inFront = m.id in fronting,
+                            onStatus = { statusFor = m.id },
+                            selecting = selecting, picked = m.id in picked, foldered = foldered,
+                            onOpen = { if (selecting) picked = if (m.id in picked) picked - m.id else picked + m.id else profile = m.id },
+                            onSwitchIn = { quickFront(m, Mode.Replace) },
+                            onCoFront = { quickFront(m, Mode.Add) },
+                            onRemoveFront = { quickFront(m, Mode.Remove) },
+                            onMove = { file(listOf(m.id), it) }, onNewFolder = { newFolderFor = listOf(m.id) },
+                            onRoles = { rolesFor = m.id }, onGroups = { groupsFor = m.id }, onSelect = { selecting = true; picked = listOf(m.id) },
+                            onProfile = { profile = it },
+                            onRestore = { write("Could not restore ${m.shownName}. Try again.") { chorus.create("member.unarchive", m.id, JSONObject()) } })
+                        }
                     }
                 }
             }
@@ -264,26 +397,74 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                         "${counts.archived} ${if (counts.archived == 1) "member" else "members"}", null) { filter = ARCHIVED }
                 }
             }
-            item { Spacer(Modifier.height(if (selecting) 96.dp else 24.dp)) }
+            item { Spacer(Modifier.height(if (selecting) 112.dp else 24.dp)) }
         }
-        if (selecting) Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp).clip(RoundedCornerShape(16.dp)).background(p.surface2)
-            .heightIn(min = 56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            BarIcon(R.drawable.ic_close, "Stop selecting", p.ink) { selecting = false; picked = emptyList() }
-            Text("${picked.size} selected", color = p.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        if (selecting) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp).clip(RoundedCornerShape(16.dp)).background(p.surface2)
+            .padding(horizontal = 8.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                BarIcon(R.drawable.ic_close, "Stop selecting", p.ink) { selecting = false; picked = emptyList() }
+                Text("${picked.size} selected", color = p.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            }
             var moving by remember { mutableStateOf(false) }
-            SmallButton("Move", primary = true, icon = R.drawable.ic_folder, enabled = picked.isNotEmpty()) { moving = true }
+            var grouping by remember { mutableStateOf(false) }
+            var visibilityOpen by remember { mutableStateOf(false) }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (foldered) SmallButton("Move", primary = true, icon = R.drawable.ic_folder, enabled = picked.isNotEmpty()) { moving = true }
+                if (!model.isPerson) SmallButton("Group", primary = !foldered, icon = R.drawable.ic_users, enabled = picked.isNotEmpty()) { grouping = true }
+                SmallButton("Visibility", icon = R.drawable.ic_shield, enabled = picked.isNotEmpty()) { visibilityOpen = true }
+                if (!model.isPerson) SmallButton(if (archived) "Restore" else "Archive", icon = R.drawable.ic_history, enabled = picked.isNotEmpty()) { bulkArchive = true }
+            }
             FolderMenu(moving, settings.folders, null, onDismiss = { moving = false }, onMove = {
                 file(picked, it); moving = false; selecting = false; picked = emptyList()
             }, onNewFolder = { moving = false; newFolderFor = picked })
+            MenuDrawer(grouping, { grouping = false }, "Add to group", "${picked.size} selected") {
+                if (model.groups.isEmpty()) Text("No groups yet. Create one in the Groups tab.", color = p.ink3, fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                for (g in model.groups) MenuRow(model.groupPath(g), R.drawable.ic_users) {
+                    addToGroup(picked, g.id); grouping = false; selecting = false; picked = emptyList()
+                }
+            }
+            MenuDrawer(visibilityOpen, { visibilityOpen = false }, "Set visibility", "${picked.size} selected") {
+                MenuRow(if (model.isPerson) "Only me" else "Only us", R.drawable.ic_lock) {
+                    setVisibility(picked, Audience.PRIVATE); visibilityOpen = false; selecting = false; picked = emptyList()
+                }
+                for (b in model.privacyBuckets) MenuRow(b.name, leading = { BucketTile(b.icon, b.color, 22.dp) }) {
+                    setVisibility(picked, Audience("buckets", listOf(b.id))); visibilityOpen = false; selecting = false; picked = emptyList()
+                }
+                MenuRow("Friends", R.drawable.ic_users) {
+                    setVisibility(picked, Audience("friends")); visibilityOpen = false; selecting = false; picked = emptyList()
+                }
+                MenuRow("Everyone here", R.drawable.ic_globe) {
+                    setVisibility(picked, Audience("server")); visibilityOpen = false; selecting = false; picked = emptyList()
+                }
+            }
         }
         }
     }
 
-    if (viewing) MembersViewDrawer(chorus, model, onError = { error = it }, onNewFolder = { newFolderFor = emptyList() },
-        onSelect = if (foldered) ({ viewing = false; selecting = true; picked = emptyList() }) else null,
+    if (viewing) MembersViewDrawer(chorus, model, gridMode = gridMode, onGridMode = ::updateGridMode,
+        sortMode = sortMode, onSortMode = ::updateSortMode,
+        onError = { error = it }, onNewFolder = { newFolderFor = emptyList() },
+        onSelect = { viewing = false; selecting = true; picked = emptyList() },
         onReorder = if (MemberOrdering.eligible(model.members, account, false).size > 1) ({ viewing = false; reordering = true }) else null,
         onRemap = { viewing = false; remapping = true },
         onImport = { viewing = false; importing = true }) { viewing = false }
+    if (bulkArchive) ConfirmDrawer(
+        if (archived) "Restore ${picked.size} ${if (picked.size == 1) "member" else "members"}?"
+        else "Archive ${picked.size} ${if (picked.size == 1) "member" else "members"}?",
+        if (archived) "They return to the switcher and member list."
+        else "They stay in your history, chats and posts, and can be restored any time.",
+        if (archived) "Restore" else "Archive",
+        onConfirm = {
+            val ids = picked
+            bulkArchive = false; selecting = false; picked = emptyList()
+            archiveMany(ids, restore = archived)
+        },
+        onDismiss = { bulkArchive = false },
+        danger = !archived,
+        icon = R.drawable.ic_history
+    )
     if (remapping) RemapSheet(chorus, model) { remapping = false }
     if (importing) PkImportSheet(chorus) { importing = false }
     statusFor?.let { id -> model.subject("member", id)?.let { MemberStatePage(chorus, model, it) { statusFor = null } } ?: run { statusFor = null } }
@@ -371,9 +552,84 @@ internal fun TileRow(tile: @Composable () -> Unit, title: String, subtitle: Stri
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
+private fun MemberGridCard(chorus: Chorus, model: Model, m: Member, layer: String?, status: String?, inFront: Boolean,
+    onStatus: () -> Unit, selecting: Boolean, picked: Boolean, foldered: Boolean,
+    onOpen: () -> Unit, onSwitchIn: () -> Unit, onCoFront: () -> Unit, onRemoveFront: () -> Unit,
+    onMove: (String?) -> Unit, onNewFolder: () -> Unit, onRoles: () -> Unit, onGroups: () -> Unit,
+    onSelect: () -> Unit, onRestore: () -> Unit) {
+    val p = LocalChorusPalette.current
+    val settings = model.memberList
+    val tones = tonesOf(m.color)
+    var menu by remember { mutableStateOf(false) }
+    val bannerHash = m.bannerBlob
+    val ctx = LocalContext.current
+    val dev = chorus.device
+    val banner by produceState<android.graphics.Bitmap?>(null, bannerHash, dev?.session) {
+        value = bannerHash?.let { hash ->
+            withContext(Dispatchers.IO) { runCatching { Blobs.image(ctx, hash, dev, kind = "profile", maxPx = 600, maxBytes = 10L * 1024 * 1024) }.getOrNull() }
+        }
+    }
+    Box {
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .background(if (picked) p.accentSoft else p.surface)
+            .border(1.dp, if (picked) p.accent else if (inFront) p.accent.copy(alpha = 0.45f) else p.line, RoundedCornerShape(16.dp))
+            .combinedClickable(onClick = onOpen, onLongClick = { if (!selecting) menu = true })) {
+            Box(Modifier.fillMaxWidth().height(76.dp)) {
+                Box(Modifier.fillMaxWidth().height(54.dp).background(tones.tint)) {
+                    banner?.let { bmp ->
+                        Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color.Transparent, 1f to p.surface.copy(alpha = 0.45f))))
+                    }
+                    if (selecting) Box(Modifier.align(Alignment.TopStart).padding(8.dp)) { CheckMark(picked) }
+                    layer?.let { Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) { StatePill(it) } }
+                }
+                Box(Modifier.align(Alignment.BottomStart).padding(start = 12.dp)) {
+                    Avatar(m.glyph, m.color, 48.dp, avatarBlob = m.avatarBlob, ring = inFront)
+                }
+            }
+            Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(m.shownName, color = p.ink, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                m.pronouns?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                status?.takeIf { it.isNotBlank() }?.let {
+                    StatusLineText(it, fontSize = 12.sp)
+                }
+            }
+        }
+        MenuDrawer(menu, { menu = false }, m.shownName, m.pronouns, leading = { Avatar(m.glyph, m.color, 40.dp, avatarBlob = m.avatarBlob, ring = false) }) {
+            if (m.archived) MenuRow("Restore", R.drawable.ic_history) { menu = false; onRestore() }
+            else {
+                if (!model.isPerson) {
+                    if (inFront) MenuRow("Take out of front", R.drawable.ic_switch_arrows) { menu = false; onRemoveFront() }
+                    else {
+                        MenuRow("Switch in", R.drawable.ic_switch_arrows) { menu = false; onSwitchIn() }
+                        MenuRow("Co-front", R.drawable.ic_user_plus) { menu = false; onCoFront() }
+                    }
+                }
+                MenuRow("Set status", R.drawable.ic_emoji) { menu = false; onStatus() }
+                MenuRow("Groups", R.drawable.ic_users) { menu = false; onGroups() }
+                MenuRow("Roles", R.drawable.ic_members) { menu = false; onRoles() }
+                MenuRow("Select several", R.drawable.ic_check) { menu = false; onSelect() }
+            }
+            if (foldered) {
+                SectionLabel("Move to")
+                for (f in settings.folders) MenuRow(f.name, R.drawable.ic_folder, selected = settings.folderOf[m.id] == f.id) { menu = false; onMove(f.id) }
+                MenuRow("Not in a folder", selected = m.id !in settings.folderOf) { menu = false; onMove(null) }
+                MenuRow("New folder", R.drawable.ic_plus) { menu = false; onNewFolder() }
+            }
+        }
+    }
+}
+
+@Composable
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
-private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, status: String?, onStatus: () -> Unit, selecting: Boolean, picked: Boolean, foldered: Boolean,
-    onOpen: () -> Unit, onMove: (String?) -> Unit, onNewFolder: () -> Unit, onRoles: () -> Unit, onGroups: () -> Unit,
+private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, status: String?, inFront: Boolean, onStatus: () -> Unit, selecting: Boolean, picked: Boolean, foldered: Boolean,
+    onOpen: () -> Unit, onSwitchIn: () -> Unit, onCoFront: () -> Unit, onRemoveFront: () -> Unit,
+    onMove: (String?) -> Unit, onNewFolder: () -> Unit, onRoles: () -> Unit, onGroups: () -> Unit,
     onSelect: () -> Unit, onProfile: (String) -> Unit, onRestore: () -> Unit) {
     val p = LocalChorusPalette.current
     val settings = model.memberList
@@ -420,10 +676,17 @@ private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, s
         MenuDrawer(menu, { menu = false }, m.shownName, m.pronouns, leading = { Avatar(m.glyph, m.color, 40.dp, avatarBlob = m.avatarBlob, ring = false) }) {
             if (m.archived) MenuRow("Restore", R.drawable.ic_history) { menu = false; onRestore() }
             else {
+                if (!model.isPerson) {
+                    if (inFront) MenuRow("Take out of front", R.drawable.ic_switch_arrows) { menu = false; onRemoveFront() }
+                    else {
+                        MenuRow("Switch in", R.drawable.ic_switch_arrows) { menu = false; onSwitchIn() }
+                        MenuRow("Co-front", R.drawable.ic_user_plus) { menu = false; onCoFront() }
+                    }
+                }
                 MenuRow("Set status", R.drawable.ic_emoji) { menu = false; onStatus() }
                 MenuRow("Groups", R.drawable.ic_users) { menu = false; onGroups() }
                 MenuRow("Roles", R.drawable.ic_members) { menu = false; onRoles() }
-                if (foldered) MenuRow("Select several", R.drawable.ic_check) { menu = false; onSelect() }
+                MenuRow("Select several", R.drawable.ic_check) { menu = false; onSelect() }
             }
             if (foldered) {
                 SectionLabel("Move to")

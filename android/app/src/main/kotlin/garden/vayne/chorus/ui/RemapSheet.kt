@@ -14,8 +14,6 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import android.app.DatePickerDialog
-import android.app.TimePickerDialog
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
@@ -23,7 +21,6 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.time.Instant
 import java.time.ZoneId
 
 internal enum class RemapStep { Scope, Changes, Who, Mode, Heirs, When, Preview, Export, Confirm }
@@ -521,15 +518,9 @@ private fun LazyListScope.pickMembers(filter: MemberFilter, members: List<Member
 
 @Composable
 private fun RemapTime(label: String, value: Long, save: (Long) -> Unit) {
-    val context = LocalContext.current
     val zone = ZoneId.systemDefault()
-    val date = Instant.ofEpochMilli(value).atZone(zone)
-    FormValueRow(label, remapDate(value, true)) {
-        DatePickerDialog(context, { _, y, m, d ->
-            TimePickerDialog(context, { _, h, min ->
-                save(java.time.LocalDateTime.of(y, m + 1, d, h, min).atZone(zone).toInstant().toEpochMilli())
-            }, date.hour, date.minute, true).show()
-        }, date.year, date.monthValue - 1, date.dayOfMonth).show()
-    }
+    var picking by remember { mutableStateOf(false) }
+    FormValueRow(label, remapDate(value, true)) { picking = true }
     FormNote(zone.id)
+    if (picking) DateTimeDrawer(value, onPick = { save(it); picking = false }, onDismiss = { picking = false }, title = label)
 }

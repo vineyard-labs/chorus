@@ -162,8 +162,8 @@ internal fun FriendPage(chorus: Chorus, model: Model, data: FriendsData, account
                 PersonTabs(chorus, model, accountId, name, self, onThread, onReplyPost)
                 return@Column
             }
-            if (row.follows) AroundNowCard(name, row.view, now)
-            row.view?.let { SharedHistory(it) }
+            if (row.follows) AroundNowCard(name, row.view, now, shared, onMember)
+            row.view?.let { SharedHistory(it, shared, onMember) }
             // the members they share with us (F7.2 faces; F7.5 rows, as a person sees a system)
             if (!shared.isNullOrEmpty()) {
                 SectionLabel("Members you can see", Modifier.padding(horizontal = 12.dp)) { Text("${shared.size}", color = p.ink3, fontSize = 12.sp) }
@@ -225,9 +225,13 @@ private fun PersonAlertsButton(chorus: Chorus, accountId: String, act: (String, 
     }
 }
 
+/** Match a shared member name against the friend's visible member profiles (D-101). */
+private fun findSharedProfile(shared: List<JSONObject>?, name: String): JSONObject? =
+    shared?.firstOrNull { shownMember(it).equals(name, ignoreCase = true) || it.text("name")?.equals(name, ignoreCase = true) == true }
+
 /** F7.2 "Around now": who they show, ringed by layer, since when, and how precise their times are. */
 @Composable
-private fun AroundNowCard(name: String, view: FollowerView?, now: Long) {
+private fun AroundNowCard(name: String, view: FollowerView?, now: Long, shared: List<JSONObject>?, onMember: (String) -> Unit) {
     val p = LocalChorusPalette.current
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clip(RoundedCornerShape(16.dp)).background(p.surface).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -244,7 +248,10 @@ private fun AroundNowCard(name: String, view: FollowerView?, now: Long) {
             shown.isEmpty() -> Text(if (view.since == null) "$name share who’s around after their next switch." else "Nobody’s around right now.",
                 color = p.ink2, fontSize = 14.sp)
             else -> Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                for (m in shown) LayerFace(m)
+                for (m in shown) {
+                    val matchId = findSharedProfile(shared, m.name)?.text("id")
+                    LayerFace(m, onClick = matchId?.let { id -> { onMember(id) } })
+                }
             }
         }
         for ((front, names) in view?.fronts.orEmpty()) Text("$front: ${names.joinToString(" & ").ifBlank { "nobody right now" }}", color = p.ink2, fontSize = 13.sp)
@@ -259,10 +266,13 @@ private fun AroundNowCard(name: String, view: FollowerView?, now: Long) {
 
 /** A face ringed the way Fronting draws its layer: solid for the front, dashed for co-conscious, faint beyond. */
 @Composable
-private fun LayerFace(m: SharedMember) {
+private fun LayerFace(m: SharedMember, onClick: (() -> Unit)? = null) {
     val p = LocalChorusPalette.current
     val ring = when (m.level) { "front" -> p.accent; "cocon" -> p.accent.copy(alpha = .7f); else -> p.ink3.copy(alpha = .6f) }
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.width(72.dp)) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.width(72.dp).clip(RoundedCornerShape(12.dp))
+            .then(if (onClick != null) Modifier.clickable(onClickLabel = "Open ${m.name}", onClick = onClick) else Modifier)
+            .padding(vertical = 2.dp)) {
         Box(Modifier.size(64.dp).layerOutline(ring, 32.dp, m.level != "front", 2.dp), contentAlignment = Alignment.Center) {
             Avatar(m.glyph ?: m.name.take(1).uppercase(), m.color ?: "#A09184", 54.dp, avatarBlob = m.avatarBlob, ring = false)
         }
@@ -276,20 +286,53 @@ private fun LayerFace(m: SharedMember) {
 
 /** Their history and stats, when they share them (share_history / share_stats). */
 @Composable
-private fun SharedHistory(view: FollowerView) {
+private fun SharedHistory(view: FollowerView, shared: List<JSONObject>?, onMember: (String) -> Unit) {
     val p = LocalChorusPalette.current
     val stats = view.stats?.members?.filter { it.second > 0 }.orEmpty()
     val history = view.history?.drop(1).orEmpty()
     if (stats.isEmpty() && history.isEmpty()) return
     var open by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (stats.isNotEmpty()) Text("Most often, last ${view.stats!!.days} days: " + stats.joinToString(" · ") { "${it.first} ${it.second}%" },
-            color = p.ink2, fontSize = 13.sp)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (stats.isNotEmpty()) {
+            val maxPct = stats.maxOf { it.second }.coerceAtLeast(1)
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Most often · last ${view.stats!!.days} days", color = p.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                for ((memberName, pct) in stats) {
+                    val profile = findSharedProfile(shared, memberName)
+                    val color = profile?.text("color") ?: "#A09184"
+                    val glyph = profile?.text("sigil") ?: memberName.take(1).uppercase()
+                    val avatarBlob = profile?.text("avatar_blob")
+                    val id = profile?.text("id")
+                    val barColor = tonesOf(color).ring
+                    val fraction = (pct.toFloat() / maxPct.toFloat()).coerceIn(0.04f, 1f)
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .then(if (id != null) Modifier.clickable(onClickLabel = "Open $memberName") { onMember(id) } else Modifier)
+                        .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Avatar(glyph, color, 28.dp, avatarBlob = avatarBlob, ring = false)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(memberName, color = p.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text("$pct%", color = p.ink2, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Box(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(p.surface2)) {
+                                Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(CircleShape).background(barColor))
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (history.isNotEmpty()) {
-            Text(if (open) "Hide earlier fronts" else "Earlier fronts (${history.size})", color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.Medium,
-                modifier = Modifier.clickable { open = !open }.padding(vertical = 6.dp))
-            if (open) for (h in history) Text(h.names.joinToString(" & ").ifBlank { "Nobody shared" } +
-                h.time.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(), color = p.ink3, fontSize = 13.sp)
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface).padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(if (open) "Hide earlier fronts" else "Earlier fronts (${history.size})", color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { open = !open }.padding(vertical = 2.dp))
+                if (open) for (h in history) Text(h.names.joinToString(" & ").ifBlank { "Nobody shared" } +
+                    h.time.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(), color = p.ink2, fontSize = 13.sp, lineHeight = 18.sp)
+            }
         }
     }
 }

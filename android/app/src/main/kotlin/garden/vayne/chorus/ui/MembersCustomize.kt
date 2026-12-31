@@ -27,7 +27,9 @@ import org.json.JSONObject
  * a bio line, banners, the folders themselves, and the list's less used actions.
  */
 @Composable
-internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -> Unit, onNewFolder: () -> Unit,
+internal fun MembersViewDrawer(chorus: Chorus, model: Model, gridMode: Boolean, onGridMode: (Boolean) -> Unit,
+    sortMode: MemberSort, onSortMode: (MemberSort) -> Unit,
+    onError: (String) -> Unit, onNewFolder: () -> Unit,
     onSelect: (() -> Unit)?, onReorder: (() -> Unit)?, onRemap: () -> Unit, onImport: () -> Unit, onDismiss: () -> Unit) {
     var advanced by remember { mutableStateOf(false) }
     var relationships by remember { mutableStateOf(false) }
@@ -42,11 +44,20 @@ internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -
     fun setView(v: garden.vayne.chorus.data.MembersView) = send("pref.set", null, MemberListPrefs.viewPayload(v))
     var choosingPills by remember { mutableStateOf(false) }
     var choosingField by remember { mutableStateOf(false) }
+    var choosingSort by remember { mutableStateOf(false) }
     var folders by remember { mutableStateOf(false) }
     val pillLabels = listOf("off" to "Off", "first" to "First only", "all" to "All")
     Drawer(onDismiss, "View") {
-        Segmented(listOf("Folders", "List"), if (view.flat) 1 else 0) { setView(view.copy(flat = it == 1)) }
+        Segmented(listOf("Folders", "List", "Grid"), when { gridMode -> 2; view.flat -> 1; else -> 0 }) {
+            when (it) {
+                0 -> { onGridMode(false); setView(view.copy(flat = false)) }
+                1 -> { onGridMode(false); setView(view.copy(flat = true)) }
+                else -> { onGridMode(true); setView(view.copy(flat = true)) }
+            }
+        }
         FormCard {
+            FormValueRow("Sort", sortMode.label, R.drawable.ic_format_list_ul) { choosingSort = true }
+            FormDivider()
             FormValueRow("Roles", pillLabels.first { it.first == view.pills }.second, R.drawable.ic_members) { choosingPills = true }
             if (view.pills != "off" && settings.roleFields.isNotEmpty()) {
                 FormDivider()
@@ -68,7 +79,7 @@ internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -
             }
         }, ButtonKind.Neutral)
         Column {
-            if (!view.flat) MenuRow("Folders", R.drawable.ic_folder, subtitle = "${settings.folders.size}") { folders = true }
+            if (!view.flat && !gridMode) MenuRow("Folders", R.drawable.ic_folder, subtitle = "${settings.folders.size}") { folders = true }
             onSelect?.let { MenuRow("Select several", R.drawable.ic_check, onClick = it) }
             onReorder?.let { MenuRow("Reorder", R.drawable.ic_grip, onClick = it) }
             MenuRow("Import from PluralKit", R.drawable.ic_forward, onClick = onImport)
@@ -80,6 +91,8 @@ internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -
         MenuRow("Remap", R.drawable.ic_forward, "When members change, or become someone else", onClick = onRemap)
     }
     if (relationships) RelationshipTypesDrawer(chorus, model, advanced = true) { relationships = false }
+    ChoiceDrawer(choosingSort, "Sort", MemberSort.entries, sortMode, { it.label },
+        { choosingSort = false; onSortMode(it) }, { choosingSort = false })
     ChoiceDrawer(choosingPills, "Roles", pillLabels, pillLabels.first { it.first == view.pills }, { it.second },
         { choosingPills = false; setView(view.copy(pills = it.first)) }, { choosingPills = false })
     ChoiceDrawer(choosingField, "Roles come from", settings.roleFields, settings.roleField, { it.name },

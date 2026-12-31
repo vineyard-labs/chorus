@@ -36,6 +36,7 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Calendar
 
 /** A bucket's icon (D-115), from the shared set; an unknown one shows the default. */
 internal fun bucketIconRes(icon: String?): Int = when (BucketControls.icon(icon)) {
@@ -206,11 +207,29 @@ private fun WholeNumber(label: String, current: Long, min: Long, max: Long, enab
 
 @Composable
 private fun ClockField(label: String, current: String, enabled: Boolean, modifier: Modifier, save: (String) -> Unit) {
-    var text by remember(current) { mutableStateOf(current) }
-    val ok = Regex("([01][0-9]|2[0-3]):[0-5][0-9]").matches(text)
-    ChorusField(text, { text = it.take(5); if (Regex("([01][0-9]|2[0-3]):[0-5][0-9]").matches(text) && text != current) save(text) },
-        modifier, enabled = enabled, singleLine = true, label = { Text("$label (HH:MM)") }, isError = !ok,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+    val p = LocalChorusPalette.current
+    var picking by remember { mutableStateOf(false) }
+    val valid = Regex("([01][0-9]|2[0-3]):[0-5][0-9]").matches(current)
+    Row(modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).background(fieldFill())
+        .clickable(enabled = enabled, onClickLabel = "Choose $label") { picking = true }
+        .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(label, color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp)
+            Text(if (valid) current else "Set time", color = if (enabled) p.ink else p.ink3, fontSize = 15.sp, lineHeight = 21.sp)
+        }
+        Glyph(R.drawable.ic_clock, if (enabled) p.ink2 else p.ink3, 18.dp)
+    }
+    if (picking) {
+        val (h, m) = (if (valid) current else "00:00").split(':').map { it.toIntOrNull() ?: 0 }
+        val initial = Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, h); set(Calendar.MINUTE, m) }.timeInMillis
+        DateTimeDrawer(initial, { t ->
+            val c = Calendar.getInstance().apply { timeInMillis = t }
+            val text = "%02d:%02d".format(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
+            if (text != current) save(text)
+            picking = false
+        }, { picking = false }, title = label, timeOnly = true)
+    }
 }
 
 /**

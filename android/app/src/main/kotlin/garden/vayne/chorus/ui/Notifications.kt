@@ -49,7 +49,7 @@ internal fun inboxReader(model: Model, chosen: String?): Member? =
  * read and opens it; holding it offers more. Read marks belong to the member reading ("Read as");
  * the sliders choose what shows here. Everything listed already reached this account elsewhere.
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
     val p = LocalChorusPalette.current
@@ -58,6 +58,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
     val all by Inbox.state.collectAsState()
     val items = all?.takeIf { it.first == account }?.second.orEmpty()
     var loading by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableStateOf(0) }
     LaunchedEffect(chorus.device?.session, refresh) {
@@ -66,7 +67,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
         try { Inbox.refresh(dev, chorus.model.value); error = null }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { error = "Offline · showing saved" }
-        finally { loading = false }
+        finally { loading = false; refreshing = false }
     }
     var chosenReader by rememberSaveable { mutableStateOf<String?>(null) }
     val reader = inboxReader(model, chosenReader)
@@ -138,6 +139,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
         val today = remember(items) { java.util.Calendar.getInstance().apply {
             set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
         }.timeInMillis }
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(refreshing, { refreshing = true; refresh++ }, Modifier.weight(1f)) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             error?.let { item(key = "error") { Text(it, color = p.ink2, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(16.dp)) } }
             notice?.let { item(key = "notice") { Text(it, color = p.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(16.dp)) } }
@@ -176,6 +178,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
                         onReview = when (item.kind) { "review" -> routes.onReview; "held" -> routes.onWaiting; else -> null })
                 }
             }
+        }
         }
     }
 

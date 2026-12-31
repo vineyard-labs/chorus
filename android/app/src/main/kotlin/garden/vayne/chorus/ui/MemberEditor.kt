@@ -11,7 +11,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDatePickerState
+import java.util.Calendar
+import java.util.TimeZone
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -185,9 +191,7 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
     var customColour by remember { mutableStateOf(false) }
     var confirmArchive by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().background(p.bg).imePadding()) {
-        SubpageBar(if (baseline == null) "New member" else "Edit member", display.ifBlank { name }.ifBlank { null }, ::close) {
-            BarIcon(R.drawable.ic_check, "Save", if (busy) p.ink3 else p.accent) { if (!busy) save() }
-        }
+        SubpageBar(if (baseline == null) "New member" else "Edit member", display.ifBlank { name }.ifBlank { null }, ::close)
         (error ?: editor.error)?.let { Text(it, color = p.danger, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -224,9 +228,14 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
             RichEditorField(bioEditor, "Description", enabled = !busy, formatting = true)
 
             SectionLabel("More", Modifier.padding(top = 4.dp))
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))) {
-                if (saved != null && !model.isPerson) EditorRow("Groups", MemberDirectory.groupsOf(model, id).joinToString(", ") { model.groupPath(it) }.ifEmpty { "None" },
-                    R.drawable.ic_users, !busy) { groupsOpen = true }
+            FormCard {
+                var needsDivider = false
+                if (saved != null && !model.isPerson) {
+                    EditorRow("Groups", MemberDirectory.groupsOf(model, id).joinToString(", ") { model.groupPath(it) }.ifEmpty { "None" },
+                        R.drawable.ic_users, !busy) { groupsOpen = true }
+                    needsDivider = true
+                }
+                if (needsDivider) FormDivider()
                 val closed = profileNow.isPrivate(model.sharingBuckets.map { it.first }.toSet())
                 val partsShared = MemberSharing.partGroups(customFields).filter { g ->
                     g.keys.any { k -> !MemberSharing.effective(profileNow, partsNow, k, customFields.find { it.id == k }).isPrivate(model.sharingBuckets.map { it.first }.toSet()) }
@@ -234,16 +243,22 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
                 val label = profileNow.label(model.sharingBuckets.toMap()).let { if (model.isPerson && it == "Only us") "Only me" else it }
                 EditorRow("Who can see ${shown}", if (closed || partsShared.isEmpty()) label else "$label · ${partsShared.joinToString(", ")} shared",
                     R.drawable.ic_shield, !busy) { page = "audience" }
+                FormDivider()
                 val filled = (listOfNotNull("Birthday".takeIf { birthday.isNotBlank() }) + (0 until fields.length()).mapNotNull { i ->
                     fields.getJSONObject(i).takeIf { values.getOrNull(i)?.isNotBlank() == true }?.getString("name") }).joinToString(", ")
                 EditorRow("Custom fields", filled.ifEmpty { "Birthday, ${customFields.size} more" }, R.drawable.ic_format_list_ul, !busy) { page = "fields" }
                 if (baseline != null) model.memberHandles[id]?.let { h ->
+                    FormDivider()
                     EditorRow("Handles", "@${saved?.handles?.firstOrNull() ?: h.default}", R.drawable.ic_at_sign, !busy) { handlesOpen = true }
                 }
+                FormDivider()
                 EditorRow("Banner", if (banner == null) "None" else "Set", R.drawable.ic_image, !busy) {
                     if (banner == null) { pickingBanner = true; picker.launch("image/*") } else bannerMenu = true
                 }
-                if (!model.isPerson) EditorRow("Representative characters", sigil.ifBlank { "None" }, R.drawable.ic_hash, !busy) { sigilOpen = true }
+                if (!model.isPerson) {
+                    FormDivider()
+                    EditorRow("Representative characters", sigil.ifBlank { "None" }, R.drawable.ic_hash, !busy) { sigilOpen = true }
+                }
             }
             // archiving asks first (F4.5); with unsaved changes it saves them first
             if (baseline != null && !model.isPerson) {
@@ -298,14 +313,54 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
 @Composable
 private fun EditorRow(title: String, value: String, icon: Int, enabled: Boolean, onClick: () -> Unit) {
     val p = LocalChorusPalette.current
-    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 4.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         Glyph(icon, p.ink2, 22.dp)
         Column(Modifier.weight(1f)) {
             Text(title, color = if (enabled) p.ink else p.ink3, fontSize = 16.sp, lineHeight = 21.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(value, color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Glyph(R.drawable.ic_chevron_right, p.ink3, 18.dp)
+    }
+}
+
+/** Date-only drawer matching DateTimeDrawer's styling for Birthday selection (YYYY-MM-DD). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BirthdayDateDrawer(current: String, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    val p = LocalChorusPalette.current
+    val initialUtc = remember(current) {
+        val parts = current.split('-')
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+        cal.clear()
+        if (parts.size == 3) {
+            val y = parts[0].toIntOrNull()
+            val m = parts[1].toIntOrNull()
+            val d = parts[2].toIntOrNull()
+            if (y != null && m != null && d != null && m in 1..12 && d in 1..31) {
+                cal.set(y, m - 1, d)
+                return@remember cal.timeInMillis
+            }
+        }
+        val local = Calendar.getInstance()
+        cal.set(local.get(Calendar.YEAR), local.get(Calendar.MONTH), local.get(Calendar.DAY_OF_MONTH))
+        cal.timeInMillis
+    }
+    val date = rememberDatePickerState(initialSelectedDateMillis = initialUtc)
+    fun formatted(): String? = date.selectedDateMillis?.let { ms ->
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = ms }
+        "%04d-%02d-%02d".format(java.util.Locale.ROOT, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH))
+    }
+    Drawer(onDismiss, "Birthday", formatted()?.let { ProfilePresentation.birthday(it) }, footer = {
+        DrawerButton("Done", { formatted()?.let(onPick) ?: onDismiss() })
+        if (current.isNotBlank()) DrawerButton("Clear", { onPick("") }, ButtonKind.Quiet)
+    }) {
+        DatePicker(date, title = null, headline = null, showModeToggle = false,
+            colors = DatePickerDefaults.colors(containerColor = p.surface, selectedDayContainerColor = p.accent,
+                selectedDayContentColor = p.onAccent, todayDateBorderColor = p.accent, todayContentColor = p.accent,
+                dayContentColor = p.ink, weekdayContentColor = p.ink3, navigationContentColor = p.ink2,
+                yearContentColor = p.ink, selectedYearContainerColor = p.accent, selectedYearContentColor = p.onAccent,
+                subheadContentColor = p.ink2, disabledDayContentColor = p.ink3.copy(alpha = .5f)))
     }
 }
 
@@ -318,12 +373,27 @@ private fun CustomFieldsForm(chorus: Chorus, model: Model, editor: DurableEditor
     val liveBuckets = model.sharingBuckets
     val closed = ProfileAudience.of(ProfileAudience.parse(profileAudience)).isPrivate(liveBuckets.map { it.first }.toSet())
     fun setPart(key: String, a: Audience?) = onParts(ProfileAudience.with(partsNow, key, a))
+    var pickingBirthday by remember { mutableStateOf(false) }
     PartHeader("Birthday", {
         AudienceChip("Birthday", ProfileAudience.effective(ProfileAudience.parse(profileAudience), partsNow, "birthday"),
             own = ProfileAudience.own(partsNow, "birthday") != null, buckets = liveBuckets, onChange = { setPart("birthday", it) },
             inherit = "Same as profile", limited = closed, enabled = enabled, looks = model.bucketLooks)
     })
-    ChorusField(birthday, onBirthday, placeholder = { Text("YYYY-MM-DD", color = p.ink3) }, singleLine = true, enabled = enabled, modifier = Modifier.fillMaxWidth())
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).background(fieldFill())
+        .clickable(enabled = enabled, onClickLabel = "Choose birthday") { pickingBirthday = true }
+        .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            if (birthday.isBlank()) "Not set" else ProfilePresentation.birthday(birthday).ifBlank { birthday },
+            color = if (birthday.isBlank()) p.ink3 else if (enabled) p.ink else p.ink3,
+            fontSize = 15.sp, modifier = Modifier.weight(1f)
+        )
+        if (birthday.isNotBlank() && enabled) {
+            Glyph(R.drawable.ic_close, p.ink3, 18.dp, modifier = Modifier.clip(CircleShape).clickable(role = Role.Button) { onBirthday("") }.padding(2.dp))
+        }
+        Glyph(R.drawable.ic_chevron_right, p.ink3, 18.dp)
+    }
+    if (pickingBirthday) BirthdayDateDrawer(birthday, onPick = { onBirthday(it); pickingBirthday = false }, onDismiss = { pickingBirthday = false })
     var settingsFor by remember { mutableStateOf<String?>(null) }
     var addingField by rememberSaveable { mutableStateOf(false) }
     for (i in values.indices) {
