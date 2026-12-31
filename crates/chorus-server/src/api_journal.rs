@@ -79,8 +79,9 @@ pub fn profile(conn: &Connection, p: &Principal, member_id: &str) -> Result<Opti
         let mut rows = st
             .query_map(params![p.account_id, member_id, !p.is_device()], posts::row)?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut read = posts::Read::new(conn, &p.account_id);
         for item in &mut rows {
-            posts::for_viewer(conn, &p.account_id, item)?;
+            read.finish(item)?;
         }
         Some(rows)
     } else {
@@ -151,8 +152,9 @@ pub fn list_timeline(
     let mut items = st
         .query_map(params![p.account_id, id, !p.is_device(), q.before, limit], posts::row)?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut read = posts::Read::new(conn, &p.account_id);
     for item in &mut items {
-        posts::for_viewer(conn, &p.account_id, item)?;
+        read.finish(item)?;
     }
     Ok(Some(json!({"items": items})))
 }

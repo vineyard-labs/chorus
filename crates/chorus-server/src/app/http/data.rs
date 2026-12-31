@@ -804,15 +804,17 @@ pub(super) async fn post_one(
     s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
         posts_repair(s, &headers, writer, |conn, p| {
             let own_only = !p.is_device();
-            let mut item = crate::posts::one(conn, &p.account_id, &id)?
+            let mut read = crate::posts::Read::new(conn, &p.account_id);
+            let mut item = read
+                .one(&id)?
                 .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
                 .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
-            let mut replies = crate::posts::replies(conn, &p.account_id, &id, q.depth.unwrap_or(1).min(3))?;
+            let mut replies = read.replies(&id, q.depth.unwrap_or(1).min(3))?;
             if own_only {
                 own_replies(&mut replies, &p.account_id);
             }
             // the thread view's context above a reply, under the same read rule (API.md §3)
-            let mut ancestors = crate::posts::ancestors(conn, &p.account_id, &item)?;
+            let mut ancestors = read.ancestors(&item)?;
             if own_only {
                 // the chain ends at the first parent from another account, as own replies do
                 let own = |a: &serde_json::Value| a["account_id"].as_str() == Some(p.account_id.as_str());
@@ -823,14 +825,14 @@ pub(super) async fn post_one(
             } else {
                 item["reply_count"] = json!(crate::posts::reply_count(conn, &p.account_id, &id)?);
             }
-            let mut quotes = crate::posts::quotes(conn, &p.account_id, &id)?;
+            let mut quotes = read.quotes(&id)?;
             if own_only {
                 quotes.retain(|q| q["account_id"].as_str() == Some(p.account_id.as_str()));
             }
             // every post the thread shows brings what it quotes, under the same read rule
             let viewer = p.account_id.as_str();
-            let quoted = |post: &mut serde_json::Value| -> anyhow::Result<()> {
-                crate::posts::attach_quoted(conn, viewer, post)?;
+            let mut quoted = |post: &mut serde_json::Value| -> anyhow::Result<()> {
+                read.attach_quoted(post)?;
                 if own_only && post["quoted"]["account_id"].as_str().is_some_and(|a| a != viewer) {
                     post.as_object_mut().map(|o| o.remove("quoted"));
                 }

@@ -2,7 +2,7 @@
 //! touched only inside `src/remap/share.rs` (and its children), plus the migration in `src/db.rs`
 //! and the table declarations in `src/data_locations.rs`.
 //!
-//! Round 3 adds the `share::names` caller scan to this file.
+//! Only the listed read functions may consume released names.
 
 use std::path::Path;
 
@@ -90,4 +90,76 @@ fn planted_bypass_is_caught() {
     let good_owner = r#"fn ok(c: &Connection) { c.execute("SELECT * FROM remap_share", []).unwrap(); }"#;
     assert!(violations("chorus-server/src/remap/share.rs", good_owner).is_empty());
     assert!(violations("chorus-server/src/remap/share/settle.rs", good_owner).is_empty());
+}
+
+// Keep calls qualified so imports, including aliases and globs, cannot hide a consumer.
+fn callers(text: &str) -> Vec<String> {
+    use crate::common::source_scan::{block_end, is_ident, keyword_at, skip_ws, use_items};
+    let mut code = lex(text).code;
+    for (start, end) in test_module_ranges(&code) {
+        blank(&mut code, start, end);
+    }
+    let mut out = Vec::new();
+    for (_, _, items) in use_items(&code) {
+        for (path, alias) in items {
+            if (path.ends_with("::share") && alias != "share")
+                || path.ends_with("share::names")
+                || path.ends_with("share::*")
+            {
+                out.push(format!("import {path}"));
+            }
+        }
+    }
+    let functions = keyword_at(&code, "fn");
+    for at in keyword_at(&code, "names") {
+        let mut prefix = code[..at].iter().rev().copied().filter(|c| !c.is_whitespace());
+        if prefix.next() != Some(':') || prefix.next() != Some(':') {
+            continue;
+        }
+        let module: String = prefix.take_while(|c| is_ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+        if module != "share" {
+            continue;
+        }
+        let caller = functions.iter().rev().copied().filter(|&i| i < at).find_map(|i| {
+            let start = skip_ws(&code, i + 2);
+            let open = (start..at).find(|&k| matches!(code[k], '{' | ';'))?;
+            (code[open] == '{' && block_end(&code, open) > at)
+                .then(|| code[start..].iter().copied().take_while(|c| is_ident(*c)).collect::<String>())
+        });
+        out.push(caller.unwrap_or_else(|| "outside a function".into()));
+    }
+    out
+}
+
+#[test]
+fn only_read_surfaces_consume_shared_names() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_prod_rs_files(&src, &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let path = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        for caller in callers(&std::fs::read_to_string(&file).unwrap()) {
+            found.push(format!("{path}::{caller}"));
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "access/redact.rs::finish_cards",
+            "notifier.rs::follower_view_at",
+            "posts.rs::for_viewer",
+            "space_fronts.rs::list"
+        ]
+    );
+}
+
+#[test]
+fn planted_name_bypasses_are_caught() {
+    assert_eq!(callers("fn list() {} fn bad(){ crate::remap::share :: names(c,v,o); }"), ["bad"]);
+    assert!(!callers("use crate::remap::share as s; fn bad(){ s::names(c,v,o); }").is_empty());
+    assert!(!callers("use crate::remap::share::{names as read};").is_empty());
+    assert!(!callers("use crate::remap::share::*;").is_empty());
+    assert!(callers("// share::names()\nfn ok(){ search::names(f,id,n); }").is_empty());
 }

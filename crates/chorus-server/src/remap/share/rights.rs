@@ -25,6 +25,19 @@ pub struct SharedName {
     pub strip: bool,
 }
 
+impl SharedName {
+    /// Only the released name crosses over. Mentions still address the recorded chat author.
+    pub(crate) fn apply_card(&self, card: &mut serde_json::Value) {
+        for field in ["name", "display_name"] {
+            card[field] = serde_json::json!(self.name);
+        }
+        for field in ["color", "avatar_blob", "pronouns"] {
+            card[field] = serde_json::Value::Null;
+        }
+        card["sigils"] = serde_json::json!([]);
+    }
+}
+
 #[derive(Default)]
 struct Paths {
     follows: Vec<(Ceiling, BTreeSet<String>)>,

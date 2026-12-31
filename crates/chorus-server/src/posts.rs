@@ -128,49 +128,85 @@ fn readable_id(conn: &Connection, viewer: &str, id: &str) -> rusqlite::Result<bo
     conn.query_row(&sql, params![viewer, id], |r| r.get(0))
 }
 
-/// A post as `viewer` gets it: links to posts they can't read are hidden, and each author card
-/// says whether its profile opens for them (`profile`) and, if so, carries its picture. That is
-/// the friend-profile rule (`profiles`), so the blob read allows exactly these pictures.
-pub(crate) fn for_viewer(conn: &Connection, viewer: &str, item: &mut Value) -> rusqlite::Result<()> {
-    for key in ["reply_to", "repost_of"] {
-        if let Some(id) = item[key].as_str()
-            && !readable_id(conn, viewer, id)?
-        {
-            item[key] = Value::Null;
-        }
+/// One viewer in one read snapshot, including nested replies, quotes and reaction authors.
+pub(crate) struct Read<'a> {
+    conn: &'a Connection,
+    viewer: &'a str,
+    owners: std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::remap::share::SharedName>>,
+}
+
+impl<'a> Read<'a> {
+    pub(crate) fn new(conn: &'a Connection, viewer: &'a str) -> Self {
+        Self { conn, viewer, owners: Default::default() }
     }
-    static AUTHOR: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "SELECT m.avatar_blob FROM member m WHERE m.id=?2 AND m.deleted_at IS NULL AND m.archived_at IS NULL AND {}",
-            audience_sql("?1", "m.account_id", "m.visibility")
-        )
-    });
-    let owner = item["account_id"].as_str().unwrap_or_default().to_string();
-    if let Some(cards) = item["author_cards"].as_array_mut() {
-        let mut st = conn.prepare_cached(&AUTHOR)?;
-        let mut book = crate::handles::Book::default();
-        for card in cards {
-            let Some(id) = card["id"].as_str().map(str::to_string) else { continue };
-            let open: Option<Option<String>> = st.query_row(params![viewer, id], |r| r.get(0)).optional()?;
-            card["profile"] = json!(open.is_some());
-            card["avatar_blob"] = json!(open.flatten());
-            // the complete name only where its own audience allows (D-126)
-            if let Some((name, _)) = crate::profiles::names_for(conn, viewer, &id)? {
-                card["name"] = json!(name);
+
+    fn for_viewer(&mut self, owner: &str, member: &str) -> anyhow::Result<Option<&crate::remap::share::SharedName>> {
+        if !self.owners.contains_key(owner) {
+            self.owners.insert(owner.into(), crate::remap::share::names(self.conn, self.viewer, owner)?);
+        }
+        Ok(self.owners[owner].get(member))
+    }
+
+    fn reaction_name(&mut self, member: &str) -> anyhow::Result<Option<String>> {
+        let Some((owner, recorded)) = crate::profiles::reaction_name_for(self.conn, self.viewer, member)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.for_viewer(&owner, member)?.map_or(recorded, |label| label.name.clone())))
+    }
+
+    /// A post as `viewer` gets it: links to posts they can't read are hidden, and each author card
+    /// says whether its profile opens for them (`profile`) and, if so, carries its picture. That is
+    /// the friend-profile rule (`profiles`), so the blob read allows exactly these pictures.
+    pub(crate) fn finish(&mut self, item: &mut Value) -> anyhow::Result<()> {
+        let (conn, viewer) = (self.conn, self.viewer);
+        for key in ["reply_to", "repost_of"] {
+            if let Some(id) = item[key].as_str()
+                && !readable_id(conn, viewer, id)?
+            {
+                item[key] = Value::Null;
             }
-            crate::handles::stamp(conn, &mut book, viewer, &owner, card)?;
         }
-    }
-    // reactions name their member only where the reader may see them (D-154)
-    if let Some(reactions) = item["reactions"].as_array_mut() {
-        for r in reactions {
-            let Some(member) = r["member_id"].as_str().map(str::to_string) else { continue };
-            let name = crate::profiles::reaction_name_for(conn, viewer, &member)?;
-            r["member_id"] = if name.is_some() { json!(member) } else { Value::Null };
-            r["member_name"] = json!(name);
+        static AUTHOR: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT m.avatar_blob FROM member m WHERE m.id=?2 AND m.deleted_at IS NULL AND m.archived_at IS NULL AND {}",
+                audience_sql("?1", "m.account_id", "m.visibility")
+            )
+        });
+        let owner = item["account_id"].as_str().unwrap_or_default().to_string();
+        if let Some(cards) = item["author_cards"].as_array_mut() {
+            let mut st = conn.prepare_cached(&AUTHOR)?;
+            let mut book = crate::handles::Book::default();
+            for card in cards {
+                let Some(id) = card["id"].as_str().map(str::to_string) else { continue };
+                let open: Option<Option<String>> = st.query_row(params![viewer, id], |r| r.get(0)).optional()?;
+                card["profile"] = json!(open.is_some());
+                card["avatar_blob"] = json!(open.flatten());
+                // the complete name only where its own audience allows (D-126)
+                if let Some((name, _)) = crate::profiles::names_for(conn, viewer, &id)? {
+                    card["name"] = json!(name);
+                }
+                crate::handles::stamp(conn, &mut book, viewer, &owner, card)?;
+                if let Some(label) = self.for_viewer(&owner, &id)? {
+                    label.apply_card(card);
+                    card["profile"] = json!(false);
+                    if let Some(fields) = card.as_object_mut() {
+                        fields.remove("handle");
+                        fields.remove("handles");
+                    }
+                }
+            }
         }
+        // reactions name their member only where the reader may see them (D-154)
+        if let Some(reactions) = item["reactions"].as_array_mut() {
+            for r in reactions {
+                let Some(member) = r["member_id"].as_str().map(str::to_string) else { continue };
+                let name = self.reaction_name(&member)?;
+                r["member_id"] = if name.is_some() { json!(member) } else { Value::Null };
+                r["member_name"] = json!(name);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn list(conn: &Connection, viewer: &str, q: &PostQuery) -> anyhow::Result<Value> {
@@ -188,9 +224,10 @@ pub fn list(conn: &Connection, viewer: &str, q: &PostQuery) -> anyhow::Result<Va
     let mut items = st
         .query_map(params![viewer, q.account, q.kind, q.before, q.author, limit], row)?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut read = Read::new(conn, viewer);
     for item in &mut items {
-        for_viewer(conn, viewer, item)?;
-        attach_context(conn, viewer, item)?;
+        read.finish(item)?;
+        read.attach_context(item)?;
     }
     Ok(json!({"items": items}))
 }
@@ -199,20 +236,26 @@ pub fn list(conn: &Connection, viewer: &str, q: &PostQuery) -> anyhow::Result<Va
 /// answers (`parent`, without its media, reactions or poll) and how many replies this viewer may
 /// read. All under the same read rule, so a hidden parent leaves only "Replying to a post" out.
 pub fn attach_context(conn: &Connection, viewer: &str, item: &mut Value) -> anyhow::Result<()> {
-    attach_quoted(conn, viewer, item)?;
-    if let Some(parent_id) = item["reply_to"].as_str().map(str::to_string)
-        && let Some(mut parent) = one(conn, viewer, &parent_id)?
-    {
-        if let Some(fields) = parent.as_object_mut() {
-            for key in ["quote", "reactions", "attachments", "poll", "poll_tally", "poll_closed_at", "visibility"] {
-                fields.remove(key);
+    Read::new(conn, viewer).attach_context(item)
+}
+
+impl Read<'_> {
+    pub(crate) fn attach_context(&mut self, item: &mut Value) -> anyhow::Result<()> {
+        self.attach_quoted(item)?;
+        if let Some(parent_id) = item["reply_to"].as_str().map(str::to_string)
+            && let Some(mut parent) = self.one(&parent_id)?
+        {
+            if let Some(fields) = parent.as_object_mut() {
+                for key in ["quote", "reactions", "attachments", "poll", "poll_tally", "poll_closed_at", "visibility"] {
+                    fields.remove(key);
+                }
             }
+            item["parent"] = parent;
         }
-        item["parent"] = parent;
+        let id = item["id"].as_str().unwrap_or_default().to_string();
+        item["reply_count"] = json!(reply_count(self.conn, self.viewer, &id)?);
+        Ok(())
     }
-    let id = item["id"].as_str().unwrap_or_default().to_string();
-    item["reply_count"] = json!(reply_count(conn, viewer, &id)?);
-    Ok(())
 }
 
 /// `GET /posts/activity` (D-127): what other accounts did with this account's posts, newest
@@ -279,6 +322,7 @@ pub fn activity_reaction_rows_of(conn: &Connection, viewer: &str) -> rusqlite::R
 }
 
 pub fn activity(conn: &Connection, viewer: &str, before: Option<i64>, limit: usize) -> anyhow::Result<Value> {
+    let mut read = Read::new(conn, viewer);
     let limit = limit.clamp(1, 100);
     let readable = readable_sql("?1");
     let mut items: Vec<(i64, Value)> = Vec::new();
@@ -306,9 +350,9 @@ pub fn activity(conn: &Connection, viewer: &str, before: Option<i64>, limit: usi
             .query_map(params![viewer, before, limit as i64], |r| Ok((row(r)?, r.get::<_, String>(SCORE)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         for (mut post, target) in rows {
-            for_viewer(conn, viewer, &mut post)?;
+            read.finish(&mut post)?;
             if kind != "repost" {
-                attach_quoted(conn, viewer, &mut post)?;
+                read.attach_quoted(&mut post)?;
             }
             let at = post["occurred_at"].as_i64().unwrap_or_default();
             items.push((at, json!({"kind": kind, "at": at, "post": post, "target": target_of(conn, &target)?})));
@@ -319,7 +363,7 @@ pub fn activity(conn: &Connection, viewer: &str, before: Option<i64>, limit: usi
     let rows = activity_reaction_rows(conn, viewer, false)?;
     for (target, emoji, member, account, hlc) in rows {
         // named only where the reader may see the member (D-154); counted either way
-        let name = crate::profiles::reaction_name_for(conn, viewer, &member)?;
+        let name = read.reaction_name(&member)?;
         let member = name.as_ref().map(|_| member);
         let at = hlc.and_then(|h| h.parse::<chorus_core::hlc::Hlc>().ok()).map(|h| h.pt as i64).unwrap_or_default();
         reactions
@@ -357,33 +401,47 @@ pub fn activity(conn: &Connection, viewer: &str, before: Option<i64>, limit: usi
 }
 
 pub fn one(conn: &Connection, viewer: &str, id: &str) -> anyhow::Result<Option<Value>> {
-    let readable = readable_sql("?1");
-    let sql = format!("SELECT {COLUMNS} FROM post p WHERE p.id=?2 AND p.deleted_at IS NULL AND {readable}");
-    let mut item = conn.query_row(&sql, params![viewer, id], row).optional()?;
-    if let Some(item) = &mut item {
-        for_viewer(conn, viewer, item)?;
+    Read::new(conn, viewer).one(id)
+}
+
+impl Read<'_> {
+    pub(crate) fn one(&mut self, id: &str) -> anyhow::Result<Option<Value>> {
+        let (conn, viewer) = (self.conn, self.viewer);
+        let readable = readable_sql("?1");
+        let sql = format!("SELECT {COLUMNS} FROM post p WHERE p.id=?2 AND p.deleted_at IS NULL AND {readable}");
+        let mut item = conn.query_row(&sql, params![viewer, id], row).optional()?;
+        if let Some(item) = &mut item {
+            self.finish(item)?;
+        }
+        Ok(item)
     }
-    Ok(item)
 }
 
 pub fn replies(conn: &Connection, viewer: &str, parent: &str, depth: usize) -> anyhow::Result<Vec<Value>> {
-    if depth == 0 {
-        return Ok(Vec::new());
-    }
-    let readable = readable_sql("?1");
-    let sql = format!(
-        "SELECT {COLUMNS} FROM post p WHERE p.reply_to_id=?2 AND p.deleted_at IS NULL AND {readable}
+    Read::new(conn, viewer).replies(parent, depth)
+}
+
+impl Read<'_> {
+    pub(crate) fn replies(&mut self, parent: &str, depth: usize) -> anyhow::Result<Vec<Value>> {
+        let (conn, viewer) = (self.conn, self.viewer);
+        if depth == 0 {
+            return Ok(Vec::new());
+        }
+        let readable = readable_sql("?1");
+        let sql = format!(
+            "SELECT {COLUMNS} FROM post p WHERE p.reply_to_id=?2 AND p.deleted_at IS NULL AND {readable}
          ORDER BY p.occurred_at,p.id LIMIT 50"
-    );
-    let mut st = conn.prepare(&sql)?;
-    let mut rows = st.query_map(params![viewer, parent], row)?.collect::<Result<Vec<_>, _>>()?;
-    for item in &mut rows {
-        for_viewer(conn, viewer, item)?;
-        let id = item["id"].as_str().unwrap_or("").to_string();
-        item["reply_count"] = json!(reply_count(conn, viewer, &id)?);
-        item["replies"] = json!(replies(conn, viewer, &id, depth - 1)?);
+        );
+        let mut st = conn.prepare(&sql)?;
+        let mut rows = st.query_map(params![viewer, parent], row)?.collect::<Result<Vec<_>, _>>()?;
+        for item in &mut rows {
+            self.finish(item)?;
+            let id = item["id"].as_str().unwrap_or("").to_string();
+            item["reply_count"] = json!(reply_count(self.conn, self.viewer, &id)?);
+            item["replies"] = json!(self.replies(&id, depth - 1)?);
+        }
+        Ok(rows)
     }
-    Ok(rows)
 }
 
 /// How many replies to `parent` this viewer may read (a thread view's "N replies").
@@ -396,53 +454,72 @@ pub fn reply_count(conn: &Connection, viewer: &str, parent: &str) -> rusqlite::R
 /// What a reply answers, oldest first: its parent, the parent's parent… while this viewer may read
 /// them (an unreadable one ends the chain, as `reply_to` is hidden there), at most 20 up.
 pub fn ancestors(conn: &Connection, viewer: &str, item: &Value) -> anyhow::Result<Vec<Value>> {
-    let mut chain = Vec::new();
-    // a looping chain never lists the post above itself
-    let mut seen: std::collections::HashSet<String> = item["id"].as_str().map(str::to_string).into_iter().collect();
-    let mut next = item["reply_to"].as_str().map(str::to_string);
-    while let Some(id) = next {
-        if chain.len() >= 20 || !seen.insert(id.clone()) {
-            break;
+    Read::new(conn, viewer).ancestors(item)
+}
+
+impl Read<'_> {
+    pub(crate) fn ancestors(&mut self, item: &Value) -> anyhow::Result<Vec<Value>> {
+        let mut chain = Vec::new();
+        // a looping chain never lists the post above itself
+        let mut seen: std::collections::HashSet<String> = item["id"].as_str().map(str::to_string).into_iter().collect();
+        let mut next = item["reply_to"].as_str().map(str::to_string);
+        while let Some(id) = next {
+            if chain.len() >= 20 || !seen.insert(id.clone()) {
+                break;
+            }
+            let Some(parent) = self.one(&id)? else { break };
+            next = parent["reply_to"].as_str().map(str::to_string);
+            chain.push(parent);
         }
-        let Some(parent) = one(conn, viewer, &id)? else { break };
-        next = parent["reply_to"].as_str().map(str::to_string);
-        chain.push(parent);
+        chain.reverse();
+        Ok(chain)
     }
-    chain.reverse();
-    Ok(chain)
 }
 
 /// A quoting post carries what it quotes (`quoted`) when this viewer may read that post; otherwise
 /// only the quoted id remains and clients say it's unavailable. One level: the quoted post's own
 /// quote and replies aren't followed.
 pub fn attach_quoted(conn: &Connection, viewer: &str, item: &mut Value) -> anyhow::Result<()> {
-    let Some(id) = item["quote"]["post_id"].as_str().map(str::to_string) else { return Ok(()) };
-    if let Some(mut quoted) = one(conn, viewer, &id)? {
-        if let Some(fields) = quoted.as_object_mut() {
-            fields.remove("quote");
-            fields.remove("reactions");
+    Read::new(conn, viewer).attach_quoted(item)
+}
+
+impl Read<'_> {
+    pub(crate) fn attach_quoted(&mut self, item: &mut Value) -> anyhow::Result<()> {
+        let Some(id) = item["quote"]["post_id"].as_str().map(str::to_string) else { return Ok(()) };
+        if let Some(mut quoted) = self.one(&id)? {
+            if let Some(fields) = quoted.as_object_mut() {
+                fields.remove("quote");
+                fields.remove("reactions");
+            }
+            item["quoted"] = quoted;
         }
-        item["quoted"] = quoted;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Posts quoting `id` that this viewer may read, newest first (a thread view's Quotes). Reposts
 /// aren't quotes.
 pub fn quotes(conn: &Connection, viewer: &str, id: &str) -> anyhow::Result<Vec<Value>> {
-    let readable = readable_sql("?1");
-    let sql = format!(
-        "SELECT {COLUMNS} FROM post p WHERE json_valid(p.quote) AND json_extract(p.quote,'$.post_id')=?2
+    Read::new(conn, viewer).quotes(id)
+}
+
+impl Read<'_> {
+    pub(crate) fn quotes(&mut self, id: &str) -> anyhow::Result<Vec<Value>> {
+        let (conn, viewer) = (self.conn, self.viewer);
+        let readable = readable_sql("?1");
+        let sql = format!(
+            "SELECT {COLUMNS} FROM post p WHERE json_valid(p.quote) AND json_extract(p.quote,'$.post_id')=?2
          AND p.repost_of_id IS NULL AND p.deleted_at IS NULL AND {readable}
          ORDER BY p.occurred_at DESC,p.id DESC LIMIT 50"
-    );
-    let mut st = conn.prepare(&sql)?;
-    let mut rows = st.query_map(params![viewer, id], row)?.collect::<Result<Vec<_>, _>>()?;
-    for item in &mut rows {
-        for_viewer(conn, viewer, item)?;
-        item["reply_count"] = json!(reply_count(conn, viewer, item["id"].as_str().unwrap_or(""))?);
+        );
+        let mut st = conn.prepare(&sql)?;
+        let mut rows = st.query_map(params![viewer, id], row)?.collect::<Result<Vec<_>, _>>()?;
+        for item in &mut rows {
+            self.finish(item)?;
+            item["reply_count"] = json!(reply_count(conn, viewer, item["id"].as_str().unwrap_or(""))?);
+        }
+        Ok(rows)
     }
-    Ok(rows)
 }
 
 #[derive(Default, Deserialize)]
@@ -575,8 +652,9 @@ pub fn search(
         None
     };
     let mut items = Vec::with_capacity(rows.len());
+    let mut read = Read::new(conn, &principal.account_id);
     for (mut item, _) in rows {
-        for_viewer(conn, &principal.account_id, &mut item)?;
+        read.finish(&mut item)?;
         items.push(item);
     }
     Ok(json!({"items": items, "next_cursor": next_cursor}))

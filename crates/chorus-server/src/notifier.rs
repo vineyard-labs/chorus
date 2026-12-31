@@ -52,6 +52,27 @@ pub struct Shown {
     pub state: Option<Shared>,
 }
 
+type SharedNames = BTreeMap<String, crate::remap::share::SharedName>;
+
+impl Shown {
+    fn member_id(&self) -> Option<&str> {
+        match &self.seen {
+            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => Some(subject_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn relabel(&mut self, shared: &SharedNames) {
+        if let Some(label) = self.member_id().and_then(|id| shared.get(id)) {
+            self.name.clone_from(&label.name);
+            self.color = None;
+            self.glyph = None;
+            self.avatar_blob = None;
+            self.state = None;
+        }
+    }
+}
+
 /// subject id → (name, colour, glyph), snapshotted when a change is queued.
 pub(crate) type Names = BTreeMap<String, (String, Option<String>, Option<String>)>;
 
@@ -3196,9 +3217,18 @@ pub fn follower_view_at(conn: &Connection, follower: &str, target: &str, now: i6
         }
         None => (json!({"mode": "hidden"}), false, false, Vec::new()),
     };
+    let mut shared = crate::remap::share::names(conn, follower, target)?;
+    shared.retain(|_, label| label.fronts);
+    let present = |entries: &str| {
+        let mut entries: Vec<Shown> = serde_json::from_str(entries).unwrap_or_default();
+        for e in &mut entries {
+            e.relabel(&shared);
+        }
+        entries
+    };
     let mut v = match row {
         Some((entries, since, revealed_at)) => {
-            let entries: Vec<Shown> = serde_json::from_str(&entries).unwrap_or_default();
+            let entries = present(&entries);
             json!({"entries": entries, "since": since, "revealed_at": revealed_at, "time": time})
         }
         None => json!({"entries": [], "since": null, "revealed_at": null, "time": time}),
@@ -3223,7 +3253,7 @@ pub fn follower_view_at(conn: &Connection, follower: &str, target: &str, now: i6
         let mut fronts = Vec::new();
         for r in rows {
             let (id, name, entries, since, revealed_at) = r?;
-            let entries: Vec<Shown> = serde_json::from_str(&entries).unwrap_or_default();
+            let entries = present(&entries);
             fronts
                 .push(json!({"id": id, "name": name, "entries": entries, "since": since, "revealed_at": revealed_at}));
         }
@@ -3232,10 +3262,10 @@ pub fn follower_view_at(conn: &Connection, follower: &str, target: &str, now: i6
     if history || stats {
         let log = revealed_log(conn, follower, target)?;
         if history {
-            v["history"] = history_of(&log);
+            v["history"] = history_of(&log, &shared);
         }
         if stats {
-            v["stats"] = stats_of(&log, now);
+            v["stats"] = stats_of(&log, now, &shared);
         }
     }
     Ok(Some(v))
@@ -3331,12 +3361,19 @@ fn revealed_log(conn: &Connection, follower: &str, target: &str) -> anyhow::Resu
     Ok(out)
 }
 
-fn names(entries: &[Shown]) -> Vec<Value> {
-    entries.iter().map(|e| json!({"name": e.name, "color": e.color, "glyph": e.glyph, "seen": e.seen})).collect()
+fn history_entries(entries: &[Shown], shared: &SharedNames) -> Vec<Value> {
+    entries
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            e.relabel(shared);
+            json!({"name": e.name, "color": e.color, "glyph": e.glyph, "seen": e.seen})
+        })
+        .collect()
 }
 
 /// Newest first; consecutive reveals that show the same people are one item.
-fn history_of(log: &[Logged]) -> Value {
+fn history_of(log: &[Logged], shared: &SharedNames) -> Value {
     let mut items: Vec<Value> = Vec::new();
     let mut last: Option<Vec<String>> = None;
     for l in log {
@@ -3344,7 +3381,7 @@ fn history_of(log: &[Logged]) -> Value {
         if last.as_ref() == Some(&key) {
             continue;
         }
-        items.push(json!({"entries": names(&l.entries), "time": precision_of(&Some(l.displayed))}));
+        items.push(json!({"entries": history_entries(&l.entries, shared), "time": precision_of(&Some(l.displayed))}));
         last = Some(key);
     }
     items.reverse();
@@ -3355,9 +3392,11 @@ fn history_of(log: &[Logged]) -> Value {
 /// Share of revealed front time per name over the log window, rounded to 5 %, from the fuzzed
 /// times. Whole days only: each state counts until the next revealed one, and nothing counts past
 /// the start of today (UTC), so the numbers move at a reveal or at midnight and never at a switch.
-fn stats_of(log: &[Logged], now: i64) -> Value {
+fn stats_of(log: &[Logged], now: i64, shared: &SharedNames) -> Value {
     let today = now - now.rem_euclid(86_400_000);
     let mut spans: BTreeMap<String, i64> = BTreeMap::new();
+    // None also counts as a contributor: a state or group with the same label prevents substitution.
+    let mut sources: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
     let mut total = 0;
     for (i, l) in log.iter().enumerate() {
         let Some(start) = l.displayed.at else { continue };
@@ -3370,6 +3409,9 @@ fn stats_of(log: &[Logged], now: i64) -> Value {
         total += d;
         for e in front {
             *spans.entry(e.name.clone()).or_default() += d;
+            if !shared.is_empty() {
+                sources.entry(&e.name).or_default().insert(e.member_id());
+            }
         }
     }
     if total == 0 {
@@ -3378,6 +3420,15 @@ fn stats_of(log: &[Logged], now: i64) -> Value {
     let mut members: Vec<(String, i64)> =
         spans.into_iter().map(|(n, d)| (n, ((d as f64 / total as f64 * 20.0).round() as i64) * 5)).collect();
     members.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (name, _) in &mut members {
+        if let Some(ids) = sources.get(name.as_str())
+            && ids.len() == 1
+            && let Some(Some(id)) = ids.first()
+            && let Some(label) = shared.get(*id)
+        {
+            name.clone_from(&label.name);
+        }
+    }
     json!({"days": HISTORY_DAYS, "members": members.iter().map(|(n, p)| json!({"name": n, "share_pct": p})).collect::<Vec<_>>()})
 }
 

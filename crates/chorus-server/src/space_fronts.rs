@@ -602,11 +602,14 @@ pub fn list(conn: &Connection, viewer: &str, space: &str) -> Result<Value, crate
         st.query_map(params![space, viewer], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     let items: Vec<Value> = rows
         .into_iter()
-        .map(|(account, entries)| {
+        .map(|(account, entries)| -> anyhow::Result<Value> {
+            let mut shared = crate::remap::share::names(conn, viewer, &account)?;
+            shared.retain(|_, label| label.strip);
             let entries: Vec<Value> = serde_json::from_str::<Vec<Shown>>(&entries)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|s| {
+                .map(|mut s| {
+                    s.relabel(&shared);
                     let mut e = serde_json::to_value(&s.seen).unwrap_or(Value::Null);
                     e["name"] = json!(s.name);
                     e["color"] = json!(s.color);
@@ -614,8 +617,8 @@ pub fn list(conn: &Connection, viewer: &str, space: &str) -> Result<Value, crate
                     e
                 })
                 .collect();
-            json!({"account_id": account, "entries": entries})
+            Ok(json!({"account_id": account, "entries": entries}))
         })
-        .collect();
+        .collect::<anyhow::Result<_>>()?;
     Ok(json!({"items": items}))
 }
