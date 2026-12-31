@@ -237,7 +237,12 @@ pub fn suspended_count(conn: &Connection) -> anyhow::Result<i64> {
 /// this build, `account.needs` may already name one, and a device stating it must still meet the
 /// gate (R2a1 r2, Fox M2).
 pub fn known_caps(stated: &[String]) -> Vec<String> {
-    chorus_core::sync::ALL_CAPS.iter().filter(|c| stated.iter().any(|s| s == *c)).map(|c| c.to_string()).collect()
+    chorus_core::sync::ALL_CAPS
+        .iter()
+        .chain([&chorus_core::sync::CAP_ACCESS1])
+        .filter(|c| stated.iter().any(|s| s == *c))
+        .map(|c| c.to_string())
+        .collect()
 }
 
 /// What a device of `account` must state in `hello.caps` to write and to be sent envelopes

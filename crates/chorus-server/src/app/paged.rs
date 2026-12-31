@@ -292,6 +292,8 @@ pub(super) struct Catchup {
     pub(super) gated: bool,
     /// What the device's hello stated.
     pub(super) caps: Vec<String>,
+    /// Last notice at welcome. Pulls are already registered for live changes.
+    pub(super) notice_cursor: Option<i64>,
     pub(super) window: Option<i64>,
     /// The one scope a pull asked for; `None` for a hello (every scope the account holds).
     pub(super) only: Option<String>,
@@ -337,6 +339,7 @@ impl Catchup {
             account: account.into(),
             gated: false,
             caps: Vec::new(),
+            notice_cursor: None,
             window,
             only: only.map(str::to_string),
             epoch: epoch.into(),
@@ -619,6 +622,13 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
         let budget = crate::held::evidence::budget(MEMORY_PREFIX);
         for f in crate::held::evidence::frames(conn, &c.account, &c.epoch, &c.caps, budget)? {
             c.segment.push(&s.cfg.server.data_dir, f, &mut c.spool, &s.spools)?;
+        }
+    }
+    // Changes since welcome can precede registration. Close the gap
+    // under the writer, before either caught or a scope removal.
+    if let Some(cursor) = c.notice_cursor {
+        for n in crate::access::notices::since(conn, &c.account, cursor)? {
+            c.segment.push(&s.cfg.server.data_dir, crate::access::notices::frame(n), &mut c.spool, &s.spools)?;
         }
     }
     for (scope, to, digest) in &ends {

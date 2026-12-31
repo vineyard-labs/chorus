@@ -1324,6 +1324,7 @@ fn hello_start(
         rusqlite::params![who.device_id, offset, serde_json::to_string(&h.caps).map_err(anyhow::Error::from)?],
     )?;
     let scopes = crate::access::scope::scopes_of(&conn, &who.account_id)?;
+    let (access, notice_cursor) = crate::access::notices::welcome(&conn, &who.account_id, &h.caps)?;
     let max_seq: BTreeMap<String, i64> =
         scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
     let server_epoch = s.epoch(&conn);
@@ -1366,7 +1367,7 @@ fn hello_start(
                 core_min: "0.1.0".into(),
                 read_only: read_only.clone(),
                 enabled_caps: enabled_caps.clone(),
-                access: Default::default(),
+                access,
             },
         );
         send_held_evidence(queue, &conn, &who.account_id, &server_epoch, &h.caps)?;
@@ -1392,7 +1393,7 @@ fn hello_start(
             core_min: "0.1.0".into(),
             read_only: read_only.clone(),
             enabled_caps: enabled_caps.clone(),
-            access: Default::default(),
+            access,
         },
     );
     send_held_evidence(queue, &conn, &who.account_id, &server_epoch, &h.caps)?;
@@ -1402,6 +1403,7 @@ fn hello_start(
     drop(conn);
     let mut catchup =
         super::paged::Catchup::new(&who.account_id, h.window, None, h.cursors.clone(), scopes, &server_epoch);
+    catchup.notice_cursor = notice_cursor;
     catchup.gated = gated;
     catchup.caps = session.caps.clone();
     Ok(HelloStart::Ready { session, gated, catchup: Some(catchup) })
@@ -1994,6 +1996,19 @@ pub(crate) fn fan_out(
     }
     let mut owed = HeldOwed::new(s, conn, fresh)?;
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+    // Include the pushing device, even when its ops echo is skipped.
+    if !peers.access_devices.is_empty() {
+        for (account, frame) in crate::access::notices::live(conn, fresh)? {
+            for device in peers.holders(&format!("account:{account}")) {
+                if let Some(p) = peers.get(device)
+                    && p.account == account
+                    && crate::access::notices::enabled(&p.caps)
+                {
+                    p.queue.frame(frame.clone());
+                }
+            }
+        }
+    }
     // The caller holds the db lock, so scopes cannot change during this fan-out.
     //
     // An account's scope list can only change with a membership op or a guest's channel override

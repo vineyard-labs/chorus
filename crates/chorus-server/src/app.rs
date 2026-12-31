@@ -184,6 +184,7 @@ struct Peer {
 #[derive(Default)]
 pub(crate) struct Peers {
     by_device: HashMap<String, Peer>,
+    access_devices: BTreeSet<String>,
     by_scope: HashMap<String, BTreeSet<String>>,
 }
 
@@ -205,6 +206,11 @@ impl Peers {
     }
 
     fn insert(&mut self, device: String, peer: Peer) {
+        if crate::access::notices::enabled(&peer.caps) {
+            self.access_devices.insert(device.clone());
+        } else {
+            self.access_devices.remove(&device);
+        }
         let scopes = peer.scopes.clone();
         if self.by_device.insert(device.clone(), peer).is_some() {
             self.unindex(&device);
@@ -214,6 +220,7 @@ impl Peers {
 
     fn remove(&mut self, device: &str) -> Option<Peer> {
         self.unindex(device);
+        self.access_devices.remove(device);
         self.by_device.remove(device)
     }
 
