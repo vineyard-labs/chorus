@@ -1140,8 +1140,13 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
 
 ### 4.8 What other accounts see, and when
 
-**The first version (D-565, owner, 2026-12-29)** shares simple names only: one member who became one other
-member, in effect, without an end. The rest of this section is the later design.
+**The first version (D-565, D-566, D-567, owner, 2026-12-29)** shares simple names only: one member who became one other
+member, in effect, without an end, `past: heirs`, neither member in another live share. It lives in a
+server-only register (`remap_share`, `remap_share_reader`, outside the op log, sync and exports;
+`remap.visibility` stays private). Sharing and stopping need a connection (`GET/PUT/DELETE
+/remaps/sharing`), Stop always wins, and a restore or move starts with nothing shared. Readers admitted
+together wait for the slowest delay in their group; archiving or deleting either member, reversing the
+remap, or Stop ends sharing at once in the changing transaction. The rest of this section is the later design.
 
 - **A remap sends nothing.** No notification, no follower or space view change at the remap's real
   time (R08).
@@ -2962,6 +2967,12 @@ There are two paths, classified by **observable output**, not a kind-prefix matc
   wherever states or stuck are stored.
   Ordinary confirmed presence can therefore stage an identity fact as well as its switch reveal;
   directory conditions are evaluated only from the presence actually released to that viewer.
+
+  **Simple remap shares (D-567, narrows this section for shares):** reversing a shared remap ends
+  sharing at once in the changing transaction (as archiving, deleting either member, and Stop do),
+  with no delayed return; friends see the recorded name on their next load, and applying the remap
+  again does not restart sharing. Who may see a share is settled once a minute and checked again at
+  every read.
 
 **One released identity revision per viewer and source account**, for every surface one account
 shows another. The server keeps the last

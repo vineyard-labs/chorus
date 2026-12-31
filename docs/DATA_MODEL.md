@@ -1078,6 +1078,24 @@ The first applied `remap.create` or `remap.reverse` adds `ident2` to `account.ne
 `accounts::add_need`); a rebuild derives it again. A device that does not state `ident2` is then
 read-only for the account, so the remap screens (I3b, I3c) ship in one deploy with the hosts stating it.
 
+#### Server-only remap sharing register (migration 0054, D-565, D-566, D-567)
+
+Two `STRICT` tables outside `project::DERIVED`, sync and exports, owned exclusively by
+`remap::share` (D-443; `tests/guards/remap_share_choke_point.rs`) and registered in
+`data_locations::TABLES`:
+
+- `remap_share (account_id, remap_id)`: `revision` (opaque random token rotated on every write,
+  hook end, Stop and restore), `state` (`'on' | 'off'`), `from_id`, `to_id`, `audience` (canonical
+  JSON; all three non-null iff `state = 'on'`), `changed_at` (UTC ms). Partial index
+  `remap_share_live (account_id) WHERE state = 'on'`.
+- `remap_share_reader (account_id, remap_id, reader_id)`: `accepted_at`, `draws` (JSON), `due_at`,
+  `released_at` (nullable). Partial index `remap_share_reader_released (reader_id, account_id)
+  WHERE released_at IS NOT NULL`.
+
+Both tables are preserved across projection rebuilds, cleared/turned off with fresh revisions on
+backup restore (never during backup verification), and purged when the owner account, reader
+account, remap, or either member is purged.
+
 ### 4.1d Relation provenance and explicit legacy Contains targets (migration 0044, IDENTITY §3.6, §5.3 step 2, slice R2a1)
 
 Migration `0044_rel_prov` adds replay-derived columns to `relationship` and `pref` (both in
