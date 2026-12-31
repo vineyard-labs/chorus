@@ -12,9 +12,7 @@ const TABLES: &[&str] = &["remap_share", "remap_share_reader"];
 
 fn contains_table_word(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase().replace(['"', '`', '[', ']', '\\'], "");
-    lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find_map(|w| {
-        TABLES.iter().copied().find(|t| *t == w)
-    })
+    lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find_map(|w| TABLES.iter().copied().find(|t| *t == w))
 }
 
 fn violations(rel: &str, text: &str) -> Vec<String> {
@@ -68,11 +66,7 @@ fn remap_share_tables_have_one_owner() {
     collect_prod_rs_files(&src, &mut files);
     let mut found = Vec::new();
     for path in files {
-        let rel = path
-            .strip_prefix(manifest.parent().unwrap())
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = path.strip_prefix(manifest.parent().unwrap()).unwrap().to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(&path).unwrap();
         found.extend(violations(&rel, &text));
     }
