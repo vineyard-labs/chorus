@@ -5,6 +5,7 @@
   import type { Answers } from '../remap';
   import type { Preview } from '../remap-input';
   import { archives, changeLines, countLine, endLines, frontLine, groupOffers, joins, leaves, missing, nobodyLeft, notes, pastChoices, refusal, rest, swapLine, type Words } from '../remap-preview';
+  import { isOneToOnePreview, SHARE_COPY } from '../remap-share';
   import { names } from '../remap';
   import FormCard from './kit/FormCard.svelte';
   import FormNote from './kit/FormNote.svelte';
@@ -138,6 +139,7 @@
   {/if}
 
   <FormNote icon="friends" text="Friends keep seeing the names as they were recorded." />
+  {#if isOneToOnePreview(preview)}<p class="quiet">{SHARE_COPY.companions.preview_note}</p>{/if}
 
   {#if more.length || offers.length}
     <details>

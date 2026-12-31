@@ -1,0 +1,43 @@
+{
+  "$comment": "Exact owner-facing copy for remap sharing (I3x A13). Both web and Android (Round 7) load and assert against this fixture.",
+  "list": {
+    "share_button": "Share…",
+    "sharing_button": "Sharing…",
+    "shared_with": "Shared with {audience}",
+    "other_heading": "Other shared remaps",
+    "stop_button": "Stop sharing"
+  },
+  "sheet": {
+    "title": "Share this remap",
+    "five_lines": [
+      "The people you choose see {to} instead of {from} on messages, posts and fronting. Only the name, no picture.",
+      "It works for people who can open both profiles and may see {to} fronting.",
+      "They all see it at the same time, after the longest of your sharing delays.",
+      "They can tell that {from} became {to}. In a group, others may still see {from}.",
+      "Archiving {from} or {to}, or reversing the remap, stops sharing."
+    ],
+    "audience_label": "Who can see it",
+    "save_button": "Save",
+    "saved": "Sharing saved.",
+    "readers_none": "Nobody you chose can see it yet. Check who can open {from}’s and {to}’s profiles."
+  },
+  "stop": {
+    "title": "Stop sharing?",
+    "body": "They see {from} again. An app that is open may show {to} until it loads again. Notifications they already got don’t change.",
+    "confirm": "Stop sharing",
+    "cancel": "Cancel",
+    "stopped": "Sharing stopped."
+  },
+  "errors": {
+    "offline_share": "You’re offline. Connect to share this.",
+    "offline_stop": "You’re offline. They keep seeing {to} until you connect and stop sharing.",
+    "no_answer": "The server didn’t answer. This may not have been saved.",
+    "check_again": "Check again"
+  },
+  "companions": {
+    "archive_note": "If you share {from}’s remap with friends, that stops. Unarchiving {from} doesn’t start it again.",
+    "reverse_note": "If you share this remap, sharing stops.",
+    "apply_again_note": "It isn’t shared again by itself.",
+    "preview_note": "You can share it afterwards on the Remap page."
+  }
+}

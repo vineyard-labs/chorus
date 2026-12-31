@@ -7,9 +7,9 @@
   import MenuRow from './kit/MenuRow.svelte';
   import MenuSheet from './kit/MenuSheet.svelte';
 
-  let { title, value, own, inherit, buckets, onpick, onclose, layer = 0 }: {
+  let { title, value, own, inherit, buckets, onpick, onclose, layer = 0, allowPrivate = true }: {
     title: string; value: Audience; own: boolean; inherit?: string; buckets: BucketRow[];
-    onpick: (a: Audience | null) => void; onclose: () => void; layer?: number;
+    onpick: (a: Audience | null) => void; onclose: () => void; layer?: number; allowPrivate?: boolean;
   } = $props();
   const chosen = $derived(own || !inherit);
   const pick = (a: Audience | null) => { onpick(a); onclose(); };
@@ -17,7 +17,7 @@
 
 <MenuSheet {title} {layer} {onclose}>
   {#if inherit}<MenuRow label={inherit} selected={!own} onclick={() => pick(null)} />{/if}
-  <MenuRow label="Only us" icon="lock" selected={chosen && value.mode === 'private'} onclick={() => pick({ mode: 'private' })} />
+  {#if allowPrivate}<MenuRow label="Only us" icon="lock" selected={chosen && value.mode === 'private'} onclick={() => pick({ mode: 'private' })} />{/if}
   {#each buckets as b (b.id)}
     <MenuRow label={b.name} selected={chosen && value.mode === 'buckets' && value.bucket_ids.length === 1 && value.bucket_ids[0] === b.id}
       onclick={() => pick({ mode: 'buckets', bucket_ids: [b.id] })}>
