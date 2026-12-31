@@ -3057,7 +3057,7 @@ fn source_available(conn: &Connection, recipient: &str, kind: &str, p: &Value) -
 fn switch_items(conn: &Connection, follower: &str, after: i64, limit: i64) -> anyhow::Result<Vec<Value>> {
     let mut st = conn.prepare_cached(
         "SELECT n.id, n.payload, n.delivered_at, a.id, a.handle, a.display_name FROM notification n
-         JOIN account a ON a.id = json_extract(n.payload, '$.target_account_id')
+         JOIN account a ON a.id = CASE WHEN json_valid(n.payload) THEN json_extract(n.payload, '$.target_account_id') END
          WHERE n.recipient_account_id = ?1 AND n.kind = 'switch' AND n.delivered_at > ?3
          ORDER BY n.delivered_at DESC, n.id DESC LIMIT ?2",
     )?;

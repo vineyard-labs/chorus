@@ -100,20 +100,31 @@ fn an_accounts_own_failure_holds_the_account() {
     assert_eq!(holds.keys(Part::Switches, 0), ["a"]);
 }
 
-/// The database's own failure holds nothing back and ends the pass; a panic is the unit's failure, and
-/// leaves no transaction open.
+/// The database's own failure holds nothing back and ends the pass; a row-local error or panic is the
+/// unit's failure, and leaves no transaction open.
 #[test]
 fn the_databases_failure_is_nobodys_and_a_panic_is_its_units() {
     let (conn, mut holds) = (conn(), Holds::default());
     let keys = ["k".to_string()];
     let unit = Unit { part: Part::Spaces, account: "a", keys: &keys };
-    for code in [rusqlite::ErrorCode::DiskFull, rusqlite::ErrorCode::DatabaseCorrupt, rusqlite::ErrorCode::DatabaseBusy]
-    {
+    for code in [
+        rusqlite::ErrorCode::DiskFull,
+        rusqlite::ErrorCode::DatabaseCorrupt,
+        rusqlite::ErrorCode::DatabaseBusy,
+        rusqlite::ErrorCode::PermissionDenied,
+        rusqlite::ErrorCode::SchemaChanged,
+    ] {
         let error = || rusqlite::Error::SqliteFailure(rusqlite::ffi::Error { code, extended_code: 0 }, None);
-        assert!(holds.run(&conn, 0, &unit, || Err::<(), _>(error().into())).is_err());
-        assert!(holds.part(Part::Spaces, Err::<(), _>(error().into())).is_err());
+        assert!(holds.run(&conn, 0, &unit, || Err::<(), _>(error().into())).is_err(), "{code:?}");
+        assert!(holds.part(Part::Spaces, Err::<(), _>(error().into())).is_err(), "{code:?}");
     }
     assert!(holds.held.is_empty() && holds.first.is_none());
+    for code in [rusqlite::ErrorCode::Unknown, rusqlite::ErrorCode::ConstraintViolation] {
+        let mut local = Holds::default();
+        let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error { code, extended_code: 0 }, None);
+        assert!(local.run(&conn, 0, &unit, || Err::<(), _>(error.into())).unwrap().is_none(), "{code:?}");
+        assert!(local.holds(Part::Spaces, &keys, 1), "{code:?}");
+    }
     let panics = || -> anyhow::Result<()> {
         conn.execute("INSERT INTO done VALUES (1)", [])?;
         panic!("injected")

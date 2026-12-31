@@ -178,8 +178,7 @@ fn alerts_held_by_quiet_hours_keep_to_the_daily_cap() {
     assert_eq!(s.said(&worker.pass(&s.c, summary)), [says("v", "next")]);
 }
 
-/// A row that is purged while the pass runs is neither sent nor written into any history again: a
-/// switch, a chat alert.
+/// A switch that is purged while the pass runs is neither sent nor written into any history again.
 #[test]
 fn what_is_purged_during_the_pass_is_neither_sent_nor_written() {
     let s = Server::new();
@@ -189,13 +188,24 @@ fn what_is_purged_during_the_pass_is_neither_sent_nor_written() {
     }
     s.switch(&a, &[&a.member], NOW);
     s.switch(&b, &[&b.member], NOW + 1000);
-    let club = s.space(&a, &[&v]);
-    s.mention(&club, &a, &v, NOW);
-    let gone = format!("DELETE FROM notification WHERE kind = 'mention' OR {}", of("", &b));
+    let gone = format!("DELETE FROM notification WHERE {}", of("", &b));
     s.purge_after(&of("NEW.", &a), &gone);
     let mut worker = Worker::default();
     assert_eq!(s.said(&worker.pass(&s.c, FIRST + 1000)), [says("v", "a is fronting")]);
     assert_eq!((s.rows_of(&b), s.reveals(&b), s.view(&v, &b)), (0, 0, vec![]));
+}
+
+#[test]
+fn a_chat_alert_purged_during_the_pass_is_not_sent() {
+    let s = Server::new();
+    let [b, c] = ["b", "c"].map(|name| s.account(name));
+    let club = s.space(&b, &[&c]);
+    for at in [NOW, NOW + 1000] {
+        s.mention(&club, &b, &c, at);
+    }
+    s.purge_after("NEW.kind = 'mention'", "DELETE FROM notification WHERE id <> NEW.id");
+    let mut worker = Worker::default();
+    assert_eq!(s.said(&worker.pass(&s.c, FIRST)), [says("c", "@x")]);
 }
 
 #[test]

@@ -65,6 +65,7 @@ fn run_notifier(state: AppState, every: std::time::Duration) {
     drop(state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // What it knows goes into each pass and comes back out of it. After a pass that panicked it is a new
         // one, which repairs every account again before it reveals anything (D-531).
         let mut worker = crate::notifier::Worker::default();
