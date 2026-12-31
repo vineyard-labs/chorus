@@ -385,7 +385,11 @@ pub(crate) fn pronouns_for(conn: &Connection, viewer: &str, member: &str) -> rus
 /// the name, D-126; never a full name behind a display name) for the reacting account itself or
 /// where the member's profile is open to `viewer` (`member.visibility`), else `None`: the
 /// reaction still counts, without saying whose it is.
-pub(crate) fn reaction_name_for(conn: &Connection, viewer: &str, member: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn reaction_name_for(
+    conn: &Connection,
+    viewer: &str,
+    member: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
     let found = conn
         .query_row(&format!("SELECT {COLUMNS}, account_id FROM member WHERE id = ?1"), [member], |r| {
             Ok((row(r)?, r.get::<_, String>(13)?))
@@ -395,7 +399,7 @@ pub(crate) fn reaction_name_for(conn: &Connection, viewer: &str, member: &str) -
     if owner != viewer && !m.open(&Viewer::of(conn, viewer, &owner)?) {
         return Ok(None);
     }
-    Ok(Some(m.display_name().unwrap_or(&m.name).to_string()))
+    Ok(Some((owner, m.display_name().unwrap_or(&m.name).to_string())))
 }
 
 /// Small cards only. Reuses exactly the profile-opening rule, without fetching relationships

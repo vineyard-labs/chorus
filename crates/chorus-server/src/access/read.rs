@@ -714,6 +714,7 @@ pub struct CurrentView<'a> {
     pub(in crate::access) cutoffs: HashMap<String, Option<i64>>,
     /// Where this reader's history starts in a channel (`access::item::channel_history_cutoff`).
     pub(in crate::access) histories: HashMap<String, Option<i64>>,
+    pub(in crate::access) shared_names: super::redact::CardNames,
     pub(in crate::access) cards: HashMap<String, Value>,
 }
 
@@ -737,6 +738,7 @@ impl<'a> CurrentView<'a> {
             audiences: HashMap::new(),
             cutoffs: HashMap::new(),
             histories: HashMap::new(),
+            shared_names: Default::default(),
             cards: HashMap::new(),
         })
     }

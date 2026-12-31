@@ -121,6 +121,7 @@ pub fn items(conn: &Connection, principal: &Principal, id: &str, q: &ItemsQuery)
         posts::COLUMNS
     );
     let mut st = conn.prepare(&sql)?;
+    let mut read = posts::Read::new(conn, viewer);
     let mut matched = Vec::new();
     let mut scanned = 0usize;
     // whether the posts ran out (no next page), rather than the page or the scan budget filling
@@ -145,7 +146,7 @@ pub fn items(conn: &Connection, principal: &Principal, id: &str, q: &ItemsQuery)
                 at: post["occurred_at"].as_i64().unwrap_or_default(),
                 id: post["id"].as_str().unwrap_or_default().to_string(),
             });
-            posts::for_viewer(conn, viewer, &mut post)?;
+            read.finish(&mut post)?;
             let item = item_of(conn, &post, uses_fronting(&ast).then_some(&mut fronts))?;
             if feed::eval(&ast, &item, &ctx) {
                 matched.push(post);
