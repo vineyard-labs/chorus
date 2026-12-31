@@ -13,6 +13,8 @@ pub struct Chats {
     notices: BTreeMap<String, BTreeMap<String, AccessNotice>>,
     /// The account's own words in a chat it lost still go to it, as today's server does until B4.
     pub own_still_sent: bool,
+    /// Per-account channel history floor on re-entry, for the guest simulation.
+    pub history_from: BTreeMap<(String, String), i64>,
     /// Name only the chat, not the threads that go or come with it: a device works those out as far as it
     /// holds the messages they hang under.
     pub threads_unnamed: bool,
@@ -43,14 +45,15 @@ impl MemServer {
                     .cloned(),
             );
         }
+        let last = self.chats.notices.entry(account.into()).or_default();
         let notices: Vec<AccessNotice> = named
             .into_iter()
             .map(|channel| {
                 let state = if after.contains(&channel) { GONE } else { "back" }.to_string();
-                AccessNotice { channel, space: space.clone(), state, since: now }
+                let since = last.get(&channel).map_or(now, |n| now.max(n.since + 1));
+                AccessNotice { channel, space: space.clone(), state, since }
             })
             .collect();
-        let last = self.chats.notices.entry(account.into()).or_default();
         last.extend(notices.iter().map(|n| (n.channel.clone(), n.clone())));
         let mut out = Vec::new();
         for (device, c) in self.conns.iter().filter(|(_, c)| c.account == account) {
@@ -103,15 +106,38 @@ impl MemServer {
         !hidden.is_empty() && Structure::of(&self.log).above(&hidden, o)
     }
 
+    /// Independent simulator oracle: the full server graph, but only notices this device has read.
+    pub fn hidden_by<'a>(
+        &'a self,
+        gone: &'a BTreeSet<String>,
+        pending: impl Iterator<Item = &'a Op>,
+    ) -> impl Fn(&Op) -> bool + 'a {
+        // A visible local draft can also carry a file, even before it reaches the server.
+        let map = Structure::of(self.log.iter().chain(pending));
+        move |o| map.above(gone, o)
+    }
+
     /// The ids of the ops `account` is not sent.
     pub fn unseen(&self, account: &str) -> BTreeSet<String> {
         let hidden = self.hidden(account);
-        if hidden.is_empty() {
+        if hidden.is_empty() && self.chats.history_from.is_empty() {
             return BTreeSet::new();
         }
         let map = Structure::of(&self.log);
         let own = |o: &Op| self.chats.own_still_sent && o.account_id.as_deref() == Some(account);
-        self.log.iter().filter(|o| !own(o) && map.above(&hidden, o)).map(|o| o.id.clone()).collect()
+        let before_floor = |o: &Op| {
+            text(o, "channel_id").is_some_and(|chat| {
+                self.chats
+                    .history_from
+                    .get(&(account.into(), chat.into()))
+                    .is_some_and(|floor| o.received_at.unwrap_or(o.device_at) < *floor)
+            })
+        };
+        self.log
+            .iter()
+            .filter(|o| before_floor(o) || (!own(o) && map.above(&hidden, o)))
+            .map(|o| o.id.clone())
+            .collect()
     }
 
     /// The digest one of `account`'s devices should have of a scope.
@@ -147,7 +173,7 @@ fn text<'a>(o: &'a Op, key: &str) -> Option<&'a str> {
 }
 
 impl<'a> Structure<'a> {
-    fn of(log: &'a [Op]) -> Self {
+    fn of(log: impl IntoIterator<Item = &'a Op>) -> Self {
         let mut s = Structure::default();
         for o in log {
             let Some(id) = o.entity() else { continue };

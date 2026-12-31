@@ -941,16 +941,20 @@ possible (D-167: read and export, no writes).
 **A lost chat (D-453, ACCESS §4.5).** A chat this account can no longer view is hidden on the device and
 kept, never deleted. *Today no server sends the notice and no app states `access1`, so nothing of this
 happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
-- **What is lost.** The newest `since` of a chat counts, in whatever order the notices come; the last one of
-  each chat is saved with the metadata (`MemStore::access`). Lost with a chat are its messages, everything
+- **What is lost.** Only `gone` and `back` with a channel, space and positive `since` count. The server
+  advances `since` strictly per chat, even for transitions in the same millisecond. The device ignores
+  older and tied notices. It saves the last notice for each chat with the metadata (`MemStore::access`). Lost with a chat are its messages, everything
   about them, the files only they carry, and every thread under them at any depth, named or not (`Lost`,
   the one answer to "is this op of a lost chat"). A message can come after what names it (an edit, a thread,
   its file), as one's own words do from a server that still sends them: what is lost is then worked out
   again before anything is shown or swept (`look_again`). The server names every thread that goes with a chat
   (ACCESS §4.5), because a windowed device may not hold the message a thread hangs under.
 - **What nobody can place.** An op about a message the device does not hold, or a file none of its messages
-  carries, names no chat. While any chat is lost, one the server stops sending is hidden and kept like the
-  rest instead of swept (`unplaced`), and let go of or offered once it can be placed or no chat is lost.
+  carries, names no chat. While any chat is lost, unresolved rows and their descendants are
+  hidden with the first notice, before a restore push or a sweep (`unplaced`). A crash before a thread's
+  own notice therefore leaves its confirmed replies hidden. Canonical redelivery can place them again.
+  While links are missing, even a pending op or a row the server still counts stays out of the projection.
+  A file needs a readable carrier. A visible local draft counts, a refused or hidden draft does not.
 - **Where it goes.** Confirmed ops of it move to `MemStore::kept`, before anything of the frame is swept or
   forgotten. Nothing that reads the stored ops meets them: not the projection, search or unread counts, not
   the digest, a sweep, a window trim or a lost space. On the disk a kept op is its ordinary row with the
@@ -963,10 +967,10 @@ happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
   other. A copy accepted just as the chat went is kept with it.
 - **How it comes back.** `back` puts nothing into view: it asks for one digest check, the check finds the
   difference, and the repair brings the server's copies, each of which replaces a kept one. So what was
-  erased for good meanwhile never shows again, and what changed is as the server has it now. Once the
-  digests agree **on a check made after the `back`**, kept rows the server did not send are let go, as every
-  sweep does. After a restore of the server, the account's own that it may lack go to it as restore copies
-  instead (§7.3).
+  erased for good meanwhile never shows again, and what changed is as the server has it now.
+  A narrower history grant can omit old rows. They stay hidden on disk and outside the digest until replacement, explicit erasure or window expiry. After a restore of the server and digest
+  agreement on a check made after the `back`, the account's own that it may lack go to it as restore copies
+  (§7.3).
   That can open a restore window in the middle of a connection, while another scope is being repaired: the
   check each remembered scope gets when it closes (D-467) is made for that one too, or its repair, whose
   answer the window put aside, would never end. **Another account's copies are not offered**: a chat can come
@@ -983,12 +987,13 @@ happens yet; the device's side is done.* The rules, all in `sync/kept.rs`:
   `scope` that removes its space; `back` after neither. In `welcome` the list comes first by itself.
 - **Older and newer apps.** A core from before this stops at a frame type it does not know, so `access` goes
   only to a device that stated `access1`; it ignores `welcome.access`. A store from before opens as it was.
-  An older app that opens a newer store reads kept rows as ordinary confirmed ones: it shows them until its
-  next check, which sweeps them, as it always did with a lost chat; it never sends one.
+  **Before enabling `access1`**, fence IndexedDB and Room with non-destructive version upgrades and
+  downgrade refusal. A prior reader can display, sweep or re-push kept rows on reconcile. Test prior-reader
+  refusal and current-reader reopen with a changed epoch and retained space before either host opts in.
 - **Limits.** What an app deleted before it could keep is not on the device any more; only the catch-up after
   a `back` brings it. A purge by the operator (D-053) rewrites
   an op in place under its old `seq`, which no device that already has the op is told of, hidden or not:
-  a kept copy then stays on the disk, out of view, until the chat is back and the check above lets it go.
+  a kept copy then stays on the disk, out of view, until canonical replacement, explicit erasure or window expiry.
 
 Tests: `sync/kept/tests.rs` (`no_order_of_what_can_happen_loses_a_word`,
 `what_was_erased_never_comes_back_into_view`, `lost_and_back_at_any_moment_of_a_repair`), the simulator

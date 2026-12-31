@@ -12,8 +12,8 @@
 //!   meanwhile, so it may not have the op any more. A kept row with a real `seq` is one the server
 //!   still sends (one's own words, from a server that does not hide those yet): hidden, but counted.
 //! - **How one comes back.** Only as the server's own copy: a kept body is never put back into view by
-//!   itself, so what was erased meanwhile stays erased. Once the digests agree again, what the server
-//!   did not send is let go, as any sweep does. After a restore the server may lack it: this account's own
+//!   itself, so what was erased meanwhile stays erased. Omission from a repair leaves the row hidden.
+//!   After a restore the server may lack it: this account's own
 //!   goes to it as a restore copy, and another account's stays hidden here ([`MemStore::let_go_of_kept`]).
 
 use super::*;
@@ -35,6 +35,15 @@ pub struct AccessNotice {
     /// `gone` or `back`.
     pub state: String,
     pub since: i64,
+}
+
+impl AccessNotice {
+    fn valid(&self) -> bool {
+        self.since > 0
+            && !self.channel.trim().is_empty()
+            && !self.space.trim().is_empty()
+            && matches!(self.state.as_str(), GONE | "back")
+    }
 }
 
 /// `welcome.access`, as it came: read when it is used. (Read and written as a [`Value`], whose code every
@@ -62,7 +71,7 @@ impl AccessNotices {
             let text = |key: &str| n.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
             let since = n.get("since").and_then(Value::as_i64).unwrap_or(0);
             let n = AccessNotice { channel: text("channel"), space: text("space"), state: text("state"), since };
-            if since > 0 && !n.channel.is_empty() && !n.state.is_empty() {
+            if n.valid() {
                 out.push(n);
             }
         }
@@ -83,10 +92,23 @@ pub(crate) struct Lost {
     changed: bool,
     /// An op came that changes whether others, held already, are lost ([`MemStore::look_again`]).
     late: bool,
+    /// Recomputed at the projection boundary when links change. A server may still
+    /// send the account's own unplaced rows, which count in the digest but cannot show.
+    uncertain: BTreeSet<String>,
 }
 
 fn sends(o: &Op) -> bool {
     matches!(o.kind.as_str(), "message.send" | "message.forward")
+}
+
+/// The chat and the message an op is about, as far as it names them: a thread hangs under its parent message.
+fn about(o: &Op) -> (Option<&str>, Option<&str>) {
+    let key = |key: &str| o.payload.get(key).and_then(Value::as_str);
+    if o.kind.starts_with("channel.") {
+        (o.entity(), key("parent_message_id"))
+    } else {
+        (key("channel_id"), op::message_subject(o))
+    }
 }
 
 fn confirmed(r: &Record) -> bool {
@@ -102,18 +124,15 @@ pub(super) fn pick(rows: &BTreeMap<String, Record>, want: &dyn Fn(&Record) -> bo
 impl Lost {
     /// Whether `o` is about a lost chat.
     pub(crate) fn has(&self, o: &Op) -> bool {
-        if self.channels.is_empty() || !o.scope.starts_with("space:") {
+        if (self.channels.is_empty() && self.items.is_empty()) || !o.scope.starts_with("space:") {
             return false;
         }
         let named = |set: &BTreeSet<String>, id: Option<&str>| id.is_some_and(|id| set.contains(id));
-        let key = |key: &str| o.payload.get(key).and_then(Value::as_str);
-        if o.kind.starts_with("channel.") {
-            return named(&self.channels, o.entity()) || named(&self.items, key("parent_message_id"));
-        }
         if o.kind.starts_with("attachment.") {
             return self.carried(o) && !named(&self.shown, o.entity());
         }
-        named(&self.channels, key("channel_id")) || named(&self.items, op::message_subject(o))
+        let (chat, message) = about(o);
+        named(&self.channels, chat) || named(&self.items, message)
     }
 
     /// Whether `o` is of a file that a lost message carries, whatever else does.
@@ -131,6 +150,21 @@ impl Lost {
         let news = o.entity().is_some_and(|id| set.insert(id.into()));
         self.late |= news;
         news
+    }
+
+    /// Everything of `rows` that hangs under what is lost.
+    fn reach(&mut self, rows: &[&Record]) {
+        // one more round for every level of threads
+        let mut news = true;
+        while news {
+            news = false;
+            for r in rows {
+                news |= self.has(r) && self.grow(r);
+            }
+        }
+        for r in rows {
+            self.files(r);
+        }
     }
 
     /// Remember the files of a message, by whether it is lost or in view.
@@ -164,26 +198,38 @@ impl MemStore {
         d
     }
 
-    /// The rows this device can't tell the chat of: about a message it does not hold, or a file none of its
-    /// messages carries (a window leaves such behind). While a chat is lost they may be of that one.
+    /// The rows this device can't tell the chat of, while a chat is lost: they may be of that one. About a
+    /// message or a chat it does not hold (a window leaves such behind, and one's own words from another
+    /// device can come without what they answer), what hangs under those, or a file no message carries.
     fn unplaced(&self) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
+        let mut far = Lost::default();
         if self.lost.channels.is_empty() {
-            return out;
+            return BTreeSet::new();
         }
-        let rows: Vec<&Record> = self.ops.values().chain(self.kept.values()).collect();
-        let held: BTreeSet<&str> = rows.iter().filter(|r| sends(r)).filter_map(|r| r.entity()).collect();
-        for r in rows.iter().filter(|r| r.scope.starts_with("space:")) {
-            let unknown = if r.kind.starts_with("attachment.") {
-                r.entity().is_some_and(|f| !self.lost.shown.contains(f) && !self.lost.items.contains(f))
-            } else {
-                op::message_subject(r).is_some_and(|m| !held.contains(m))
-            };
-            if unknown {
-                out.insert(r.id.clone());
+        let rows: Vec<&Record> =
+            self.ops.values().chain(self.kept.values()).filter(|r| r.scope.starts_with("space:")).collect();
+        let made = |r: &&&Record| sends(r) || r.kind == "channel.create";
+        let held: BTreeSet<(bool, &str)> =
+            rows.iter().filter(made).filter_map(|r| Some((sends(r), r.entity()?))).collect();
+        for r in &rows {
+            let (chat, message) = about(r);
+            far.channels.extend(chat.filter(|c| !held.contains(&(false, *c))).map(String::from));
+            far.items.extend(message.filter(|m| !held.contains(&(true, *m))).map(String::from));
+        }
+        far.reach(&rows);
+        // Only a placed, readable carrier can make a file readable. A refused draft or a
+        // hidden restore copy alongside the lost message cannot vouch for the file.
+        far.shown.clear();
+        for r in self.ops.values().filter(|r| sends(r) && !self.lost.has(r) && self.admits_placed(r, Read::Content)) {
+            far.files(r);
+        }
+        let far = |r: &&&Record| {
+            if r.kind.starts_with("attachment.") {
+                return r.entity().is_some_and(|f| !far.shown.contains(f));
             }
-        }
-        out
+            far.has(r)
+        };
+        rows.iter().filter(far).map(|r| r.id.clone()).collect()
     }
 
     /// [`ClientStore::evict`]: the server does not send these. One that may be of a lost chat is hidden too.
@@ -270,17 +316,7 @@ impl MemStore {
             return;
         }
         let rows: Vec<&Record> = self.ops.values().chain(self.kept.values()).collect();
-        // one more round for every level of threads
-        let mut news = true;
-        while news {
-            news = false;
-            for r in &rows {
-                news |= lost.has(r) && lost.grow(r);
-            }
-        }
-        for r in &rows {
-            lost.files(r);
-        }
+        lost.reach(&rows);
         if factor == 1 {
             for id in pick(&self.kept, &|r| confirmed(r) && !lost.has(r)) {
                 self.ops.extend(self.kept.remove_entry(&id));
@@ -288,9 +324,16 @@ impl MemStore {
             }
         }
         self.renumber(&|r| if confirmed(r) && !lost.has(r) { -1 } else { 1 });
-        let gone = pick(&self.ops, &|r| (r.seq.is_some() || self.is_restoring(&r.id)) && lost.has(r));
         lost.late = false;
+        lost.uncertain = std::mem::take(&mut self.lost.uncertain);
         self.lost = lost;
+        // The root notice can be the last frame saved before a crash. Quarantine unresolved
+        // descendants now, before reconcile demotes confirmed rows or pumps saved restore copies.
+        // A later canonical delivery (factor 1) is authoritative even without a local parent.
+        let uncertain = if factor == 1 { BTreeSet::new() } else { self.unplaced() };
+        let gone = pick(&self.ops, &|r| {
+            (r.seq.is_some() || self.is_restoring(&r.id)) && (self.lost.has(r) || uncertain.contains(&r.id))
+        });
         for id in gone {
             // a restore copy not answered yet does not go to a chat this account can't view: it waits as `0`
             self.restoring.remove(&id);
@@ -314,8 +357,15 @@ impl MemStore {
     /// they are looked at again when what is lost did.
     pub(super) fn touch_unsent(&mut self) {
         self.look_again();
-        if std::mem::take(&mut self.lost.changed) {
+        let changed = std::mem::take(&mut self.lost.changed);
+        if changed {
             self.touched.extend(pick(&self.ops, &|r| r.seq.is_none()));
+        }
+        if changed || (!self.lost.channels.is_empty() && !self.touched.is_empty()) {
+            let uncertain = self.unplaced();
+            self.touched.extend(self.lost.uncertain.difference(&uncertain).cloned());
+            self.touched.extend(uncertain.difference(&self.lost.uncertain).cloned());
+            self.lost.uncertain = uncertain;
         }
     }
 
@@ -328,10 +378,10 @@ impl MemStore {
         }
         let mut news = false;
         let mut back = Vec::new();
-        for n in notices {
+        for n in notices.into_iter().filter(AccessNotice::valid) {
             let since = if n.state == GONE { n.since } else { -n.since };
             let old = self.access.get(&n.channel).copied().unwrap_or(0);
-            if old.abs() <= n.since && old != since {
+            if old.unsigned_abs() < n.since as u64 {
                 // lost first, also when only the `back` reached this device: what was erased while the chat
                 // was away is not told apart, so it too comes back only as the server's copies
                 self.access.insert(n.channel.clone(), n.since);
@@ -364,7 +414,13 @@ impl MemStore {
         let mut offered = false;
         let ready = pick(&self.kept, &|r| {
             let theirs = r.seq == Some(0) && r.account_id != self.account && !outside_window(r, window);
-            r.scope == scope && !confirmed(r) && !self.lost.has(r) && !theirs
+            // A narrower history grant is not an erasure. Only an independent window
+            // trim or an epoch change gives us work to do with an omitted row.
+            r.scope == scope
+                && (r.seq == Some(0) || outside_window(r, window))
+                && !confirmed(r)
+                && !self.lost.has(r)
+                && !theirs
         });
         let unplaced = if ready.is_empty() { BTreeSet::new() } else { self.unplaced() };
         for id in ready.into_iter().filter(|id| !unplaced.contains(id)) {
@@ -385,6 +441,10 @@ impl MemStore {
             self.meta_dirty = true;
         }
         offered
+    }
+
+    pub(super) fn unplaced_for_read(&self, id: &str) -> bool {
+        self.lost.uncertain.contains(id)
     }
 
     /// Whether `o` is about a chat this account can't view now.

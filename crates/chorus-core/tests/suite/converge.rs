@@ -60,12 +60,13 @@ struct Device {
     connected: bool,
     to_server: VecDeque<Frame>,
     to_device: VecDeque<Frame>,
-    /// ids and scopes of the ops it created
-    created: Vec<(String, String)>,
+    /// Id, scope and whether the restored-away server row was outside this device’s window.
+    created: Vec<(String, String, bool)>,
     /// Follows the store only through `touched` ids, like the apps (projector.rs).
     projector: Projector,
     /// Every confirmed op it ever held, while chats come and go.
-    ever: BTreeSet<String>,
+    ever: BTreeMap<String, Op>,
+    failure: Option<String>,
 }
 
 fn first_diff(a: &Value, b: &Value, path: &str) -> String {
@@ -85,20 +86,33 @@ fn first_diff(a: &Value, b: &Value, path: &str) -> String {
 
 impl Device {
     /// It still holds every op it ever held, and shows none of a chat it knows it lost.
-    fn check_kept(&mut self) -> Result<(), String> {
-        let (ops, kept) = (&self.store.ops, &self.store.kept);
-        let missing = |id: &&String| !ops.contains_key(*id) && !kept.contains_key(*id);
-        if let Some(id) = self.ever.iter().find(missing) {
-            return Err(format!("{}: {id} is gone from the device", self.name));
+    fn check_kept(&mut self, server: &MemServer) -> Result<(), String> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
         }
-        self.ever.extend(self.store.confirmed().map(|o| o.id.clone()));
-        let gone: BTreeSet<&str> =
-            self.store.access.iter().filter(|(_, since)| **since > 0).map(|(chat, _)| chat.as_str()).collect();
-        let of_lost = |o: &&Op| o.payload["channel_id"].as_str().is_some_and(|c| gone.contains(c));
-        match self.store.visible().find(of_lost) {
-            Some(o) => Err(format!("{}: {} {} shows, and its chat is lost", self.name, o.kind, o.id)),
-            None => Ok(()),
+        let scopes = self.store.scopes();
+        let gone: BTreeSet<String> =
+            self.store.access.iter().filter(|(_, since)| **since > 0).map(|(chat, _)| chat.clone()).collect();
+        let hidden = server.hidden_by(&gone, self.store.visible().filter(|o| o.seq.is_none()));
+        // A scope removal may forget ordinary rows. Rows of an already lost chat survive it.
+        self.ever.retain(|_, o| scopes.contains(&o.scope) || hidden(o));
+        for (id, o) in &self.ever {
+            let held = self.store.ops.get(id).or_else(|| self.store.kept.get(id));
+            if held.is_none_or(|r| r.payload != o.payload) {
+                return Err(format!("{}: {} {id} lost or changed on disk", self.name, o.kind));
+            }
         }
+        for r in self.store.ops.values().chain(self.store.kept.values()) {
+            if r.seq.is_some() && !outside_window(r, self.engine.window) {
+                self.ever.entry(r.id.clone()).or_insert_with(|| r.op().clone());
+            }
+        }
+        if !gone.is_empty()
+            && let Some(o) = self.store.visible().find(|o| hidden(o))
+        {
+            return Err(format!("{}: {} {} shows, and its chat is lost", self.name, o.kind, o.id));
+        }
+        Ok(())
     }
 
     /// Update the incremental projection from touched ids and, when asked, check it against
@@ -210,7 +224,8 @@ impl World {
                 to_device: VecDeque::new(),
                 created: Vec::new(),
                 projector: Projector::new(),
-                ever: BTreeSet::new(),
+                ever: BTreeMap::new(),
+                failure: None,
             });
         }
         World {
@@ -636,10 +651,16 @@ impl World {
         let Some(f) = dev.to_device.pop_front() else { return false };
         if let Frame::Ops { ops, .. } = &f {
             for o in ops {
+                if self.chats && !outside_window(o, dev.engine.window) {
+                    dev.ever.insert(o.id.clone(), o.clone());
+                }
                 dev.clock.observe(o.hlc, (self.now + dev.skew) as u64);
             }
         }
         let out = dev.engine.on_frame(&mut dev.store, f);
+        if self.chats && dev.failure.is_none() {
+            dev.failure = dev.check_projector(false).and_then(|_| dev.check_kept(&self.server)).err();
+        }
         dev.to_server.extend(out);
         true
     }
@@ -654,7 +675,7 @@ impl World {
             0..=29 => {
                 let op = self.make_op(d);
                 let dev = &mut self.devices[d];
-                dev.created.push((op.id.clone(), op.scope.clone()));
+                dev.created.push((op.id.clone(), op.scope.clone(), false));
                 dev.store.add_local(op);
                 let out = dev.engine.pump(&dev.store);
                 if dev.connected {
@@ -692,6 +713,13 @@ impl World {
                         self.disconnect(i);
                     }
                     let keep = self.rng.below(self.server.log.len() as u64) as usize;
+                    for dev in &mut self.devices {
+                        for (id, _, expired) in &mut dev.created {
+                            *expired = self.server.log[keep..]
+                                .iter()
+                                .any(|o| o.id == *id && outside_window(o, dev.engine.window));
+                        }
+                    }
                     self.server.restore(keep);
                     if self.chats && self.rng.chance(50) {
                         // the backup is from before any chat was lost
@@ -782,19 +810,25 @@ fn run(seed: u64, steps: usize, chats: bool) -> Result<(), String> {
             dev.check_projector(i % 7 == 0)?;
         }
         if chats {
-            // the others lose more: a window, and spaces
-            w.devices[0].check_kept()?;
+            for dev in &mut w.devices {
+                dev.check_kept(&w.server)?;
+            }
         }
     }
     w.quiesce();
     if chats {
+        for dev in &mut w.devices {
+            dev.check_kept(&w.server)?;
+        }
         // a write may change which ops an account sees (a file's only message goes to a lost chat); the next
         // check finds that, here the one of a new connection
         for d in 0..w.devices.len() {
             w.disconnect(d);
         }
         w.quiesce();
-        w.devices[0].check_kept()?;
+        for dev in &mut w.devices {
+            dev.check_kept(&w.server)?;
+        }
         for dev in &w.devices {
             let account = &w.accounts[dev.account];
             for s in &w.server.access[account] {
@@ -821,12 +855,15 @@ fn run(seed: u64, steps: usize, chats: bool) -> Result<(), String> {
         }
         w.all_chats_back();
         w.quiesce();
-        w.devices[0].check_kept()?;
+        for dev in &mut w.devices {
+            dev.check_kept(&w.server)?;
+        }
         for dev in &w.devices {
             let account = &w.accounts[dev.account];
             // (another account's, which the restored server lacks: only its author may bring it back)
             let waits = |o: &Op| {
-                o.seq == Some(0) && o.account_id.as_ref() != Some(account) && !w.server.log.iter().any(|x| x.id == o.id)
+                !w.server.log.iter().any(|x| x.id == o.id)
+                    && (o.seq < Some(0) || (o.seq == Some(0) && o.account_id.as_ref() != Some(account)))
             };
             let left = dev.store.kept.values().find(|o| w.server.access[account].contains(&o.scope) && !waits(o));
             if let Some(o) = left {
@@ -852,16 +889,21 @@ fn run(seed: u64, steps: usize, chats: bool) -> Result<(), String> {
         // An op in a scope its account lost may be gone: after a restore that dropped it, its
         // author's devices had forgotten the scope and others can't restore it for an author
         // without access (SYNC.md §7.3).
-        for (id, scope) in &dev.created {
+        for (id, scope, expired) in &dev.created {
             let lost_scope = w.revoked.contains(&(dev.account, scope.clone()))
                 // a windowed device isn't a backup of what it no longer keeps: here a restore can
                 // go back further than its window (real backups are hours old, windows months)
-                || (dev.engine.window.is_some() && scope.starts_with("space:"));
+                || *expired;
             if !server_ids.contains(id.as_str())
                 && !w.devices.iter().any(|d| d.store.rejected.contains_key(id))
                 && !lost_scope
             {
-                return Err(format!("{}: op {id} lost", dev.name));
+                return Err(format!(
+                    "{}: op {id} lost in {scope}, restored {}, held {:?}",
+                    dev.name,
+                    w.restored,
+                    dev.store.ops.get(id).map(|r| (&r.kind, r.seq))
+                ));
             }
         }
         // 2. no pending ops remain

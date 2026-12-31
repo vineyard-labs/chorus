@@ -969,8 +969,8 @@ pub trait ClientStore {
     fn take_access(&mut self, _notices: Vec<AccessNotice>, _restored: bool) -> bool {
         false
     }
-    /// The digests of `scope` agree: let go of the kept copies of chats that are back and that the server
-    /// did not send. Whether some of them go to a restored server as restore copies instead.
+    /// The digests of `scope` agree. Keep omissions hidden, trim expired rows and report whether
+    /// this account has copies to offer a restored server.
     fn settle_kept(&mut self, _scope: &str, _window: Option<i64>) -> bool {
         false
     }
@@ -1581,7 +1581,7 @@ pub struct ClientEngine {
     /// ([`ClientEngine::after_restore`]).
     deferred: BTreeSet<String>,
     /// Scopes with a chat that came back on this connection: a digest that agrees may be from before, so
-    /// one more check comes before the kept copies are let go ([`ClientStore::settle_kept`]).
+    /// one more check comes before offering restore copies ([`ClientStore::settle_kept`]).
     returned: BTreeSet<String>,
     /// Keep only message-family ops written since this time (SYNC §6.5), `None`: everything.
     /// Takes effect at the next connect.
@@ -2596,11 +2596,14 @@ impl ClientEngine {
                 }
             }
             Frame::Access { channel, space, state, since } => {
-                let (back, scope) = (state != GONE, format!("space:{space}"));
+                let back = state == "back";
                 if store.take_access(vec![AccessNotice { channel, space, state, since }], false) && back {
-                    // the check that finds what to pull again (`after_restore`, below)
-                    self.returned.insert(scope.clone());
-                    self.deferred.insert(scope);
+                    // the check that finds what to pull again (`after_restore`, below); of every scope: what
+                    // could not be placed while the chat was lost may be of another space
+                    for scope in store.scopes() {
+                        self.returned.insert(scope.clone());
+                        self.deferred.insert(scope);
+                    }
                 }
             }
             Frame::Scope { add, remove } => {
@@ -3190,6 +3193,10 @@ impl MemStore {
     }
 
     fn admits(&self, o: &Op, read: Read) -> bool {
+        (!matches!(read, Read::Content) || !self.unplaced_for_read(&o.id)) && self.admits_placed(o, read)
+    }
+
+    fn admits_placed(&self, o: &Op, read: Read) -> bool {
         // an awaiting copy (D-488) keeps the ceiling it had while it was a pending restore copy
         let restore_copy = if o.seq.is_none() { self.is_restoring(&o.id) } else { self.is_awaiting(&o.id) };
         let foreign_restore =

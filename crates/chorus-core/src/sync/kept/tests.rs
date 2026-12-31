@@ -169,7 +169,8 @@ impl World {
 
     fn settle(&mut self) {
         for _ in 0..2000 {
-            if !(self.read("phone") | self.read("friend")) {
+            let names: Vec<&str> = self.devices.iter().map(|d| d.name).collect();
+            if !names.iter().fold(false, |moved, name| self.read(name) | moved) {
                 return;
             }
         }
@@ -474,21 +475,26 @@ fn an_erasure_that_arrives_reaches_the_hidden_copy() {
     w.agree();
 }
 
-/// What the server does not give back with the chat (history from before one was let in, an aside made
-/// private) goes, as with any repair: but only once the server's digest says so.
+/// D-454: the guest rejoins without history. The floor excludes the old send, even
+/// after reopening the device and reconciling against a backup without it.
 #[test]
-fn what_the_server_does_not_send_again_is_let_go_after_the_check() {
-    let mut w = talk();
+fn a_new_history_floor_does_not_erase_old_words() {
+    let mut w = World::new();
+    w.say("friend", CHAT, "before");
     w.lose(CHAT);
-    let kept = w.dev("phone").r.store.kept.len();
-    assert_eq!(kept, 3, "the chat and two messages");
-    let theirs = w.dev("phone").r.store.kept.values().find(|r| r.payload["text"] == "theirs").unwrap().clone();
-    // another account's op the server no longer has for us
-    let at = w.server.log.iter().position(|o| o.id == theirs.id).unwrap();
-    w.server.log[at].scope = "space:elsewhere".into();
+    w.server.chats.history_from.insert(("me".into(), CHAT.into()), w.now);
     w.regain(CHAT);
-    assert_eq!(w.shown(), ["elsewhere", "mine"]);
-    assert_eq!(w.held(), ["elsewhere", "mine"]);
+    w.say("friend", CHAT, "after");
+    assert_eq!(w.shown(), ["after"]);
+    assert_eq!(w.held(), ["after", "before"]);
+    w.agree();
+    w.restart("phone");
+    assert_eq!(w.shown(), ["after"]);
+    assert_eq!(w.held(), ["after", "before"]);
+    w.restore_server(2);
+    w.connect("phone");
+    assert_eq!(w.shown(), ["after"]);
+    assert_eq!(w.held(), ["after", "before"]);
     w.agree();
 }
 
@@ -549,6 +555,9 @@ fn notices_count_by_their_time_not_their_order() {
         (vec![("gone", 5), ("back", 9), ("gone", 5)], false),
         (vec![("back", 5), ("gone", 9), ("back", 5)], true),
         (vec![("sideways", 5)], false),
+        (vec![("gone", 5), ("sideways", 6)], true),
+        (vec![("gone", 5), ("back", 5)], true),
+        (vec![("back", 5), ("gone", 5)], false),
     ] {
         let mut w = talk();
         let (now, last) = (w.now, notices.last().cloned().unwrap());
@@ -917,32 +926,17 @@ fn without_the_capability_everything_is_as_before() {
     assert!(!serde_json::to_string(&read).unwrap().contains("access"));
 }
 
-/// A store from before this has no notices and opens as it did. One written since, opened by an app
-/// from before (which reads a negative `seq` as confirmed and knows no notices), holds nothing it could
-/// send: the rows are not in its outbox, and its next check sweeps them.
+/// An older reader can display or demote signed rows on reconcile. Neither host may
+/// opt in before the IndexedDB and Room downgrade fences are in place.
 #[test]
-fn an_older_app_sends_nothing_of_a_newer_store() {
-    let mut w = talk();
-    w.lose(CHAT);
-    let disk = w.dev("phone").disk.clone();
-    let mut meta: Value = serde_json::from_str(&disk.meta.unwrap()).unwrap();
-    assert!(meta.as_object_mut().unwrap().remove("access").is_some());
-    let negative = disk.rows.values().filter(|r| serde_json::from_str::<Op>(r).unwrap().seq < Some(0)).count();
-    assert_eq!(negative, 3);
-    // an older core keeps every row in `ops`: nothing there waits to be sent
-    let mut old = MemStore { ops: Default::default(), ..serde_json::from_value(meta.clone()).unwrap() };
-    for r in disk.rows.values() {
-        let o: Op = serde_json::from_str(r).unwrap();
-        old.ops.insert(o.id.clone(), Record::Unsigned(o));
+fn hosts_do_not_enable_access_before_the_storage_fences() {
+    for source in [
+        include_str!("../../../../../web/src/lib/sync/caps.ts"),
+        include_str!("../../../../../android/app/src/main/kotlin/garden/vayne/chorus/data/CapabilityAck.kt"),
+    ] {
+        assert!(source.contains("STATED_CAPS"));
+        assert!(!source.contains(CAP_ACCESS1));
     }
-    old.settle_restore_markers();
-    old.relist_unsent(false);
-    assert_eq!(old.outbox_len(), 0);
-    // and back in this one after that (the notices lost): still hidden until the server sends it
-    let rows: Vec<Op> = disk.rows.values().map(|r| serde_json::from_str(r).unwrap()).collect();
-    let mut again = Replica::restore("phone", 1, Some(serde_json::from_value(meta).unwrap()), rows, None);
-    assert_eq!(again.store.kept.len(), 3);
-    assert!(!again.projection().canonical().to_string().contains("theirs"));
 }
 
 /// A copy with a server receipt is kept whole.
@@ -1050,7 +1044,14 @@ fn a_thread_under_a_message_out_of_the_window_goes_with_its_chat() {
         w.dev("phone").r.set_window(Some(window));
         w.connect("phone");
         assert_eq!(w.shown(), ["mine", "theirs"]);
-        w.lose(CHAT);
+        w.view(CHAT, false);
+        assert!(matches!(w.dev("phone").inbox.first(), Some(Frame::Access { channel, .. }) if channel == CHAT));
+        assert!(w.read("phone"));
+        assert!(w.shown().is_empty());
+        w.restart("phone");
+        assert!(w.shown().is_empty());
+        assert_eq!(w.held(), ["mine", "theirs"]);
+        w.connect("phone");
         assert!(w.shown().is_empty());
         assert_eq!(w.held(), ["mine", "theirs"]);
         w.agree();
@@ -1150,4 +1151,114 @@ fn restore_copies_from_before_a_crash_do_not_go_to_a_lost_chat() {
         assert!(w.dev("phone").r.sync_issues().is_empty());
         w.agree();
     }
+}
+
+/// Another device of this account wrote a thread, and in it, under words this one never got. The server sends
+/// one's own words today and stops when it hides those too: nobody here can say which chat they are of.
+#[test]
+fn a_thread_of_mine_under_words_it_never_had_is_kept_while_a_chat_is_lost() {
+    let mut w = talk();
+    w.server.chats.own_still_sent = true;
+    w.server.chats.threads_unnamed = true;
+    w.server.devices.insert("desk".into(), "me".into());
+    let mut r = Replica::new("desk", 3);
+    r.set_caps(vec![CAP_ACCESS1.into()]);
+    w.devices.push(Device { name: "desk", r, disk: Disk::default(), inbox: Vec::new(), files: BTreeSet::new() });
+    w.connect("desk");
+    w.disconnect("phone");
+    let late = w.say("friend", CHAT, "late");
+    let thread = json!({"space_id": &SPACE[6..], "kind": "thread", "name": "t", "parent_message_id": late});
+    let mut ids = vec![w.write("desk", "channel.create", &id(60), thread)];
+    w.say("desk", &id(60), "deep");
+    ids.push(w.server.log.last().unwrap().id.clone());
+    w.lose(CHAT);
+    w.connect("phone");
+    let holds = |w: &mut World| ids.iter().all(|id| w.dev("phone").disk.rows.contains_key(id));
+    assert!(holds(&mut w), "its own words are sent");
+    w.server.chats.own_still_sent = false;
+    w.disconnect("phone");
+    w.connect("phone");
+    assert!(holds(&mut w), "and kept when they are not any more");
+    assert_eq!(w.shown(), ["elsewhere"]);
+    w.agree();
+    w.regain(CHAT);
+    assert_eq!(w.shown(), ["deep", "elsewhere", "late", "mine", "theirs"]);
+    assert!(w.dev("phone").r.store.kept.is_empty());
+    w.agree();
+}
+
+/// What can't be placed may be of another space than the lost chat's: the `back` settles that one too.
+#[test]
+fn a_chat_that_is_back_settles_what_was_kept_of_another_space() {
+    const SECOND: &str = "space:01a0c27d-1e3f-7abc-8def-0123456789ac";
+    let mut w = talk();
+    let out = w.server.set_access("me", SECOND, true);
+    w.deliver(out);
+    w.settle();
+    // an edit of a message that is not here, which the server does not count
+    let edit = w.write("friend", "message.edit", &id(70), json!({"text": "new", "entities": []}));
+    let store = &mut w.dev("phone").r.store;
+    let mut stray = store.ops.get(&edit).map(|r| r.op().clone()).expect("sent, as any op of the space");
+    stray.id = id(71);
+    stray.scope = SECOND.into();
+    stray.seq = Some(1);
+    store.put_remote(stray);
+    w.save("phone");
+    w.lose(CHAT);
+    w.disconnect("phone");
+    w.connect("phone");
+    assert!(w.dev("phone").r.store.kept.contains_key(&id(71)), "it may be of the lost chat");
+    w.regain(CHAT);
+    assert!(w.dev("phone").r.store.kept.contains_key(&id(71)), "omission is not erasure");
+    w.agree();
+}
+
+#[test]
+fn invalid_notices_cannot_reverse_a_loss_live_or_in_welcome() {
+    let mut w = talk();
+    w.lose(CHAT);
+    let now = w.now;
+    let store = &mut w.dev("phone").r.store;
+    for (channel, space, state, since) in [
+        (CHAT, "s", "sideways", now + 1),
+        (CHAT, "s", "back", 0),
+        (CHAT, "s", "back", i64::MIN),
+        ("", "s", "gone", now + 1),
+        (CHAT, "", "back", now + 1),
+    ] {
+        let n = AccessNotice { channel: channel.into(), space: space.into(), state: state.into(), since };
+        assert!(AccessNotices::from(vec![n.clone()]).list().is_empty());
+        assert!(!store.take_access(vec![n], false));
+    }
+    assert_eq!(w.shown(), ["elsewhere"]);
+}
+
+#[test]
+fn reconcile_first_hears_of_loss_before_pushing_an_unplaced_edit() {
+    let mut w = World::new();
+    let old = w.say("phone", CHAT, "old");
+    w.now += 1000;
+    let window = w.now;
+    let edit = w.write("phone", "message.edit", &old, json!({"text":"recent","entities":[]}));
+    w.disconnect("phone");
+    w.dev("phone").r.set_window(Some(window));
+    w.connect("phone");
+    w.disconnect("phone");
+    w.lose(CHAT);
+    w.restore_server(3);
+    w.hello("phone");
+    let now = w.now;
+    let d = w.dev("phone");
+    let welcome = d.inbox.remove(0);
+    assert!(matches!(welcome, Frame::Welcome { reconcile: true, .. }));
+    let out = d.r.on_frame(welcome, now);
+    assert!(!out.iter().any(|f| matches!(f, Frame::Push { ops, .. } if ops.iter().any(|o| o.id == edit))));
+    assert_eq!(d.r.store.kept[&edit].seq, Some(0));
+    w.save("phone");
+    w.restart("phone");
+    w.connect("phone");
+    assert!(!w.server.log.iter().any(|o| o.id == edit));
+    w.regain(CHAT);
+    assert!(w.server.log.iter().any(|o| o.id == edit));
+    w.agree();
 }

@@ -345,8 +345,8 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-core/src/sync/kept.rs",
-                func: "has",
-                reason: "`Lost::has`, the device's one answer to \"is this op of a lost chat\" (D-453, SYNC §6.5): a thread goes with the message it hangs under",
+                func: "about",
+                reason: "what `Lost::has` asks of an op, the device's one answer to \"is this op of a lost chat\" (D-453, SYNC §6.5): a thread goes with the message it hangs under",
             },
             FnAllow {
                 file: "crates/chorus-core/src/sync/mem_access.rs",
@@ -554,8 +554,8 @@ const RULES: &[Rule] = &[
         fn_allow: &[
             FnAllow {
                 file: "crates/chorus-core/src/sync/kept.rs",
-                func: "has",
-                reason: "`Lost::has`, the device's one answer to \"is this op of a lost chat\" (D-453, SYNC §6.5), by calling `op::message_subject`",
+                func: "about",
+                reason: "what `Lost::has` asks of an op, the device's one answer to \"is this op of a lost chat\" (D-453, SYNC §6.5), by calling `op::message_subject`",
             },
             FnAllow {
                 file: "crates/chorus-core/src/sync/mem_access.rs",
