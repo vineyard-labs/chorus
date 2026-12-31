@@ -377,6 +377,23 @@ GET  /alerts                               who asked about, or hears about, your
 PUT  /alerts/{member}/{account}            say yes (they're told) → 204
 DELETE /alerts/{member}/{account}          say no, or stop their alerts (not told; they keep seeing
                                            "requested") → 204
+GET  /remaps/sharing                       device-session-only (`who`), `Cache-Control: private, no-store`
+                                           (D-565, D-566, D-567): `{mode: "on"|"off", items: [{remap_id,
+                                           state: "on"|"off", expect, audience, readers: "none"|"some",
+                                           can_share, reason}]}` for all owned remaps (including held ones)
+                                           plus retained share rows.
+PUT  /remaps/{id}/sharing                  device-session-only (`writing`), `Cache-Control: private, no-store`:
+                                           `{expect, audience}` → updated item. Refusals in order: 503
+                                           `not_on_this_server_yet` (switched off), 404 `not_found`, 409
+                                           `sharing_changed` with `{error, item}` (stale/missing `expect`),
+                                           422 `cannot_share` (waiting for review, reversed, shape/end date,
+                                           `past != heirs`, future start, deleted/archived member, member in
+                                           another live share, missing/foreign bucket), 400 `bad_request`
+                                           (malformed or `private` audience).
+DELETE /remaps/{id}/sharing                device-session-only (`writing`), `Cache-Control: private, no-store`:
+                                           no `expect`; Stop always wins (works even when switched off),
+                                           writes an `off` row with a fresh revision and clears readers →
+                                           updated item; 404 if not owned / unknown.
 GET  /follows                               following + followers ({following:[…], followers:[…]}, open ones)
 POST /follows {target:"@handle"|account_id}  ask to follow (201; 200 with the open follow's id if one exists);
                                              within 30 minutes after the target declined or removed the caller,

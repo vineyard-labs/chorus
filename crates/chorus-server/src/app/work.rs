@@ -70,7 +70,9 @@ impl Shared {
         let permit = self.work_slots[lane as usize].clone().acquire_owned().await?;
         let state = self.clone();
         let ident3 = self.lanes_have_ident3();
-        Ok(tokio::task::spawn_blocking(move || run_in_lane(class, lane, permit, ident3, || work(state))).await?)
+        let remap_sharing = self.lanes_have_remap_sharing();
+        Ok(tokio::task::spawn_blocking(move || run_in_lane(class, lane, permit, ident3, remap_sharing, || work(state)))
+            .await?)
     }
 
     /// Like [`Shared::db_task`], but a task that is no longer wanted is not started: `wanted` is
@@ -91,12 +93,13 @@ impl Shared {
         let permit = self.work_slots[lane as usize].clone().acquire_owned().await?;
         let state = self.clone();
         let ident3 = self.lanes_have_ident3();
+        let remap_sharing = self.lanes_have_remap_sharing();
         Ok(tokio::task::spawn_blocking(move || {
             if !wanted() {
                 // the permit is dropped with this closure, and no database work has happened
                 return None;
             }
-            Some(run_in_lane(class, lane, permit, ident3, || work(state)))
+            Some(run_in_lane(class, lane, permit, ident3, remap_sharing, || work(state)))
         })
         .await?)
     }
@@ -109,6 +112,13 @@ impl Shared {
         #[cfg(not(any(test, feature = "test-hooks")))]
         crate::held::is_enabled()
     }
+
+    pub(super) fn lanes_have_remap_sharing(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.remap_sharing_for_test.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        crate::remap::share::is_enabled()
+    }
 }
 
 /// The body every lane task runs on its blocking thread: the class and the permit are installed
@@ -118,12 +128,17 @@ fn run_in_lane<T>(
     lane: WorkLane,
     permit: tokio::sync::OwnedSemaphorePermit,
     ident3: bool,
+    remap_sharing: bool,
     work: impl FnOnce() -> T,
 ) -> T {
     #[cfg(any(test, feature = "test-hooks"))]
     let _ident3 = crate::held::set_ident3_for_test(ident3);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = ident3;
+    #[cfg(any(test, feature = "test-hooks"))]
+    let _remap_sharing = crate::remap::share::set_enabled_for_test(remap_sharing);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = remap_sharing;
     let mut held = Some(permit);
     if matches!(lane, WorkLane::Read) {
         READ_LANE.with(|slot| slot.borrow_mut().replace(held.take().expect("lane permit")));

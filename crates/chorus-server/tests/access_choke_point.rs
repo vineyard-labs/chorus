@@ -1363,6 +1363,11 @@ const RULES: &[Rule] = &[
                 reason: "the account remap presence probe",
             },
             FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "has_owned_create",
+                reason: "keyed ownership check for remap::share Stop without decoding projection fields",
+            },
+            FnAllow {
                 file: "crates/chorus-server/src/remap/plan.rs",
                 func: "HEADERS",
                 reason: "an account's own remaps with a plan, for the one module that unpacks them (D-548)",
@@ -2636,9 +2641,9 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 out.push(format!("{rel}:{}: winning_reversal called outside remap.rs (fn `{func}`)", idx + 1));
             }
 
-            // 3. Lineage loader choke point: only `remap::load` may call `lineage::from_rows`/`from_projection`.
+            // 3. Lineage loader choke point: only `remap::load` / `remap::load_with_held` may call `lineage::from_rows`/`from_projection`.
             if (code.contains("lineage::from_rows") || code.contains("lineage::from_projection"))
-                && !(rel == "crates/chorus-server/src/remap.rs" && func == "load")
+                && !(rel == "crates/chorus-server/src/remap.rs" && matches!(func, "load" | "load_with_held"))
             {
                 out.push(format!("{rel}:{}: unfiltered lineage reader outside remap::load (fn `{func}`)", idx + 1));
             }

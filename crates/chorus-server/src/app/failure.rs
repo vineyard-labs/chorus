@@ -57,6 +57,16 @@ pub(crate) fn api(error: &anyhow::Error) -> ApiError {
     }
 }
 
+/// A feature that is switched off on this server (API.md, I3x A4/A12): 503 with `retry: false`.
+pub(crate) fn switched_off(code: &'static str, message: impl Into<String>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({"error": {"code": code, "message": message.into(), "retry": false}})),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -420,6 +420,7 @@ Devices compute local days and statistics by local day; the server stores and se
 | Channel and space names in notifications (`activity::chat_visual`) | names | Devices (§6.2). |
 | Names in follower and space front views (`notifier`, `space_fronts`) | member, group, state, front, layer names | Cards (§4.5). |
 | Author cards and their pronouns (`spaces::authors`, D-147) | names, sigils, pronouns | Space cards; pronouns only through the profile view, as D-147 says. |
+| Shared simple remap names (`remap::share`, D-565–D-567) | member display names | Plain before E4; stops plain substitution and plaintext push assembly once inputs are sealed (stays recorded until a device-authored release is reviewed, no decrypted fallback). |
 | Default handles on cards (`handles::Book`) | names | Owning devices (§6.5). |
 | Profiles and role pills (`profiles.rs`) | parts, field values | Views with sealed parts (§6.3). |
 | Saved and scoped search (`search.rs`, `access::read::CurrentView` (formerly `search_view.rs`), `posts.rs` FTS) | text, `bookmark:*`, `chat_hidden:*` | Devices (§6.1). |
