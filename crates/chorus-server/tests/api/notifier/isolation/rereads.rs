@@ -46,8 +46,9 @@ fn a_damaged_switch_row_stops_nobody() {
     let blob: &[u8] = &[0xff, 0xfe];
     let target = r#"{"target_account_id":5,"state":"pending"}"#;
     type Value<'a> = &'a dyn rusqlite::ToSql;
-    let rows: [(&str, Value, Option<Value>, &str, Value); 7] = [
+    let rows: [(&str, Value, Option<Value>, &str, Value); 8] = [
         ("a number for the account", &"odd", None, target, &1),
+        ("a lone surrogate in the account", &"odd", None, r#"{"state":"pending","target_account_id":"\ud800"}"#, &1),
         ("no JSON", &"odd", None, "not json", &1),
         ("no JSON, and not due yet", &"odd", None, "not json", &(NOW + 90 * HOUR)),
         ("no id", &rusqlite::types::Null, None, "{}", &1),
@@ -227,4 +228,92 @@ fn what_is_purged_before_its_summary_is_not_in_it() {
         s.said(&worker.pass(&s.c, FIRST + 25 * HOUR)).into_iter().map(|(_, text)| text).collect();
     texts.sort();
     assert_eq!(texts, ["a · next", "next"]);
+}
+
+/// An alert held by quiet hours that retries inside a second quiet window waits again instead of
+/// sending during quiet hours, keeping its original reveal.
+#[test]
+fn a_held_alert_retrying_in_a_second_quiet_window_waits_again() {
+    let s = Server::new();
+    let [a, v] = ["a", "v"].map(|name| s.account(name));
+    let of_day = |t: i64| {
+        let minutes = t.div_euclid(MINUTE).rem_euclid(24 * 60);
+        format!("{:02}:{:02}", minutes / 60, minutes % 60)
+    };
+    let quiet = json!({"from": of_day(FIRST - 30 * MINUTE), "to": of_day(FIRST + 30 * MINUTE)});
+    s.follow(&v, &a, json!({"quiet_hours": quiet}));
+    s.switch(&a, &[&a.member], NOW);
+    let mut worker = Worker::default();
+    assert!(s.said(&worker.pass(&s.c, FIRST)).is_empty());
+    assert_eq!(s.reveals(&a), 1);
+    let original_displayed: Option<i64> = s
+        .c
+        .query_row("SELECT displayed_since FROM follower_front_view WHERE follower_account_id = ?1", [&v.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    // Resume the next day inside the same quiet window: must hold again, not deliver.
+    assert!(s.said(&worker.pass(&s.c, FIRST + 24 * HOUR)).is_empty());
+    assert_eq!(s.reveals(&a), 1);
+    let second_end = (FIRST + 24 * HOUR + 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    assert_eq!(s.due(&a), second_end);
+    assert!(s.said(&worker.pass(&s.c, second_end - 1)).is_empty());
+    assert_eq!(s.said(&worker.pass(&s.c, second_end)), [says("v", "a is fronting")]);
+    assert_eq!(s.reveals(&a), 1);
+    let displayed_after: Option<i64> = s
+        .c
+        .query_row("SELECT displayed_time FROM notification WHERE delivered_at IS NOT NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(displayed_after, original_displayed);
+}
+
+/// A BLOB payload (even containing valid JSON) is never substituted with `""` / `{}`: neither a
+/// switch nor a chat alert is falsely delivered or cancelled, while healthy rows still deliver.
+#[test]
+fn blob_payloads_are_not_falsely_delivered_or_cancelled() {
+    let s = Server::new();
+    let [a, b, c] = ["a", "b", "c"].map(|name| s.account(name));
+    s.follow(&c, &a, json!({}));
+    s.follow(&c, &b, json!({}));
+    s.switch(&a, &[&a.member], NOW);
+    s.switch(&b, &[&b.member], NOW + 1000);
+    let blob_switch_id: String = s
+        .c
+        .query_row(
+            "SELECT id FROM notification WHERE kind = 'switch' AND json_extract(payload, '$.target_account_id') = ?1",
+            [&a.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    s.c.execute("UPDATE notification SET payload = CAST(payload AS BLOB) WHERE id = ?1", [&blob_switch_id]).unwrap();
+
+    let club = s.space(&b, &[&c]);
+    s.mention(&club, &b, &c, NOW);
+    s.mention(&club, &b, &c, NOW + 1000);
+    let mention_ids: Vec<String> = s
+        .c
+        .prepare("SELECT id FROM notification WHERE kind = 'mention' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let blob_mention_id = &mention_ids[0];
+    s.c.execute("UPDATE notification SET payload = CAST(payload AS BLOB), due_at = 1 WHERE id = ?1", [blob_mention_id])
+        .unwrap();
+
+    let mut worker = Worker::default();
+    let pass = worker.pass(&s.c, FIRST + 1000);
+    assert!(pass.failed.is_none());
+    assert_eq!(s.said(&pass), [says("c", "b is fronting"), says("c", "@x")]);
+
+    for id in [&blob_switch_id, blob_mention_id] {
+        let (delivered, cancelled): (Option<i64>, Option<i64>) = s
+            .c
+            .query_row("SELECT delivered_at, cancelled_at FROM notification WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((delivered, cancelled), (None, None), "BLOB payload {id} must be held, not delivered or cancelled");
+    }
 }

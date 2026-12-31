@@ -337,3 +337,47 @@ fn later_stored_due_survives_replanning() {
     assert!(journal::process_due(&c, 39_999_999).unwrap().is_empty());
     assert_eq!(journal::process_due(&c, 40_000_000).unwrap().len(), 1);
 }
+
+#[test]
+fn damaged_key_rows_do_not_block_healthy_sources() {
+    use chorus_server::notifier::Worker;
+
+    let c = memory();
+    // Damaged due row (earliest due_at, non-UTF-8 BLOB audience_id) and damaged parked row.
+    c.execute(
+        "INSERT INTO identity_release_viewer(source_id, audience_id, staged, due_at, needs_restage, quarantined)
+         VALUES ('bad_due', x'ff', '{}', 1, 0, 0)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO identity_release_viewer(source_id, audience_id, staged, due_at, needs_restage, quarantined)
+         VALUES ('bad_parked', x'ff', '{}', NULL, 1, 0)",
+        [],
+    )
+    .unwrap();
+    // Healthy source behind both damaged rows.
+    journal::stage(&c, "good", V, case("time-only")).unwrap();
+
+    let mut worker = Worker::default();
+    let pass = worker.pass(&c, 32_475_000);
+    assert!(pass.failed.is_none(), "damaged keys must not abort the tick");
+
+    let released: Vec<String> = c
+        .prepare("SELECT source_id FROM identity_release_viewer WHERE released IS NOT NULL")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(released, ["good"]);
+
+    let quarantined: i64 = c
+        .query_row(
+            "SELECT count(*) FROM identity_release_viewer WHERE source_id IN ('bad_due', 'bad_parked') AND quarantined = 1 AND needs_restage = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(quarantined, 2, "both damaged rows should be quarantined");
+}

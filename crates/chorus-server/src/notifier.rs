@@ -1309,8 +1309,8 @@ impl Row {
 }
 
 /// SQL for "a row of this follow (?1 = follower, ?2 = follow) on this front (?3)". `json_extract` fails the whole query on
-/// a payload that is no JSON, and the follower's rows are of all accounts they follow: hence the `CASE`, here and in
-/// [`OF_TARGET_SQL`]. What comes after it may read the payload.
+/// a payload that is no JSON, and the follower's rows are of all accounts they follow: hence the `CASE`, here, in
+/// [`OF_TARGET_SQL`], and around every additional JSON predicate on `payload` (SQLite does not guarantee `AND` order).
 const OF_FRONT_SQL: &str = "recipient_account_id = ?1 AND kind = 'switch'
     AND CASE WHEN json_valid(payload) THEN
           json_extract(payload, '$.follow_id') = ?2 AND coalesce(json_extract(payload, '$.front_id'), '') = ?3 END";
@@ -1334,7 +1334,8 @@ fn read_row<'a, T: Deserialize<'a>>(id: &str, payload: &'a str) -> Option<T> {
 fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row>> {
     let mut st = conn.prepare_cached(&format!(
         "SELECT id, due_at, created_at, payload FROM notification
-         WHERE delivered_at IS NULL AND cancelled_at IS NULL AND {OF_FRONT_SQL} AND {PENDING_SQL}
+         WHERE delivered_at IS NULL AND cancelled_at IS NULL AND {OF_FRONT_SQL}
+           AND CASE WHEN json_valid(payload) THEN {PENDING_SQL} END
          ORDER BY due_at, id"
     ))?;
     let rows = st.query_map(params![f.follower, f.id, front], |r| {
@@ -1356,10 +1357,12 @@ fn told(conn: &Connection, f: &Follow, front: &str, op: &str) -> anyhow::Result<
     let row: Option<(String, String)> = conn
         .prepare_cached(&format!(
             "SELECT id, payload FROM notification WHERE {OF_FRONT_SQL}
-               AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5
-                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.also') WHERE value = ?4))
-               AND (coalesce(json_extract(payload, '$.undone'), 0) = 1
-                    OR EXISTS (SELECT 1 FROM json_each(payload, '$.lost') WHERE key = ?4))
+               AND CASE WHEN json_valid(payload) THEN
+                     (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5
+                      OR EXISTS (SELECT 1 FROM json_each(payload, '$.also') WHERE value = ?4))
+                     AND (coalesce(json_extract(payload, '$.undone'), 0) = 1
+                          OR EXISTS (SELECT 1 FROM json_each(payload, '$.lost') WHERE key = ?4))
+                   END
              ORDER BY rowid DESC LIMIT 1"
         ))?
         .query_row(params![f.follower, f.id, front, cause_of(op), op], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1373,8 +1376,10 @@ fn release_told(conn: &Connection, f: &Follow, front: &str, key: &str) -> anyhow
     Ok(conn
         .prepare_cached(&format!(
             "SELECT EXISTS (SELECT 1 FROM notification WHERE {OF_FRONT_SQL}
-               AND ?4 IN (json_extract(payload, '$.released'), json_extract(payload, '$.cause'))
-               AND coalesce(json_extract(payload, '$.undone'), 0) = 0)"
+               AND CASE WHEN json_valid(payload) THEN
+                     ?4 IN (json_extract(payload, '$.released'), json_extract(payload, '$.cause'))
+                     AND coalesce(json_extract(payload, '$.undone'), 0) = 0
+                   END)"
         ))?
         .query_row(params![f.follower, f.id, front, key], |r| r.get(0))?)
 }
@@ -1415,7 +1420,9 @@ fn waits_on(
     // (only the places are put in order: SQLite would sort the payloads too)
     let mut st = conn.prepare_cached(&format!(
         "SELECT rowid FROM notification
-          WHERE {OF_FRONT_SQL} AND coalesce(json_extract(payload, '$.undone'), 0) = 0 ORDER BY rowid DESC"
+          WHERE {OF_FRONT_SQL}
+            AND CASE WHEN json_valid(payload) THEN coalesce(json_extract(payload, '$.undone'), 0) = 0 END
+          ORDER BY rowid DESC"
     ))?;
     let rows = st.query_map(params![f.follower, f.id, front], |r| r.get(0))?;
     let rows: Vec<i64> = rows.collect::<Result<_, _>>()?;
@@ -2105,8 +2112,10 @@ fn revoke_ungranted(
             "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')),
                cancelled_at = CASE WHEN delivered_at IS NULL THEN coalesce(cancelled_at, ?4) ELSE cancelled_at END
              WHERE {OF_TARGET_SQL}
-             AND coalesce(json_extract(payload, '$.front_id'), '') NOT IN (SELECT value FROM json_each(?3))
-             AND coalesce(json_extract(payload, '$.undone'), 0) = 0"
+             AND CASE WHEN json_valid(payload) THEN
+                   coalesce(json_extract(payload, '$.front_id'), '') NOT IN (SELECT value FROM json_each(?3))
+                   AND coalesce(json_extract(payload, '$.undone'), 0) = 0
+                 END"
         ),
         params![follower, target, keep, now],
     )?;
@@ -2543,14 +2552,28 @@ fn close(conn: &Connection, id: &str, q: &mut Queued, now: i64) -> anyhow::Resul
 
 /// Whose switches wait. A row that can't be read, or names something else, names nobody; it is dropped when it is due.
 fn accounts_with_waiting(conn: &Connection) -> anyhow::Result<BTreeSet<String>> {
-    let accounts = conn
-        .prepare(&format!(
-            "SELECT DISTINCT CASE WHEN json_valid(payload) THEN CASE WHEN {PENDING_SQL}
-                    THEN json_extract(payload, '$.target_account_id') END END AS target FROM notification
-             WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND typeof(target) = 'text'"
-        ))?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+    let mut st = conn.prepare(&format!(
+        "SELECT DISTINCT CASE WHEN json_valid(payload) THEN CASE WHEN {PENDING_SQL}
+                THEN json_extract(payload, '$.target_account_id') END END AS target FROM notification
+         WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND typeof(target) = 'text'"
+    ))?;
+    let mut rows = st.query([])?;
+    let mut accounts = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(target) => {
+                    accounts.insert(target.to_string());
+                }
+                Err(_) => {
+                    tracing::warn!(len = bytes.len(), "a waiting switch's target account is not valid UTF-8; skipped");
+                }
+            },
+            other => {
+                tracing::warn!(kind = ?other.data_type(), "a waiting switch's target account is not text; skipped");
+            }
+        }
+    }
     Ok(accounts)
 }
 
@@ -2632,8 +2655,8 @@ fn reveal_due(
          WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1 {but}
          ORDER BY due_at, id LIMIT 500"
     ))?;
-    type Due = (String, String, String, i64);
-    let row = |r: &rusqlite::Row<'_>| Ok((r.get(1)?, r.get(2)?, r.get(3).unwrap_or_default(), r.get(4)?));
+    type Due = (String, String, rusqlite::Result<String>, i64);
+    let row = |r: &rusqlite::Row<'_>| Ok((r.get(1)?, r.get(2)?, r.get(3), r.get(4)?));
     let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, row(r)));
     let rows: Vec<(i64, rusqlite::Result<Due>)> = if held.is_empty() {
         st.query_map([now], read)?.collect::<Result<_, _>>()?
@@ -2647,6 +2670,14 @@ fn reveal_due(
         let Ok((id, follower, payload, due_at)) = row else {
             drop_unreadable(conn, Part::Switches, rowid, holds, now)?;
             continue;
+        };
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(err) => {
+                let unit = Unit { part: Part::Switches, account: &follower, keys: std::slice::from_ref(&id) };
+                holds.run(conn, now, &unit, || Err::<(), _>(err.into()))?;
+                continue;
+            }
         };
         let Ok(q) = serde_json::from_str::<Queued>(&payload) else {
             let unit = Unit { part: Part::Switches, account: &follower, keys: std::slice::from_ref(&id) };
@@ -2859,34 +2890,28 @@ fn handle(
         )?;
         q.displayed = Some(shown_since);
         q.text = Some(describe(&q));
-        let diff_empty = q.diff_arrived.is_empty() && q.diff_left.is_empty();
-        let route = notify::route(&RouteIn {
-            due_at: now,
-            notify: alert,
-            diff_empty,
-            sent_today: sent_today(conn, follower, &q.target_account_id, now)?,
-            tz_offset_min,
-            // one stable spread per (follower, account), so a day's items share one digest
-            digest_draw: digest_draw(follower, &q.target_account_id),
-            ceiling: &ceiling,
-            prefs: &prefs,
-        });
-        match route {
-            Route::Deliver { at } if at <= now => return deliver(conn, id, follower, &mut q, now),
-            Route::Deliver { at } => hold(conn, id, &mut q, QueueState::Held, at)?,
-            Route::Digest { at } => hold(conn, id, &mut q, QueueState::Digest, at)?,
-            Route::RevealOnly => close(conn, id, &mut q, now)?,
-        }
-        return Ok(Vec::new());
     }
-    // held by quiet hours: its time has come. The cap is asked again, as others may have gone out since it was revealed
-    if ceiling.cap_reached(sent_today(conn, follower, &q.target_account_id, now)?) {
-        let tz = prefs.tz_offset_min.unwrap_or(q.says().1);
-        let at = notify::next_digest(now, true, &prefs.digest_time, tz, digest_draw(follower, &q.target_account_id));
-        hold(conn, id, &mut q, QueueState::Digest, at)?;
-        return Ok(Vec::new());
+    // Route using current time, preferences/mutes, and committed daily count (keeping any prior reveal and displayed time).
+    let (_, tz_offset_min, alert) = q.says();
+    let diff_empty = q.diff_arrived.is_empty() && q.diff_left.is_empty();
+    let route = notify::route(&RouteIn {
+        due_at: now,
+        notify: alert,
+        diff_empty,
+        sent_today: sent_today(conn, follower, &q.target_account_id, now)?,
+        tz_offset_min,
+        // one stable spread per (follower, account), so a day's items share one digest
+        digest_draw: digest_draw(follower, &q.target_account_id),
+        ceiling: &ceiling,
+        prefs: &prefs,
+    });
+    match route {
+        Route::Deliver { at } if at <= now => return deliver(conn, id, follower, &mut q, now),
+        Route::Deliver { at } => hold(conn, id, &mut q, QueueState::Held, at)?,
+        Route::Digest { at } => hold(conn, id, &mut q, QueueState::Digest, at)?,
+        Route::RevealOnly => close(conn, id, &mut q, now)?,
     }
-    deliver(conn, id, follower, &mut q, now)
+    Ok(Vec::new())
 }
 
 fn digest_draw(follower: &str, target: &str) -> u64 {

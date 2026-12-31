@@ -1359,11 +1359,12 @@ fn deliver_row(conn: &Connection, now: i64, id: &str, recipient: &str) -> anyhow
             "SELECT payload, kind, source_op_id FROM notification
              WHERE id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?2",
         )?
-        .query_row(params![id, now], |r| Ok((r.get(0).unwrap_or_default(), r.get(1)?, r.get(2)?)))
+        .query_row(params![id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let Some((payload, kind, source)): Option<(String, String, Option<String>)> = row else { return Ok(Vec::new()) };
     let (kind, source_op_id) = (kind.as_str(), source.as_deref());
-    let mut p: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
+    let mut p: Value = serde_json::from_str(&payload)?;
+    anyhow::ensure!(p.is_object(), "notification payload must be a JSON object");
     let mut payload_changed = false;
     // D-449: may it still reach the recipient now (the post, the source chain, the chat's
     // policy, `access::notify::may`), and under which chat policy?

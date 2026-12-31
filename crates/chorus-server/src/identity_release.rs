@@ -1012,7 +1012,8 @@ pub fn tick(c: &Connection, now: i64) -> Result<Vec<Notice>> {
 /// each released source again so its next time bound is scheduled. A source that fails holds back only itself, and its
 /// release and the staging after it are one: nothing else would come back to a bound that was not scheduled.
 pub(crate) fn release_due(c: &Connection, now: i64, holds: &mut Holds) -> Result<Vec<Notice>> {
-    let parked: BTreeSet<String> = needs_restage(c, false)?.into_iter().map(|(s, _)| s).collect();
+    quarantine_non_text_parked(c, Audience::Viewer("").table(), now, holds)?;
+    let parked: BTreeSet<String> = parked_sources(c, Audience::Viewer("").table(), now, holds)?;
     for source in parked {
         let keys = [source];
         if !holds.holds(Part::Releases, &keys, now) {
@@ -1314,14 +1315,82 @@ fn check(source: &str, a: Audience, staged: Option<&str>, released: Option<&str>
     Ok(Checked { candidate, previous })
 }
 
+fn read_text_key(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes).ok().map(str::to_owned)),
+        _ => Ok(None),
+    }
+}
+
+fn quarantine_unreadable_key(c: &Connection, table: &str, rowid: i64, holds: &mut Holds, now: i64) -> Result<()> {
+    let key = format!("row {table} {rowid}");
+    let keys = [key];
+    if holds.holds(Part::Releases, &keys, now) {
+        return Ok(());
+    }
+    holds.run(c, now, &Unit { part: Part::Releases, account: "", keys: &keys }, || {
+        tracing::warn!(table, rowid, "identity release row has unreadable key; quarantined");
+        c.execute(&format!("UPDATE {table} SET quarantined=1,needs_restage=0 WHERE rowid=?1"), [rowid])?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn quarantine_non_text_parked(c: &Connection, table: &str, now: i64, holds: &mut Holds) -> Result<()> {
+    let mut st = c.prepare_cached(&format!(
+        "SELECT rowid FROM {table} WHERE needs_restage=1 AND quarantined=0
+         AND (typeof(source_id)!='text' OR typeof(audience_id)!='text') LIMIT 64"
+    ))?;
+    let rowids: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for rowid in rowids {
+        quarantine_unreadable_key(c, table, rowid, holds, now)?;
+    }
+    Ok(())
+}
+
+fn parked_sources(c: &Connection, table: &str, now: i64, holds: &mut Holds) -> Result<BTreeSet<String>> {
+    let mut st = c.prepare_cached(&format!(
+        "SELECT rowid,source_id,audience_id FROM {table} WHERE needs_restage=1 AND quarantined=0
+         AND typeof(source_id)='text' AND typeof(audience_id)='text' ORDER BY source_id,audience_id"
+    ))?;
+    let mut rows = st.query([])?;
+    let mut sources = BTreeSet::new();
+    let mut bad = Vec::new();
+    while let Some(r) = rows.next()? {
+        let rowid: i64 = r.get(0)?;
+        match (read_text_key(r, 1)?, read_text_key(r, 2)?) {
+            (Some(source), Some(_)) => {
+                sources.insert(source);
+            }
+            _ => bad.push(rowid),
+        }
+    }
+    drop(rows);
+    drop(st);
+    for rowid in bad {
+        quarantine_unreadable_key(c, table, rowid, holds, now)?;
+    }
+    Ok(sources)
+}
+
 /// R2f2b drains this durable work list on the worker tick. Re-read access
 /// and call stage in the same transaction. Only a successful stage clears it.
 pub fn needs_restage(c: &Connection, space: bool) -> Result<Vec<(String, String)>> {
     let table = if space { Audience::Space("") } else { Audience::Viewer("") }.table();
     let mut st = c.prepare_cached(&format!(
-        "SELECT source_id,audience_id FROM {table} WHERE needs_restage=1 ORDER BY source_id,audience_id"
+        "SELECT rowid,source_id,audience_id FROM {table} WHERE needs_restage=1 AND quarantined=0
+         AND typeof(source_id)='text' AND typeof(audience_id)='text' ORDER BY source_id,audience_id"
     ))?;
-    Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    let mut rows = st.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let rowid: i64 = r.get(0)?;
+        match (read_text_key(r, 1)?, read_text_key(r, 2)?) {
+            (Some(source), Some(audience)) => out.push((source, audience)),
+            _ => tracing::warn!(table, rowid, "parked identity release row has unreadable key; skipped"),
+        }
+    }
+    Ok(out)
 }
 
 /// [`tick`] without its staging.
@@ -1341,13 +1410,29 @@ fn release_sources(
     let mut due: BTreeMap<String, Vec<(bool, String)>> = BTreeMap::new();
     for space in [false, true] {
         let table = if space { Audience::Space("") } else { Audience::Viewer("") }.table();
+        let mut bad_st = c.prepare_cached(&format!(
+            "SELECT rowid FROM {table} WHERE due_at<=?1 AND quarantined=0 AND needs_restage=0
+             AND (typeof(source_id)!='text' OR typeof(audience_id)!='text') LIMIT 64"
+        ))?;
+        let mut bad: Vec<i64> = bad_st.query_map([now], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        drop(bad_st);
         let mut st = c.prepare_cached(&format!(
-            "SELECT source_id,audience_id FROM {table} WHERE due_at<=?1 AND quarantined=0 AND needs_restage=0
+            "SELECT rowid,source_id,audience_id FROM {table} WHERE due_at<=?1 AND quarantined=0 AND needs_restage=0
+             AND typeof(source_id)='text' AND typeof(audience_id)='text'
              AND source_id NOT IN (SELECT value FROM json_each(?2)) ORDER BY due_at LIMIT 64"
         ))?;
-        for row in st.query_map(params![now, held], |r| Ok((r.get(0)?, r.get(1)?)))? {
-            let (source, audience) = row?;
-            due.entry(source).or_default().push((space, audience));
+        let mut rows = st.query(params![now, held])?;
+        while let Some(r) = rows.next()? {
+            let rowid: i64 = r.get(0)?;
+            match (read_text_key(r, 1)?, read_text_key(r, 2)?) {
+                (Some(source), Some(audience)) => due.entry(source).or_default().push((space, audience)),
+                _ => bad.push(rowid),
+            }
+        }
+        drop(rows);
+        drop(st);
+        for rowid in bad {
+            quarantine_unreadable_key(c, table, rowid, holds, now)?;
         }
     }
     let mut notices = Vec::new();
