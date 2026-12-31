@@ -139,15 +139,18 @@ fn space_author_source() -> String {
 /// (D-133), `member.deleted_at`, and the reader's own account. `ORDER BY mb.id` is the order
 /// [`authors_reference`] returns (its `DISTINCT` sorts by the first column, the member id).
 pub fn message_author_cards(conn: &Connection, me: &str, message: &str) -> anyhow::Result<Vec<Value>> {
-    message_cards(conn, me, message, &mut CardNames::default())
+    CardNames::default().message_author_cards(conn, me, message)
 }
 
-pub(super) type CardNames =
-    std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::remap::share::SharedName>>;
+#[derive(Default)]
+pub(super) struct CardNames {
+    owners: std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::remap::share::SharedName>>,
+}
 
-fn message_cards(conn: &Connection, me: &str, message: &str, owners: &mut CardNames) -> anyhow::Result<Vec<Value>> {
-    let sql = format!(
-        "SELECT DISTINCT mb.id, mb.account_id, mb.name, mb.display_name, mb.color, mb.sigils, mb.avatar_blob
+impl CardNames {
+    fn message_author_cards(&mut self, conn: &Connection, me: &str, message: &str) -> anyhow::Result<Vec<Value>> {
+        let sql = format!(
+            "SELECT DISTINCT mb.id, mb.account_id, mb.name, mb.display_name, mb.color, mb.sigils, mb.avatar_blob
          FROM message m JOIN channel c ON c.id = m.channel_id
          JOIN member mb ON mb.id IN (
              SELECT member_id FROM message_author WHERE message_id = m.id
@@ -157,12 +160,14 @@ fn message_cards(conn: &Connection, me: &str, message: &str, owners: &mut CardNa
                            WHERE ss.space_id = c.space_id AND ss.account_id = m.account_id AND ss.member_names = 0)
            AND mb.deleted_at IS NULL AND mb.account_id != ?2
          ORDER BY mb.id",
-        crate::access::read::shared_message_sql("?2")
-    );
-    let mut st = conn.prepare_cached(&sql)?;
-    let mut members: Vec<Value> = st.query_map(params![message, me, message], card_of)?.collect::<Result<_, _>>()?;
-    finish_cards(conn, me, &mut members, owners)?;
-    Ok(members)
+            crate::access::read::shared_message_sql("?2")
+        );
+        let mut st = conn.prepare_cached(&sql)?;
+        let mut members: Vec<Value> =
+            st.query_map(params![message, me, message], card_of)?.collect::<Result<_, _>>()?;
+        finish_cards(conn, me, &mut members, self)?;
+        Ok(members)
+    }
 }
 
 /// One author card row: the columns every author query selects, in order.
@@ -182,7 +187,8 @@ fn card_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 
 /// The complete name where its own audience allows, pronouns under their audience (D-101, D-147),
 /// and the handle a card carries (D-126).
-fn finish_cards(conn: &Connection, me: &str, members: &mut [Value], owners: &mut CardNames) -> anyhow::Result<()> {
+fn finish_cards(conn: &Connection, me: &str, members: &mut [Value], names: &mut CardNames) -> anyhow::Result<()> {
+    let owners = &mut names.owners;
     let mut book = crate::handles::Book::default();
     for card in members.iter_mut() {
         let (Some(id), Some(owner)) =
@@ -368,7 +374,8 @@ impl crate::access::read::CurrentView<'_> {
             whole["members"].as_array().cloned().unwrap_or_default()
         } else {
             // one message's authors, and only that message's rows (D9; spaces::message_author_cards)
-            message_cards(self.conn, &self.p.account_id, id, &mut self.shared_names)
+            self.shared_names
+                .message_author_cards(self.conn, &self.p.account_id, id)
                 .map_err(|_| DataError::Bad("author cards unavailable".into()))?
         };
         m["author_cards"] = json!(
