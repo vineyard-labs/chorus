@@ -215,6 +215,7 @@ mod tests {
                         scopes: ["space:space".into()].into(),
                         window: None,
                         caps: Vec::new(),
+                        ephemeral_gone: Default::default(),
                         typing: DeviceTyping::default(),
                         queue,
                     },

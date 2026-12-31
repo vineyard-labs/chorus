@@ -72,6 +72,7 @@ pub fn typing_relay_frames(
             paused: BTreeSet::new(),
             window: None,
             caps: Vec::new(),
+            ephemeral_gone: BTreeMap::new(),
             typing: typing::DeviceTyping::default(),
             queue,
         };
@@ -174,6 +175,9 @@ struct Peer {
     /// What its core stated in its hello (`hello.caps`, ENCRYPTION §9.1): the fan-out compares it
     /// with its account's needs on every batch (the version gate's reader).
     caps: Vec<String>,
+    /// Ephemeral `gone` notices sent in this socket's `Welcome` (not persisted in
+    /// `access_notice`), so a live re-grant on this connection still emits `back`.
+    ephemeral_gone: BTreeMap<String, i64>,
     typing: typing::DeviceTyping,
     /// The socket's bounded outgoing queue (queue.rs). Sending through it never waits.
     queue: queue::Queue,

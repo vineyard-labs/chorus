@@ -6858,6 +6858,23 @@ async fn pre_0053_upgrade_offline_creator_and_non_creator_with_draft_reopen_and_
         welcome_access.iter().all(|n| n.channel != ch_unseen),
         "unseen channel must never be enumerated: {welcome_access:?}"
     );
+    // `welcome` must never persist rows into `access_notice` from client-supplied `known_channels`.
+    {
+        let c = s.state.db.lock().unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM access_notice", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "upgrade welcome must not write access_notice rows from known_channels");
+        let server_digest = chorus_server::digests::digest_in(&c, &member_id, &scope, None).unwrap();
+        assert_eq!(
+            member_dev.store.digest(&scope),
+            server_digest,
+            "client and server digests must converge while channels are denied"
+        );
+        assert!(
+            member_dev.engine.repairs < u64::from(chorus_core::sync::REPAIR_ATTEMPTS),
+            "digest convergence must not hit the repair cap: repairs={}",
+            member_dev.engine.repairs
+        );
+    }
 
     // Also queue a fresh unsent draft while lost (not yet pushed) to verify pending draft hiding.
     let offline_draft_own_id = new_id(16, [16; 10]);
@@ -7205,4 +7222,147 @@ async fn view_only_space_permission_preserves_legacy_peer_frames() {
         access_hist.iter().any(|f| matches!(f, Frame::Caught { .. })),
         "history-naming space.set_permission must send Caught to access1 peers"
     );
+}
+
+/// D-453 B2 Round 3 High 1: crafted `Hello.known_channels` probing a real hidden channel ID
+/// (both inside the account's space and outside it) vs a nonexistent ID must return identical
+/// `welcome.access` on both ordinary `Hello` and `reconcile`, persist ZERO `access_notice` rows,
+/// and leave reconnects (empty `known_channels`) and a second device completely unaffected.
+#[tokio::test(flavor = "multi_thread")]
+async fn crafted_known_channels_cannot_probe_hidden_channels_or_poison_notice_log() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 171, "owner8").await;
+    let member = enrol(&s, auth::InviteKind::Person, None, 172, "member8").await;
+    let member_acct = member["account_id"].as_str().unwrap().to_string();
+    let member_second = enrol(&s, auth::InviteKind::Device, Some(&member_acct), 173, "").await;
+
+    let mut phone = Device::new(&owner, 171);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let http = reqwest::Client::new();
+    let post = async |path: &str, who: &Value, body: Value| -> String {
+        let url = format!("http://{}/api/v1{path}", s.base);
+        let r = http.post(url).bearer_auth(who["session"].as_str().unwrap()).json(&body).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let owner_acct = phone.scope("account:");
+    let follow = post("/follows", &member, json!({"target": "owner8"})).await;
+    phone.drain(Q).await;
+    phone.create("follow.accept", &owner_acct, &follow, json!({})).await;
+    phone.drain(Q).await;
+
+    // Space `club` includes `member`; `ch_hidden_in` is denied to everyone before member ever sees it.
+    let club =
+        post("/spaces", &owner, json!({"kind": "shared", "name": "Club", "accounts": [member["account_id"]]})).await;
+    let club_scope = format!("space:{club}");
+    // Space `secret_space` does NOT include `member`; `ch_hidden_out` exists there.
+    let secret_space = post("/spaces", &owner, json!({"kind": "shared", "name": "Secret", "accounts": []})).await;
+    let secret_scope = format!("space:{secret_space}");
+    phone.drain(Q).await;
+
+    let ch_hidden_in = new_id(17, [1; 10]);
+    let ch_fake_in = new_id(17, [2; 10]);
+    let ch_hidden_out = new_id(17, [3; 10]);
+    let ch_fake_out = new_id(17, [4; 10]);
+    phone
+        .create("channel.create", &club_scope, &ch_hidden_in, json!({"space_id": club, "kind": "text", "name": "hid"}))
+        .await;
+    phone
+        .create(
+            "channel.set_permission",
+            &club_scope,
+            &ch_hidden_in,
+            json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["view"]}),
+        )
+        .await;
+    phone
+        .create(
+            "channel.create",
+            &secret_scope,
+            &ch_hidden_out,
+            json!({"space_id": secret_space, "kind": "text", "name": "ext"}),
+        )
+        .await;
+    phone.drain(Q).await;
+
+    // Clear any notice created when `ch_hidden_in` was denied (simulate never-visible / pre-0053).
+    {
+        let c = s.state.db.lock().unwrap();
+        c.execute("DELETE FROM access_notice", []).unwrap();
+    }
+
+    let send_hello = |who: &Value, known: std::collections::BTreeMap<String, Vec<String>>, reconcile: bool| {
+        let base = s.base.clone();
+        let device_id = who["device_id"].as_str().unwrap().to_string();
+        let token = who["session"].as_str().unwrap().to_string();
+        async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+            let hello = Frame::Hello {
+                device_id,
+                token,
+                epoch: if reconcile { Some("stale-epoch".into()) } else { None },
+                cursors: Default::default(),
+                view_seq: 0,
+                digests: Default::default(),
+                clock: ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None },
+                core: "0.1.0".into(),
+                app: "test".into(),
+                outbox: 0,
+                window: None,
+                fence: None,
+                caps: vec![chorus_core::sync::CAP_ACCESS1.into()],
+                known_channels: known,
+            };
+            ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+            let frame: Frame = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let _ = ws.close(None).await;
+            match frame {
+                Frame::Welcome { reconcile: r, access, .. } => {
+                    assert_eq!(r, reconcile, "unexpected reconcile flag");
+                    access.list()
+                }
+                other => panic!("expected Welcome, got {other:?}"),
+            }
+        }
+    };
+
+    let normalize = |list: Vec<chorus_core::sync::AccessNotice>, probed: &str| -> Vec<(String, String, bool)> {
+        list.into_iter().map(|n| (n.space, n.state, n.channel == probed)).collect()
+    };
+
+    for reconcile in [false, true] {
+        // Inside member's space (`can_space_view == true`).
+        let real_in = send_hello(&member, [(club.clone(), vec![ch_hidden_in.clone()])].into(), reconcile).await;
+        let fake_in = send_hello(&member, [(club.clone(), vec![ch_fake_in.clone()])].into(), reconcile).await;
+        assert_eq!(
+            normalize(real_in, &ch_hidden_in),
+            normalize(fake_in, &ch_fake_in),
+            "reconcile={reconcile}: real hidden vs nonexistent inside space must be indistinguishable"
+        );
+
+        // Outside member's spaces.
+        let real_out =
+            send_hello(&member, [(secret_space.clone(), vec![ch_hidden_out.clone()])].into(), reconcile).await;
+        let fake_out = send_hello(&member, [(secret_space.clone(), vec![ch_fake_out.clone()])].into(), reconcile).await;
+        assert_eq!(
+            normalize(real_out, &ch_hidden_out),
+            normalize(fake_out, &ch_fake_out),
+            "reconcile={reconcile}: real hidden vs nonexistent outside space must be indistinguishable"
+        );
+    }
+
+    // Zero rows persisted in `access_notice`.
+    {
+        let c = s.state.db.lock().unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM access_notice", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "crafted known_channels must persist ZERO access_notice rows");
+    }
+
+    // Reconnect with empty `known_channels` and second device both see empty `welcome.access`.
+    for reconcile in [false, true] {
+        assert!(send_hello(&member, Default::default(), reconcile).await.is_empty());
+        assert!(send_hello(&member_second, Default::default(), reconcile).await.is_empty());
+    }
 }

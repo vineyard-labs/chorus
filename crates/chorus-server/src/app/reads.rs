@@ -128,6 +128,7 @@ mod tests {
                         scopes: ["space:sp".into()].into(),
                         window: None,
                         caps: Vec::new(),
+                        ephemeral_gone: Default::default(),
                         typing: super::super::typing::DeviceTyping::default(),
                         queue,
                     },

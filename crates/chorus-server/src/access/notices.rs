@@ -90,9 +90,9 @@ impl TxState {
         Ok(())
     }
 
-    fn finish(self, conn: &Connection, seq: Option<i64>, at: i64) -> anyhow::Result<Vec<(String, Frame)>> {
+    fn finish(self, conn: &Connection, seq: Option<i64>, at: i64) -> anyhow::Result<BatchOut> {
         if self.covered.is_empty() {
-            return Ok(Vec::new());
+            return Ok(BatchOut::default());
         }
         let mut after = BTreeSet::new();
         for filter in &self.covered {
@@ -100,6 +100,15 @@ impl TxState {
         }
         record_delta(conn, &self.before, &after, seq, at)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct BatchOut {
+    pub(crate) persisted: Vec<(String, Frame)>,
+    /// Newly visible `(account, channel, space, at)` transitions without a prior `'gone'` row in
+    /// `access_notice`. Used only to send live `back` to connected sockets that received an
+    /// ephemeral `gone` in `Welcome` (without ever writing to `access_notice`).
+    pub(crate) gained: Vec<(String, String, String, i64)>,
 }
 
 thread_local! {
@@ -121,17 +130,12 @@ impl Batch {
         Self { prev, active: true }
     }
 
-    pub(crate) fn finish(
-        mut self,
-        conn: &Connection,
-        seq: Option<i64>,
-        at: i64,
-    ) -> anyhow::Result<Vec<(String, Frame)>> {
+    pub(crate) fn finish(mut self, conn: &Connection, seq: Option<i64>, at: i64) -> anyhow::Result<BatchOut> {
         self.active = false;
         let state = TX_BATCH.with(|b| std::mem::replace(&mut *b.borrow_mut(), self.prev.take()));
         match state {
             Some(state) => state.finish(conn, seq, at),
-            None => Ok(Vec::new()),
+            None => Ok(BatchOut::default()),
         }
     }
 }
@@ -212,12 +216,12 @@ fn record_delta(
     after: &BTreeSet<Chat>,
     seq: Option<i64>,
     at: i64,
-) -> anyhow::Result<Vec<(String, Frame)>> {
+) -> anyhow::Result<BatchOut> {
     let before_keys: BTreeSet<(&str, &str, &str)> =
         before.iter().map(|(a, c, s, _)| (a.as_str(), c.as_str(), s.as_str())).collect();
     let after_keys: BTreeSet<(&str, &str, &str)> =
         after.iter().map(|(a, c, s, _)| (a.as_str(), c.as_str(), s.as_str())).collect();
-    let mut emitted = Vec::new();
+    let mut out = BatchOut::default();
     let mut stmt = conn.prepare_cached(
         "INSERT INTO access_notice(account_id,channel_id,space_id,kind,at,seq)
         SELECT ?1,?2,?3,?4,max(1,?5,coalesce(prev.at,0)+1),?6
@@ -232,7 +236,7 @@ fn record_delta(
             let inserted: Option<i64> =
                 stmt.query_row(params![account, channel, space, kind, at, seq], |r| r.get(0)).optional()?;
             if let Some(since) = inserted {
-                emitted.push((
+                out.persisted.push((
                     account.to_string(),
                     frame(AccessNotice {
                         channel: channel.to_string(),
@@ -241,10 +245,12 @@ fn record_delta(
                         since,
                     }),
                 ));
+            } else if kind == "back" {
+                out.gained.push((account.to_string(), channel.to_string(), space.to_string(), at));
             }
         }
     }
-    Ok(emitted)
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -313,6 +319,17 @@ pub(crate) fn since(conn: &Connection, account: &str, cursor: i64) -> rusqlite::
     .collect()
 }
 
+#[derive(Default)]
+pub(crate) struct WelcomeNotices {
+    pub(crate) notices: AccessNotices,
+    pub(crate) cursor: Option<i64>,
+    /// Ephemeral `gone` notices synthesized for `Hello.known_channels` (never written to
+    /// `access_notice`), kept per-socket so a live re-grant on the same connection emits `back`.
+    pub(crate) ephemeral_gone: std::collections::BTreeMap<String, i64>,
+}
+
+/// Build `welcome.access` for `account`. Read-only: never persists rows from untrusted
+/// `known_channels` and never distinguishes nonexistent IDs from never-visible channels.
 pub(crate) fn welcome(
     conn: &Connection,
     account: &str,
@@ -320,11 +337,12 @@ pub(crate) fn welcome(
     known_channels: &std::collections::BTreeMap<String, Vec<String>>,
     reconcile: bool,
     now: i64,
-) -> rusqlite::Result<(AccessNotices, Option<i64>)> {
+) -> rusqlite::Result<WelcomeNotices> {
     if !enabled(caps) {
-        return Ok((AccessNotices::default(), None));
+        return Ok(WelcomeNotices::default());
     }
     let mut notices = since(conn, account, 0)?;
+    let mut ephemeral_gone = std::collections::BTreeMap::new();
     if !known_channels.is_empty() {
         let mut latest: std::collections::HashMap<String, (String, i64)> =
             notices.iter().map(|n| (n.channel.clone(), (n.state.clone(), n.since))).collect();
@@ -337,16 +355,6 @@ pub(crate) fn welcome(
             sync_visible_channel_sql("?1"),
         );
         let mut vis_stmt = conn.prepare_cached(&vis_sql)?;
-        let mut exists_stmt =
-            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM channel WHERE id=?1 AND space_id=?2)")?;
-        let mut insert_stmt = conn.prepare_cached(
-            "INSERT INTO access_notice(account_id,channel_id,space_id,kind,at,seq)
-            SELECT ?1,?2,?3,'gone',max(1,?4,coalesce(prev.at,0)+1),NULL
-            FROM account a LEFT JOIN access_notice prev ON prev.rowid=(
-              SELECT rowid FROM access_notice WHERE account_id=?1 AND channel_id=?2 ORDER BY at DESC LIMIT 1)
-            WHERE a.id=?1 AND prev.kind IS NOT 'gone'
-            RETURNING at",
-        )?;
         let mut checked = BTreeSet::new();
         for (space, channels) in known_channels {
             if space.trim().is_empty() {
@@ -364,29 +372,21 @@ pub(crate) fn welcome(
                 if visible {
                     continue;
                 }
-                let exists: bool = exists_stmt.query_row(params![ch, space], |r| r.get(0))?;
-                let since_at = if exists {
-                    match insert_stmt.query_row(params![account, ch, space, now], |r| r.get::<_, i64>(0)).optional()? {
-                        Some(at) => at,
-                        None => continue,
-                    }
-                } else {
-                    if reconcile {
-                        let may_view = match space_view {
-                            Some(v) => v,
-                            None => {
-                                let v = super::rights::can_space_view(conn, account, space)?;
-                                space_view = Some(v);
-                                v
-                            }
-                        };
-                        if may_view {
-                            continue;
+                if reconcile {
+                    let may_view = match space_view {
+                        Some(v) => v,
+                        None => {
+                            let v = super::rights::can_space_view(conn, account, space)?;
+                            space_view = Some(v);
+                            v
                         }
+                    };
+                    if may_view {
+                        continue;
                     }
-                    let prev_at = latest.get(ch).map_or(0, |(_, at)| *at);
-                    now.max(1).max(prev_at + 1)
-                };
+                }
+                let prev_at = latest.get(ch).map_or(0, |(_, at)| *at);
+                let since_at = now.max(1).max(prev_at + 1);
                 notices.retain(|n| n.channel != *ch);
                 notices.push(AccessNotice {
                     channel: ch.clone(),
@@ -395,16 +395,28 @@ pub(crate) fn welcome(
                     since: since_at,
                 });
                 latest.insert(ch.clone(), ("gone".into(), since_at));
+                ephemeral_gone.insert(ch.clone(), since_at);
             }
         }
     }
     // Only used during this connection's initial catch-up, never persisted.
     let cursor = conn.query_row("SELECT coalesce(max(rowid),0) FROM access_notice", [], |r| r.get(0))?;
-    Ok((notices.into(), Some(cursor)))
+    Ok(WelcomeNotices { notices: notices.into(), cursor: Some(cursor), ephemeral_gone })
 }
 
 pub(crate) fn frame(n: AccessNotice) -> Frame {
     Frame::Access { channel: n.channel, space: n.space, state: n.state, since: n.since }
+}
+
+pub(crate) fn back_frame(channel: &str, space: &str, since: i64) -> Frame {
+    frame(AccessNotice { channel: channel.into(), space: space.into(), state: "back".into(), since })
+}
+
+pub(crate) fn channel_of(f: &Frame) -> Option<&str> {
+    match f {
+        Frame::Access { channel, .. } => Some(channel.as_str()),
+        _ => None,
+    }
 }
 
 pub(crate) fn live(conn: &Connection, fresh: &[Op]) -> rusqlite::Result<Vec<(String, Frame)>> {
