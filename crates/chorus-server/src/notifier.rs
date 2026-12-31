@@ -504,18 +504,27 @@ struct Latest {
     notify: Notify,
 }
 
-struct Follow {
+pub(crate) struct Follow {
     id: String,
-    follower: String,
+    pub(crate) follower: String,
     ceiling: Value,
     prefs: Prefs,
 }
 
 fn active_follows(conn: &Connection, account: &str) -> anyhow::Result<Vec<Follow>> {
+    active_follows_for(conn, account, None)
+}
+
+pub(crate) fn active_follows_for(
+    conn: &Connection,
+    account: &str,
+    reader: Option<&str>,
+) -> anyhow::Result<Vec<Follow>> {
     let mut st = conn.prepare_cached(
-        "SELECT id, follower_account_id, ceiling, prefs FROM follow WHERE target_account_id = ?1 AND status = 'active'",
+        "SELECT id, follower_account_id, ceiling, prefs FROM follow WHERE target_account_id = ?1 AND status = 'active'
+        AND (?2 IS NULL OR follower_account_id = ?2)",
     )?;
-    let rows = st.query_map([account], |r| {
+    let rows = st.query_map(params![account, reader], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
     })?;
     let mut out = Vec::new();
@@ -551,7 +560,11 @@ pub(crate) fn default_ceiling(conn: &Connection, account: &str) -> anyhow::Resul
 }
 
 /// The follower's effective ceiling and the buckets they're in.
-fn ceiling_for(conn: &Connection, account: &str, follow: &Follow) -> anyhow::Result<(Ceiling, BTreeSet<String>)> {
+pub(crate) fn ceiling_for(
+    conn: &Connection,
+    account: &str,
+    follow: &Follow,
+) -> anyhow::Result<(Ceiling, BTreeSet<String>)> {
     let default = default_ceiling(conn, account)?;
     let mut st = conn.prepare_cached(
         "SELECT b.id, b.ceiling FROM bucket b JOIN bucket_assignment a ON a.bucket_id = b.id
@@ -827,6 +840,10 @@ pub(crate) fn fresh_draws() -> Draws {
     draws()
 }
 
+pub(crate) fn permits_reveal(c: &Ceiling) -> bool {
+    c.share_current_front || c.switch_notifications
+}
+
 /// Each active follower's reveal path to `account`'s Body for identity releases (§10.2): the
 /// follow's effective ceiling decides whether it permits a reveal at all (it shares the current
 /// front or sends switch notifications) and with which delays. Identity facts never use `now`.
@@ -840,7 +857,7 @@ pub(crate) fn reveal_paths(
         let path = chorus_core::identity::release::PathInput {
             id: f.id.clone(),
             front: String::new(),
-            permitted: ceiling.share_current_front || ceiling.switch_notifications,
+            permitted: permits_reveal(&ceiling),
             delay: ceiling.delay,
             extra_delay: ceiling.extra_delay,
             allow_now: false,

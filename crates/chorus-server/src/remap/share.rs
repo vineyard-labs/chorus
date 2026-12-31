@@ -8,6 +8,13 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod rights;
+mod settle;
+use rights::{Live, rights};
+pub use rights::{SharedName, names};
+pub use settle::minute_pass;
+use settle::settle;
+
 use chorus_core::identity::held::Ledger;
 use chorus_core::identity::lineage::{Past, Remap, RemapMode};
 use chorus_core::op::Op;
@@ -163,6 +170,7 @@ struct ShareRow {
     from_id: Option<String>,
     to_id: Option<String>,
     audience: Option<String>,
+    readers: bool,
 }
 
 struct MemberInfo {
@@ -184,8 +192,9 @@ fn expect_for(row: Option<&ShareRow>, branch: &str) -> String {
 
 fn load_share_rows(conn: &Connection, account: &str) -> rusqlite::Result<BTreeMap<String, ShareRow>> {
     let mut st = conn.prepare_cached(
-        "SELECT remap_id, revision, state, from_id, to_id, audience
-         FROM remap_share WHERE account_id = ?1",
+        "SELECT remap_id, revision, state, from_id, to_id, audience,
+                EXISTS (SELECT 1 FROM remap_share_reader r WHERE r.account_id = s.account_id AND r.remap_id = s.remap_id)
+         FROM remap_share s WHERE account_id = ?1",
     )?;
     let mut out = BTreeMap::new();
     let mut rows = st.query([account])?;
@@ -197,6 +206,7 @@ fn load_share_rows(conn: &Connection, account: &str) -> rusqlite::Result<BTreeMa
             from_id: r.get(3)?,
             to_id: r.get(4)?,
             audience: r.get(5)?,
+            readers: r.get(6)?,
         };
         out.insert(row.remap_id.clone(), row);
     }
@@ -255,14 +265,18 @@ fn parse_audience(raw: &Value) -> Result<Value, ShareError> {
     }
 }
 
+fn bucket_exists(conn: &Connection, account: &str, id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM bucket WHERE id=?1 AND account_id=?2 AND deleted_at IS NULL)")?
+        .query_row([id, account], |r| r.get(0))
+}
+
 /// Verify that every bucket in a canonicalized audience exists, is not deleted, and belongs to `account`.
 fn check_buckets(conn: &Connection, account: &str, audience: &Value) -> Result<(), ShareError> {
     let Some(ids) = audience.get("bucket_ids").and_then(Value::as_array) else { return Ok(()) };
-    let mut st =
-        conn.prepare_cached("SELECT 1 FROM bucket WHERE id = ?1 AND account_id = ?2 AND deleted_at IS NULL")?;
+
     for id in ids {
         let Some(bid) = id.as_str() else { return Err(ShareError::BadAudience) };
-        let ok = st.query_row(params![bid, account], |_| Ok(())).optional()?.is_some();
+        let ok = bucket_exists(conn, account, bid)?;
         if !ok {
             return Err(ShareError::CannotShare(ERR_BAD_BUCKET.into()));
         }
@@ -283,6 +297,40 @@ fn check_remap(
     let Some(r) = remap else {
         return Err(ERR_DAMAGED.into());
     };
+    let (from_id, to_id) = endpoints(r, ledger, now)?;
+    // Validate ownership/existence of both endpoints before revealing any member name or state.
+    let from_m = load_member(conn, account, from_id).map_err(|_| ERR_DAMAGED.to_string())?;
+    let to_m = load_member(conn, account, to_id).map_err(|_| ERR_DAMAGED.to_string())?;
+    let (Some(from_m), Some(to_m)) = (from_m, to_m) else {
+        return Err(ERR_DAMAGED.into());
+    };
+    // 9. a member is deleted (from/to order)
+    for m in [&from_m, &to_m] {
+        if m.deleted {
+            return Err(format!("{} is deleted, so this can’t be shared.", m.name));
+        }
+    }
+    // 10. a member is archived (from/to order)
+    for m in [&from_m, &to_m] {
+        if m.archived {
+            return Err(format!("{} is archived. Unarchive them first.", m.name));
+        }
+    }
+    // 11. a member is in another live share (from/to order)
+    for (id, m) in [(from_id, &from_m), (to_id, &to_m)] {
+        let clash = shares.values().any(|s| {
+            s.state == "on"
+                && s.remap_id != r.id
+                && (s.from_id.as_deref() == Some(id) || s.to_id.as_deref() == Some(id))
+        });
+        if clash {
+            return Err(format!("{} is already in another remap you share. Stop sharing that one first.", m.name));
+        }
+    }
+    Ok((from_id.to_owned(), to_id.to_owned()))
+}
+
+fn endpoints<'a>(r: &'a Remap, ledger: Option<&Ledger>, now: i64) -> Result<(&'a str, &'a str), String> {
     // 4. waiting for or left out by review
     if ledger.is_some_and(|l| l.remap_out.contains(&r.id)) {
         return Err(ERR_WAITING_REVIEW.into());
@@ -312,38 +360,7 @@ fn check_remap(
     if r.effective_at > now {
         return Err(ERR_NOT_STARTED.into());
     }
-    let from_id = &e.from[0];
-    let to_id = &e.to[0];
-    // Validate ownership/existence of both endpoints before revealing any member name or state.
-    let from_m = load_member(conn, account, from_id).map_err(|_| ERR_DAMAGED.to_string())?;
-    let to_m = load_member(conn, account, to_id).map_err(|_| ERR_DAMAGED.to_string())?;
-    let (Some(from_m), Some(to_m)) = (from_m, to_m) else {
-        return Err(ERR_DAMAGED.into());
-    };
-    // 9. a member is deleted (from/to order)
-    for m in [&from_m, &to_m] {
-        if m.deleted {
-            return Err(format!("{} is deleted, so this can’t be shared.", m.name));
-        }
-    }
-    // 10. a member is archived (from/to order)
-    for m in [&from_m, &to_m] {
-        if m.archived {
-            return Err(format!("{} is archived. Unarchive them first.", m.name));
-        }
-    }
-    // 11. a member is in another live share (from/to order)
-    for (id, m) in [(from_id, &from_m), (to_id, &to_m)] {
-        let clash = shares.values().any(|s| {
-            s.state == "on"
-                && s.remap_id != r.id
-                && (s.from_id.as_deref() == Some(id.as_str()) || s.to_id.as_deref() == Some(id.as_str()))
-        });
-        if clash {
-            return Err(format!("{} is already in another remap you share. Stop sharing that one first.", m.name));
-        }
-    }
-    Ok((from_id.clone(), to_id.clone()))
+    Ok((&e.from[0], &e.to[0]))
 }
 
 struct ItemCtx<'a> {
@@ -376,7 +393,8 @@ fn build_item(ctx: &ItemCtx<'_>, remap_id: &str, remap: Option<&Remap>) -> Item 
             Err(msg) => (false, Some(msg)),
         }
     };
-    Item { remap_id: remap_id.to_string(), state, expect, audience, readers: "none", can_share, reason }
+    let readers = if row.is_some_and(|r| r.readers) { "some" } else { "none" };
+    Item { remap_id: remap_id.to_string(), state, expect, audience, readers, can_share, reason }
 }
 
 /// `GET /remaps/sharing` (A4): all owned creates (including held or damaged ones) union retained
@@ -467,13 +485,15 @@ pub fn put(
             changed_at = excluded.changed_at",
     )?
     .execute(params![account, remap_id, rev, from_id, to_id, audience_str, now])?;
+    let share = Live { owner: account, id: remap_id, from: &from_id, to: &to_id, audience: &canonical };
+    let readers = settle(&tx, &share, now)?.ok_or_else(|| ShareError::CannotShare(ERR_DAMAGED.into()))?;
     tx.commit()?;
     Ok(Item {
         remap_id: remap_id.to_string(),
         state: "on",
         expect: rev,
         audience: Some(canonical),
-        readers: "none",
+        readers,
         can_share: true,
         reason: None,
     })

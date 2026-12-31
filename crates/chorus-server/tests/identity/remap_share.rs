@@ -1138,3 +1138,6 @@ fn ordinary_remap_load_fails_on_damaged_projection_while_sharing_stays_tolerant(
     let list2 = share::list(&w.conn, &w.acct, T + 4).expect("sharing GET tolerates undecodable row id");
     assert!(list2.items.iter().any(|i| i.remap_id == rid));
 }
+
+#[path = "remap_share/settling.rs"]
+mod settling;
