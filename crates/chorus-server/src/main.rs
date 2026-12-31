@@ -403,6 +403,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Restore { from, into, old_data } => {
             let held = backup::restore_over(&from, &into, old_data.as_deref())?;
             println!("restored to {}", into.display());
+            println!("{}", chorus_server::remap::share::RESTORE_NOTE);
             for line in held.report() {
                 println!("{line}");
             }

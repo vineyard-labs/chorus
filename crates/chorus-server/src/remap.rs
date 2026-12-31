@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 pub mod plan;
+pub mod share;
 
 /// The refusal of a second `remap.create` for an id (§3.2: immutable once made, like a message).
 pub const ALREADY_EXISTS: &str = "that remap already exists";
@@ -267,10 +268,13 @@ pub fn recompute_reversals(
     Ok(())
 }
 
-/// The account's lineage from its remap rows: the server's one SQL read of `remap_entry` and
-/// `remap_member`, handed to `lineage::from_rows` and filtered through `held::Ledger::filter_lineage`
-/// (D-443, D-544). A row whose create has not arrived is left out.
-pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
+/// All projected creates for `account` (including held/excluded ones), plus the held ledger if
+/// any. Used by [`share`] so held remaps are distinguished from unknown remaps without a second
+/// reader of `remap_entry` or `remap_member` (D-443).
+pub(crate) fn load_with_held(
+    conn: &Connection,
+    account: &str,
+) -> anyhow::Result<(Lineage, Option<chorus_core::identity::held::Ledger>)> {
     let remaps: Vec<RemapRow> = conn
         .prepare_cached(REMAPS)?
         .query_map([account], |r| {
@@ -316,7 +320,16 @@ pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
         })?
         .collect::<Result<_, _>>()?;
     let lineage = lineage::from_rows(&remaps, &entries, &members);
-    match crate::held::load_ledger(conn, account)? {
+    let ledger = crate::held::load_ledger(conn, account)?;
+    Ok((lineage, ledger))
+}
+
+/// The account's lineage from its remap rows: the server's one SQL read of `remap_entry` and
+/// `remap_member`, handed to `lineage::from_rows` and filtered through `held::Ledger::filter_lineage`
+/// (D-443, D-544). A row whose create has not arrived is left out.
+pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
+    let (lineage, ledger) = load_with_held(conn, account)?;
+    match ledger {
         Some(ledger) => Ok(ledger.filter_lineage(lineage)),
         None => Ok(lineage),
     }

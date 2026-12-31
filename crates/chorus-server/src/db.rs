@@ -77,6 +77,9 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0051_purged_ledger", include_str!("../migrations/0051_purged_ledger.sql")),
     // D-454 (ACCESS §4.4). Filled from the log: [`crate::access::let_in::migrate`].
     ("0052_let_in", include_str!("../migrations/0052_let_in.sql")),
+    // D-565, D-566, D-567 (I3x, A2): server-only register of shared simple remaps (`remap_share`,
+    // `remap_share_reader`). Reserved as 0054 in NUMBERS.md (`0053` belongs to another branch).
+    ("0054_remap_share", include_str!("../migrations/0054_remap_share.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
