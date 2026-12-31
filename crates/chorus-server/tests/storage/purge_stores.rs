@@ -24,8 +24,8 @@ use chorus_server::{
     access::read::CurrentView, api_data, backup, config::Config, db, export_job, exports, import, ingest, messages,
     purge,
 };
-use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const NOW: i64 = 1_790_000_000_000;
@@ -3225,11 +3225,7 @@ fn every_file_the_server_writes_is_registered() {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
-            if p.is_dir() {
-                walk(&p, out)
-            } else {
-                out.push(p)
-            }
+            if p.is_dir() { walk(&p, out) } else { out.push(p) }
         }
     }
     let mut all = Vec::new();

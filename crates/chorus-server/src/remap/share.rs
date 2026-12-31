@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chorus_core::identity::held::Ledger;
 use chorus_core::identity::lineage::{Past, Remap, RemapMode};
 use chorus_core::op::Op;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Master switch (A12): off until round 8 flips it. When `true`, `CHORUS_REMAP_SHARING=off` turns
 /// it off; the environment variable can never turn it on.
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn off_switch_truth_table() {
-        assert!(!ENABLED, "must stay off until round 8");
+        const { assert!(!ENABLED, "must stay off until round 8") };
         assert!(!enabled_from(false, None));
         assert!(!enabled_from(false, Some("on")));
         assert!(!enabled_from(false, Some("1")));

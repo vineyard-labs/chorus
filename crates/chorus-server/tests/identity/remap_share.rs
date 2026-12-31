@@ -662,7 +662,7 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     }
 
     // 1. Default OFF constant: GET returns mode:"off", PUT returns 503, DELETE still works!
-    assert!(!share::ENABLED, "round 1 ships with ENABLED = false");
+    const { assert!(!share::ENABLED, "round 1 ships with ENABLED = false") };
     let r = client.get(format!("{base}/remaps/sharing")).bearer_auth(&tok_a).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers().get("cache-control").unwrap(), "private, no-store");
