@@ -584,6 +584,8 @@ const MUTATIONS: &[Mutation] = &[
     ("delete", "/accounts/{id}/alerts", None, Ok(())),
     ("put", "/alerts/{member}/{account}", Some("{}"), Ok(())),
     ("delete", "/alerts/{member}/{account}", None, Ok(())),
+    ("put", "/remaps/{id}/sharing", Some("{}"), Ok(())),
+    ("delete", "/remaps/{id}/sharing", None, Ok(())),
     ("put", "/blobs/{hash}", Some("BLOB"), Ok(())),
 ];
 
