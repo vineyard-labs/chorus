@@ -250,6 +250,76 @@ pub fn decide(
     Ok(())
 }
 
+type Shared = std::collections::BTreeMap<String, crate::remap::share::SharedName>;
+
+fn post_authors(conn: &Connection, post: &str) -> anyhow::Result<Vec<String>> {
+    let mut st = conn.prepare_cached("SELECT member_id FROM post_author WHERE post_id = ?1 ORDER BY position")?;
+    Ok(st.query_map([post], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
+/// Build the names once across the fan-out. Each subscriber keeps their own recorded face.
+struct Byline {
+    who: String,
+    title: String,
+}
+
+impl Byline {
+    fn new(conn: &Connection, authors: &[String], entry: bool, reply: bool, shared: &Shared) -> anyhow::Result<Self> {
+        let mut names = Vec::new();
+        for m in authors {
+            names.push(match shared.get(m) {
+                Some(name) => name.name.clone(),
+                None => member_name(conn, m)?,
+            });
+        }
+        let who = if names.is_empty() { "Someone".to_string() } else { names.join(" & ") };
+        let title = if reply {
+            format!("{who} replied to your post")
+        } else if entry {
+            format!("{who} wrote a journal entry")
+        } else {
+            format!("{who} posted")
+        };
+        Ok(Self { who, title })
+    }
+
+    fn render(&self, mut face: Value) -> (&str, Value) {
+        face["name"] = json!(self.who);
+        (&self.title, face)
+    }
+}
+
+fn face_of(conn: &Connection, member: Option<&String>) -> anyhow::Result<Value> {
+    if let Some(m) = member
+        && let Some((color, avatar)) = conn
+            .query_row("SELECT color, avatar_blob FROM member WHERE id = ?1", [m], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?
+    {
+        return Ok(json!({"color": color, "avatar_blob": avatar}));
+    }
+    Ok(json!({}))
+}
+
+pub(crate) fn refresh_sender(conn: &Connection, p: &mut Value, shared: &Shared) -> anyhow::Result<bool> {
+    let Some(post) = p["post_id"].as_str().filter(|_| !shared.is_empty()) else { return Ok(false) };
+    let authors = post_authors(conn, post)?;
+    if !authors.iter().any(|id| shared.contains_key(id)) {
+        return Ok(false);
+    }
+    let entry = conn.prepare_cached("SELECT 1 FROM post WHERE id=?1 AND kind='entry'")?.exists([post])?;
+    let by = Byline::new(conn, &authors, entry, p["kind"] == "post_reply", shared)?;
+    // A different author may have supplied the queued face. Keep it exactly as sent
+    // to the queue unless that author is the one whose name changed.
+    let face =
+        if p["member_id"].as_str().is_some_and(|id| shared.contains_key(id)) { json!({}) } else { p["sender"].take() };
+    let (headline, sender) = by.render(face);
+    p["title"] = json!(headline);
+    p["sender"] = sender;
+    Ok(true)
+}
+
 /// After a live `post.create` is projected: ping each approved subscriber of its authors who may
 /// read it now. One notification per subscriber, however many of its authors they follow.
 pub fn on_post(conn: &Connection, post_id: &str, alerts: Alerts, now: i64) -> anyhow::Result<()> {
@@ -283,15 +353,9 @@ pub fn on_post(conn: &Connection, post_id: &str, alerts: Alerts, now: i64) -> an
     if subscribers.is_empty() {
         return Ok(());
     }
-    let mut st = conn.prepare_cached("SELECT member_id FROM post_author WHERE post_id = ?1 ORDER BY position")?;
-    let authors: Vec<String> = st.query_map([post_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let mut names = Vec::new();
-    for m in &authors {
-        names.push(member_name(conn, m)?);
-    }
-    let who = if names.is_empty() { "Someone".to_string() } else { names.join(" & ") };
+    let authors = post_authors(conn, post_id)?;
     let entry = kind.as_deref() == Some("entry");
-    let headline = if entry { format!("{who} wrote a journal entry") } else { format!("{who} posted") };
+    let by = Byline::new(conn, &authors, entry, false, &Default::default())?;
     // a warning stands in for what it covers
     let body = match cw.filter(|c| !c.trim().is_empty()) {
         Some(c) => format!("Content warning: {c}"),
@@ -312,17 +376,7 @@ pub fn on_post(conn: &Connection, post_id: &str, alerts: Alerts, now: i64) -> an
             }
         }
         let face = face.or(authors.first());
-        let mut sender = json!({"name": who});
-        if let Some(m) = face
-            && let Some((color, avatar)) = conn
-                .query_row("SELECT color, avatar_blob FROM member WHERE id = ?1", [m], |r| {
-                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
-                })
-                .optional()?
-        {
-            sender["color"] = json!(color);
-            sender["avatar_blob"] = json!(avatar);
-        }
+        let (headline, sender) = by.render(face_of(conn, face)?);
         notify_at(
             conn,
             &subscriber,
@@ -397,34 +451,19 @@ fn on_reply(
     if !may_read || !crate::activity::kind_wanted(conn, &owner, "post_reply")? {
         return Ok(());
     }
-    let mut st = conn.prepare_cached("SELECT member_id FROM post_author WHERE post_id = ?1 ORDER BY position")?;
-    let authors: Vec<String> = st.query_map([post_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let mut names = Vec::new();
-    for m in &authors {
-        names.push(member_name(conn, m)?);
-    }
-    let who = if names.is_empty() { "Someone".to_string() } else { names.join(" & ") };
+    let authors = post_authors(conn, post_id)?;
+    let by = Byline::new(conn, &authors, false, true, &Default::default())?;
     let body = match cw.filter(|c| !c.trim().is_empty()) {
         Some(c) => format!("Content warning: {c}"),
         None => text,
     };
     let body: String = body.chars().take(280).collect();
-    let mut sender = json!({"name": who});
-    if let Some(m) = authors.first()
-        && let Some((color, avatar)) = conn
-            .query_row("SELECT color, avatar_blob FROM member WHERE id = ?1", [m], |r| {
-                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
-            })
-            .optional()?
-    {
-        sender["color"] = json!(color);
-        sender["avatar_blob"] = json!(avatar);
-    }
+    let (headline, sender) = by.render(face_of(conn, authors.first())?);
     notify_at(
         conn,
         &owner,
         "post_reply",
-        json!({"t": "post", "kind": "post_reply", "title": format!("{who} replied to your post"), "text": body,
+        json!({"t": "post", "kind": "post_reply", "title": headline, "text": body,
                "post_id": post_id, "parent_id": parent, "account_id": account, "member_id": authors.first(),
                "sender": sender}),
         now,

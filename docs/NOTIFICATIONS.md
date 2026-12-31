@@ -278,6 +278,12 @@ reader never brings the release forward. A released reader keeps the name while 
 Each read checks rights again. Settlement drops readers who lost access, so rejoining starts a
 fresh wait. With sharing switched off the pass continues and reads return no shared names.
 
+Switches (including quiet hours and each digest item), chat alerts and post or reply alerts
+use the recipient's released names at delivery. The inbox keeps that text even after Stop.
+A switch uses only names permitted on the follow. Its recorded view, names, diff, route and
+timing stay unchanged. Chat still withholds member names under D-133. Post subscriptions,
+the selected face's member id and the linked post stay with the recorded authors.
+
 Rules:
 
 1. The server maintains `follower_front_view` per (follower, account, granted front; '' = Body). It is updated **only at

@@ -2,7 +2,7 @@
 //! touched only inside `src/remap/share.rs` (and its children), plus the migration in `src/db.rs`
 //! and the table declarations in `src/data_locations.rs`.
 //!
-//! Only the listed read functions may consume released names.
+//! Only the listed read and delivery functions may consume released names.
 
 use std::path::Path;
 
@@ -132,7 +132,7 @@ fn callers(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn only_read_surfaces_consume_shared_names() {
+fn only_reads_and_delivery_consume_shared_names() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_prod_rs_files(&src, &mut files);
@@ -148,6 +148,8 @@ fn only_read_surfaces_consume_shared_names() {
         found,
         [
             "access/redact.rs::finish_cards",
+            "activity.rs::deliver_row",
+            "notifier.rs::deliver",
             "notifier.rs::follower_view_at",
             "posts.rs::for_viewer",
             "space_fronts.rs::list"
