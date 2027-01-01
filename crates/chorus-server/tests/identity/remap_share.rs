@@ -526,17 +526,6 @@ fn purge_member_remap_account_and_no_export() {
     let (_, _, r3_op) = make_pair(&conn, &uid(14), &uid(15), &uid(103));
     let (_, _, _) = make_pair(&conn, &uid(16), &uid(17), &uid(104));
 
-    make_pair(&conn, &uid(18), &uid(19), &uid(105));
-    let first = push(&conn, &s, bucket_op(&s, 16, &uid(201), "First"), T, false);
-    push(&conn, &s, bucket_op(&s, 17, &uid(202), "Second"), T, false);
-    let revision =
-        share::list(&conn, &acct, T).unwrap().items.into_iter().find(|i| i.remap_id == uid(105)).unwrap().expect;
-    let audience = json!({"mode":"buckets","bucket_ids":[uid(201),uid(202)]});
-    share::put(&conn, &acct, &uid(105), Some(&revision), &audience, T).unwrap();
-    // A surviving bucket must not keep the purged id in a live audience.
-    purge::run(&cfg, &mut conn, &purge::Target::Op(first.id), "test").unwrap();
-    assert!(share_state(&conn, &acct, &uid(105)).is_none());
-
     // Export check: neither `remap_share` nor `remap_share_reader` rows enter SQLite export.
     let exp_bytes = exports::sqlite_copy(&conn, &acct, dir.path()).unwrap();
     let exp_path = dir.path().join("export.sqlite");
@@ -1152,3 +1141,6 @@ fn ordinary_remap_load_fails_on_damaged_projection_while_sharing_stays_tolerant(
 
 #[path = "remap_share/settling.rs"]
 mod settling;
+
+#[path = "remap_share/purge.rs"]
+mod bucket_purge;
