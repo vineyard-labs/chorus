@@ -12,6 +12,7 @@
     SHARE_COPY,
     shareFiveLines,
     stopBody,
+    stopStillNeeded,
     type ShareApiDeps,
     type ShareItem,
   } from '../remap-share';
@@ -60,12 +61,17 @@
   let confirmStop = $state(false);
   let busy = $state<'save' | 'stop' | 'check' | null>(null);
   let notice = $state<ShareSheetNotice | null>(untrack(() => initialError));
+  let uncertain = $state(untrack(() => initialError?.kind === 'no_answer'));
+  function report(error: ShareSheetNotice | null) {
+    uncertain = stopStillNeeded(uncertain, error?.kind ?? null);
+    notice = error;
+  }
   let saved = $state(untrack(() => initialSaved));
 
   const bucketNames = $derived(new Map(buckets.map((b) => [b.id, b.name])));
   const lines = $derived(shareFiveLines(fromName, toName));
   const pickedLabel = $derived(audienceLabel(audience, bucketNames));
-  const canStop = $derived(current.state === 'on' || notice?.kind === 'no_answer');
+  const canStop = $derived(current.state === 'on' || uncertain);
   const showReadersNone = $derived(current.state === 'on' && current.readers === 'none');
 
   async function save() {
@@ -77,6 +83,7 @@
     if (res.ok) {
       current = res.data;
       if (res.data.audience && res.data.audience.mode !== 'private') audience = res.data.audience;
+      report(null);
       saved = true;
       onupdated(res.data, SHARE_COPY.sheet.saved);
       return;
@@ -86,7 +93,7 @@
       if (res.item.audience && res.item.audience.mode !== 'private') audience = res.item.audience;
       onupdated(res.item);
     }
-    notice = { kind: res.kind, message: res.message };
+    report({ kind: res.kind, message: res.message });
   }
 
   async function checkAgain() {
@@ -94,17 +101,17 @@
     const res = await fetchRemapSharing(apiDeps);
     busy = null;
     if (!res.ok) {
-      notice = { kind: res.kind, message: res.message };
+      report({ kind: res.kind, message: res.message });
       return;
     }
     const found = res.data.items.find((x) => x.remap_id === remapId);
     if (found) {
       current = found;
       if (found.audience && found.audience.mode !== 'private') audience = found.audience;
-      notice = null;
+      report(null);
       onupdated(found);
     } else {
-      notice = { kind: 'no_answer', message: SHARE_COPY.errors.no_answer };
+      report({ kind: 'no_answer', message: SHARE_COPY.errors.no_answer });
     }
   }
 
@@ -116,12 +123,12 @@
     confirmStop = false;
     if (res.ok) {
       current = res.data;
-      notice = null;
+      report(null);
       onupdated(res.data, SHARE_COPY.stop.stopped);
       onclose();
       return;
     }
-    notice = { kind: res.kind, message: res.message };
+    report({ kind: res.kind, message: res.message });
   }
 </script>
 
@@ -151,7 +158,7 @@
   {#if notice}
     <div class="notice" role="alert">
       <p>{notice.message}</p>
-      {#if notice.kind === 'no_answer'}
+      {#if uncertain}
         <Button size="sm" disabled={!!busy} onclick={checkAgain}>{SHARE_COPY.errors.check_again}</Button>
       {/if}
     </div>

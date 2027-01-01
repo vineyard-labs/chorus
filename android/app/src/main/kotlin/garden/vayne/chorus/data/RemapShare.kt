@@ -157,8 +157,9 @@ object RemapShare {
     }
 
     /** Whether Stop sharing must remain in reach (when currently shared, or after a no-answer error). */
-    fun canStop(item: ShareItem, errorKind: ShareApiErrorKind?): Boolean =
-        item.state == "on" || errorKind == ShareApiErrorKind.NoAnswer
+    fun canStop(item: ShareItem, errorKind: ShareApiErrorKind?, previous: Boolean = false): Boolean =
+        item.state == "on" || errorKind == ShareApiErrorKind.NoAnswer ||
+            (previous && errorKind != null && errorKind != ShareApiErrorKind.Conflict)
 
     fun parseItem(j: JSONObject): ShareItem? {
         val remapId = j.optString("remap_id").takeIf { j.has("remap_id") && !j.isNull("remap_id") && it.isNotEmpty() }

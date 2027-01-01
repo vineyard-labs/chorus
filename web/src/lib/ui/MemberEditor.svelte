@@ -372,7 +372,7 @@
   </MenuSheet>
 {/if}
 {#if archiving && m}
-  {@const remapShareNote = !m.archived ? archiveRemapShareNote(sync.remaps(), id, shownName) : null}
+  {@const remapShareNote = !m.archived ? archiveRemapShareNote(sync, id, shownName) : null}
   <ConfirmSheet title="Archive {shownName}?" message="{shownName} stays in your history, chats and posts, and can be restored any time. They leave the switcher and member list."
     confirm="Archive" danger icon="archive" onconfirm={archive} onclose={() => (archiving = false)} cancel="Cancel">
     {#if remapShareNote}<p class="muted" style="margin: 0; padding: 0 var(--s-1); font-size: var(--fs-md); line-height: 21px;">{remapShareNote}</p>{/if}
