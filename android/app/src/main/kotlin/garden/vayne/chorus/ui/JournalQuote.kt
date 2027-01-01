@@ -74,12 +74,12 @@ internal fun ThreadQuote(quotePostId: String, quoted: ThreadReply?, model: Model
 @Composable
 internal fun rememberRemotePost(chorus: garden.vayne.chorus.data.Chorus?, id: String): ThreadReply? {
     val dev = chorus?.device
-    val state = androidx.compose.runtime.produceState(
-        garden.vayne.chorus.data.RemotePosts.cached(dev?.accountId, id),
-        id, dev?.accountId, dev?.session,
-    ) {
-        val current = chorus?.device ?: return@produceState
-        value = garden.vayne.chorus.data.RemotePosts.get(current, id)
+    // Reset the remembered value as well as the producer when the reader or post changes.
+    return androidx.compose.runtime.key(dev?.accountId, dev?.session, id) {
+        androidx.compose.runtime.produceState(
+            garden.vayne.chorus.data.RemotePosts.cached(dev?.accountId, id),
+        ) {
+            if (dev != null) value = garden.vayne.chorus.data.RemotePosts.get(dev, id)
+        }.value
     }
-    return state.value
 }
