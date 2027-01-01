@@ -275,7 +275,7 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
                             archiveShareNote = try {
                                 RemapShare.archiveRemapShareNote(chorus.remapContext().history, id, shown, System.currentTimeMillis())
                             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                            catch (_: Exception) { null }
+                            catch (e: Exception) { error = e.message ?: e.toString(); null }
                             confirmArchive = true
                         }
                     }.padding(vertical = 12.dp))
