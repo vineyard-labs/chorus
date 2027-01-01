@@ -22,8 +22,6 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- [~] WEBFIX Astra 2027-01-01 (parallel) — rebuild b38ab5b6 and guard Linux web packaging.
-
 - **In progress:** (1) the reactions slice (I3g, D-564), WASM-ROOM and ACCESS-1b stage C (one judge for every write) are merged; D-453 slice B1, devices keep and hide a lost chat, is built and in review (branch `t3/access-1c-b1`, `F:/DunBuild/wt-merge-main`, Claude Opus 5.6); (2) the plan for sharing simple remaps with friends (I3x, D-565): Astra said replan (`reviews/i3x-names-plan-astra.md`); the owner confirmed on 2026-12-29 that fronting is in the first version, as D-565 says, and answered groups, archiving and reversing (D-566, D-567). The plan is `i3x-names-plan-3.md` with the amendments in `reviews/i3x-names-plan-3-opus.md`, which win: 8 rounds, round 1 next (`F:/DunBuild/wt-access-1c`). This board's open rows were checked against the code on 2026-12-29 (`board-audit.md`). Identity step 2 is finished and release C is live (f91c2e75, Android 0.1.3673, 2026-12-28).
 - **Owner:** the orchestrator (Claude), 2026-12-29
 - **Next concrete step:** read the results as they come (`F:/DunBuild/revisit-scratch/`: `i3g-reactions-report.md`, `access-1c-report.md`, `reviews/i3x-names-plan-astra.md`; briefs in `reviews/briefs/`). Order from the owner (2026-12-29): the reactions slice (I3g, D-564; done), ACCESS-1b stage C (done), the rest of ACCESS-1c (D-453), then sharing (I3x, D-565; plan `i3x-names-plan.md`, to be reviewed by another model family). The full gate `--android` and `--perf` passed at e75fa7f1 on 2026-12-29, for everything since release C; both are due again before the next merge into `main` or deploy. The way back from release C is the build of f051339c (the same code with the two capabilities off; Linux program in `F:/DunBuild/tmp/relC/fallback`), never an older program once somebody uses the switches or a maintainer (NOTES, "Subsystem switches"); for held review alone, `held pause`. Backup from just before C: `/opt/chorus/backups/pre-deployC-20261228/chorus-20261228-064906-4ee1858d`. Not tried on a real phone (TalkBack too). Known faults, older than this work: NOTES ("random test" seeds 891, 1402, 1386).
@@ -219,6 +217,8 @@ UI4, UI5, UI8, UI9, UI10, UI11a–c, UI12a–d, UI13.
 ---
 
 ## Log
+
+- [x] WEBFIX 2027-01-01 Astra — rebuilt b38ab5b6 (app-hsMxZUUW.js), guarded Linux packaging with web build metadata and explicit -WebCommit. Local only.
 
 - 2027-01-01 Codex — Carried UI-YE, UI-JOURNAL and UI-PROFILE from t3/ui-year-end (f8cc2796, 2681dde2, 32ee8517, 300f1083, 21c72ddc). Kept D-564 reaction handling and integration Android release notes.
 

@@ -9,7 +9,7 @@
 #
 # The Android app is staged in the PC install's app\android (deploy.ps1 -AndroidOnly) and packed
 # from there, as pack-linux.ps1 always has.
-param([switch]$NoBuild, [switch]$Android, [string]$Remote = 'root@ns2-up-net-nz')
+param([switch]$NoBuild, [switch]$Android, [string]$Remote = 'root@ns2-up-net-nz', [string]$WebCommit)
 $ErrorActionPreference = 'Stop'
 
 if ($Android) {
@@ -17,6 +17,7 @@ if ($Android) {
     if ($LASTEXITCODE) { throw 'Android build failed' }
 }
 $packArgs = @{}
+if ($PSBoundParameters.ContainsKey('WebCommit')) { $packArgs.WebCommit = $WebCommit }
 if ($NoBuild) { $packArgs.NoBuild = $true }
 & (Join-Path $PSScriptRoot 'pack-linux.ps1') @packArgs
 $tar = Get-ChildItem 'F:\DunBuild\chorus-linux\chorus-linux-*.tar.gz' | Sort-Object LastWriteTime | Select-Object -Last 1

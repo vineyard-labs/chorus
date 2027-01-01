@@ -767,6 +767,10 @@
 
 ## Deploy and ops
 
+- Linux `-NoBuild` once replaced UI-PROFILE with an older `web/dist`. Pack and deploy now expect
+  `build-info.json` from a Linux pack build matching HEAD. Use `-WebCommit <sha>` for an intentional
+  split release. For an unstamped legacy bundle, verify its origin first since the SHA is taken on trust.
+
 - Production is `ns2-up-net-nz` (Linux, Caddy, public; SSH tailnet-only as root).
   `pwsh scripts/deploy-linux.ps1 [-Android] [-NoBuild]` builds the static musl server in Docker
   under WSL (`pack-linux.ps1`, bundles in `F:\DunBuild\chorus-linux`), copies it over and runs

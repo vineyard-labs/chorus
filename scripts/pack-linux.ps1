@@ -14,10 +14,20 @@ param(
     [string]$Out = 'F:\DunBuild\chorus-linux',
     [string]$Image = 'rust:1.98-bookworm',
     [string]$Distro = 'Ubuntu',
-    [string]$PcInstall = (Join-Path $env:USERPROFILE 'selfhost\chorus')
+    [string]$PcInstall = (Join-Path $env:USERPROFILE 'selfhost\chorus'),
+    [ValidatePattern('^[0-9a-fA-F]{7,40}$')][string]$WebCommit
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$dist = Join-Path $root 'web\dist'
+$infoPath = Join-Path $dist 'build-info.json'
+$commit = git -C $root rev-parse --verify HEAD
+if ($LASTEXITCODE) { throw 'Cannot identify the checkout commit' }
+$expected = $commit
+if ($WebCommit) {
+    $expected = git -C $root rev-parse --verify "$WebCommit^{commit}"
+    if ($LASTEXITCODE) { throw "Unknown or ambiguous -WebCommit $WebCommit" }
+}
 
 function ToWsl([string]$p) {
     $full = [IO.Path]::GetFullPath($p)
@@ -36,6 +46,8 @@ if (-not $NoBuild) {
     try {
         npm run build
         if ($LASTEXITCODE) { throw 'web build failed' }
+        @{ commit = $commit; builtAt = [DateTime]::UtcNow.ToString('o') } |
+            ConvertTo-Json | Set-Content -LiteralPath $infoPath -Encoding utf8
     } finally { Pop-Location }
 
     Write-Host "== Linux server ($Image in WSL $Distro)" -ForegroundColor Cyan
@@ -51,8 +63,18 @@ if (-not $NoBuild) {
     if ($LASTEXITCODE) { throw 'Linux build failed' }
 }
 if (-not (Test-Path $bin)) { throw "no Linux build at $bin (run without -NoBuild)" }
-$dist = Join-Path $root 'web\dist'
 if (-not (Test-Path (Join-Path $dist 'index.html'))) { throw "no web build in $dist (run without -NoBuild)" }
+if (Test-Path -LiteralPath $infoPath -PathType Leaf) {
+    $info = Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json
+    Write-Host "== web $($info.commit) built $($info.builtAt) (packing $commit)"
+    if ($info.commit -isnot [string] -or $info.commit -ne $expected -or !$info.builtAt) {
+        throw "Invalid web build-info or wrong commit (expected $expected). Rebuild or specify the bundle's -WebCommit."
+    }
+} elseif ($WebCommit) {
+    Write-Warning "No web build-info. Trusting explicit -WebCommit $expected (packing $commit)."
+} else {
+    throw "Missing $infoPath. Rebuild or specify -WebCommit <sha> for a verified legacy bundle."
+}
 
 Write-Host '== bundle' -ForegroundColor Cyan
 $stage = Join-Path $Out 'chorus'
@@ -64,6 +86,10 @@ Copy-Item -Recurse $dist (Join-Path $app 'web')
 $android = Join-Path $PcInstall 'app\android'
 if (Test-Path (Join-Path $android 'chorus.json')) {
     Copy-Item -Recurse $android (Join-Path $app 'android')
+    try {
+        $manifest = Get-Content (Join-Path $app 'android\chorus.json') -Raw | ConvertFrom-Json
+        Write-Host "== Android $($manifest.version_name)"
+    } catch { Write-Warning "Cannot read staged Android version: $_" }
 } else {
     Write-Host "   (no Android update files in $android; in-app updates stay off until deploy.ps1 -Android)" -ForegroundColor DarkGray
 }
