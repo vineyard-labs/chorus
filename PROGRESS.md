@@ -218,6 +218,8 @@ UI4, UI5, UI8, UI9, UI10, UI11a–c, UI12a–d, UI13.
 
 ## Log
 
+- [x] WEBFIX 2027-01-01 Astra — rebuilt b38ab5b6 (app-hsMxZUUW.js), guarded Linux packaging with web build metadata and explicit -WebCommit. Local only.
+
 - 2027-01-01 Codex — Carried UI-YE, UI-JOURNAL and UI-PROFILE from t3/ui-year-end (f8cc2796, 2681dde2, 32ee8517, 300f1083, 21c72ddc). Kept D-564 reaction handling and integration Android release notes.
 
 - 2026-12-27 Astra, I2a2c step 10 slice 3 review. Remap with switch retractions now waits whole, offline tabs stop retrying, and operators can see the pause. Integrated 964a639d and 371b5e63. On dc82ad5e all 17 Rust binaries passed, web 3014 and Android 998 passed, opening JS 287 KB and wasm 632.4 KB gzipped. Apps state ident3 and the release gate stays off.
