@@ -276,6 +276,7 @@ pub struct HeldItem {
     /// The held op's kind (`remap.create`, `front.change`, `front.switch`, …).
     pub kind: String,
     /// The front a held front op is on (Body for legacy ops); none for a remap.
+    #[serde(default)]
     pub front_id: Option<String>,
     pub reason: Reason,
     /// `late`: the ops it clashed with (sorted ids). `lineage`: the member ids it names that have
@@ -287,8 +288,10 @@ pub struct HeldItem {
     /// Decided at the op's own ingest (D-262's condition 1, §8.7).
     pub at_ingest: bool,
     /// The winning resolution, if any (LWW by canonical (HLC, id) per item).
+    #[serde(default)]
     pub resolution: Option<Resolution>,
     /// The op that wrote the winning resolution.
+    #[serde(default)]
     pub resolution_op: Option<String>,
     /// The winning resolution's `by` (with `replaced`).
     pub by: Vec<String>,
@@ -389,6 +392,7 @@ pub struct Ledger {
     /// `T_held` (§8.2): the seq of the account's first accepted account-scoped
     /// `identity.holds_on = true`, in the epoch it was first decided (a rebuild keeps the evidence's).
     /// Nothing at or before it is ever held.
+    #[serde(default)]
     pub t_held: Option<i64>,
     /// Every item, sorted by item id.
     pub items: Vec<HeldItem>,
@@ -399,6 +403,7 @@ pub struct Ledger {
     /// Held ops proven never applied (D-262, §8.7): the only ops `erase` may purge.
     pub never_applied: BTreeSet<String>,
     /// The highest acked seq this ledger judged (the append guard's ledger watermark).
+    #[serde(default)]
     pub through: Option<i64>,
     pub evidence: Evidence,
     /// The remap entities this ledger keeps out of every lineage (held, discarded or erased).
@@ -478,6 +483,7 @@ impl Ledger {
 /// `name` is `None` when the two publication folds disagree on a front's name (Opus L1, Astra H2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicationFront {
+    #[serde(default)]
     pub name: Option<String>,
     pub effective: Vec<Presence>,
     pub notifications: Vec<Presence>,
@@ -1623,7 +1629,7 @@ fn remap_create(st: &mut State, o: &Op) {
     if lineage::create_problem(&o.payload).is_some() || st.remaps.iter().any(|r| r.remap.id == entity) {
         return;
     }
-    let Ok(mut remap) = serde_json::from_value::<Remap>(o.payload.clone()) else { return };
+    let Ok(mut remap) = crate::json::from_value::<Remap>(o.payload.clone()) else { return };
     remap.id = entity.into();
     remap.hlc = o.hlc;
     remap.reversed = false;

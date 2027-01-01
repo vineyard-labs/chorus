@@ -354,10 +354,10 @@ mod pref_links {
             if items.len() != 2 && items.len() != 3 {
                 return Err(serde::de::Error::custom(format!("a pref link takes 2 or 3 items, not {}", items.len())));
             }
-            let value: Option<String> = serde_json::from_value(items[0].clone()).map_err(serde::de::Error::custom)?;
-            let clock: Hlc = serde_json::from_value(items[1].clone()).map_err(serde::de::Error::custom)?;
+            let value: Option<String> = crate::json::from_value(items[0].clone()).map_err(serde::de::Error::custom)?;
+            let clock: Hlc = crate::json::from_value(items[1].clone()).map_err(serde::de::Error::custom)?;
             let op = if items.len() == 3 {
-                serde_json::from_value::<String>(items[2].clone()).map_err(serde::de::Error::custom)?
+                crate::json::from_value::<String>(items[2].clone()).map_err(serde::de::Error::custom)?
             } else {
                 String::new()
             };
@@ -526,7 +526,7 @@ impl<'de> Deserialize<'de> for OneShown {
                 if !scopes.is_array() {
                     return Err(serde::de::Error::custom("one_shown.scopes must be an array"));
                 }
-                serde_json::from_value(scopes).map(OneShown::In).map_err(serde::de::Error::custom)
+                crate::json::from_value(scopes).map(OneShown::In).map_err(serde::de::Error::custom)
             }
             other => Err(serde::de::Error::custom(format!("one_shown must be \"off\" or {{scopes}}: {other}"))),
         }
@@ -564,7 +564,7 @@ impl<'de> Deserialize<'de> for PresentValue {
         match &v {
             Value::String(s) if s == "off" => Ok(PresentValue::Off),
             Value::Object(_) => {
-                serde_json::from_value(v).map(PresentValue::ByPurpose).map_err(serde::de::Error::custom)
+                crate::json::from_value(v).map(PresentValue::ByPurpose).map_err(serde::de::Error::custom)
             }
             other => Err(serde::de::Error::custom(format!("present must be \"off\" or a purpose map: {other}"))),
         }
@@ -757,7 +757,7 @@ mod override_one_shown {
         match &v {
             Value::Null => Ok(Override::Defer),
             Value::String(s) if s == "inherit" => Ok(Override::Inherit),
-            _ => serde_json::from_value(v).map(Override::Set).map_err(serde::de::Error::custom),
+            _ => crate::json::from_value(v).map(Override::Set).map_err(serde::de::Error::custom),
         }
     }
 }

@@ -455,7 +455,7 @@ fn remap_rows(p: &mut Projection, o: &Op, payload: &Map<String, Value>) {
         set_fields(p, "remap", id, o.hlc, &one("reversed_at", at));
         return;
     }
-    let Ok(r) = serde_json::from_value::<crate::identity::lineage::Remap>(Value::Object(payload.clone())) else {
+    let Ok(r) = crate::json::from_value::<crate::identity::lineage::Remap>(Value::Object(payload.clone())) else {
         p.opaque += 1;
         return;
     };

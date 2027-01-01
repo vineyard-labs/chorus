@@ -337,8 +337,10 @@ pub struct ResolvedFront {
     pub deleted: bool,
     pub own: Vec<Presence>,
     pub effective: Vec<Presence>,
+    #[serde(default)]
     pub source: Option<String>,
     pub state: FollowState,
+    #[serde(default)]
     pub issue: Option<FollowIssue>,
     pub authorship: Vec<Presence>,
     pub notifications: Vec<Presence>,

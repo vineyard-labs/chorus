@@ -382,7 +382,9 @@ pub struct PathDue {
 pub struct ReleaseAction {
     pub id: String,
     pub cause: Cause,
+    #[serde(default)]
     pub cleanup_reason: Option<CleanupReason>,
+    #[serde(default)]
     pub front: Option<String>,
     /// The acceptance floor used (`max(accepted_at, explicit/boundary instant)`).
     pub accepted_floor: i64,

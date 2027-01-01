@@ -18,6 +18,7 @@ pub mod hlc;
 pub mod id;
 pub mod identity;
 pub mod import;
+pub mod json;
 pub mod keys;
 pub mod lww;
 pub mod map;

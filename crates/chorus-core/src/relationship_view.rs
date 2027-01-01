@@ -34,7 +34,7 @@ fn row_needs(account: &str, row: &str, type_id: &str, fields: &Value, payload: &
         .map(|k| ((*k).to_string(), fields[*k].clone()))
         .collect();
     let make = |n: u8, kind: &str, entity: &str, payload: Value| -> Option<Op> {
-        serde_json::from_value(json!({
+        crate::json::from_value(json!({
             "id": crate::id::new_id(1, [n; 10]), "kind": kind, "v": op::patch_version(kind, &payload),
             "scope": format!("account:{account}"), "entity_id": entity,
             "hlc": "000000000001-0000-00000000", "device_at": 1, "payload": payload,
@@ -98,7 +98,7 @@ pub fn picker(d: &Value) -> Value {
     });
     let mut ends = vec![End { role, kind, id: d["id"].as_str().unwrap_or_default().into() }];
     for t in d["targets"].as_array().into_iter().flatten() {
-        let (Ok(kind), Some(id)) = (serde_json::from_value::<EndKind>(t["kind"].clone()), t["id"].as_str()) else {
+        let (Ok(kind), Some(id)) = (crate::json::from_value::<EndKind>(t["kind"].clone()), t["id"].as_str()) else {
             return out;
         };
         if !open.contains(&kind) || ends.iter().any(|e| e.kind == kind && e.id == id) {

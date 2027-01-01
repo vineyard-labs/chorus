@@ -119,14 +119,14 @@ pub fn projected_front(front: &Value) -> (bool, FollowState, Vec<Presence>) {
     let deleted = front.get("deleted").and_then(Value::as_bool).unwrap_or(false);
     let state = match front.get("state").and_then(Value::as_str) {
         Some(s) => {
-            serde_json::from_value::<FollowState>(Value::String(s.to_owned())).unwrap_or(FollowState::Unavailable)
+            crate::json::from_value::<FollowState>(Value::String(s.to_owned())).unwrap_or(FollowState::Unavailable)
         }
         None => FollowState::Independent,
     };
     let entries = front
         .get("effective")
         .cloned()
-        .and_then(|v| serde_json::from_value::<Vec<Presence>>(v).ok())
+        .and_then(|v| crate::json::from_value::<Vec<Presence>>(v).ok())
         .unwrap_or_default();
     (deleted, state, entries)
 }
@@ -525,7 +525,7 @@ pub fn valid_time_rules(v: &Value) -> bool {
     }) {
         return false;
     }
-    let Ok(r) = serde_json::from_value::<TimeRules>(v.clone()) else { return false };
+    let Ok(r) = crate::json::from_value::<TimeRules>(v.clone()) else { return false };
     r.version == 1
         && !r.tz.is_empty()
         && r.tz.len() <= 128
@@ -579,7 +579,7 @@ pub(crate) fn project_time_rules(row: &mut Row, op: &Op) {
             .unwrap_or("Etc/UTC");
     let zone_clock = if zone_wins { Some(op.hlc) } else { current_clock };
     let mut previous: TimeRules =
-        row.fields.get("time_rules").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        row.fields.get("time_rules").and_then(|v| crate::json::from_value(v.clone()).ok()).unwrap_or_default();
     let had_schedule = previous.version != 0;
     if zone_wins && previous.tz != zone {
         // A zone change ends future coverage and keeps only offsets strictly before the change.
@@ -596,7 +596,7 @@ pub(crate) fn project_time_rules(row: &mut Row, op: &Op) {
         .payload
         .get("time_rules")
         .filter(|_| row.clocks.wins("time_rules", op.hlc))
-        .and_then(|v| serde_json::from_value::<TimeRules>(v.clone()).ok())
+        .and_then(|v| crate::json::from_value::<TimeRules>(v.clone()).ok())
         .and_then(|r| merge_time_rules(&previous, &r, zone, zone_clock, op.time()))
         .map(|mut r| {
             // The projected schedule always labels the winning zone; once a schedule existed,
@@ -618,5 +618,5 @@ pub(crate) fn project_time_rules(row: &mut Row, op: &Op) {
 
 /// Projection adapters all decode the same persisted value.
 pub fn from_fields(fields: &Value) -> TimeRules {
-    fields.get("time_rules").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default()
+    fields.get("time_rules").and_then(|r| crate::json::from_value(r.clone()).ok()).unwrap_or_default()
 }

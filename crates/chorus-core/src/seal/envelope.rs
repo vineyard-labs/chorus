@@ -204,7 +204,9 @@ pub(crate) fn parse_bounded(bytes: &[u8], max_depth: usize) -> Result<Value> {
             _ => {}
         }
     }
-    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    // the reader from text is in the web core already; one from bytes would be a second
+    let text = std::str::from_utf8(bytes).map_err(|err| Error::BadInput(err.to_string()))?;
+    let mut parser = serde_json::Deserializer::from_str(text);
     parser.disable_recursion_limit();
     let value = Value::deserialize(&mut parser).map_err(|err| Error::BadInput(err.to_string()))?;
     parser.end().map_err(|err| Error::BadInput(err.to_string()))?;

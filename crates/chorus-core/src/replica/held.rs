@@ -482,7 +482,7 @@ fn remaps_shown(store: &MemStore, view: &View) -> Lineage {
 
 fn remap_of(store: &MemStore, id: &str) -> Option<Remap> {
     let o = store.shown(id).filter(|o| o.kind == "remap.create")?;
-    serde_json::from_value(o.payload.clone()).ok()
+    crate::json::from_value(o.payload.clone()).ok()
 }
 
 /// The held change (its op id) that `o` answers or was to take the place of, by what it says itself.

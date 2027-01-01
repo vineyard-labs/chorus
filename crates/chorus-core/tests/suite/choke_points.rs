@@ -461,3 +461,91 @@ fn the_bridge_scan_catches_each_way_the_rule_is_broken() {
         assert!(bridge_answers(file, source).is_empty(), "{source} was caught");
     }
 }
+
+// ─── one reader of JSON values (`chorus_core::json`) ───
+
+/// Where core may read a type from a `Value` other than through `json::from_value`: the signed op's strict body,
+/// whose reader stays serde's own.
+const OTHER_READERS: &[&str] = &["json.rs", "server_auth.rs"];
+
+/// What `json` relies on, and where a source breaks it: (`deny_unknown_fields` types, faults). It reads a struct's
+/// fields in order, so serde gives an absent `Option` its `None` only when the field says `default`, and never meets
+/// an unknown member.
+fn reader_rules(file: &str, source: &str) -> (Vec<String>, Vec<String>) {
+    let (mut strict, mut faults) = (Vec::new(), Vec::new());
+    // the attributes above this line, the type they are in and its own attributes, and how deep in it we are
+    let (mut above, mut inside, mut depth) = (String::new(), None::<String>, 0i32);
+    for (number, line) in production_lines(source) {
+        let code = line.split("//").next().unwrap_or_default().trim();
+        if code.contains("serde_json::from_value") && !OTHER_READERS.contains(&file) {
+            faults.push(format!("{}: reads a value past json::from_value", number + 1));
+        }
+        if code.starts_with("#[") {
+            above.push_str(code);
+            continue;
+        }
+        if inside.is_none() && above.contains("Deserialize") && (code.contains("struct ") || code.contains("enum ")) {
+            let name = code.split("struct ").last().and_then(|c| c.split("enum ").last()).unwrap_or_default();
+            let name: String = name.chars().take_while(|c| c.is_alphanumeric()).collect();
+            if above.contains("deny_unknown_fields") {
+                strict.push(name);
+            }
+            depth = 0;
+            inside = Some(std::mem::take(&mut above));
+        }
+        if let Some(own) = &inside {
+            for field in code.split(['{', ',']).filter(|f| f.contains(": Option<")) {
+                if ![own, &above].iter().any(|a| a.contains("default")) && !above.contains("serde(skip)") {
+                    faults.push(format!("{}: `{}` needs #[serde(default)]", number + 1, field.trim()));
+                }
+            }
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if depth == 0 && (code.ends_with('}') || code.ends_with(';')) {
+                inside = None;
+            }
+        }
+        if !code.is_empty() {
+            above.clear();
+        }
+    }
+    (strict, faults)
+}
+
+#[test]
+fn what_the_json_reader_relies_on_holds_in_every_type() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    let (mut strict, mut faults) = (Vec::new(), Vec::new());
+    for path in &files {
+        let rel = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+        if rel.ends_with("tests.rs")
+            || rel.contains("/tests/")
+            || rel.starts_with("access/")
+            || rel.contains("conformance")
+        {
+            continue;
+        }
+        let (s, f) = reader_rules(&rel, &std::fs::read_to_string(path).expect("read"));
+        if OTHER_READERS.contains(&rel.as_str()) {
+            continue;
+        }
+        strict.extend(s);
+        faults.extend(f.into_iter().map(|f| format!("src/{rel}:{f}")));
+    }
+    assert!(faults.is_empty(), "see chorus_core::json:\n{}", faults.join("\n"));
+    strict.sort();
+    assert_eq!(strict, chorus_core::json::STRICT, "json::STRICT lists the types with deny_unknown_fields");
+}
+
+#[test]
+fn the_json_reader_scan_catches_each_way_it_is_broken() {
+    let faults = |s: &str| reader_rules("other.rs", s).1.len();
+    assert_eq!(faults("let a = serde_json::from_value(v);"), 1);
+    assert_eq!(faults("#[derive(Deserialize)]\nstruct A {\n    a: Option<u8>,\n}"), 1);
+    assert_eq!(faults("#[derive(Deserialize)]\nenum A {\n    B { a: Option<u8> },\n}"), 1);
+    assert_eq!(faults("#[derive(Deserialize)]\nstruct A {\n    #[serde(default)]\n    a: Option<u8>,\n}"), 0);
+    assert_eq!(faults("#[derive(Deserialize)]\n#[serde(default)]\nstruct A {\n    a: Option<u8>,\n}"), 0);
+    assert_eq!(faults("#[derive(Serialize)]\nstruct A {\n    a: Option<u8>,\n}"), 0);
+    assert_eq!(reader_rules("o.rs", "#[derive(Deserialize)]\n#[serde(deny_unknown_fields)]\nstruct A {\n}").0, ["A"]);
+}

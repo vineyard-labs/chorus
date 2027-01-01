@@ -25,7 +25,9 @@ pub struct ClockSample {
     /// Server time at the sample.
     pub server_time: i64,
     /// Device monotonic clock at the sample, if the platform has one that survives app restarts.
+    #[serde(default)]
     pub mono: Option<i64>,
+    #[serde(default)]
     pub boot_id: Option<String>,
     /// `server_time - device_wall_time`, estimated.
     pub offset_ms: i64,
@@ -40,7 +42,9 @@ pub fn ntp_offset(t0: i64, t1: i64, t2: i64) -> i64 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpTime {
     pub device_at: i64,
+    #[serde(default)]
     pub mono: Option<i64>,
+    #[serde(default)]
     pub boot_id: Option<String>,
     pub time_source: TimeSource,
 }
