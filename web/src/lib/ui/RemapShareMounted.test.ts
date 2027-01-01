@@ -71,7 +71,10 @@ async function opened(remaps: object[], items: object[], body: (page: Page) => P
         w.db.asked.push(method);
         if (method === 'GET') {
           const items = w.db.items.map((x: any) => (w.db.mode === 'off' ? { ...x, can_share: false, reason: SWITCHED } : x));
-          return answer({ mode: w.db.mode, items });
+          const list = answer(structuredClone({ mode: w.db.mode, items }));
+          // a list that was read already, and whose answer is slow
+          if (w.db.hold) { w.db.hold = false; await new Promise<void>((done) => { w.db.release = done; }); }
+          return list;
         }
         const run = () => write(method, decodeURIComponent(url.split('/')[2]), init.body ? JSON.parse(String(init.body)) : null);
         const lose = w.db.lose;
@@ -146,6 +149,32 @@ it('an unchanged "off" says nothing about a write still on its way: only Stop en
     await page.evaluate(() => (window as any).db.late()); // the PUT arrives now, and is refused
     expect(await stateOf(page, 'r1')).toBe('off');
     expect([await count(page, SHARE), await count(page, SHARING)]).toEqual([1, 0]);
+  });
+}, 30_000);
+
+it('an old list that arrives after Check again does not bring "off" back and take Stop away', async () => {
+  await opened([remap('r1'), remap('r2')], [off('r1'), off('r2')], async (page) => {
+    await press(page, SHARE);
+    await db(page, { lose: 'late' });
+    await press(page, SAVE);
+    await page.getByText(NO_ANSWER).waitFor();
+    // the page asks by itself, for another remap: read before the write arrives, answered after
+    await page.evaluate((list) => {
+      const w = window as any;
+      w.db.hold = true;
+      w.remaps = list;
+      w.list.projection = { rows: { member: {} } };
+    }, [remap('r1'), remap('r2', { reversed: true })]);
+    await expect.poll(() => asked(page, 'GET')).toBe(2);
+    await page.evaluate(() => (window as any).db.late());
+    await press(page, CHECK);
+    await page.getByText(NO_ANSWER).waitFor({ state: 'detached' });
+    await page.evaluate(() => (window as any).db.release());
+    await expect.poll(() => asked(page, 'GET')).toBe(4);
+    await page.waitForTimeout(50);
+    expect(await count(page, STOP)).toBe(1);
+    await closeSheet(page);
+    expect(await text(page)).toContain('Shared with Friends');
   });
 }, 30_000);
 

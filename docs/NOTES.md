@@ -1397,6 +1397,8 @@ Removing one of two buckets must clear the share during purge. The minute pass a
 - A PUT nobody answered may still arrive. An "off" read with the same `expect` does not rule it out; only an answered
   Stop or another revision does. Both clients keep such writes in one holder per Remap page (web `RemapSharePage` in
   `remap-share-page.svelte.ts`, Android `data/RemapSharePage.kt`), not in the sheet, which is closed and reopened.
-- A list read while a write starts or ends is older than that write's answer: it is asked for again, never applied.
+- A list may be older than what the page knows once a write started or ended, or another list was taken in, since it was
+  asked for. The order of requests says nothing about the order of their snapshots: it is asked for again, never applied.
+- What the server does not list it has not got: names of an open write go then, and all of it on a `not_found`.
 - What the server says about a remap's sharing is from before a change that is still in the outbox. `remaps()` in core says
   `pending: true` for a remap whose create, companion or reversal is not taken yet; the page asks again when that goes.

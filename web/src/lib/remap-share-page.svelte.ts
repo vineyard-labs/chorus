@@ -19,6 +19,7 @@ interface Unresolved { expect: string; item: ShareItem; names: ShareNames }
 
 const SWITCHED_OFF = 'not_on_this_server_yet';
 const NO_ANSWER: ShareNotice = { kind: 'no_answer', message: SHARE_COPY.errors.no_answer };
+const NOT_FOUND = 'not_found';
 const NOBODY = 'Someone';
 
 function put<V>(map: ReadonlyMap<string, V>, id: string, value: V | null): ReadonlyMap<string, V> {
@@ -35,8 +36,9 @@ export class RemapSharePage {
   private unresolved = $state.raw<ReadonlyMap<string, Unresolved>>(new Map());
   private notices = $state.raw<ReadonlyMap<string, ShareNotice>>(new Map());
   private working = $state.raw<ReadonlyMap<string, Busy>>(new Map());
-  /** Counts every write that starts or ends: a list read across one is older than what we know. */
-  private writes = 0;
+  /** Counts every list taken in and every write that starts or ends. A list asked for before one of them may
+   *  be older than what we know, in whatever order the answers come: it is asked for again. */
+  private news = 0;
   private reading = false;
   private again = false;
   private opened = false;
@@ -82,8 +84,14 @@ export class RemapSharePage {
         else this.changing.add(r.id);
       }
     }
+    // one that is gone from here may be gone from the server too, and its names with it
+    const here = new Set(remaps.map((r) => r.id));
+    const gone = [...new Set([...this.asked.keys(), ...this.changing])].filter((id) => !here.has(id));
+    if (gone.length && live) due = true;
+    else for (const id of gone) this.changing.add(id);
     if (!due) return;
     this.opened = true;
+    for (const id of gone) { this.asked.delete(id); this.changing.delete(id); }
     for (const r of remaps) {
       if (r.pending) continue;
       this.asked.set(r.id, r.reversed);
@@ -97,9 +105,9 @@ export class RemapSharePage {
     this.reading = true;
     do {
       this.again = false;
-      const at = this.writes;
+      const at = this.news;
       const res = await fetchRemapSharing(this.deps);
-      if (at !== this.writes) this.again = true;
+      if (at !== this.news) this.again = true;
       else if (res.ok) this.accept(res.data);
       else this.mode = res.code === SWITCHED_OFF ? 'off' : null;
     } while (this.again);
@@ -117,10 +125,14 @@ export class RemapSharePage {
   async check(id: string): Promise<void> {
     if (this.busy(id)) return;
     this.begin(id, 'check');
-    const at = this.writes;
-    const res = await fetchRemapSharing(this.deps);
+    let at: number;
+    let res: ShareApiResult<ShareListResponse>;
+    do {
+      at = this.news;
+      res = await fetchRemapSharing(this.deps);
+      if (this.busy(id) !== 'check') return; // a Stop since then knows better
+    } while (at !== this.news);
     this.end(id, 'check');
-    if (at !== this.writes) return; // a Stop since then knows better
     if (!res.ok) {
       if (res.code === SWITCHED_OFF) this.mode = 'off';
       this.notices = put(this.notices, id, { kind: res.kind, message: res.message });
@@ -137,15 +149,26 @@ export class RemapSharePage {
   private end(id: string, what: Busy): void { if (this.busy(id) === what) this.working = put(this.working, id, null); }
 
   private accept(list: ShareListResponse): void {
+    this.news++;
     this.mode = list.mode;
     this.items = new Map(list.items.map((item) => [item.remap_id, item]));
     for (const item of list.items) this.settle(item);
+    // what the server does not list it has not got: Stop stays for an open write, but nothing it was about
+    this.notices = new Map([...this.notices].filter(([id]) => this.items.has(id)));
+    this.unresolved = new Map([...this.unresolved].map(([id, open]) => [id, this.items.has(id) ? open : {
+      expect: open.expect, names: { from: NOBODY, to: NOBODY },
+      item: { ...open.item, state: 'off', audience: null, from_name: null, to_name: null, readers: 'none', can_share: false, reason: null },
+    }]));
   }
 
-  /** What `item` says ends an unresolved write only when its revision is another one. */
+  /** What `item` says ends an unresolved write only when its revision is another one. While it is on, the
+   *  names are the server's: none for a member who is gone. */
   private settle(item: ShareItem): void {
     const open = this.unresolved.get(item.remap_id);
-    if (open && open.expect !== item.expect) this.unresolved = put(this.unresolved, item.remap_id, null);
+    if (!open) return;
+    const names = { from: item.from_name ?? NOBODY, to: item.to_name ?? NOBODY };
+    if (open.expect !== item.expect) this.unresolved = put(this.unresolved, item.remap_id, null);
+    else if (item.state === 'on') this.unresolved = put(this.unresolved, item.remap_id, { ...open, item, names });
   }
 
   private take(item: ShareItem): void {
@@ -161,9 +184,9 @@ export class RemapSharePage {
     if (!was || this.busy(id) === 'stop' || (what === 'save' && this.busy(id))) return null;
     this.begin(id, what);
     this.notices = put(this.notices, id, null);
-    this.writes++;
+    this.news++;
     const res = await send(was);
-    this.writes++;
+    this.news++;
     this.end(id, what);
     // a Stop answered meanwhile, or a read that already knows better: only our own success still counts
     const now = this.item(id)?.expect ?? was.expect;
@@ -176,9 +199,16 @@ export class RemapSharePage {
     if (res.item) this.take(res.item);
     if (res.code === SWITCHED_OFF) this.mode = 'off';
     // the remap is not there any more: nothing is shared, and a late write finds nothing either
-    if (what === 'stop' && res.status === 404) this.unresolved = put(this.unresolved, id, null);
-    if (res.kind === 'no_answer') {
-      this.unresolved = put(this.unresolved, id, { expect: now, item: this.item(id) ?? was, names });
+    if (res.code === NOT_FOUND) {
+      this.items = put(this.items, id, null);
+      this.unresolved = put(this.unresolved, id, null);
+    }
+    // nor is it open when a list read meanwhile does not have it
+    const item = this.item(id);
+    if (res.kind === 'no_answer' && item) {
+      // a list read meanwhile already shows it stopped
+      if (now !== was.expect && item.state === 'off') return res;
+      this.unresolved = put(this.unresolved, id, { expect: now, item, names: this.unresolved.get(id)?.names ?? names });
     } else this.notices = put(this.notices, id, { kind: res.kind, message: res.message });
     return res;
   }

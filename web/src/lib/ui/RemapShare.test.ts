@@ -188,6 +188,106 @@ describe('RemapSharePage', () => {
     expect(lists).toEqual([]);
   });
 
+  /** A page over a server with one share, whose lists are answered by hand and whose writes go as `write` says. */
+  function byHand(first: ShareItem[], write: () => Promise<Response> | Response) {
+    const lists: ((items: ShareItem[]) => void)[] = [];
+    const fetch = vi.fn(async (_: string, init?: RequestInit) => (init?.method !== 'GET' ? write() : new Promise<Response>((done) => {
+      lists.push((items) => done(json({ mode: 'on', items })));
+    })));
+    const page = new RemapSharePage({ fetch, base: '', session: '', online: true }, { mode: 'on', items: first });
+    return { page, lists, asked: (n: number) => vi.waitFor(() => expect(lists).toHaveLength(n)) };
+  }
+  const noAnswer = () => Promise.reject(new TypeError('failed to fetch'));
+
+  it.each(['refresh first', 'check first'])('of two lists that cross, the later answer is asked for again (%s)', async (order) => {
+    const { page, lists, asked } = byHand([unsharedItem], noAnswer);
+    await page.save('remap-2', { mode: 'friends' }, names);
+    const reads = order === 'refresh first' ? [page.refresh(), page.check('remap-2')] : [page.check('remap-2'), page.refresh()];
+    lists[1]([live]); // it arrived between the two snapshots
+    await vi.waitFor(() => expect(page.isUnresolved('remap-2')).toBe(false));
+    lists[0]([unsharedItem]);
+    await asked(3);
+    expect(page.item('remap-2')).toEqual(live);
+    expect(page.canStop('remap-2')).toBe(true);
+    lists[2]([live]);
+    await Promise.all(reads);
+    expect([page.item('remap-2'), page.busy('remap-2'), page.notice('remap-2')]).toEqual([live, null, null]);
+  });
+
+  it('forgets who a share was about once the server does not list it, and all of it on a 404', async () => {
+    const shared = { ...live, from_name: 'Wren', to_name: 'Ember' };
+    let write: () => Promise<Response> | Response = noAnswer;
+    const { page, lists, asked } = byHand([shared], () => write());
+    await page.stop('remap-2', names);
+    const listed = () => page.others(new Set()).map((x) => x.names);
+    expect(listed()).toEqual([names]);
+    const check = page.check('remap-2');
+    await asked(1);
+    lists[0]([]);
+    await check;
+    expect(listed()).toEqual([{ from: 'Someone', to: 'Someone' }]);
+    expect(JSON.stringify([page.item('remap-2'), page.notice('remap-2')])).not.toMatch(/Wren|Ember/);
+    expect(page.canStop('remap-2')).toBe(true);
+    await page.stop('remap-2', names); // an open question still has the old names: they do not come back
+    expect(listed()).toEqual([{ from: 'Someone', to: 'Someone' }]);
+    write = () => json({ error: { code: 'not_found', message: 'That remap doesn’t exist.' } }, 404);
+    await page.stop('remap-2', names);
+    expect([listed(), page.item('remap-2'), page.canStop('remap-2')]).toEqual([[], undefined, false]);
+  });
+
+  it('a 404 to Stop takes away a share that was listed as on, and a member who is gone has no name', async () => {
+    const shared = { ...live, from_name: 'Wren', to_name: 'Ember' };
+    const gone = byHand([shared], () => json({ error: { code: 'not_found', message: 'That remap doesn’t exist.' } }, 404)).page;
+    await gone.stop('remap-2', names);
+    expect([gone.others(new Set()), gone.item('remap-2')]).toEqual([[], undefined]);
+
+    const { page, lists } = byHand([shared], noAnswer);
+    await page.stop('remap-2', names);
+    const check = page.check('remap-2');
+    lists[0]([{ ...shared, to_name: null }]);
+    await check;
+    expect(page.others(new Set()).map((x) => x.names)).toEqual([{ from: 'Wren', to: 'Someone' }]);
+  });
+
+  it('a Stop without an answer is settled by a list read beside it that shows it stopped', async () => {
+    let fail!: () => void;
+    const { page, lists } = byHand([live], () => new Promise((_, no) => (fail = () => no(new TypeError('lost')))));
+    const stopping = page.stop('remap-2', names);
+    const reading = page.refresh();
+    lists[0]([{ ...unsharedItem, expect: 'rev-3' }]);
+    await reading;
+    fail();
+    await stopping;
+    expect([page.isUnresolved('remap-2'), page.canStop('remap-2')]).toEqual([false, false]);
+  });
+
+  it('a write without an answer over a remap a list no longer has leaves no names behind', async () => {
+    let fail!: () => void;
+    const { page, lists } = byHand([{ ...live, from_name: 'Wren', to_name: 'Ember' }],
+      () => new Promise((_, no) => (fail = () => no(new TypeError('lost')))));
+    const stopping = page.stop('remap-2', names);
+    const reading = page.refresh();
+    lists[0]([]);
+    await reading;
+    fail();
+    await stopping;
+    expect([page.others(new Set()), page.item('remap-2')]).toEqual([[], undefined]);
+  });
+
+  it('asks again when a remap is gone from this device', async () => {
+    const { page, lists } = byHand([], noAnswer);
+    page.observe([makeRemap()], true);
+    expect(lists).toHaveLength(1);
+    lists[0]([]);
+    await new Promise((done) => setTimeout(done)); // taken in
+    page.observe([], false);
+    expect([lists.length, page.waiting]).toEqual([1, true]);
+    page.observe([], true);
+    expect(lists).toHaveLength(2);
+    page.observe([], true);
+    expect(page.waiting).toBe(false);
+  });
+
   it('Stop beside a Save that hangs wins, whatever the Save says later', async () => {
     let late!: (r: Response) => void;
     const stopped = { ...unsharedItem, expect: 'rev-3' };
