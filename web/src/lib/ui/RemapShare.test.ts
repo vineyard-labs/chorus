@@ -119,6 +119,7 @@ describe('shared copy fixture conformance (A13)', () => {
     );
     expect(fixture.errors.offline_share).toBe('You’re offline. Connect to share this.');
     expect(fixture.errors.no_answer).toBe('The server didn’t answer. This may not have been saved.');
+    expect(fixture.errors.still_unsure).toBe('Still not sure this was saved. You can check again or stop sharing.');
     expect(fixture.errors.check_again).toBe('Check again');
     expect(fixture.companions.archive_note).toBe(
       'If you share {from}’s remap with friends, that stops. Unarchiving {from} doesn’t start it again.',

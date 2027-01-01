@@ -24,8 +24,9 @@ internal class RemapSharePage(
 ) {
     enum class Busy { Save, Stop, Check }
 
-    /** A write without an answer: the revision it was sent over, and what it was about. */
-    private data class Unresolved(val expect: String, val item: ShareItem, val names: ShareNames)
+    /** A write without an answer: the revision it was sent over, what it was about, and whether Check again has
+     * since found nothing that settles it. */
+    private data class Unresolved(val expect: String, val item: ShareItem, val names: ShareNames, val checked: Boolean = false)
 
     /** "off": the server says sharing is switched off; null: it could not be asked. Neither offers sharing. */
     var mode by mutableStateOf<String?>(null)
@@ -49,7 +50,7 @@ internal class RemapSharePage(
     fun item(id: String): ShareItem? = items[id] ?: unresolved[id]?.item
     fun isUnresolved(id: String) = id in unresolved
     fun busy(id: String): Busy? = working[id]
-    fun notice(id: String): ShareNotice? = notices[id] ?: if (isUnresolved(id)) NO_ANSWER else null
+    fun notice(id: String): ShareNotice? = notices[id] ?: unresolved[id]?.let { if (it.checked) STILL_UNSURE else NO_ANSWER }
     fun canCheck(id: String) = isUnresolved(id) || notices[id]?.kind == ShareApiErrorKind.NoAnswer
     fun canStop(id: String) = item(id)?.state == "on" || isUnresolved(id)
     fun canSave(id: String) = mode != OFF && item(id)?.canShare == true
@@ -151,7 +152,9 @@ internal class RemapSharePage(
             }
             is ShareApiResult.Ok -> {
                 accept(res.data)
-                notices = if (id in items) notices - id else notices + (id to NO_ANSWER)
+                val open = unresolved[id]
+                if (open != null) unresolved = unresolved + (id to open.copy(checked = true))
+                notices = if (open != null || id in items) notices - id else notices + (id to NO_ANSWER)
             }
         }
     }
@@ -170,7 +173,7 @@ internal class RemapSharePage(
         notices = notices.filterKeys { it in items }
         unresolved = unresolved.mapValues { (id, open) ->
             if (id in items) open
-            else Unresolved(open.expect, ShareItem(id, "off", open.expect, null, "none", false, null), ShareNames(NOBODY, NOBODY))
+            else open.copy(item = ShareItem(id, "off", open.expect, null, "none", false, null), names = ShareNames(NOBODY, NOBODY))
         }
     }
 
@@ -247,5 +250,6 @@ internal class RemapSharePage(
         const val NOT_FOUND = "not_found"
         const val NOBODY = "Someone"
         val NO_ANSWER = ShareNotice(ShareApiErrorKind.NoAnswer, RemapShare.NO_ANSWER)
+        val STILL_UNSURE = ShareNotice(ShareApiErrorKind.NoAnswer, RemapShare.STILL_UNSURE)
     }
 }

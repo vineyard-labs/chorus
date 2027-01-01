@@ -36,8 +36,8 @@ afterAll(async () => {
   await Promise.race([browser?.close(), new Promise((r) => setTimeout(r, 15_000))]);
 }, 30_000);
 
-// a push may have been sent before its chat was lost, or this browser signed out, and come after (D-453, SYNC §6.5 "A lost chat")
-it('a push about a chat tells of it only while this browser can say it is readable', async () => {
+// a push may have been sent before its chat was lost, or this browser signed out, and come after (D-453, D-569, SYNC §6.5 "A lost chat")
+it('a push tells what it is about only while this browser is signed in, and of a chat only while it can say it is readable', async () => {
   const page = await browser.newPage();
   page.setDefaultTimeout(20_000);
   const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -71,8 +71,22 @@ it('a push about a chat tells of it only while this browser can say it is readab
     };
   }), [lost, device] as const);
 
+  /** One of each kind that is about no chat, and what it says while this browser is signed in. */
+  const chatless: [object, string][] = [
+    [{ t: 'switch', account_id: 'a' }, '/#/people'], [{ t: 'own_switch' }, '/#/people'], [{ t: 'alert', kind: 'alert_request' }, '/#/people'],
+    [{ t: 'post', post_id: 'p' }, '/#/journal/post/p'], [{ t: 'poll', kind: 'poll_nudge', post_id: 'p' }, '/#/journal/post/p'], [{ t: 'test' }, '/#/people'],
+  ];
+  const others = async () => {
+    const said: unknown[] = [];
+    for (const [more] of chatless) said.push(await push({ kind: undefined, channel_id: undefined, message_id: undefined, ...more }));
+    return said;
+  };
+  const othersTold = chatless.map(([, url]) => ['Robin in #den', 'the words', url]);
+  const othersWait = chatless.map(() => waits);
+
   await saved(null); // a copy that doesn't say
   expect(await push()).toEqual(waits);
+  expect(await others()).toEqual(othersTold); // they are about no chat
   await saved({ other: 5 });
   expect(await push()).toEqual(told);
   await saved({ den: 5 }); // gone, with the push still on its way
@@ -84,18 +98,19 @@ it('a push about a chat tells of it only while this browser can say it is readab
 
   // signed out from elsewhere: the copy waits for its wipe, and a save that was under way may land after
   const out = { device_id: 'd1', signed_out: { at: 1, wipe_at: null, offset: 0 } };
-  await saved(null, out);
-  expect(await push()).toEqual(waits);
-  await saved({}, out);
-  expect(await push()).toEqual(waits);
-  await saved({}, null);
-  expect(await push()).toEqual(waits);
+  for (const [lost, device] of [[null, out], [{}, out], [{}, null]]) {
+    await saved(lost, device);
+    expect(await push()).toEqual(waits);
+    expect(await others()).toEqual(othersWait); // whatever its kind (D-569)
+  }
   await saved({});
   expect(await push()).toEqual(told);
+  expect(await others()).toEqual(othersTold);
 
   // a browser that refuses storage says so by throwing: there is a notification all the same
   await worker.evaluate(() => Object.defineProperty(self, 'indexedDB', { configurable: true, get() { throw new DOMException('denied', 'SecurityError'); } }));
   expect(await push()).toEqual(waits);
+  expect(await others()).toEqual(othersWait);
   await worker.evaluate(() => { delete (self as { indexedDB?: unknown }).indexedDB; });
   expect(await push()).toEqual(told);
 
@@ -103,6 +118,7 @@ it('a push about a chat tells of it only while this browser can say it is readab
   await page.goto(`${at}/icon.svg`);
   await page.evaluate(() => new Promise<void>((ok, no) => { const r = indexedDB.deleteDatabase('chorus'); r.onsuccess = () => ok(); r.onerror = () => no(r.error); }));
   expect(await push()).toEqual(waits);
+  expect(await others()).toEqual(othersWait);
   expect(await page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))).toEqual([]);
   await page.close();
 }, 60_000);

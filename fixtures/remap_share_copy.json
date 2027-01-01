@@ -32,6 +32,7 @@
     "offline_share": "You’re offline. Connect to share this.",
     "offline_stop": "You’re offline. They keep seeing {to} until you connect and stop sharing.",
     "no_answer": "The server didn’t answer. This may not have been saved.",
+    "still_unsure": "Still not sure this was saved. You can check again or stop sharing.",
     "check_again": "Check again"
   },
   "companions": {

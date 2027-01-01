@@ -38,6 +38,15 @@ Two families:
   - **Web Push** (D-061) once "Notify me in this browser" is on. It works in the built app only,
     since dev builds have no service worker. The payload is the same encrypted one, delivered
     through the browser's push service with a VAPID signature.
+- **A push that arrives after the sign-out (D-569).** A push sent before this browser or phone was signed out can still
+  come. Whatever its kind (chat, switch, post, poll, request), it then shows only "Something new is waiting in Chorus.",
+  titled "Chorus", and opens no chat, post or person. One check decides it for every push, on the device, when the push
+  arrives: `tellable` in `web/plugins/service-worker.ts` and `Push.tellable` on Android (fed by `Chorus.lostChats()`, null
+  while signed out). The same check hides what is told of a lost chat (SYNC §6.5 "A lost chat"). A device that cannot say
+  it is signed in (erased, storage that fails or takes too long) shows the same line, so a slow start can cost a
+  signed-in device the words of a push. A device learns of a sign-out made elsewhere when it next
+  asks the server; until then it shows a push as before. Android's widgets and lock-screen front draw nothing
+  of the kept copy while signed out (D-153), and the unread widget counts nothing.
 - Every notification is also a row in `notification` (history, debugging, "Notifications" screen).
 
 ## 2. The switch-notification pipeline

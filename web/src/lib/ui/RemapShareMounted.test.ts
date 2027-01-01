@@ -100,7 +100,7 @@ const text = (page: Page) => page.locator('body').innerText();
 const sheet = (page: Page) => page.getByRole('dialog', { name: fixture.sheet.title });
 const { share_button: SHARE, sharing_button: SHARING, stop_button: STOP, other_heading: OTHER } = fixture.list;
 const { save_button: SAVE } = fixture.sheet;
-const { no_answer: NO_ANSWER, check_again: CHECK } = fixture.errors;
+const { no_answer: NO_ANSWER, still_unsure: STILL_UNSURE, check_again: CHECK } = fixture.errors;
 
 async function closeSheet(page: Page) {
   await page.keyboard.press('Escape');
@@ -138,12 +138,18 @@ it('an unchanged "off" says nothing about a write still on its way: only Stop en
     await db(page, { lose: 'late' });
     await press(page, SAVE);
     await press(page, CHECK);
-    await expect.poll(() => asked(page, 'GET')).toBe(2);
-    await expect.poll(() => page.getByRole('button', { name: CHECK, exact: true }).isEnabled()).toBe(true);
-    expect(await count(page, STOP)).toBe(1);
+    await page.getByText(STILL_UNSURE).waitFor();
+    expect([await asked(page, 'GET'), await page.getByText(NO_ANSWER).count(), await count(page, CHECK), await count(page, STOP)]).toEqual([2, 0, 1, 1]);
     await closeSheet(page);
     await press(page, SHARING);
+    await sheet(page).getByText(STILL_UNSURE).waitFor(); // still so when it opens again
+    await db(page, { lose: 'late' });
+    await press(page, SAVE); // another one without an answer, and nothing was checked since
+    await page.getByText(NO_ANSWER).waitFor();
+    expect(await page.getByText(STILL_UNSURE).count()).toBe(0);
     await press(page, STOP);
+    // neither member has a row here any more
+    await page.getByText('They see Someone again.').waitFor();
     await confirmStop(page);
     await page.getByText(fixture.stop.stopped).waitFor();
     await page.evaluate(() => (window as any).db.late()); // the PUT arrives now, and is refused

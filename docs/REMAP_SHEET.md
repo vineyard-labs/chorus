@@ -406,3 +406,16 @@ with a plan is `fixtures/remap_batch_v2/plan_v2.json`; `fixtures/remap_batch/` s
 - `why` is one of `taken` (somebody else has the handle), `deleted` (the member was deleted), `gone` (the member, group
   or switch is no longer there), `id_taken` and `unprocessable` (it can't be made as things are now). Say which entry it
   is about by name; a code this list lacks reads as `unprocessable`.
+
+## 11. Sharing a remap with friends (I3x, D-565 to D-567, D-569)
+
+The words of "Share this remap", "Stop sharing?" and "Other shared remaps" are in `fixtures/remap_share_copy.json`, and
+both apps are tested against it. What they say when something is missing:
+
+- A member whose row is gone has no name any more and is called **Someone** wherever a sentence names them: "They see
+  Someone again."
+- A Save or a Stop that got no answer: "The server didn’t answer. This may not have been saved.", with **Check again** and
+  **Stop sharing** in reach.
+- **Check again** was answered, and nothing it says settles that write: "Still not sure this was saved. You can check again
+  or stop sharing." The line stays until a Stop is answered or the server has another revision, also after the sheet is
+  closed and opened again. Another Save or Stop without an answer begins at the line above again.

@@ -460,15 +460,14 @@ object Push {
 
     /**
      * What is told of push [p] now that this phone says these chats are [lost] (D-453): it may have been sent before. Null:
-     * nothing, it is about one of them. With [lost] null (this phone can't say), only that something waits: no name, no
-     * words, no chat to open.
+     * nothing, it is about one of them. With [lost] null (this phone is signed out, or can't say), only that something
+     * waits, whatever the push is about (D-569): no name, no words, nothing to open.
      */
     internal fun tellable(p: JSONObject, lost: LostChats?): JSONObject? {
         val chat = p.optString("channel_id")
         return when {
-            chat.isEmpty() -> p
             lost == null -> JSONObject().put("t", WAITING).put("title", "Chorus").put("text", "Something new is waiting in Chorus.")
-            lost.quiet(chat, timeOf(p)) -> null
+            chat.isNotEmpty() && lost.quiet(chat, timeOf(p)) -> null
             else -> p
         }
     }
@@ -484,9 +483,9 @@ object Push {
         }
         // this phone doesn't ring for this kind (F7.13)
         Rings.keyOf(pushed)?.let { if (!Rings.isOn(ctx, it)) return }
-        // nothing new is told about a chat we can't view any more, in a process this push just started either (D-453)
-        val lost = if (pushed.optString("channel_id").isEmpty()) null else within(UNTIL_READ_MS) { Chorus.get(ctx).lostChats() }
-        val p = tellable(pushed, lost) ?: return
+        // nothing new is told on a signed-out phone (D-569), or about a chat we can't view any more (D-453), in a process
+        // this push just started either
+        val p = tellable(pushed, within(UNTIL_READ_MS) { Chorus.get(ctx).lostChats() }) ?: return
         val kind = p.optString("t")
         val at = timeOf(p)
         ensureChannels(ctx)

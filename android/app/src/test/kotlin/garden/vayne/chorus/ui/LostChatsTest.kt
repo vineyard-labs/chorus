@@ -9,9 +9,11 @@ import garden.vayne.chorus.data.InboxItem
 import garden.vayne.chorus.data.InboxRead
 import garden.vayne.chorus.data.LostChats
 import garden.vayne.chorus.data.Model
+import garden.vayne.chorus.data.Push
 import garden.vayne.chorus.widget.UnreadWidget
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -229,6 +231,29 @@ class LostChatsTest {
         // the widget, drawn again from what was read of the inbox before
         assertEquals(2, UnreadWidget.count(m, items).first)
         assertEquals(3, UnreadWidget.count(model(listOf(chat("hall"), chat("den"))), items).first)
+    }
+
+    /** A push may have been sent before this phone was signed out, and come after (D-569). */
+    @Test fun aSignedOutPhoneTellsNothingWhateverThePushIsAbout() {
+        fun push(t: String, vararg more: Pair<String, String>) = JSONObject().put("t", t).put("title", "Robin").put("text", "the words")
+            .apply { more.forEach { (k, v) -> put(k, v) } }
+        val kinds = listOf(push("message", "channel_id" to "hall"), push("switch", "account_id" to "a"), push("own_switch"),
+            push("post", "post_id" to "p"), push("alert", "account_id" to "a"), push("poll", "post_id" to "p"), push("test"))
+        for (p in kinds) {
+            val said = Push.tellable(p, null)!!
+            assertEquals(setOf("t", "title", "text"), said.keySet())
+            assertEquals(listOf("Chorus", "Something new is waiting in Chorus."), listOf(said.getString("title"), said.getString("text")))
+            assertEquals(p, Push.tellable(p, LostChats.NONE))
+        }
+        // one place shows a push, it asks for every kind, and a signed-out phone gives no answer
+        val push = File("src/main/kotlin/garden/vayne/chorus/data/Push.kt").readText()
+        assertEquals(1, push.split("val p = tellable(pushed, within(UNTIL_READ_MS) { Chorus.get(ctx).lostChats() }) ?: return").size - 1)
+        assertEquals(1, push.split(".notify(").size - 1)
+        val app = File("src/main/kotlin/garden/vayne/chorus/data/Chorus.kt").readText()
+        assertTrue(Regex("""suspend fun lostChats\(\): LostChats\? = withContext\(dispatcher\) \{\s+if \(signedOut \|\|""").containsMatchIn(app))
+        // and its unread widget counts nothing of the inbox it read before
+        val item = InboxItem("1", "mention", "mentions", "mentions", 10, "Robin", "Robin mentioned you")
+        assertEquals(0 to null, UnreadWidget.count(Model.Empty, listOf(item)))
     }
 
     @Test fun anAccountWithNothingLostPaysNothing() {

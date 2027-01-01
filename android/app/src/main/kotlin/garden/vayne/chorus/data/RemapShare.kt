@@ -74,6 +74,7 @@ object RemapShare {
     const val OFFLINE_SHARE = "You’re offline. Connect to share this."
     const val OFFLINE_STOP = "You’re offline. They keep seeing {to} until you connect and stop sharing."
     const val NO_ANSWER = "The server didn’t answer. This may not have been saved."
+    const val STILL_UNSURE = "Still not sure this was saved. You can check again or stop sharing."
     const val CHECK_AGAIN = "Check again"
 
     // companions

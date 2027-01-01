@@ -56,8 +56,10 @@ class UnreadWidget : AppWidgetProvider() {
             return count(model, Inbox.messages(Chorus.get(ctx).device?.accountId).orEmpty())
         }
 
-        /** Of the [inbox] as last read, without the chats that are lost since (D-453). */
+        /** Of the [inbox] as last read, without the chats that are lost since (D-453). None on a signed-out phone, which
+         * has the empty model (D-153): this run may still hold what it read before. */
         internal fun count(model: Model, inbox: List<InboxItem>): Pair<Int, String?> {
+            if (model === Model.Empty) return 0 to null
             val reader = inboxReader(model, null)
             val items = model.lost.without(inbox)
             val read = reader?.let { model.accountPrefs.inboxRead[it.id] } ?: InboxRead()

@@ -56,6 +56,7 @@ class RemapShareTest {
         assertEquals(errors.getString("offline_share"), RemapShare.OFFLINE_SHARE)
         assertEquals(errors.getString("offline_stop"), RemapShare.OFFLINE_STOP)
         assertEquals(errors.getString("no_answer"), RemapShare.NO_ANSWER)
+        assertEquals(errors.getString("still_unsure"), RemapShare.STILL_UNSURE)
         assertEquals(errors.getString("check_again"), RemapShare.CHECK_AGAIN)
 
         val companions = f.getJSONObject("companions")
