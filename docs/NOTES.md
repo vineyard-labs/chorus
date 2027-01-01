@@ -703,6 +703,13 @@
 
 ## Android
 
+- **After a change to `chorus-ffi`, generate the Kotlin bindings again** (they are not in git): the sign is
+  `Unresolved reference` for the new method, ten minutes into a Kotlin build. `scripts/build-android-core.ps1` does it
+  with the phone's libraries. For the JVM tests alone, `uniffi-bindgen generate --library <target>/iter/chorus_ffi.dll
+  --language kotlin --out-dir android/core-bridge/src/main/kotlin --no-format` with any built `uniffi-bindgen` is enough.
+- **Room and IndexedDB are at version 4 since a lost chat is kept (D-453).** No row changed, but a build from before
+  refuses a database a newer one has opened, and keeps the file: only a newer build opens it again.
+
 - Building Android in a worktree while another checkout builds (2026-11-06, claude-opus-5.5): give the worktree its own
   `CHORUS_GRADLE_BUILD_DIR` (two checkouts sharing `F:\DunBuild\chorus-gradle` overwrite each other's outputs), copy
   `android/local.properties` and the gitignored `android/core-bridge/src/main/kotlin/uniffi/` bindings from the main

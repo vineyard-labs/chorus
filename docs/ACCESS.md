@@ -1012,7 +1012,8 @@ edge is settled as the earliest applicable floor (Q54, 2026-11-24).
   device before the final digests. The first grant needs no notice. Only a prior loss can
   produce a `back`. A rebuild alone never changes this log. A device
   hides the channel and its threads, keeps everything it has, and says "No longer available since
-  <time>"; `back` shows it again and the ordinary catch-up fills the gap. A notice is only ever
+  <time>" in the chat list and in the opened chat, which has no composer (DESIGN "Layout", SYNC §6.5; a person may take the
+  row off one device's list, D-568); `back` shows it again and the ordinary catch-up fills the gap. A notice is only ever
   written for a channel the account could receive just before (never for a channel it never saw),
   so it leaks nothing. A loss the log lacks (older than the log, or than the backup it came from) is answered in
   the welcome only, for the chats the device lists (`notices::welcome`, SYNC §6.5 "A loss

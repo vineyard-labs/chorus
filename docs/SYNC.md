@@ -942,7 +942,7 @@ answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspende
 possible (D-167: read and export, no writes).
 
 **A lost chat (D-453, ACCESS §4.5).** A chat this account can no longer view is hidden on the device and
-kept, never deleted. *The server and core support this. No released app states `access1` yet.* The rules, all in `sync/kept.rs`:
+kept, never deleted. *The server and core support this; web and Android state `access1` from slice B3 on.* The rules, all in `sync/kept.rs`:
 - **What is lost.** Only `gone` and `back` with a channel, space and positive `since` count. Every `since`
   the server gives comes from one clock of its own (`access::notices::stamp`), whether the notice is in its log or
   only in a welcome: each is later than all before it, also within a millisecond and after the PC's clock was set
@@ -1002,9 +1002,18 @@ kept, never deleted. *The server and core support this. No released app states `
   `scope` that removes its space; `back` after neither. In `welcome` the list comes first by itself.
 - **Older and newer apps.** A core from before this stops at a frame type it does not know, so `access` goes
   only to a device that stated `access1`; it ignores `welcome.access`. A store from before opens as it was.
-  **Before enabling `access1`**, fence IndexedDB and Room with non-destructive version upgrades and
-  downgrade refusal. A prior reader can display, sweep or re-push kept rows on reconcile. Test prior-reader
-  refusal and current-reader reopen with a changed epoch and retained space before either host opts in.
+  A prior reader can display, sweep or re-push kept rows on reconcile, so each host's database is **fenced
+  before it states `access1`**: IndexedDB version 4 and Room version 4 change no row, and an older app refuses
+  the file (`hosts_state_access_only_behind_the_storage_fences`, `upgrade.test.ts`, `ReplicaMigrationTest`).
+- **What the screens show.** `MemStore::lost_chats` (`lostChats` on both hosts) is the one answer to "is this
+  chat lost, and since when": `since` for every lost chat and thread, `last` (its place in the list), and the
+  channel and space `rows` of those it can name, shaped as in the projection, so each host lists and names them
+  by the rules of any other chat (D-097, D-098, pins, archive, clear). Nothing else has them: search, Home,
+  forwarding, unread counts and the widgets read the projection, and the inbox items the server told of before
+  are left out by `since`. Opened, a lost chat has no channel, so there is nothing to write in or mark read; given
+  back, it is held as lost until the server has gone through it again, and never gives way to another chat.
+- **Taken off the list (D-568).** The device setting `lost_chats_removed` keeps chat → `since`: this loss of it is
+  not listed here. Nothing kept goes, no op is written, and a chat that is back, or lost another time, is listed.
 - **Limits.** What an app deleted before it could keep is not on the device any more; only the catch-up after
   a `back` brings it. A purge by the operator (D-053) rewrites
   an op in place under its old `seq`, which no device that already has the op is told of, hidden or not:

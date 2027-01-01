@@ -274,6 +274,11 @@ The shared spacing rhythm is a four-point scale from `spacing` in frontmatter. C
   pane sit beside one another. Android actions use a native dimmed dialog; send-as and attachment
   options use native bottom sheets. The conversation scrolls within its area, keeping the composer
   reachable above navigation/keyboard insets.
+- **A lost chat** (D-453): one this account can't view any more stays in the chat list in its place, its disc
+  faded and its name in `ink-3`, with "No longer available since <time>" (the list's own time format) for a
+  preview, no time and no badge. Opened, that line stands alone in the middle: no messages, search, info or
+  composer. Its row menu and the opened chat's menu hold one thing, **Remove from list** (D-568), which is
+  nowhere a button of its own. A shared space whose chats are all lost reads and is removed the same way.
 - **Journal:** readable feed (up to 760 px), plus a 280 px context column from 1280 px. Below this,
   shortcuts remain reachable through the feed tabs and app navigation.
 - **Members:** on wide web (≥1024 px), a responsive multi-column `auto-fill` grid of row cards
