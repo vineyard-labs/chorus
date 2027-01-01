@@ -56,9 +56,21 @@ pub const PURGE_SHARE_OP: &str = "DELETE FROM remap_share
           AND (
               (op.kind = 'remap.create' AND op.entity_id = remap_share.remap_id)
               OR (op.kind = 'member.create' AND op.entity_id IN (remap_share.from_id, remap_share.to_id))
-              OR (op.kind IN ('bucket.set', 'bucket.create') AND op.entity_id IN (
-                  SELECT value FROM json_each(remap_share.audience, '$.bucket_ids')
-              ))
+          )
+    )";
+// Every set can recreate the bucket on replay. Only losing the last one stops sharing.
+// Keep a Stop revision so a delayed none:<branch> PUT cannot recreate the share.
+pub const PURGE_SHARE_BUCKET: &str = "UPDATE remap_share
+    SET state = 'off', from_id = NULL, to_id = NULL, audience = NULL,
+        revision = lower(hex(randomblob(16))), changed_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    WHERE state = 'on' AND EXISTS (
+        SELECT 1 FROM op
+        WHERE op.id IN (SELECT id FROM temp.purge_op)
+          AND op.account_id = remap_share.account_id AND op.kind = 'bucket.set'
+          AND op.entity_id IN (SELECT value FROM json_each(remap_share.audience, '$.bucket_ids'))
+          AND NOT EXISTS (
+              SELECT 1 FROM temp.purge_surviving_op AS kept
+              WHERE kept.account_id = op.account_id AND kept.kind = op.kind AND kept.entity_id = op.entity_id
           )
     )";
 pub const PURGE_SHARE_HELD: &str = "DELETE FROM remap_share
@@ -74,6 +86,7 @@ pub const PURGE_READER_OP: &str = "DELETE FROM remap_share_reader
     WHERE NOT EXISTS (
         SELECT 1 FROM remap_share s
         WHERE s.account_id = remap_share_reader.account_id AND s.remap_id = remap_share_reader.remap_id
+          AND s.state = 'on'
     )";
 
 #[cfg(any(test, feature = "test-hooks"))]

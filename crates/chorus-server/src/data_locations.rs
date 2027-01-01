@@ -192,6 +192,7 @@ pub const TABLES: &[Table] = &[
         erase: Erase::Rules(&[
             Rule { targets: ACCOUNT, sql: crate::remap::share::PURGE_SHARE_ACCOUNT },
             Rule { targets: &[TargetKind::Op], sql: crate::remap::share::PURGE_SHARE_OP },
+            Rule { targets: &[TargetKind::Op], sql: crate::remap::share::PURGE_SHARE_BUCKET },
             Rule { targets: &[TargetKind::NeverAppliedHeldOp], sql: crate::remap::share::PURGE_SHARE_HELD },
         ]),
         unreached: &[],
@@ -1420,7 +1421,7 @@ impl Location {
 
 /// The purge's temp tables, empty.
 fn clear_selection(conn: &Connection) -> anyhow::Result<()> {
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "CREATE TEMP TABLE IF NOT EXISTS purge_op(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_entity(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_author(id TEXT PRIMARY KEY);
@@ -1431,11 +1432,14 @@ fn clear_selection(conn: &Connection) -> anyhow::Result<()> {
          CREATE TEMP TABLE IF NOT EXISTS purge_member_post(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_member_nudge(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_author_space(id TEXT PRIMARY KEY);
+         CREATE TEMP VIEW IF NOT EXISTS purge_surviving_op AS
+             SELECT * FROM op WHERE id NOT IN (SELECT id FROM temp.purge_op) AND NOT {};
          DELETE FROM temp.purge_op; DELETE FROM temp.purge_entity; DELETE FROM temp.purge_author;
          DELETE FROM temp.purge_front_author; DELETE FROM temp.purge_member; DELETE FROM temp.purge_member_name;
          DELETE FROM temp.purge_member_message; DELETE FROM temp.purge_member_post;
          DELETE FROM temp.purge_member_nudge; DELETE FROM temp.purge_author_space;",
-    )?;
+        is_purged_sql("op")
+    ))?;
     Ok(())
 }
 
