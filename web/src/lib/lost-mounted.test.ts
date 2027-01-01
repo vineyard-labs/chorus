@@ -1,6 +1,7 @@
 // "Remove from list" (D-568), pressed in the real list and the opened chat in a real browser, over a made-up store.
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { type Browser, type Page } from '@playwright/test';
+import { chatTime } from './chat-list';
 import { bundleMounted, launchChrome, SVELTE_SRC as svelte, WEB_ROOT as root } from './testing/mounted';
 
 let browser: Browser;
@@ -16,6 +17,10 @@ const mocks: Record<string, string> = {
   entry: `import { flushSync, mount } from '${svelte}/index-client.js';
     import ChatList from '${root}/src/lib/ui/ChatList.svelte';
     import LostChat from '${root}/src/lib/ui/LostChat.svelte';
+    import Notifications from '${root}/src/lib/ui/Notifications.svelte';
+    import { inbox } from '${root}/src/lib/inbox-state.svelte.ts';
+    window.notes = (items) => { Object.assign(inbox, { account: 'me', items, loaded: true });
+      mount(Notifications, { target: document.body, props: { projection: { rows: {}, sets: {}, fronts: {}, opaque: 0 }, dark: false } }); flushSync(); };
     const noop = () => {};
     window.list = (projection, currentId) => { const state = window.reactive({ projection, currentId, dark: false, folder: 'all', directory: new Map(), person: false, onswitch: noop, onnewchat: noop, onfolders: noop,
       folders: { builtin: [], custom: [], order: [], hidden: [], showHere: false, compact: false } });
@@ -55,6 +60,25 @@ const row = (fields: object) => ({ exists: true, fields });
 const chat = (name: string, space_id = 'home') => row({ space_id, kind: 'text', name });
 const projection = (channel: object) => ({ rows: { space: { home: row({ kind: 'internal', name: 'Home' }), club: row({ kind: 'shared', name: 'Club' }) }, channel }, sets: {}, fronts: {}, opaque: 0 });
 const gone = (...ids: string[]) => ({ since: Object.fromEntries(ids.map((i) => [i, 5])), last: {}, rows: { channel: Object.fromEntries(ids.map((i) => [i, chat(i, i === 'den' ? 'home' : 'club')])), space: {} }, removed: {} });
+// A menu over a mention, as its chat is lost: it goes with the row, and doesn't come back with it
+it('the options of a mention close with its row', async () => {
+  const page = await open();
+  try {
+    const item = (id: string, channelId: string) => ({ id, kind: 'mention', category: 'mentions', shows: 'mentions', at: Date.now(), actor: 'Robin', title: `Robin mentioned you in ${channelId}`, channelId });
+    await page.evaluate((items) => (window as any).notes(items), [item('1', 'den'), item('2', 'hall')]);
+    const rows = page.locator('li.row'), menu = page.getByRole('menu');
+    await rows.first().click({ button: 'right' });
+    expect(await menu.innerText()).toContain('Open chat');
+    await page.evaluate((v) => (window as any).say(v), gone('hall'));
+    expect(await menu.count()).toBe(1); // another chat's
+    await page.evaluate((v) => (window as any).say(v), gone('den'));
+    await menu.waitFor({ state: 'detached' });
+    expect(await page.locator('body').innerText()).not.toContain('mentioned you in den');
+    await page.evaluate((v) => (window as any).say(v), { ...gone(), rows: { channel: {}, space: {} } });
+    expect([await rows.count(), await menu.count()]).toEqual([2, 0]);
+  } finally { await page.close(); }
+});
+
 const titles = (page: Page) => page.locator('.row .title').allInnerTexts();
 const made = (page: Page) => page.evaluate(() => (window as any).made.splice(0));
 
@@ -89,9 +113,23 @@ it('from a space that is lost whole, all at once; one with a chat left reads as 
     await page.getByRole('menuitem', { name: 'Remove from list' }).click();
     expect((await made(page))[0][1].sort()).toEqual(['one', 'two']);
     expect(await titles(page)).toEqual(['hall']);
-    await page.evaluate(([p, v]) => { (window as any).say(v); (window as any).state.projection = p; }, [projection({ hall: chat('hall'), three: chat('three', 'club') }), gone('one', 'two')] as const);
+    // the time beside its words is theirs, never a lost chat's newer one; that one keeps its place above `hall`
+    const DAY = 86_400_000, now = Date.now();
+    const at = { one: now - DAY, two: now - 2 * DAY };
+    const words = { m3: row({ channel_id: 'three', account_id: 'them', authors: [], text: 'still here', entities: [], segments: [], attachments: [], occurred_at: now - 300 * DAY }),
+      mh: row({ channel_id: 'hall', account_id: 'them', authors: [], text: 'x', entities: [], segments: [], attachments: [], occurred_at: now - 100 * DAY }) };
+    const mixed = projection({ hall: chat('hall'), three: chat('three', 'club') });
+    await page.evaluate(([p, v]) => { (window as any).say(v); (window as any).state.projection = p; },
+      [{ ...mixed, rows: { ...mixed.rows, message: words } }, { ...gone('one', 'two'), last: at }] as const);
     expect(await club.getAttribute('class')).not.toMatch(/\blost\b/);
     expect(await club.innerText()).toContain('# three');
+    expect(await club.innerText()).toContain('still here');
+    expect(await titles(page)).toEqual(['Club', 'hall']);
+    expect(await club.locator('time').innerText()).toBe(chatTime(now - 300 * DAY));
+    // all of it lost: no time of a message that isn't shown
+    await page.evaluate(([p, v]) => { (window as any).say(v); (window as any).state.projection = p; }, [projection({ hall: chat('hall') }), { ...gone('one', 'two'), last: at }] as const);
+    expect(await club.getAttribute('class')).toMatch(/\blost\b/);
+    expect(await club.locator('time').count()).toBe(0);
   } finally { await page.close(); }
 });
 

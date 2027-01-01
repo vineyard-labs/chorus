@@ -321,7 +321,7 @@ import { activeViewers, memberVisible } from '../hidden';
                 <Icon name="globe" size={16} />
                 <span class="title">{e.title}</span>
                 {#if e.muted}<span class="muted-icon" title="Muted"><Icon name="muted" size={14} /></span>{/if}
-                {#if e.at}<time>{chatTime(e.at)}</time>{/if}
+                {#if latest.at && !latest.lost}<time>{chatTime(latest.at)}</time>{/if}
               </span>
               <span class="bottom">
                 <span class="topic"># {latest.channel.name}</span>

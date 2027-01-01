@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { loadCore } from '../core';
 import { chatTime } from '../chat-list';
 import { unread as inboxUnread, type InboxItem } from '../inbox';
-import { lostLine, withLost, withoutLost } from '../lost-chats';
+import { lostLine, opened, withLost, withoutLost } from '../lost-chats';
 import { lost } from '../lost-state.svelte';
 import type { LostChats, Projection } from '../sync/client';
 import { ACCOUNT, signedIn, signedOut } from '../testing/status-line-fixture';
@@ -120,6 +120,31 @@ describe('opened', () => {
     const body = draw(account(true), view, 'space:club');
     expect(room(body)).toContain(LINE);
     expect(body).not.toContain('<textarea');
+  });
+
+  it('one this device cannot name says so too, and no other chat opens in its place', () => {
+    const body = draw(account(true), { ...gone(), rows: none.rows }, 'den');
+    expect(room(body)).toMatch(/<h1[^>]*>Chat<\/h1>/);
+    expect(room(body)).toContain(LINE);
+    for (const part of ['<textarea', 'class="composer', 'aria-label="Send"', 'Remove from list', 'aria-label="Chat info"']) expect(body).not.toContain(part);
+    expect(body).not.toMatch(/<a class="row[^"]*\bon\b/);
+  });
+
+  it('given back, it is held until it is here, named or not', () => {
+    for (const view of [gone(), { ...gone(), rows: none.rows }]) {
+      const was = opened(account(true), view, 'den')!;
+      expect([was.id, was.since, was.channel?.name]).toEqual(['den', SINCE, Object.keys(view.rows.channel).length ? 'den' : undefined]);
+      const held = opened(account(true), none, 'den', was)!;
+      expect(held).toEqual({ ...was, back: true });
+      expect(opened(account(true), none, 'den', held)).toEqual(held);
+      expect(opened(account(false), none, 'den', held)).toBeUndefined();
+      expect(opened(account(true), none, 'hall', held)).toBeUndefined(); // somebody opened another one
+      expect(opened(account(true), none, undefined, held)).toBeUndefined();
+    }
+    const club = gone({ space_id: 'club' });
+    const whole = opened(account(true), club, 'space:club')!;
+    expect([whole.id, opened(account(true), none, 'space:club', whole)]).toEqual(['den', { ...whole, back: true }]);
+    expect(opened(account(true), gone(), 'space:home')).toBeUndefined(); // it opens the chat that is left
   });
 
   it('offers to take it off the list only while it is on it', () => {

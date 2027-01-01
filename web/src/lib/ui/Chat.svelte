@@ -79,10 +79,10 @@
   import Lazy from './Lazy.svelte';
   import { accountStandIns } from '../space-fronts';
   import type { MemberChange } from '../many-members';
-  import { selfMember, type ChannelRow, type MemberRow } from '../data';
+  import { selfMember, type MemberRow } from '../data';
   import { apiBase } from '../sync/device';
   import { apiFetch } from '../http';
-  import { offList, withLost } from '../lost-chats';
+  import { offList, opened, withLost, type Opened } from '../lost-chats';
   import { lost } from '../lost-state.svelte';
   import LostChat from './LostChat.svelte';
 
@@ -124,28 +124,15 @@
   const allChannels = $derived(channels(projection));
   // a chat we can't view any more, opened (D-453): only since when, and none of what a chat does
   const listed = $derived(withLost(projection, lost.view));
-  const lostNow = $derived.by(() => {
-    // a space opened by its id whose chats are all lost is its lost chat, never another space's
-    const home = channelId?.startsWith('space:') ? channelId.slice(6) : undefined;
-    const lostIn = home === undefined || allChannels.some((c) => c.space_id === home) ? undefined
-      : channels(listed).find((c) => c.space_id === home && c.kind !== 'thread');
-    const id = lostIn?.id ?? channelId;
-    const since = id ? lost.view.since[id] : undefined;
-    const channel = since === undefined ? undefined : channels(listed).find((c) => c.id === id);
-    return channel && since !== undefined ? { channel, since } : undefined;
-  });
-  // given back, it is here once the server has gone through it again: until then it still reads as lost, and never
-  // gives way to another chat (which would be marked read)
-  let lostLast = $state.raw<{ channel: ChannelRow; since: number }>();
-  $effect.pre(() => { if (lostNow) lostLast = lostNow; });
-  const lostHere = $derived(lostNow ?? (lostLast && (channelId === lostLast.channel.id || channelId === `space:${lostLast.channel.space_id}`)
-    && !allChannels.some((c) => c.id === lostLast!.channel.id) ? lostLast : undefined));
+  let lostLast: Opened | undefined;
+  const lostHere = $derived(opened(projection, lost.view, channelId, lostLast));
+  $effect.pre(() => { lostLast = lostHere; });
   const lostChat = $derived(lostHere?.channel);
   const lostPrivate = $derived(!!lostChat && !chatShown(listed, sync.accountId, viewingAs)(lostChat));
   const lostTitle = $derived.by(() => {
     const home = spaces(listed).find((s) => s.id === lostChat?.space_id);
-    const name = lostPrivate ? (lostNow ? 'Private chat' : 'Chat') : lostChat?.kind === 'thread' ? 'Thread'
-      : home?.kind === 'dm' ? spaceTitle(home, directory.get(home.id), sync.accountId) : lostChat?.name ?? '';
+    const name = !lostChat ? 'Chat' : lostPrivate ? (lostHere?.back ? 'Chat' : 'Private chat') : lostChat.kind === 'thread' ? 'Thread'
+      : home?.kind === 'dm' ? spaceTitle(home, directory.get(home.id), sync.accountId) : lostChat.name ?? '';
     return formatHeadTitle(lostPrivate, lostChat, home?.kind, name);
   });
   function unlist(id: string) {
@@ -153,7 +140,7 @@
     location.hash = '#/chat';
   }
   // `#/chat/space:<id>` opens a space by id (a DM just created may not have its channel synced yet)
-  const current = $derived(lostChat ? undefined :
+  const current = $derived(lostHere ? undefined :
     allChannels.find((c) => c.id === channelId) ??
       (channelId?.startsWith('space:')
         ? allChannels.find((c) => c.space_id === channelId.slice(6) && !c.archived && c.kind !== 'thread' && !c.member_ids?.length) ??
@@ -199,7 +186,7 @@
     ? privateSpeakers(projection, sync.accountId, current.id, viewingAs)
     : chatMembers(projection, sync.accountId, lineage)(sides.mine));
   // someone's private chat that isn't ours to look at now: its words stay out, and nothing is marked read
-  const lockedOut = $derived(!!lostChat || (!!current && !shownNow(current)));
+  const lockedOut = $derived(!!lostHere || (!!current && !shownNow(current)));
   // only the newest pages are built and in the DOM; scrolling up adds older ones (SPEC §9: pages
   // of 100, and a 50k-message channel's first screen within 150 ms)
   const PAGE = 100;
@@ -1503,16 +1490,16 @@
   {#if poll}<PollCard {projection} parentId={id} {poll} member={speaker} onclose={m && m.account_id === sync.accountId ? () => closeMessage(scope, id, m.channel_id) : undefined} />{/if}
 {/snippet}
 
-<div class="chat" class:with-info={showInfo && !listing && !lostChat} class:listing>
+<div class="chat" class:with-info={showInfo && !listing && !lostHere} class:listing>
   <div class="desk-rail"><ChatFolderRail folder={openFolder} folders={railFolders} counts={folderCounts} person={!!self} onfolder={(f) => (folder = f)}
     onedit={() => (foldersAt = '')} {onmenu} /></div>
-  <div class="desk-list"><ChatList {projection} {dark} currentId={lostChat?.id ?? current?.id} folder={openFolder} folders={folderSettings} {foldersAt}
+  <div class="desk-list"><ChatList {projection} {dark} currentId={lostHere?.id ?? current?.id} folder={openFolder} folders={folderSettings} {foldersAt}
     onfolders={(at) => (foldersAt = at)} {directory} person={!!self} {onswitch} {viewingAs}
     onnewchat={() => (newChat = startFrom(openFolder, folderSettings))} tabs={railFolders} counts={folderCounts} onfolder={(f) => (folder = f)} /></div>
 
-  {#if lostChat}
-    <LostChat title={lostTitle} since={lostHere!.since}
-      onremove={!lostNow || lostPrivate || lostChat.kind === 'thread' || offList(lost.view, lostChat.id) ? undefined : () => unlist(lostChat.id)} />
+  {#if lostHere}
+    <LostChat title={lostTitle} since={lostHere.since}
+      onremove={lostHere.back || !lostChat || lostPrivate || lostChat.kind === 'thread' || offList(lost.view, lostChat.id) ? undefined : () => unlist(lostHere.id)} />
   {:else}
   <section class="room" aria-label={current ? `#${current.name}` : 'Chat'} ondragover={(e) => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); }} ondrop={dropFiles}>
     <header class="room-head" inert={searchHere}>
@@ -1989,7 +1976,7 @@
     </div>
   </section>
   {/if}
-  {#if showInfo && !lostChat}
+  {#if showInfo && !lostHere}
     <aside class="room-info" aria-label="Chat info">
       <div class="info-heading"><strong>{space?.kind === 'dm' || (current?.kind === 'member_dm' && (current.member_ids?.length ?? 0) <= 2) ? 'Info' : 'Group info'}</strong><button class="icon-button" aria-label="Close chat info" onclick={() => (showInfo = false)}><Icon name="close" size={22} /></button></div>
       <div class="info-hero">
