@@ -819,11 +819,14 @@ a `CallIndirect` that wasm-bindgen-cli 0.2.129 could not interpret.
 **One reader of JSON values (SIZE-ROOM, 2027-01-01).** Core reads a type from a `Value` through `json::from_value`,
 never `serde_json::from_value`. `serde_json` compiles two struct readers for each type: a loop over an object's names,
 and a straight line over an array of the fields in order (4,273 and 2,568 bytes for `FinalOpJson`). Ours hands an
-object's members to the second in the order of the fields, and answers everything else (what kind was it, what was expected) in functions that
-exist once: 654,752 to 614,777 bytes gzip-9, with the same projection output. Three traps, the first two guarded by
-`choke_points.rs`: (1) the straight line gives an absent field its default only when it has one, so an `Option` field
-needs `#[serde(default)]`; (2) it never meets an unknown member, so a type with `deny_unknown_fields` is listed in
-`json::STRICT`; (3) it owns what it reads, so a borrowed `&str` always fails: `from_value` takes only owned types.
+object's members to the second in the order of the fields, and answers everything else (what kind was it, what was
+expected) in functions that exist once, with the same projection output. Its reader sees only a type's name, its fields'
+names and each field's type, so (`choke_points.rs` holds all but the last): (1) a type with `deny_unknown_fields` says so in
+its name, `rename = "strict"`. A list of Rust names stood here first, and two types are called `Definition`: every chat
+stage failed to open, and no test had a stage with its `channel_id`. (2) An absent `Option` reads as `None`, so an `Option`
+with another default needs a `deserialize_with`, which gives the field a type of its own and so its default. (3) No
+`alias`. (4) It owns what it reads, so a borrowed `&str` always fails: `from_value` takes only owned types.
+`json/recorded.json` is what core answered before it: add rows from an older core, never from the code under test.
 A struct a host hands over must be an object, never an array of fields (`tagged::Input`): `[]` is not saved metadata.
 A signed op's body (`server_auth`) keeps serde's own reader. Raw bytes mislead here: bodies this alike compress well, so
 98 KB raw was once 5.7 KB gzip-9. Cut a group's bodies out of the code section and compress the rest to see its share.
