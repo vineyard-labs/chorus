@@ -1078,6 +1078,13 @@ The first applied `remap.create` or `remap.reverse` adds `ident2` to `account.ne
 `accounts::add_need`); a rebuild derives it again. A device that does not state `ident2` is then
 read-only for the account, so the remap screens (I3b, I3c) ship in one deploy with the hosts stating it.
 
+#### Lost chats (migration 0055, D-453)
+
+`access_notice (account_id, channel_id, space_id, kind, at, seq)`: who lost (`gone`) or regained (`back`) which
+chat or thread, written only by `access::notices` (ACCESS §4.5). Only a loss starts a log. `seq` is the op that
+did it, NULL after a purge. `at` comes from `server_meta.access_notice_at`, the last time given to any notice, so
+it only ever grows. No user text, never exported, erased with the account.
+
 #### Server-only remap sharing register (migration 0054, D-565, D-566, D-567)
 
 Two `STRICT` tables outside `project::DERIVED`, sync and exports, owned exclusively by

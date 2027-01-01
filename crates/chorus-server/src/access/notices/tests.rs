@@ -143,13 +143,21 @@ fn welcome_known_channels_never_persists_or_discloses_unseen_channels() {
     }
 
     let caps = vec![CAP_ACCESS1.to_string()];
+    let clock = Cell::new(10_000);
     let probe = |space: &str, ch: &str, creates: &[&str], lost: Option<i64>, reconcile: bool| {
         let creates = creates.iter().map(|id| id.to_string()).collect();
         let known = KnownChannels::from([(space.to_string(), [(ch.to_string(), creates)].into())]);
         let lost = lost.map(|at| (ch.to_string(), at)).into_iter().collect();
-        let w = welcome(&c, "a1", &caps, &known, &lost, reconcile, 500).unwrap();
-        // Normalize the probed channel ID so real-hidden and nonexistent answers must be identical.
-        w.notices.list().into_iter().map(|n| (n.space, n.state, n.since, n.channel == ch)).collect::<Vec<_>>()
+        let now = clock.replace(clock.get() + 1000);
+        let w = welcome(&c, "a1", &caps, &known, &lost, reconcile, now).unwrap();
+        // Normalize the probed channel ID and "now" so real-hidden and nonexistent answers must be identical.
+        let since = |n: &AccessNotice| if n.since == now { 500 } else { n.since };
+        w.notices
+            .list()
+            .into_iter()
+            .map(|n| (since(&n), n))
+            .map(|(at, n)| (n.space, n.state, at, n.channel == ch))
+            .collect::<Vec<_>>()
     };
     let gone = |space: &str, at: i64| vec![(space.to_string(), "gone".to_string(), at, true)];
 
@@ -169,7 +177,8 @@ fn welcome_known_channels_never_persists_or_discloses_unseen_channels() {
                     if may_view && !creates.is_empty() {
                         assert!(answer.is_empty(), "{label}: a chat the log never had may be one a backup lacks");
                     } else {
-                        // a loss the device has heard of keeps its time
+                        // a loss the device has heard of keeps its time, unless that is still to come
+                        let lost = lost.filter(|at| *at < 10_000);
                         assert_eq!(answer, gone(space, lost.unwrap_or(500)), "{label} {creates:?}");
                     }
                 }
@@ -182,7 +191,7 @@ fn welcome_known_channels_never_persists_or_discloses_unseen_channels() {
         // A chat in view that the device hides: it hears so, but after a restore it has dropped that itself.
         assert!(probe("s", "c2", &[], None, reconcile).is_empty());
         let back = probe("s", "c2", &[], Some(900), reconcile);
-        assert_eq!(back, if reconcile { vec![] } else { vec![("s".into(), "back".into(), 901, true)] });
+        assert_eq!(back, if reconcile { vec![] } else { vec![("s".into(), "back".into(), 500, true)] });
     }
 
     // Zero rows persisted to `access_notice`; reconnect with empty `known_channels` sees nothing.
@@ -203,4 +212,87 @@ fn create_op(c: &Connection, seq: i64, id: &str, space: &str, channel: &str) {
     }))
     .unwrap();
     crate::oplog::insert(c, &op, false, false).unwrap();
+}
+
+/// D-453 B2 Round 5 High: what a device hears only in a welcome and what the log says are one order. The
+/// device is the real store, which takes only a newer notice, and the clock stands still or goes back.
+#[test]
+fn a_loss_after_an_unlogged_back_is_newer_whatever_the_clock_says() {
+    use chorus_core::sync::{ClientStore, MemStore};
+    let caps = vec![CAP_ACCESS1.to_string()];
+    for (live, later) in [(true, 500), (true, 100), (false, 500), (false, 100)] {
+        let label = format!("live={live} later={later}");
+        let c = club();
+        create_op(&c, 1, "made-c1", "s", "c1");
+        let known = KnownChannels::from([("s".into(), [("c1".into(), vec!["made-c1".into()])].into())]);
+        let mut device = MemStore::default();
+        let everyone = |deny: &str| {
+            c.execute(
+                "INSERT OR REPLACE INTO channel_permission(channel_id,target_type,target_id,allow,deny,hlc)
+                VALUES ('c1','role','everyone','[]',?1,'1:0:1')",
+                [deny],
+            )
+            .unwrap();
+        };
+        let hello = |device: &mut MemStore, now: i64| {
+            let w = welcome(&c, "a1", &caps, &known, &device.lost_channels(), false, now).unwrap();
+            device.take_access(w.notices.list(), false);
+            w
+        };
+        let hides = |device: &MemStore| device.lost_channels().contains_key("c1");
+
+        // lost before there was a log, heard in a welcome, granted while away
+        everyone(r#"["view"]"#);
+        assert!(hello(&mut device, 500).unlogged.contains_key("c1"), "{label}");
+        assert!(hides(&device), "{label}");
+        everyone("[]");
+        assert!(hello(&mut device, 500).unlogged.is_empty(), "{label}");
+        assert!(!hides(&device), "{label}: the welcome says it is back");
+
+        // and each change after that is logged
+        for (seq, lost) in [(1, true), (2, false), (3, true)] {
+            let change = Change::default().capture(&c).unwrap();
+            everyone(if lost { r#"["view"]"# } else { "[]" });
+            change.finish(&c, Some(seq), later).unwrap();
+            if live {
+                let sql = "SELECT channel_id,space_id,kind,at FROM access_notice WHERE account_id='a1' AND seq=?1";
+                device.take_access(vec![c.query_row(sql, [seq], notice).unwrap()], false);
+                assert_eq!(hides(&device), lost, "{label} seq={seq}: live");
+            }
+            hello(&mut device, later);
+            assert_eq!(hides(&device), lost, "{label} seq={seq}: reconnect");
+        }
+    }
+}
+
+/// A restored server whose clock is behind the one that told of the loss: its own `back` is newer all the same.
+#[test]
+fn a_restored_server_never_repeats_a_time_ahead_of_its_clock() {
+    use chorus_core::sync::{ClientStore, MemStore};
+    let c = club();
+    create_op(&c, 1, "made-c1", "s", "c1");
+    let known = KnownChannels::from([("s".into(), [("c1".into(), vec!["made-c1".into()])].into())]);
+    let mut device = MemStore::default();
+    let gone = AccessNotice { channel: "c1".into(), space: "s".into(), state: GONE.into(), since: 9000 };
+    device.take_access(vec![gone], false);
+    let everyone = |deny: &str| {
+        c.execute(
+            "INSERT OR REPLACE INTO channel_permission(channel_id,target_type,target_id,allow,deny,hlc)
+            VALUES ('c1','role','everyone','[]',?1,'1:0:1')",
+            [deny],
+        )
+        .unwrap();
+    };
+    everyone(r#"["view"]"#);
+    let caps = vec![CAP_ACCESS1.to_string()];
+    let w = welcome(&c, "a1", &caps, &known, &device.lost_channels(), true, 500).unwrap();
+    device.take_access(w.notices.list(), true);
+    assert!(device.lost_channels().contains_key("c1"));
+    everyone("[]");
+    let mut lost = w.unlogged;
+    for f in ended(&c, "a1", &mut lost, 500).unwrap() {
+        let Frame::Access { channel, space, state, since } = f else { panic!() };
+        device.take_access(vec![AccessNotice { channel, space, state, since }], false);
+    }
+    assert!(lost.is_empty() && device.lost_channels().is_empty(), "{:?}", device.access);
 }

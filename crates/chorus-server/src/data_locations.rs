@@ -900,6 +900,7 @@ pub const TABLES: &[Table] = &[
                  from: round 7 item 2, D-466); `key_records_after_seq` is the last op number stored before \
                  key records were checked (E2a); `remap_unpack_waits` names the remaps whose plan is still to \
                  be unpacked, by op and account id (D-548); \
+                 `access_notice_at` is the time the last notice of a lost chat was given (D-453); \
                  `held_erase_audit` holds the deleted held changes that `purge.log` does not have yet, by op id, \
                  seq and account id (D-262); `held_erase_deny:<op id>` names a held change that was deleted for \
                  good after the backup this database was restored from, and holds its account id",

@@ -943,9 +943,10 @@ possible (D-167: read and export, no writes).
 
 **A lost chat (D-453, ACCESS §4.5).** A chat this account can no longer view is hidden on the device and
 kept, never deleted. *The server and core support this. No released app states `access1` yet.* The rules, all in `sync/kept.rs`:
-- **What is lost.** Only `gone` and `back` with a channel, space and positive `since` count. The server
-  advances `since` strictly per chat, even for transitions in the same millisecond. The device ignores
-  older and tied notices. It saves the last notice for each chat with the metadata (`MemStore::access`). Lost with a chat are its messages, everything
+- **What is lost.** Only `gone` and `back` with a channel, space and positive `since` count. Every `since`
+  the server gives comes from one clock of its own (`access::notices::stamp`), whether the notice is in its log or
+  only in a welcome: each is later than all before it, also within a millisecond and after the PC's clock was set
+  back. The device ignores older and tied notices. It saves the last notice for each chat with the metadata (`MemStore::access`). Lost with a chat are its messages, everything
   about them, the files only they carry, and every thread under them at any depth, named or not (`Lost`,
   the one answer to "is this op of a lost chat"). A message can come after what names it (an edit, a thread,
   its file), as one's own words do from a server that still sends them: what is lost is then worked out
@@ -995,7 +996,8 @@ kept, never deleted. *The server and core support this. No released app states `
   the chat. Without a right one, a hidden chat and one that never existed get the same answer on every hello.
   A hello writes nothing to the log, so a grant made while the device is away leaves no `back` there: the
   device says what it hides in `hello.lost_channels`, and the welcome answers `back` for what it can view
-  again. The device also keeps the synced ops of a whole lost `space:` scope hidden in `kept`.
+  again. A grant while the socket is open, or between its welcome and the end of its catch-up, is told the
+  same way: the socket keeps what only its welcome told of (`access::notices::ended`). The device also keeps the synced ops of a whole lost `space:` scope hidden in `kept`.
 - **Order the server owes:** `gone` before the `caught` that no longer counts the chat and before the
   `scope` that removes its space; `back` after neither. In `welcome` the list comes first by itself.
 - **Older and newer apps.** A core from before this stops at a frame type it does not know, so `access` goes

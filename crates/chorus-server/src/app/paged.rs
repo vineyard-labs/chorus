@@ -227,7 +227,7 @@ impl Prefix {
     }
 
     #[cfg(test)]
-    fn frames(mut self) -> Vec<Frame> {
+    pub(super) fn frames(mut self) -> Vec<Frame> {
         self.rewind().unwrap();
         let texts = if let Some(mut file) = self.file.take() {
             (0..self.records)
@@ -294,8 +294,8 @@ pub(super) struct Catchup {
     pub(super) caps: Vec<String>,
     /// Last notice at welcome. Pulls are already registered for live changes.
     pub(super) notice_cursor: Option<i64>,
-    /// Ephemeral `gone` notices sent in `Welcome` (not persisted), handed to `Peer` on register.
-    pub(super) ephemeral_gone: BTreeMap<String, i64>,
+    /// The losses only the welcome told of, handed to the `Peer` on register.
+    pub(super) unlogged: crate::access::notices::Unlogged,
     pub(super) window: Option<i64>,
     /// The one scope a pull asked for; `None` for a hello (every scope the account holds).
     pub(super) only: Option<String>,
@@ -342,7 +342,7 @@ impl Catchup {
             gated: false,
             caps: Vec::new(),
             notice_cursor: None,
-            ephemeral_gone: BTreeMap::new(),
+            unlogged: Default::default(),
             window,
             only: only.map(str::to_string),
             epoch: epoch.into(),
@@ -631,8 +631,11 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
     // under the writer, before either caught or a scope removal.
     if let Some(cursor) = c.notice_cursor {
         for n in crate::access::notices::since(conn, &c.account, cursor)? {
-            c.ephemeral_gone.remove(&n.channel);
+            c.unlogged.remove(&n.channel);
             c.segment.push(&s.cfg.server.data_dir, crate::access::notices::frame(n), &mut c.spool, &s.spools)?;
+        }
+        for f in crate::access::notices::ended(conn, &c.account, &mut c.unlogged, crate::now_ms())? {
+            c.segment.push(&s.cfg.server.data_dir, f, &mut c.spool, &s.spools)?;
         }
     }
     for (scope, to, digest) in &ends {

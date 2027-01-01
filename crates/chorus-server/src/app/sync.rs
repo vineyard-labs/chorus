@@ -649,9 +649,7 @@ impl SocketSession {
                                 sess.caps.clone(),
                                 &self.gone,
                             );
-                            if !c.ephemeral_gone.is_empty() {
-                                set_ephemeral_gone(s, &sess.device_id, std::mem::take(&mut c.ephemeral_gone));
-                            }
+                            set_unlogged(s, &sess.device_id, std::mem::take(&mut c.unlogged));
                         }
                         drop(conn);
                         self.finish_catchup();
@@ -1402,9 +1400,7 @@ fn hello_start(
         );
         send_held_evidence(queue, &conn, &who.account_id, &server_epoch, &h.caps)?;
         register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window, h.caps.clone(), gone);
-        if !welcome_notices.ephemeral_gone.is_empty() {
-            set_ephemeral_gone(s, &who.device_id, welcome_notices.ephemeral_gone);
-        }
+        set_unlogged(s, &who.device_id, welcome_notices.unlogged);
         drop(conn);
         let m = crate::metrics::get();
         m.hello_seconds.since(started);
@@ -1437,7 +1433,7 @@ fn hello_start(
     let mut catchup =
         super::paged::Catchup::new(&who.account_id, h.window, None, h.cursors.clone(), scopes, &server_epoch);
     catchup.notice_cursor = welcome_notices.cursor;
-    catchup.ephemeral_gone = welcome_notices.ephemeral_gone;
+    catchup.unlogged = welcome_notices.unlogged;
     catchup.gated = gated;
     catchup.caps = session.caps.clone();
     Ok(HelloStart::Ready { session, gated, catchup: Some(catchup) })
@@ -1524,16 +1520,19 @@ pub(super) fn register(
             paused: BTreeSet::new(),
             window,
             caps,
-            ephemeral_gone: BTreeMap::new(),
+            unlogged: Default::default(),
             typing: typing::DeviceTyping::default(),
             queue: queue.clone(),
         },
     );
 }
 
-fn set_ephemeral_gone(s: &AppState, device: &str, gone: BTreeMap<String, i64>) {
-    if let Some(p) = s.peers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(device) {
-        p.ephemeral_gone = gone;
+/// What a socket registered a moment ago was told only in its welcome. Still under the writer.
+fn set_unlogged(s: &AppState, device: &str, lost: crate::access::notices::Unlogged) {
+    if !lost.is_empty()
+        && let Some(p) = s.peers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(device)
+    {
+        p.unlogged = lost;
     }
 }
 
@@ -1730,7 +1729,7 @@ fn push(
     }
     let emitted_notices = if fresh.is_empty() {
         drop(notices_batch);
-        crate::access::notices::BatchOut::default()
+        Vec::new()
     } else {
         let last_seq = fresh.last().and_then(|a| a.op.seq);
         let at = fresh.last().and_then(|a| a.op.received_at).unwrap_or(now);
@@ -2021,7 +2020,7 @@ fn fan_out_with(
     conn: &Connection,
     accepted: &[ingest::Accepted],
     skip: Option<&str>,
-    emitted_notices: Option<&crate::access::notices::BatchOut>,
+    emitted_notices: Option<&[(String, Frame)]>,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let fresh: Vec<Op> = accepted.iter().flat_map(|a| std::iter::once(&a.op).chain(&a.derived)).cloned().collect();
@@ -2071,7 +2070,7 @@ fn fan_out_with(
     if !peers.access_devices.is_empty() {
         let owned;
         let frames: &[(String, Frame)] = match emitted_notices {
-            Some(out) => &out.persisted,
+            Some(out) => out,
             None => {
                 owned = crate::access::notices::live(conn, fresh)?;
                 &owned
@@ -2086,24 +2085,23 @@ fn fan_out_with(
                     && crate::access::notices::enabled(&p.caps)
                 {
                     if let Some(ch) = ch {
-                        p.ephemeral_gone.remove(ch);
+                        p.unlogged.remove(ch);
                     }
                     p.queue.frame(frame.clone());
                 }
             }
         }
-        if let Some(out) = emitted_notices {
-            for (account, channel, space, at) in &out.gained {
-                let devices: Vec<String> = peers.holders(&format!("account:{account}")).cloned().collect();
-                for device in devices {
-                    if let Some(p) = peers.get_mut(&device)
-                        && p.account == *account
-                        && crate::access::notices::enabled(&p.caps)
-                        && let Some(prev_since) = p.ephemeral_gone.remove(channel)
-                    {
-                        let since = (*at).max(1).max(prev_since.saturating_add(1));
-                        p.queue.frame(crate::access::notices::back_frame(channel, space, since));
-                    }
+        // A loss only a welcome told of ends without a notice in the log.
+        let mut ends = false;
+        if peers.iter_mut().any(|(_, p)| !p.unlogged.is_empty()) {
+            for o in fresh {
+                ends = ends || crate::access::notices::may_end(conn, o)?;
+            }
+        }
+        if ends {
+            for (_, p) in peers.iter_mut().filter(|(_, p)| !p.unlogged.is_empty()) {
+                for frame in crate::access::notices::ended(conn, &p.account, &mut p.unlogged, now_ms())? {
+                    p.queue.frame(frame);
                 }
             }
         }

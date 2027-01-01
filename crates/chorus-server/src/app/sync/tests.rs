@@ -158,7 +158,7 @@ fn a_fan_out_frame_is_split_into_bounded_chunks() {
         paused: BTreeSet::new(),
         window: None,
         caps: Vec::new(),
-        ephemeral_gone: BTreeMap::new(),
+        unlogged: Default::default(),
         typing: typing::DeviceTyping::default(),
         queue,
     };
@@ -2896,4 +2896,106 @@ fn space_wide_permission_change_fifty_by_two_hundred_e2e_budget() {
     );
     assert!(deny_elapsed < std::time::Duration::from_secs(10), "50×200 e2e deny took {deny_elapsed:?}");
     assert!(restore_elapsed < std::time::Duration::from_secs(10), "50×200 e2e restore took {restore_elapsed:?}");
+}
+
+/// D-453 B2 Round 5 Medium: a loss the log does not know, told in the welcome, and a grant before the socket is
+/// a peer (between the welcome and the handoff) or after. The grant goes the way of every route that is no
+/// push, and it is no news to the log either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_ends_a_loss_only_the_welcome_told_of_before_and_after_the_handoff() {
+    for before_handoff in [true, false] {
+        let (s, _, token, device) = socket_server().await;
+        let (club, chat) = (scope(50), id(51));
+        let everyone = |deny: serde_json::Value| json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": deny});
+        let create = {
+            let conn = s.db.write(Class::Ingest);
+            let member: String =
+                conn.query_row("SELECT account_id FROM device WHERE id = ?1", [&device], |r| r.get(0)).unwrap();
+            conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(1)]).unwrap();
+            apply_at(&conn, 1, &club, "space.create", &id(50), json!({"kind": "shared", "name": "Club"}));
+            apply_at(&conn, 1, &club, "space.join", &id(50), json!({"account_id": member, "role": "member"}));
+            let made = json!({"space_id": id(50), "kind": "text", "name": "mods"});
+            let create = apply_at(&conn, 1, &club, "channel.create", &chat, made);
+            apply_at(&conn, 1, &club, "channel.set_permission", &chat, everyone(json!(["view"])));
+            conn.execute("DELETE FROM access_notice", []).unwrap();
+            create.op.id
+        };
+        let hello = HelloIn {
+            epoch: None,
+            cursors: BTreeMap::new(),
+            clock: chorus_core::sync::ClockReading { wall: now_ms(), mono: None, boot_id: None },
+            outbox: 0,
+            window: None,
+            fence: None,
+            caps: vec![chorus_core::sync::CAP_ACCESS1.into()],
+            known_channels: [(id(50), [(chat.clone(), vec![create])].into())].into(),
+            lost_channels: BTreeMap::new(),
+        };
+
+        let (queue, mut rx) = queue::Queue::new(0, 0);
+        let mut sent = || {
+            let counters = queue.counters();
+            let mut out = Vec::new();
+            while let Ok(queued) = rx.try_recv() {
+                let (item, written) = queued.take(&counters);
+                written();
+                match item {
+                    Outgoing::Sync(f) => out.push(*f),
+                    Outgoing::Paged(prefix) => out.extend(prefix.frames()),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let grant = || {
+            let conn = s.db.write(Class::Ingest);
+            let op = apply_at(&conn, 1, &club, "channel.set_permission", &chat, everyone(json!([])));
+            fan_out(&s, &conn, &[op], None).unwrap();
+        };
+        let mut session = SocketSession::new(
+            Unsigned::take(&s, "unlogged-test".into()).unwrap(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        // as `dispatch` does, which goes straight on with the catch-up
+        let started = hello_start(&s, &queue, &token, &hello, &session.gone);
+        let Ok(HelloStart::Ready { session: me, catchup, .. }) = started else { panic!("signed in") };
+        (session.me, session.catchup) = (Some(me), catchup);
+        let welcome = sent();
+        let Some(Frame::Welcome { access, reconcile: false, .. }) = welcome.first() else { panic!("{welcome:?}") };
+        let told = access.list();
+        assert_eq!(told.iter().map(|n| (&*n.channel, &*n.state)).collect::<Vec<_>>(), [(&*chat, "gone")]);
+        assert!(!welcome.iter().any(|f| matches!(f, Frame::Caught { .. })), "the catch-up has not run yet");
+
+        if before_handoff {
+            grant();
+        }
+        let mut frames = Vec::new();
+        for _ in 0..100 {
+            let step = session.advance(&s, &queue).unwrap();
+            frames.extend(sent());
+            if matches!(step, SocketStep::Continue) {
+                break;
+            }
+        }
+        assert!(s.peers.lock().unwrap().get(&device).is_some(), "the handoff ended");
+        if !before_handoff {
+            assert!(!frames.iter().any(|f| matches!(f, Frame::Access { .. })), "{frames:?}");
+            grant();
+            frames = sent();
+        }
+        let back: Vec<usize> = (0..frames.len())
+            .filter(|i| {
+                matches!(&frames[*i], Frame::Access { channel, state, since, .. }
+                if *channel == chat && state == "back" && *since > told[0].since)
+            })
+            .collect();
+        let caught = frames.iter().position(|f| matches!(f, Frame::Caught { scope, .. } if *scope == club));
+        assert_eq!(back.len(), 1, "before_handoff={before_handoff}: {frames:?}");
+        assert!(back[0] < caught.expect("the digest after it"), "before_handoff={before_handoff}");
+        assert!(s.peers.lock().unwrap().get(&device).unwrap().unlogged.is_empty(), "said once");
+        let rows: i64 =
+            s.db.read(Class::Other).query_row("SELECT count(*) FROM access_notice", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the log still knows nothing of it");
+        s.shutdown();
+    }
 }
