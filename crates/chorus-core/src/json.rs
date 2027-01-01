@@ -83,9 +83,9 @@ struct Fields {
 
 impl Fields {
     #[inline(never)]
-    fn next(&mut self) -> Option<Json> {
+    fn next(&mut self, option: bool) -> Option<Json> {
         let name = self.names.next()?;
-        let v = self.held.remove(*name);
+        let v = self.held.remove(*name).or(if option && !self.listed { Some(Value::Null) } else { None });
         self.absent = if v.is_none() { Some(name) } else { None };
         v.map(Json)
     }
@@ -102,9 +102,8 @@ impl<'de> de::SeqAccess<'de> for Fields {
     type Error = Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
-        match self.next() {
+        match self.next(is_option::<T::Value>()) {
             Some(v) => seed.deserialize(v).map(Some),
-            None if !self.listed && is_option::<T::Value>() => seed.deserialize(Json(Value::Null)).map(Some),
             None => Ok(None),
         }
     }
@@ -112,9 +111,12 @@ impl<'de> de::SeqAccess<'de> for Fields {
 
 /// Whether a field's type is an `Option`, which alone may be absent without a default. One read by a function of its own
 /// (`deserialize_with`) has a type serde makes for it, so it takes its default: there absent and null can differ.
-/// The name is a constant, so each field compiles one answer.
+/// It is asked of the name's first 16 bytes as one number, which the compiler answers: compared as text, every type's name
+/// was in the web core, 3 KB of them.
+#[inline(always)]
 fn is_option<T>() -> bool {
-    std::any::type_name::<T>().starts_with("core::option::Option<")
+    const OPTION: u128 = u128::from_ne_bytes(*b"core::option::Op");
+    std::any::type_name::<T>().as_bytes().first_chunk().is_some_and(|n| u128::from_ne_bytes(*n) == OPTION)
 }
 
 #[inline(never)]

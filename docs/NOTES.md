@@ -824,8 +824,9 @@ expected) in functions that exist once, with the same projection output. Its rea
 names and each field's type, so (`choke_points.rs` holds all but the last): (1) a type with `deny_unknown_fields` says so in
 its name, `rename = "strict"`. A list of Rust names stood here first, and two types are called `Definition`: every chat
 stage failed to open, and no test had a stage with its `channel_id`. (2) An absent `Option` reads as `None`, so an `Option`
-with another default needs a `deserialize_with`, which gives the field a type of its own and so its default. (3) No
-`alias`. (4) It owns what it reads, so a borrowed `&str` always fails: `from_value` takes only owned types.
+with another default needs a `deserialize_with`, which gives the field a type of its own and so its default. (A type's name
+as text stays in the wasm; compared as one number it is answered while compiling: 3 KB gzip-9.) (3) No `alias`.
+(4) It owns what it reads, so a borrowed `&str` always fails: `from_value` takes only owned types.
 `json/recorded.json` is what core answered before it: add rows from an older core, never from the code under test.
 A struct a host hands over must be an object, never an array of fields (`tagged::Input`): `[]` is not saved metadata.
 A signed op's body (`server_auth`) keeps serde's own reader. Raw bytes mislead here: bodies this alike compress well, so
