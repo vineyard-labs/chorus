@@ -452,8 +452,8 @@ fn guard_catches_planted_unfenced_writes() {
     let v = scan(PERSIST, &planted);
     assert!(v.iter().any(|m| m.contains("an open fence for a store")), "{v:?}");
     let planted = persist.replacen(
-        "await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(dev, 'device'));",
-        "await write(['kv'], { open: 'device' }, (tx) => void tx.objectStore('kv').put(dev, 'device'));",
+        "await write(['kv'], fence, (tx) => {",
+        "await write(['kv'], { open: 'device' }, (tx) => {",
         1,
     );
     assert_ne!(planted, persist, "the device record is where the test plants");
