@@ -55,7 +55,7 @@ class RemapSharePageTest {
         }
 
         private fun write(method: String, id: String, body: JSONObject?): JSONObject {
-            val item = items.getValue(id)
+            val item = items[id] ?: throw ApiException("That remap doesn’t exist.", "not_found", null, 404)
             if (method == "PUT" && !on) throw ApiException(OFF, "not_on_this_server_yet", null, 503)
             if (method == "PUT" && body?.getString("expect") != item.getString("expect")) {
                 throw ApiException("Changed.", "sharing_changed", JSONObject().put("item", JSONObject(item.toString())), 409)
@@ -214,6 +214,113 @@ class RemapSharePageTest {
         reading.await()
         assertEquals("on", page.shown("r1")?.state)
         assertEquals(listOf("GET", "GET", "PUT", "GET"), s.asked)
+    }
+
+    /** Two lists cross: a lost PUT arrives between their snapshots, and the older one is answered last. */
+    private fun crossing(refreshFirst: Boolean) = runBlocking {
+        val s = Server(off("r1"))
+        val page = s.opened()
+        s.lose = Lose.Late
+        page.save("r1", friends, names)
+        val slow = CompletableDeferred<Unit>()
+        s.hang = slow
+        val old = async(start = CoroutineStart.UNDISPATCHED) { if (refreshFirst) page.refresh() else page.check("r1") }
+        s.hang = null
+        s.late!!()
+        if (refreshFirst) page.check("r1") else page.refresh()
+        assertFalse(page.isUnresolved("r1"))
+        slow.complete(Unit)
+        old.await()
+        assertEquals("on", page.shown("r1")?.state)
+        assertTrue(page.canStop("r1"))
+        assertNull(page.notice("r1"))
+        assertNull(page.busy("r1"))
+        assertEquals("the old answer was asked for again", 4, s.asked.count { it == "GET" })
+    }
+
+    @Test fun anOldRefreshAfterCheckAgainDoesNotBringOffBack() = crossing(refreshFirst = true)
+    @Test fun anOldCheckAfterARefreshDoesNotBringOffBack() = crossing(refreshFirst = false)
+
+    @Test fun namesGoOnceTheServerDoesNotListIt() = runBlocking {
+        val s = Server(on("x", "Wren", "Ember"))
+        val page = s.opened()
+        val nobody = ShareNames("Someone", "Someone")
+        s.lose = Lose.Late
+        page.stop("x", names)
+        assertEquals(listOf(names), page.others(emptySet()).map { it.names })
+        s.items.clear() // purged on another device
+        page.check("x")
+        assertEquals(listOf(nobody), page.others(emptySet()).map { it.names })
+        val kept = page.others(emptySet()).single().item
+        assertEquals(listOf(null, null, null, "off"), listOf(kept.fromName, kept.toName, kept.audience, kept.state))
+        assertTrue(page.canStop("x"))
+        s.lose = Lose.Late
+        page.stop("x", names) // an open question still has the old names: they do not come back
+        assertEquals(listOf(nobody), page.others(emptySet()).map { it.names })
+        assertFalse(page.stop("x", names))
+        assertEquals(emptyList<OtherShare>(), page.others(emptySet()))
+        assertNull(page.item("x"))
+        assertFalse(page.canStop("x"))
+    }
+
+    @Test fun a404ToStopTakesAListedShareAway() = runBlocking {
+        val s = Server(on("x", "Wren", "Ember"))
+        val page = s.opened()
+        s.items.clear()
+        assertFalse(page.stop("x", names))
+        assertNull(page.item("x"))
+        assertEquals(emptyList<OtherShare>(), page.others(emptySet()))
+    }
+
+    @Test fun aMemberWhoIsGoneHasNoName() = runBlocking {
+        val s = Server(on("x", "Wren", "Ember"))
+        val page = s.opened()
+        s.lose = Lose.Late
+        page.stop("x", names)
+        s.items.getValue("x").put("to_name", JSONObject.NULL)
+        page.check("x")
+        assertEquals(listOf(ShareNames("Wren", "Someone")), page.others(emptySet()).map { it.names })
+    }
+
+    @Test fun aStopWithoutAnAnswerIsSettledByAListBesideIt() = runBlocking {
+        val s = Server(on("x", "Wren", "Ember"))
+        val page = s.opened()
+        val slow = CompletableDeferred<Unit>()
+        s.hang = slow
+        s.lose = Lose.Answer
+        val stopping = async(start = CoroutineStart.UNDISPATCHED) { page.stop("x", names) }
+        s.hang = null
+        s.items.getValue("x").put("state", "off").put("expect", "stopped")
+        page.refresh()
+        slow.complete(Unit)
+        assertFalse(stopping.await())
+        assertFalse(page.isUnresolved("x") || page.canStop("x"))
+    }
+
+    @Test fun aWriteWithoutAnAnswerOverAGoneRemapLeavesNoNames() = runBlocking {
+        for (screenGone in listOf(false, true)) {
+            val s = Server(on("x", "Wren", "Ember"))
+            val page = s.opened()
+            val slow = CompletableDeferred<Unit>()
+            s.hang = slow
+            s.lose = Lose.Late
+            val stopping = async(start = CoroutineStart.UNDISPATCHED) { page.stop("x", names) }
+            s.hang = null
+            s.items.clear()
+            page.refresh()
+            if (screenGone) stopping.cancel() else slow.complete(Unit)
+            stopping.join()
+            assertEquals(emptyList<OtherShare>(), page.others(emptySet()))
+            assertNull(page.item("x"))
+        }
+    }
+
+    @Test fun asksAgainWhenARemapIsGoneFromHere() {
+        val page = Server().page
+        page.observe(listOf(remap("r1")), live = true)
+        assertFalse(page.observe(emptyList(), live = false))
+        assertTrue(page.observe(emptyList(), live = true))
+        assertFalse(page.observe(emptyList(), live = true))
     }
 
     @Test fun stopBesideASaveThatHangsWins() = runBlocking {

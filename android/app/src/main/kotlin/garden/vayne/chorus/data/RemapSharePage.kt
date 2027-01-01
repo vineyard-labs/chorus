@@ -35,8 +35,9 @@ internal class RemapSharePage(
     private var notices by mutableStateOf(emptyMap<String, ShareNotice>())
     private var working by mutableStateOf(emptyMap<String, Busy>())
 
-    /** Counts every write that starts or ends: a list read across one is older than what we know. */
-    private var writes = 0
+    /** Counts every list taken in and every write that starts or ends. A list asked for before one of them may
+     * be older than what we know, in whatever order the answers come: it is asked for again. */
+    private var news = 0
     private var reading = false
     private var again = false
     private var opened = false
@@ -84,8 +85,13 @@ internal class RemapSharePage(
                 if (live) due = true else changing += id
             }
         }
+        // one that is gone from here may be gone from the server too, and its names with it
+        val gone = (asked.keys + changing) - remaps.map { it.getString("id") }.toSet()
+        if (gone.isNotEmpty() && live) due = true
         if (!due) return false
         opened = true
+        asked -= gone
+        changing -= gone
         for (r in remaps) if (!r.optBoolean("pending")) {
             asked[r.getString("id")] = r.optBoolean("reversed")
             changing -= r.getString("id")
@@ -102,10 +108,10 @@ internal class RemapSharePage(
         try {
             do {
                 again = false
-                val at = writes
+                val at = news
                 val res = RemapShare.fetch(online(), call)
                 when {
-                    at != writes -> again = true
+                    at != news -> again = true
                     res is ShareApiResult.Ok -> accept(res.data)
                     res is ShareApiResult.Err -> mode = if (res.code == SWITCHED_OFF) OFF else null
                 }
@@ -126,9 +132,18 @@ internal class RemapSharePage(
     suspend fun check(id: String) {
         if (busy(id) != null) return
         working = working + (id to Busy.Check)
-        val at = writes
-        val res = try { RemapShare.fetch(online(), call) } finally { done(id, Busy.Check) }
-        if (at != writes) return // a Stop since then knows better
+        val res = try {
+            var at: Int
+            var read: ShareApiResult<ShareListResponse>
+            do {
+                at = news
+                read = RemapShare.fetch(online(), call)
+                if (busy(id) != Busy.Check) return // a Stop since then knows better
+            } while (at != news)
+            read
+        } finally {
+            done(id, Busy.Check)
+        }
         when (res) {
             is ShareApiResult.Err -> {
                 if (res.code == SWITCHED_OFF) mode = OFF
@@ -147,15 +162,27 @@ internal class RemapSharePage(
     private fun done(id: String, what: Busy) { if (busy(id) == what) working = working - id }
 
     private fun accept(list: ShareListResponse) {
+        news++
         mode = list.mode
         items = list.items.associateBy { it.remapId }
         list.items.forEach(::settle)
+        // what the server does not list it has not got: Stop stays for an open write, but nothing it was about
+        notices = notices.filterKeys { it in items }
+        unresolved = unresolved.mapValues { (id, open) ->
+            if (id in items) open
+            else Unresolved(open.expect, ShareItem(id, "off", open.expect, null, "none", false, null), ShareNames(NOBODY, NOBODY))
+        }
     }
 
-    /** What [item] says ends an unresolved write only when its revision is another one. */
+    /** What [item] says ends an unresolved write only when its revision is another one. While it is on, the
+     * names are the server's: none for a member who is gone. */
     private fun settle(item: ShareItem) {
         val open = unresolved[item.remapId] ?: return
         if (open.expect != item.expect) unresolved = unresolved - item.remapId
+        else if (item.state == "on") {
+            val names = ShareNames(item.fromName ?: NOBODY, item.toName ?: NOBODY)
+            unresolved = unresolved + (item.remapId to open.copy(item = item, names = names))
+        }
     }
 
     private fun take(item: ShareItem) {
@@ -171,15 +198,15 @@ internal class RemapSharePage(
         if (busy(id) == Busy.Stop || (what == Busy.Save && busy(id) != null)) return false
         working = working + (id to what)
         notices = notices - id
-        writes++
+        news++
         var res: ShareApiResult<ShareItem>? = null
         try {
             res = send(was)
         } finally {
-            writes++
+            news++
             done(id, what)
             // the screen went away mid-write: whether it arrived is as open as without an answer
-            if (res == null) unanswered(id, was, names)
+            if (res == null) unanswered(id, what, was, names)
         }
         // a Stop answered meanwhile, or a read that already knows better: only our own success still counts
         val now = item(id)?.expect ?: was.expect
@@ -194,23 +221,30 @@ internal class RemapSharePage(
                 res.item?.let(::take)
                 if (res.code == SWITCHED_OFF) mode = OFF
                 // the remap is not there any more: nothing is shared, and a late write finds nothing either
-                if (what == Busy.Stop && res.status == 404) unresolved = unresolved - id
-                if (res.kind == ShareApiErrorKind.NoAnswer) unanswered(id, was, names)
+                if (res.code == NOT_FOUND) {
+                    items = items - id
+                    unresolved = unresolved - id
+                }
+                // nor is it open when a list read meanwhile does not have it
+                if (res.kind == ShareApiErrorKind.NoAnswer && item(id) != null) unanswered(id, what, was, names)
                 else notices = notices + (id to ShareNotice(res.kind, res.message))
             }
         }
         return false
     }
 
-    private fun unanswered(id: String, was: ShareItem, names: ShareNames) {
-        val item = item(id) ?: was
-        unresolved = unresolved + (id to Unresolved(item.expect, item, names))
+    private fun unanswered(id: String, what: Busy, was: ShareItem, names: ShareNames) {
+        val item = item(id) ?: return
+        // another revision meanwhile: a Save over the old one is refused, and "off" says the Stop arrived
+        if (item.expect != was.expect && (what == Busy.Save || item.state == "off")) return
+        unresolved = unresolved + (id to Unresolved(item.expect, item, unresolved[id]?.names ?: names))
     }
 
     private companion object {
         const val ON = "on"
         const val OFF = "off"
         const val SWITCHED_OFF = "not_on_this_server_yet"
+        const val NOT_FOUND = "not_found"
         const val NOBODY = "Someone"
         val NO_ANSWER = ShareNotice(ShareApiErrorKind.NoAnswer, RemapShare.NO_ANSWER)
     }
