@@ -48,7 +48,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       connect: () => { log.push('hello'); return '{"t":"hello"}'; },
       onFrameRecords: () => '[]', held: () => '[]', tickRecords: () => '[]',
       takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","meta_json":"{}","local_ids":[]}',
-      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
+      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '', lostChats: () => '{}',
       absorb: () => { log.push('absorb'); },
       adoptLocalRecords: () => '[]',
     }),

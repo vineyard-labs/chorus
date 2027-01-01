@@ -24,6 +24,8 @@ import { activeViewers, memberVisible } from '../hidden';
   import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
   import { longPress } from '../long-press';
+  import { lostLine, offList, withLost } from '../lost-chats';
+  import { lost } from '../lost-state.svelte';
 
   let { projection, dark, currentId, folder, folders, foldersAt = null, onfolders, directory, person, onswitch, onnewchat, viewingAs = null,
     tabs = [], counts = {}, onfolder }: {
@@ -53,7 +55,9 @@ import { activeViewers, memberVisible } from '../hidden';
   });
   const people = $derived(new Map(members(projection).map((m) => [m.id, m])));
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
-  const ss = $derived(spaces(projection));
+  // the chats we can't view any more stay in the list, greyed (D-453)
+  const listed = $derived(withLost(projection, lost.view));
+  const ss = $derived(spaces(listed));
 
   const TICK_ICON = { pending: 'clock', saved: 'check', read: 'read' } as const;
   interface Row {
@@ -69,6 +73,8 @@ import { activeViewers, memberVisible } from '../hidden';
     /** whose a private chat with another account is on our side ("• Kai", D-098), so one member's
      * chat with someone isn't mistaken for another's */
     whose: string | null;
+    /** a chat we can't view any more (D-453): since when */
+    lost?: number;
   }
   const lineage = $derived(lineageOf(projection));
   // other accounts' reads come in on the sync socket (D-131); the list is derived, so it follows a counter
@@ -85,7 +91,7 @@ import { activeViewers, memberVisible } from '../hidden';
   const organize = $derived(chatPrefs(projection.rows.pref ?? {}, sync.accountId));
   const rows: Row[] = $derived.by(() => {
     void receiptsRevision;
-    const all = channels(projection).filter((c) => !c.archived && c.kind !== 'thread');
+    const all = channels(listed).filter((c) => !c.archived && c.kind !== 'thread' && !offList(lost.view, c.id));
     const prefs = projection.rows.pref ?? {};
     // members inside a fronting subsystem count as here (D-092)
     const switched = bodyPresence(projection, sync.accountId);
@@ -93,7 +99,7 @@ import { activeViewers, memberVisible } from '../hidden';
     const inside = chatMembers(projection, sync.accountId, lineage);
     const own = new Set(members(projection).map((m) => m.id));
     const active = activeViewers(switched, lineage, projection, sync.accountId);
-    const exclusions = deviceChatGuard(projection, sync.accountId, viewingAs);
+    const exclusions = deviceChatGuard(listed, sync.accountId, viewingAs);
     const list: Row[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
@@ -102,12 +108,20 @@ import { activeViewers, memberVisible } from '../hidden';
       const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, viewingAs, lineage, (id) => own.has(id), projection, sync.accountId));
       // cleared for us: gone until something newer arrives
       const cleared = organize.hidden.get(c.id);
-      if (cleared !== undefined && (latest?.occurred_at ?? 0) <= cleared) continue;
+      if (cleared !== undefined && (latest?.occurred_at ?? lost.view.last[c.id] ?? 0) <= cleared) continue;
       list.push(row(c, space, all, prefs, own, latest));
     }
     return orderChats(list, organize.pins);
   });
+  /** A lost chat keeps its name and its place, and says only since when. */
   function row(c: ChannelRow, space: SpaceRow | undefined, all: ChannelRow[], prefs: NonNullable<Projection['rows']['pref']>, own: Set<string>, latest: MessageRow | undefined): Row {
+    const r = plainRow(c, space, all, prefs, own, latest);
+    const since = lost.view.since[c.id];
+    if (since === undefined) return r;
+    const at = lost.view.last[c.id] ?? 0;
+    return { ...r, lost: since, at, stowed: stillArchived(organize.archived.get(c.id), at), unread: 0, tick: undefined, who: null, text: lostLine(since) };
+  }
+  function plainRow(c: ChannelRow, space: SpaceRow | undefined, all: ChannelRow[], prefs: NonNullable<Projection['rows']['pref']>, own: Set<string>, latest: MessageRow | undefined): Row {
     {
       const f = folderOf(c, space);
       const siblings = all.filter((o) => o.space_id === c.space_id && o.kind !== 'thread').length;
@@ -151,7 +165,7 @@ import { activeViewers, memberVisible } from '../hidden';
   let dragging = $state<string | null>(null);
   let dropOn = $state<string | null>(null);
   function savePins(pins: string[]) {
-    const existing = new Set(channels(projection).map((c) => c.id));
+    const existing = new Set(channels(listed).map((c) => c.id));
     sync.create('pref.set', sync.accountScope, null, { device: '', key: PINS, value: [...new Set(pins.filter((p) => existing.has(p)))] });
   }
   function remove(r: Row) {
@@ -172,6 +186,12 @@ import { activeViewers, memberVisible } from '../hidden';
   function mute(r: Row) {
     menuFor = null;
     sync.create('pref.set', sync.accountScope, null, { device: '', key: `notify_channel:${r.channel.id}`, value: r.muted ? (r.space?.kind === 'dm' || r.channel.special === 'handover' ? 'all' : 'mentions') : 'none' });
+  }
+  // off this device's list; nothing we hold of it goes, and it is listed again if it comes back (D-568)
+  function unlist(gone: Row[]) {
+    menuFor = null;
+    void sync.removeLostChats(gone.map((r) => r.id));
+    if (gone.some((r) => r.id === currentId)) location.hash = '#/chat';
   }
   // archiving is when, so a newer message brings the chat back on every device (D-111)
   function archive(r: Row) {
@@ -289,10 +309,10 @@ import { activeViewers, memberVisible } from '../hidden';
     {:else}
     {#each entries as e (e.id)}
       {#if isSpaceEntry(e)}
-        {@const latest = e.rows[0]}
+        {@const latest = e.rows.find((r) => !r.lost) ?? e.rows[0]}
         {@const c = core.adaptColor(discColor(e.spaceId), dark)}
         <div class="row-wrap" role="listitem">
-          <button class="row space-entry" class:pinned={e.pinned} class:compact={folders.compact} onclick={() => (openSpace = e.spaceId)}
+          <button class="row space-entry" class:lost={latest.lost} class:pinned={e.pinned} class:compact={folders.compact} onclick={() => (openSpace = e.spaceId)}
             oncontextmenu={(ev) => { ev.preventDefault(); menuFor = e.id; }} use:longPress={{ enabled: true, onpress: () => (menuFor = e.id) }}
             aria-label="{e.title}, {e.rows.length} channels{e.unread ? `, ${e.unread} unread` : ''}">
             <span class="disc forum" style="background: {c.ring}; color: {c.avatar_ink}">{letter(e.title)}</span>
@@ -317,8 +337,11 @@ import { activeViewers, memberVisible } from '../hidden';
           {#if menuFor === e.id}
             <div class="row-menu" role="menu">
               <button role="menuitem" onclick={() => { menuFor = null; openSpace = e.spaceId; }}><Icon name="chat" size={16} /> Show channels</button>
+              {#if latest.lost}<button role="menuitem" onclick={() => unlist(e.rows)}><Icon name="close" size={16} /> Remove from list</button>
+              {:else}
               <button role="menuitem" onclick={() => pinSpace(e)}><Icon name="pin" size={16} /> {e.pinned ? 'Unpin' : 'Pin to top'}</button>
               <button role="menuitem" onclick={() => archiveSpace(e)}><Icon name="archive" size={16} /> Archive all</button>
+              {/if}
             </div>
           {/if}
         </div>
@@ -334,7 +357,7 @@ import { activeViewers, memberVisible } from '../hidden';
         ondragover={(e) => { if (dragging && r.pinned) { e.preventDefault(); dropOn = r.id; } }}
         ondragleave={() => { if (dropOn === r.id) dropOn = null; }}
         ondrop={(e) => { e.preventDefault(); drop(r.id); }}>
-      <a class="row" class:on={r.channel.id === currentId} class:pinned={r.pinned} class:compact={folders.compact} href="#/chat/{r.channel.id}" aria-current={r.channel.id === currentId ? 'page' : undefined}
+      <a class="row" class:lost={r.lost} class:on={r.channel.id === currentId} class:pinned={r.pinned} class:compact={folders.compact} href="#/chat/{r.channel.id}" aria-current={r.channel.id === currentId ? 'page' : undefined}
         draggable={r.pinned} ondragstart={(e) => { dragging = r.id; e.dataTransfer?.setData('text/plain', r.id); }} ondragend={() => { dragging = null; dropOn = null; }}
         oncontextmenu={(e) => { e.preventDefault(); foldersFor = null; menuFor = r.id; }}
         use:longPress={{ enabled: true, onpress: () => { foldersFor = null; menuFor = r.id; } }}>
@@ -348,7 +371,7 @@ import { activeViewers, memberVisible } from '../hidden';
             {#if r.whose}<span class="whose">• {r.whose}</span>{/if}
             {#if r.muted && r.channel.special !== 'notes'}<span class="muted-icon" title="Muted"><Icon name="muted" size={14} /></span>{/if}
             {#if r.tick}<span class="tick" class:read={r.tick === 'read'}><Icon name={TICK_ICON[r.tick]} size={14} /></span>{/if}
-            {#if r.at}<time>{chatTime(r.at)}</time>{/if}
+            {#if r.at && !r.lost}<time>{chatTime(r.at)}</time>{/if}
           </span>
           <span class="bottom">
             {#if r.who}<span class="who">{r.who}:</span>{/if}
@@ -362,6 +385,8 @@ import { activeViewers, memberVisible } from '../hidden';
         onclick={() => { foldersFor = null; menuFor = menuFor === r.id ? null : r.id; }}><Icon name="more" size={18} /></button>
       {#if menuFor === r.id}
         <div class="row-menu" role="menu">
+          {#if r.lost}<button role="menuitem" onclick={() => unlist([r])}><Icon name="close" size={16} /> Remove from list</button>
+          {:else}
           <button role="menuitem" onclick={() => mute(r)}><Icon name="muted" size={16} /> {r.muted ? 'Unmute' : 'Mute'}</button>
           <button role="menuitem" onclick={() => { menuFor = null; savePins(togglePin(organize.pins, r.id)); }}><Icon name="pin" size={16} /> {r.pinned ? 'Unpin' : 'Pin to top'}</button>
           <button role="menuitem" onclick={() => archive(r)}><Icon name="archive" size={16} /> {r.stowed ? 'Unarchive' : 'Archive'}</button>
@@ -375,6 +400,7 @@ import { activeViewers, memberVisible } from '../hidden';
             <button role="menuitem" onclick={() => (folders.custom.length ? (foldersFor = r.id) : (menuFor = null, onfolders(`new:${r.channel.id}`)))}><Icon name="folder" size={16} /> Folders…</button>
           {/if}
           <button role="menuitem" class="danger" onclick={() => remove(r)}><Icon name="delete" size={16} /> {r.channel.special ? 'Move to Trash' : r.space?.kind === 'internal' ? 'Delete chat' : 'Clear chat'}</button>
+          {/if}
         </div>
       {/if}
       </div>
@@ -430,6 +456,8 @@ import { activeViewers, memberVisible } from '../hidden';
   .row:hover { background: var(--surface); }
   .row.on { background: var(--accent-soft); }
   .disc { flex: none; width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; overflow: hidden; font-weight: 700; font-size: 20px; }
+  .row.lost .disc { filter: grayscale(1); opacity: 0.5; }
+  .row.lost .title, .row.lost .topic { color: var(--ink-3); font-weight: 400; }
   .body { flex: 1; min-width: 0; display: grid; gap: 3px; padding: var(--s-3) 14px var(--s-3) 0; border-bottom: 1px solid var(--line); }
   .row.on .body, .row-wrap:has(+ .row-wrap .row.on) .body { border-bottom-color: transparent; }
   .top, .bottom { display: flex; align-items: center; gap: 5px; min-width: 0; }

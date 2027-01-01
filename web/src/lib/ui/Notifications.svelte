@@ -15,6 +15,8 @@
   import { canWriteAs } from '../posts';
   import { longPress } from '../long-press';
   import { inbox, refreshInbox } from '../inbox-state.svelte';
+  import { withoutLost } from '../lost-chats';
+  import { lost } from '../lost-state.svelte';
   import { chips, isRead, mark, readMarks, readPayload, section, SHOWS, shows, showsPayload, showsPref, unmark, unread, visible, withHeldWaiting, type InboxItem, type InboxRead } from '../inbox';
   import { heldNotification } from '../held-badge';
   import { held } from '../held-state.svelte';
@@ -43,7 +45,7 @@
     void projection;
     return person ? null : heldNotification(held.view, devices, sync.device?.device_id);
   });
-  const items = $derived(withHeldWaiting(inbox.account === sync.accountId ? inbox.items : [], heldRow));
+  const items = $derived(withHeldWaiting(withoutLost(inbox.account === sync.accountId ? inbox.items : [], lost.view), heldRow));
   let chip = $state('all');
   const chipList = $derived(chips(person));
   const shown = $derived(visible(items, chip, pref));

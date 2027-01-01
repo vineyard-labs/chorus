@@ -48,7 +48,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
         onFrameRecords: () => '[]', held: () => JSON.stringify(held),
         tickRecords: () => { log.push(`tick#${n}`); return JSON.stringify([JSON.stringify({ t: 'push', batch: 'b2' })]); },
         takeRecordChanges: () => { const r = removed; removed = []; return JSON.stringify({ v: 2, ops: [], removed: r, hlc_last: '', meta_json: '{}', local_ids: [] }); },
-        projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
+        projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '', lostChats: () => '{}',
         absorb() {},
         adoptLocalRecords: () => '[]',
         heldView: () => JSON.stringify({ on: true, waiting_remaps: Number(refused) }),

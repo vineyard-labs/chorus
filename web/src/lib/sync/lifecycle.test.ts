@@ -55,7 +55,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
         }
         return '[]';
       }, held: () => '[]', restoringBlobs: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
-      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
+      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '', lostChats: () => '{}',
     }),
   },
 }));

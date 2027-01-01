@@ -2,7 +2,7 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, frameKind, legacyJournalOwn, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { claimGeneration, fenceHolds, FenceLost, importJournalled, isLegacyRow, isSavedRow, loadCommit, loadHead, loadOps, onBehalf, onStorageWait, readChanges, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type RecordChanges, type SavedRow, type SignedOut, type Snapshot, type StorageWait, type StoredRow } from './persist';
+import { claimGeneration, deviceSetting, fenceHolds, FenceLost, importJournalled, isLegacyRow, isSavedRow, loadCommit, loadHead, loadOps, onBehalf, onStorageWait, readChanges, save, saveDevice, saveDeviceSetting, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type RecordChanges, type SavedRow, type SignedOut, type Snapshot, type StorageWait, type StoredRow } from './persist';
 import { forgetJournalled, JOURNAL, journalRows, journalWaiting, keys, LEGACY_JOURNAL, storage, type Entry } from './journal';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
@@ -110,6 +110,20 @@ export interface Projection {
   reviews?: Record<string, { id: string; switch_a: string; switch_b: string }[]>;
   opaque: number;
 }
+/** The chats this account can't view any more (D-453), as core tells of them, and what this device took off its list. */
+export interface LostChats {
+  /** every lost chat and thread: since when (server ms) */
+  since: Record<string, number>;
+  /** when the newest message held of one was written */
+  last: Record<string, number>;
+  /** the rows of those this device can name, and their spaces, as a projection has them */
+  rows: Pick<Projection['rows'], 'channel' | 'space'>;
+  /** chat → the `since` it was taken off the list with (D-568): a later loss shows it again */
+  removed: Record<string, number>;
+}
+const LOST_REMOVED = 'lost_chats_removed';
+const NONE_LOST: LostChats = { since: {}, last: {}, rows: { channel: {}, space: {} }, removed: {} };
+
 export interface FrontEntry {
   subject_type: 'member' | 'group' | 'state';
   subject_id: string;
@@ -143,6 +157,7 @@ type BusMessage =
   | { t: 'ask'; req: string; act: 'dismiss' | 'cancel-held'; id: string }
   | { t: 'answer'; req: string; ok: boolean; refused?: boolean }
   | { t: 'caps'; gen: number; server: string; account: string; caps: string[]; readOnly: string | null; stated?: string[] }
+  | { t: 'lost-removed' }
   | { t: 'erased' }
   | { t: 'relinked' };
 
@@ -257,6 +272,11 @@ export class SyncClient {
   /** ops are still being read and indexed (opening from a snapshot); no sync until done */
   private opening = false;
   private openingSnapshot: Snapshot | null = null;
+  /** chats taken off this device's list (D-568) */
+  private lostRemoved: Record<string, number> = {};
+  /** What `lostChats` said last, and of what; gone once the core may say something else. */
+  private lostRead?: { text: string; removed: Record<string, number>; view: LostChats };
+  private lostOf: unknown = null;
   /** Resolves to the durable commit of the latest projection change, or null if it could not be saved. */
   private snapshotSource: Promise<number | null> = Promise.resolve(null);
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
@@ -443,6 +463,7 @@ export class SyncClient {
     if (this.device.is_admin === undefined && navigator.onLine) {
       try { this.device = await renew(this.device); } catch { /* reconnect will retry auth later */ }
     }
+    await this.readLostRemoved();
     // Open from the last projection shown, at once; read and index the ops behind it in slices
     // (CLIENTS.md §4.3). Without a snapshot (first start) the app waits for the ops, as before.
     // The head the replica is built from is read again now, in one transaction, and the snapshot is
@@ -826,6 +847,10 @@ export class SyncClient {
       void this.followSignedOut();
       return;
     }
+    if (m.t === 'lost-removed') {
+      if (this.started) void this.readLostRemoved().then(() => this.emit());
+      return;
+    }
     if (m.t === 'caps') {
       if (!this.leader) {
         if (typeof m.gen !== 'number' || !Number.isFinite(m.gen) || m.gen < this.capsGen) return;
@@ -1120,7 +1145,7 @@ export class SyncClient {
     const fence = this.fence;
     if (!fence || isNoLocks(fence) || !this.replica || this.opening || !this.leader || !this.projection()) return;
     this.refresh();
-    const snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), shown: this.replica.shownKey(), at: Date.now() };
+    const snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), shown: this.replica.shownKey(), lost: this.replica.lostChats(), at: Date.now() };
     const source = this.snapshotSource;
     this.snapshotDirty = false;
     this.saving = this.saving
@@ -1371,6 +1396,46 @@ export class SyncClient {
   }
   private heldRead?: { text: string; other: boolean; view: HeldView };
 
+  /** The chats this account lost (D-453), from core: the same object as long as it says the same. A tab that opens
+   * from its snapshot says what that saw, until the ops are read. */
+  lostChats(): LostChats {
+    const from = this.openingSnapshot ?? this.replica;
+    if (!this.replica || (this.opening && !this.openingSnapshot)) return NONE_LOST;
+    if (this.lostOf !== from || this.lostRead?.removed !== this.lostRemoved) {
+      const text = this.openingSnapshot ? this.openingSnapshot.lost ?? '{}' : this.replica.lostChats();
+      if (this.lostRead?.text !== text || this.lostRead.removed !== this.lostRemoved) {
+        const view = text === '{}' ? NONE_LOST : { ...(JSON.parse(text) as Omit<LostChats, 'removed'>), removed: this.lostRemoved };
+        this.lostRead = { text, removed: this.lostRemoved, view };
+      }
+      this.lostOf = from;
+    }
+    return this.lostRead!.view;
+  }
+
+  /** Take lost chats off this device's list (D-568). Nothing held of them goes, and a chat that is back is listed
+   * again. Other devices keep theirs until it is removed there. */
+  async removeLostChats(ids: string[]): Promise<void> {
+    const { since } = this.lostChats();
+    const next: Record<string, number> = {};
+    // only what is still lost the same way is worth keeping
+    for (const id of [...Object.keys(this.lostRemoved), ...ids]) {
+      if (since[id] !== undefined && (ids.includes(id) || this.lostRemoved[id] === since[id])) next[id] = since[id];
+    }
+    this.lostRemoved = next;
+    this.emit();
+    try {
+      await saveDeviceSetting(LOST_REMOVED, next, onBehalf('setting'));
+      this.bus?.postMessage({ t: 'lost-removed' } satisfies BusMessage);
+    } catch (e) {
+      console.warn('what was taken off the chat list is not saved', e);
+    }
+  }
+
+  private async readLostRemoved(): Promise<void> {
+    const saved = await deviceSetting<Record<string, number>>(LOST_REMOVED).catch(() => undefined);
+    this.lostRemoved = saved && typeof saved === 'object' ? saved : {};
+  }
+
   /** Whether the held item may be deleted for good, as this device can tell; ask at the press, the server decides. */
   canEraseHeld(itemId: string): boolean {
     return !!this.replica && !this.opening && this.leader && this.replica.canEraseHeld(itemId);
@@ -1473,6 +1538,7 @@ export class SyncClient {
     this.refresh();
     this.watchHeld();
     const fresh = readChanges(this.replica.takeRecordChanges());
+    if (fresh.meta_json !== undefined || fresh.ops.length || fresh.removed.length) this.lostOf = null;
     // this device's own unsent writes (the core's `local_ids`): the journal and the other tabs get
     // only these, never a server copy, another device's write or a receipt. A row another tab
     // committed and handed over (`committed`, that very body) is in IndexedDB already: it is neither
