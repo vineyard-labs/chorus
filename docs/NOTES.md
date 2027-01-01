@@ -289,7 +289,9 @@
 - Python helper scripts: Windows paths in ordinary string literals turn `\a \b \r \0` into
   control bytes (this corrupted `deploy.ps1` once). Use raw strings.
 - Python `open(p, 'w')` on Windows writes CRLF. Git stores LF (`.gitattributes`), but the working
-  copy turns CRLF and every touched file shows as modified; pass `newline=''` (2026-11-07).
+  copy turns CRLF and every touched file shows as modified; pass `newline=''` (2026-11-07). A source scan that looks for line
+  ends then reads another file than git has: `held_erase_choke_point` failed on a clean `sync.rs` (2027-01-01).
+  `git ls-files --eol` shows `w/crlf`; a guard that reads lines as text normalises them first.
 - Another worktree running the gate on the shared `F:\DunBuild\chorus-target` can replace
   `gate\chorus-server.exe` mid-run (a CLI test then saw the other tree's schema). Give a long-lived
   worktree its own `CARGO_TARGET_DIR` (2026-11-07, UI18 used `chorus-target-handles`).

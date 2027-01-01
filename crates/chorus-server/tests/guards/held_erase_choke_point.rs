@@ -105,6 +105,8 @@ fn row_writes(tight: &str) -> Vec<&str> {
 }
 
 fn violations(rel: &str, text: &str) -> Vec<String> {
+    // a checkout can have either line ending, and [`until_end`] finds a function's end by its lines
+    let text = &text.replace("\r\n", "\n");
     let mut out = Vec::new();
     if !rel.ends_with(".rs") {
         // a comment counts too: the hosts have no business with it
@@ -200,6 +202,7 @@ fn a_held_erase_is_recognised_in_one_place_and_kept_in_one() {
 fn planted_bypass() {
     let store = std::fs::read_to_string(repo().join(STORE)).unwrap().replace("\r\n", "\n");
     assert_eq!(violations(STORE, &store), Vec::<String>::new());
+    assert_eq!(violations(STORE, &store.replace('\n', "\r\n")), Vec::<String>::new(), "a CRLF checkout");
     for (rel, planted) in [
         ("crates/chorus-server/src/purge.rs", r#"const P: &str = "{\"purged\":true,\"held_erase\":true}";"#),
         ("crates/chorus-server/src/held.rs", r#"fn f(p: &Value) -> bool { p["held_erase"] == true }"#),
