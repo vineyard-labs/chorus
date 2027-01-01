@@ -20,9 +20,10 @@ class Store(private val ctx: Context) {
         val db = Room.databaseBuilder(ctx, ReplicaDatabase::class.java, SECURE_NAME)
             .openHelperFactory(net.zetetic.database.sqlcipher.SupportOpenHelperFactory(passphrase, null, true))
             .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            // 1 → 2 the record-aware contract (D-488), 2 → 3 the sealing keyring's table (ENCRYPTION §4.10).
+            // 1 → 2 the record-aware contract (D-488), 2 → 3 the sealing keyring's table (ENCRYPTION §4.10),
+            // 3 → 4 the rows of lost chats (D-453).
             // No destructive fallback: a version this build can't open stops here and keeps the file.
-            .addMigrations(MIGRATION_1_2, SealKeyMigration.MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, SealKeyMigration.MIGRATION_2_3, MIGRATION_3_4)
             .build()
         db.openHelper.writableDatabase // verify the passphrase before reading or migrating anything
         migrateLegacy(db)

@@ -126,7 +126,11 @@ internal data class ChatListRow(val channel: ChatChannel, val space: ChatSpace, 
     /** In a shared space with several channels: listed under the space's entry (owner, 2026-11-06). */
     val grouped: Boolean = false,
     /** Our last message here: [garden.vayne.chorus.data.Ticks] pending, saved or read (D-131). */
-    val tick: String? = null)
+    val tick: String? = null,
+    /** A chat we can't view any more (D-453): since when. It keeps its name and its place, and nothing else. */
+    val lost: Long? = null,
+    /** When something last happened here: its place in the list. */
+    val at: Long = latest?.occurredAt ?: 0L)
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -153,7 +157,7 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
         markers = if (unread) markers + id else markers - id
         prefs.edit().putStringSet(markerKey, markers).apply()
     }
-    val markedRows = rows.map { if (it.channel.id in markers && it.unread == 0) it.copy(unread = 1) else it }
+    val markedRows = rows.map { if (it.lost == null && it.channel.id in markers && it.unread == 0) it.copy(unread = 1) else it }
     // which folder is open stays on this device; a hidden or deleted one falls back to the first shown
     var chosenFolder by rememberSaveable { mutableStateOf("all") }
     val folder = chosenFolder.takeIf { it in folders.visibleFor(model.isPerson) } ?: folders.visibleFor(model.isPerson).firstOrNull()
@@ -172,7 +176,7 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
     // channels (owner, 2026-11-06). Archived chats stay flat.
     var openSpace by rememberSaveable { mutableStateOf<String?>(null) }
     val inside = openSpace?.takeIf { !archiveView }?.let { id -> ChatOrganize.order(listed.filter { it.space.id == id },
-        model.accountPrefs.chatPins, { it.channel.id }, { it.latest?.occurredAt ?: 0L }, { it.title }) }?.takeIf { it.isNotEmpty() }
+        model.accountPrefs.chatPins, { it.channel.id }, { it.at }, { it.title }) }?.takeIf { it.isNotEmpty() }
     androidx.activity.compose.BackHandler(inside != null) { openSpace = null }
     // opening one of its channels from elsewhere shows the space's channels around it
     LaunchedEffect(opened) { rows.firstOrNull { it.channel.id == opened }?.takeIf { it.grouped }?.let { openSpace = it.space.id } }
@@ -268,7 +272,7 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
                 val pageFolder = pages[index]
                 val filtered = inside ?: listed.filter { archiveView || pageFolder == null || inFolder(folders, pageFolder, it) }
                 val entries: List<Any> = if (archiveView || inside != null) filtered
-                    else ChatOrganize.withSpaces(filtered, model.accountPrefs.chatPins, { it.channel.id }, { it.latest?.occurredAt ?: 0L },
+                    else ChatOrganize.withSpaces(filtered, model.accountPrefs.chatPins, { it.channel.id }, { it.at },
                         { it.title }, { it.unread }, { it.muted }, { r -> if (r.grouped) r.space.id to r.space.name else null })
                 // a chat that moves to the top (pinned, or a new message) is shown, not left just above the
                 // view: lazy lists keep the old first row in place
@@ -294,7 +298,7 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
                             onOpen = { openSpace = entry.spaceId }, onAction = onSpaceAction) }; return@items }
                         val row = entry as ChatListRow
                         val peer = row.peer(model, readerId)
-                        SwipeChatRow(rowMotion, row, motion, onRowAction) { handle ->
+                        SwipeChatRow(rowMotion, row, motion, onRowAction.takeIf { row.lost == null }) { handle ->
                             Row(Modifier.fillMaxWidth().background(if (selected == row.channel.id) p.accentSoft else if (row.pinned) p.surface else p.bg)
                                 .combinedClickable(onClick = { if (row.channel.id in markers) mark(row.channel.id, false); onOpen(row) }, onLongClick = onRowAction?.let { { rowMenu = row.channel.id } },
                                     onLongClickLabel = "Chat actions").heightIn(min = if (folders.compact) 56.dp else 70.dp)
@@ -302,7 +306,10 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 ChatRowBody(model, row, peer, folders.compact, if (inside != null) row.channel.name else row.title, previews[row.channel.id], avatarModifier = handle)
                             }
-                            if (onRowAction != null && pager.currentPage == index) MenuDrawer(rowMenu == row.channel.id, { rowMenu = null }, row.title,
+                            if (onRowAction != null && row.lost != null && pager.currentPage == index) MenuDrawer(rowMenu == row.channel.id,
+                                { rowMenu = null }, row.title, leading = { ChatRowDisc(row, 40.dp) }) {
+                                RemoveLostRow { rowMenu = null; onRowAction(row, "unlist") }
+                            } else if (onRowAction != null && pager.currentPage == index) MenuDrawer(rowMenu == row.channel.id, { rowMenu = null }, row.title,
                                 leading = { ChatRowDisc(row, 40.dp) }) {
                                 MenuRow(if (row.pinned) "Unpin" else "Pin to top", if (row.pinned) R.drawable.ic_unpin else R.drawable.ic_pin) {
                                     rowMenu = null; onRowAction(row, "pin")
@@ -377,7 +384,7 @@ internal fun RowScope.ChatRowBody(model: Model, row: ChatListRow, peer: Member?,
     val p = LocalChorusPalette.current
     val direct = row.channel.isMemberDm && row.space.kind == "internal"
     // a DM's disc shows who it is with
-    Box(avatarModifier) { ChatRowDisc(row, if (compact) 40.dp else 48.dp, peer) }
+    Box(avatarModifier.lost(row)) { ChatRowDisc(row, if (compact) 40.dp else 48.dp, peer) }
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (row.latest?.id in model.polls.polls) ChatIcon(R.drawable.ic_poll)
@@ -386,14 +393,15 @@ internal fun RowScope.ChatRowBody(model: Model, row: ChatListRow, peer: Member?,
             else if (row.space.kind != "internal") ChatIcon(R.drawable.ic_globe)
             else if (row.channel.parentMessageId != null) ChatIcon(R.drawable.ic_reply)
             else if (!direct) Text("#", color = p.ink3, fontSize = 16.sp, lineHeight = 22.sp)
-            Text(title, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+            Text(title, color = if (row.lost != null) p.ink3 else p.ink, fontSize = 15.sp, lineHeight = 20.sp,
+                fontWeight = if (row.lost != null) FontWeight.Normal else FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             (row.whose ?: context)?.let { Text("• $it", color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1,
                 overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)) }
         }
         val sender = row.sender
         // Handover and Notes say what they are until something is written there
-        val preview = (if (row.latest == null) Special.subtitle(row.channel.special, model.isPerson) else null)
+        val preview = row.lost?.let(LostChats::line) ?: (if (row.latest == null) Special.subtitle(row.channel.special, model.isPerson) else null)
             ?: ChatPresentation.preview(row.latest, model.polls.polls[row.latest?.id])
         Text(spoilerPreview(special ?: listOfNotNull(sender?.takeIf { it.isNotBlank() }, preview).joinToString(": ")),
             color = if (special != null) p.accent else p.ink3, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -413,6 +421,9 @@ internal fun RowScope.ChatRowBody(model: Model, row: ChatListRow, peer: Member?,
     }
 }
 
+/** The one of a space's chats its entry tells of, name, words and time: its newest, or a lost one once all are (D-453). */
+internal fun spaceFace(rows: List<ChatListRow>): ChatListRow = rows.firstOrNull { it.lost == null } ?: rows.first()
+
 /** A shared space's entry (owner, 2026-11-06): a rounded-square disc, its name, and its newest
  * channel's message under it; a tap lists its channels, a long press pins or archives them all. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -420,7 +431,8 @@ internal fun RowScope.ChatRowBody(model: Model, row: ChatListRow, peer: Member?,
 private fun SpaceEntryRow(entry: ChatOrganize.SpaceEntry<ChatListRow>, compact: Boolean, onOpen: () -> Unit,
     onAction: ((List<ChatListRow>, String) -> Unit)?) {
     val p = LocalChorusPalette.current
-    val latest = entry.rows.first()
+    val latest = spaceFace(entry.rows)
+    val lost = latest.lost != null // all of it
     var menu by remember { mutableStateOf(false) }
     Box {
         Row(Modifier.fillMaxWidth().background(if (entry.pinned) p.surface else p.bg)
@@ -430,23 +442,24 @@ private fun SpaceEntryRow(entry: ChatOrganize.SpaceEntry<ChatListRow>, compact: 
             .semantics { contentDescription = "${entry.name}, ${entry.rows.size} channels" + if (entry.unread > 0) ", ${entry.unread} unread" else "" },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             val size = if (compact) 40.dp else 48.dp
-            Box(Modifier.size(size).background(p.accentSoft, RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
+            Box(Modifier.lost(latest).size(size).background(p.accentSoft, RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
                 Text(entry.name.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "#", color = p.accent, fontWeight = FontWeight.SemiBold, fontSize = (size.value * .42f).sp)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     ChatIcon(R.drawable.ic_globe)
-                    Text(entry.name, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+                    Text(entry.name, color = if (lost) p.ink3 else p.ink, fontSize = 15.sp, lineHeight = 20.sp,
+                        fontWeight = if (lost) FontWeight.Normal else FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 }
-                val preview = ChatPresentation.preview(latest.latest, null)
+                val preview = latest.lost?.let(LostChats::line) ?: ChatPresentation.preview(latest.latest, null)
                 Text(androidx.compose.ui.text.buildAnnotatedString {
                     withStyle(androidx.compose.ui.text.SpanStyle(color = p.accent)) { append("# ${latest.channel.name}  ") }
                     append(spoilerPreview(listOfNotNull(latest.sender?.takeIf { it.isNotBlank() }, preview).joinToString(": ")))
                 }, color = p.ink3, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (entry.at > 0) Text(ChatPresentation.listTimeLabel(entry.at), color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp)
+                latest.latest?.let { Text(ChatPresentation.listTimeLabel(it.occurredAt), color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp) }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (entry.muted) Icon(painterResource(R.drawable.ic_bell_off), "Muted", Modifier.size(16.dp), tint = p.ink3)
                     if (entry.unread > 0) ChatCount(entry.unread, !entry.muted)
@@ -456,10 +469,13 @@ private fun SpaceEntryRow(entry: ChatOrganize.SpaceEntry<ChatListRow>, compact: 
         }
         if (onAction != null) MenuDrawer(menu, { menu = false }, entry.name) {
             MenuRow("Show channels", R.drawable.ic_chat) { menu = false; onOpen() }
-            MenuRow(if (entry.pinned) "Unpin" else "Pin to top", if (entry.pinned) R.drawable.ic_unpin else R.drawable.ic_pin) {
-                menu = false; onAction(entry.rows, if (entry.pinned) "unpin" else "pin")
+            if (lost) RemoveLostRow { menu = false; onAction(entry.rows, "unlist") }
+            else {
+                MenuRow(if (entry.pinned) "Unpin" else "Pin to top", if (entry.pinned) R.drawable.ic_unpin else R.drawable.ic_pin) {
+                    menu = false; onAction(entry.rows, if (entry.pinned) "unpin" else "pin")
+                }
+                MenuRow("Archive all", R.drawable.ic_archive) { menu = false; onAction(entry.rows, "archive") }
             }
-            MenuRow("Archive all", R.drawable.ic_archive) { menu = false; onAction(entry.rows, "archive") }
         }
     }
     HorizontalDivider(Modifier.padding(start = if (compact) 64.dp else 72.dp), color = p.line, thickness = .5.dp)

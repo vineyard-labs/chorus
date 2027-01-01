@@ -15,6 +15,8 @@
   import { canWriteAs } from '../posts';
   import { longPress } from '../long-press';
   import { inbox, refreshInbox } from '../inbox-state.svelte';
+  import { withoutLost } from '../lost-chats';
+  import { lost } from '../lost-state.svelte';
   import { chips, isRead, mark, readMarks, readPayload, section, SHOWS, shows, showsPayload, showsPref, unmark, unread, visible, withHeldWaiting, type InboxItem, type InboxRead } from '../inbox';
   import { heldNotification } from '../held-badge';
   import { held } from '../held-state.svelte';
@@ -43,7 +45,7 @@
     void projection;
     return person ? null : heldNotification(held.view, devices, sync.device?.device_id);
   });
-  const items = $derived(withHeldWaiting(inbox.account === sync.accountId ? inbox.items : [], heldRow));
+  const items = $derived(withHeldWaiting(withoutLost(inbox.account === sync.accountId ? inbox.items : [], lost.view), heldRow));
   let chip = $state('all');
   const chipList = $derived(chips(person));
   const shown = $derived(visible(items, chip, pref));
@@ -51,7 +53,10 @@
   let loading = $state(false);
   let error = $state('');
   let notice = $state('');
-  let menu = $state<InboxItem | null>(null);
+  let menuId = $state<string | null>(null);
+  // as the list has it now: gone from there (its chat was lost), its menu goes too
+  const menu = $derived(menuId === null ? undefined : items.find((i) => i.id === menuId));
+  $effect(() => { if (menuId !== null && !menu) menuId = null; });
   // the friend a row is about, with how we follow them (for Quiet and the notify page)
   let menuFollow = $state<{ id: string; prefs?: Record<string, unknown>; account: { id: string } } | null>(null);
   let readAs = $state(false);
@@ -112,17 +117,17 @@
   const friendOf = (item: InboxItem) => item.category === 'friends' && !!item.accountId && item.kind !== 'alert_ask' && item.kind !== 'follow_request';
   async function quietHour() {
     const f = menuFollow;
-    menu = null;
+    menuId = null;
     await act('Couldn’t quiet them. Try again.', async () => {
       if (!f) throw new Error('not following');
       await call('PUT', `/follows/${f.id}/prefs`, { ...(f.prefs ?? {}), mute_until: Date.now() + 60 * 60 * 1000 });
     });
   }
   function openMenu(item: InboxItem) {
-    menu = item; menuFollow = null;
+    menuId = item.id; menuFollow = null;
     if (!friendOf(item)) return;
     void (call('GET', '/follows') as Promise<{ following: { id: string; status: string; prefs?: Record<string, unknown>; account: { id: string } }[] }>).then((r) => {
-      if (menu?.id === item.id) menuFollow = r.following.find((x) => x.account.id === item.accountId && x.status === 'active') ?? null;
+      if (menuId === item.id) menuFollow = r.following.find((x) => x.account.id === item.accountId && x.status === 'active') ?? null;
     }, () => {});
   }
   // the kind it is ("Friends’ switches", F11.3), else its chip's name
@@ -238,16 +243,16 @@
 {#if menu}
   {@const item = menu}
   {@const was = isRead(read, item)}
-  <MenuSheet title={item.title} subtitle={[kindOf(item), item.untimed ? '' : shortAgo(item.at)].filter(Boolean).join(' · ')} onclose={() => (menu = null)}>
-    {#if !item.needsYou}<MenuRow icon="check" label={was ? 'Mark as unread' : 'Mark as read'} onclick={() => { save(was ? unmark(read, item, items) : mark(read, item)); menu = null; }} />{/if}
-    <MenuRow icon="chevron-right" label={item.postId ? 'Open post' : item.channelId ? 'Open chat' : item.actor && item.accountId ? `Open ${item.actor}` : 'Open'} onclick={() => { menu = null; open(item); }} />
+  <MenuSheet title={item.title} subtitle={[kindOf(item), item.untimed ? '' : shortAgo(item.at)].filter(Boolean).join(' · ')} onclose={() => (menuId = null)}>
+    {#if !item.needsYou}<MenuRow icon="check" label={was ? 'Mark as unread' : 'Mark as read'} onclick={() => { save(was ? unmark(read, item, items) : mark(read, item)); menuId = null; }} />{/if}
+    <MenuRow icon="chevron-right" label={item.postId ? 'Open post' : item.channelId ? 'Open chat' : item.actor && item.accountId ? `Open ${item.actor}` : 'Open'} onclick={() => { menuId = null; open(item); }} />
     {#if menuFollow}
       <MenuRow icon="muted" label="Quiet {item.actor} for an hour" sub="Their switches wait until {new Date(Date.now() + 3_600_000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}" onclick={quietHour} />
-      <MenuRow icon="bell" label="Notifications from {item.actor}" onclick={() => { const f = menuFollow; menu = null; if (f) router.go(`/people/notify/${encodeURIComponent(f.id)}`); }} />
+      <MenuRow icon="bell" label="Notifications from {item.actor}" onclick={() => { const f = menuFollow; menuId = null; if (f) router.go(`/people/notify/${encodeURIComponent(f.id)}`); }} />
     {/if}
     {#if item.shows}
       {@const label = SHOWS.find(([k]) => k === item.shows)?.[1] ?? ''}
-      <MenuRow icon="eye-off" label="Hide {label.toLowerCase()} here" onclick={() => { setShows(item.shows!, false); menu = null; }} />
+      <MenuRow icon="eye-off" label="Hide {label.toLowerCase()} here" onclick={() => { setShows(item.shows!, false); menuId = null; }} />
     {/if}
   </MenuSheet>
 {/if}

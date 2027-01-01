@@ -17,7 +17,7 @@ interface Step {
   device?: Json;
   random?: number[];
   out?: Json[];
-  check?: { shown: string[]; stored: Record<string, number | null> };
+  check?: { shown: string[]; stored: Record<string, number | null>; lost: Json };
 }
 interface Fixture { device_id: string; node: number; caps: string[]; cases: { name: string; steps: Step[] }[] }
 const fixture = JSON.parse(readFileSync(fileURLToPath(new URL('../../../../fixtures/sync/access.json', import.meta.url)), 'utf8')) as Fixture;
@@ -71,6 +71,7 @@ async function run(steps: Step[]): Promise<FakeIdb> {
     if (!s.check) continue;
     expect(texts(tab.r.projection()), at).toEqual(s.check.shown);
     expect(Object.fromEntries(idb.keys('ops').map((id) => [id, opOf(idb, id)!.seq ?? null])), at).toEqual(s.check.stored);
+    expect(JSON.parse(tab.r.lostChats()), at).toEqual(s.check.lost);
   }
   return idb;
 }

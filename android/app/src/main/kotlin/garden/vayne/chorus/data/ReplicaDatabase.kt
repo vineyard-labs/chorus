@@ -68,8 +68,10 @@ interface ReplicaDao {
  * `kv["meta"]` its metadata text, both stored as given. The tables are the same as version 1's.
  * Version 3 adds the sealing keyring's table `seal_keys` (ENCRYPTION.md §4.10); 2 → 3 is
  * [garden.vayne.chorus.data.seal.SealKeyMigration.MIGRATION_2_3]. The ops and values are untouched.
+ * Version 4: a saved row may be of a chat this account lost (D-453, SYNC.md §6.5 "A lost chat"), which 3 would show
+ * again, offer to the server or let go of. Nothing is stated to a server (`access1`) before this fence.
  */
-@Database(entities = [StoredOp::class, StoredValue::class, StoredSealKey::class], version = 3, exportSchema = true)
+@Database(entities = [StoredOp::class, StoredValue::class, StoredSealKey::class], version = 4, exportSchema = true)
 abstract class ReplicaDatabase : RoomDatabase() {
     abstract fun replicaDao(): ReplicaDao
     abstract fun sealKeyDao(): SealKeyDao
@@ -83,5 +85,10 @@ abstract class ReplicaDatabase : RoomDatabase() {
  * transaction, so a failure leaves version 1 and its rows. Never add a destructive fallback here.
  */
 internal val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) = Unit
+}
+
+/** Room 3 → 4 changes nothing either: the version alone keeps an older Chorus from the rows of a lost chat (D-453). */
+internal val MIGRATION_3_4 = object : Migration(3, 4) {
     override fun migrate(db: SupportSQLiteDatabase) = Unit
 }

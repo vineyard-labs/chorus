@@ -11,6 +11,7 @@ import garden.vayne.chorus.MainActivity
 import garden.vayne.chorus.R
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Inbox
+import garden.vayne.chorus.data.InboxItem
 import garden.vayne.chorus.data.InboxRead
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.ui.inboxReader
@@ -52,8 +53,13 @@ class UnreadWidget : AppWidgetProvider() {
 
         /** The count and whose it is, from the inbox this run last read. */
         internal fun count(ctx: Context, model: Model): Pair<Int, String?> {
+            return count(model, Inbox.messages(Chorus.get(ctx).device?.accountId).orEmpty())
+        }
+
+        /** Of the [inbox] as last read, without the chats that are lost since (D-453). */
+        internal fun count(model: Model, inbox: List<InboxItem>): Pair<Int, String?> {
             val reader = inboxReader(model, null)
-            val items = Inbox.messages(Chorus.get(ctx).device?.accountId).orEmpty()
+            val items = model.lost.without(inbox)
             val read = reader?.let { model.accountPrefs.inboxRead[it.id] } ?: InboxRead()
             return Inbox.unread(items, read, model.accountPrefs.inboxShows) to reader?.shownName?.takeIf { !model.isPerson }
         }

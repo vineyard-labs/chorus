@@ -24,7 +24,7 @@ fn case(name: &str, act: impl FnOnce(&mut World)) -> Value {
 }
 
 impl World {
-    /// What the phone shows now, and what its storage holds: id → `seq`.
+    /// What the phone shows now, what its storage holds (id → `seq`), and what it says of its lost chats.
     fn check(&mut self, shown: &[&str]) {
         assert_eq!(self.shown(), shown);
         let stored: BTreeMap<String, Value> = self
@@ -34,7 +34,8 @@ impl World {
             .iter()
             .map(|(id, r)| (id.clone(), serde_json::from_str::<Value>(r).unwrap()["seq"].clone()))
             .collect();
-        self.steps.as_mut().unwrap().push(json!({"check": {"shown": shown, "stored": stored}}));
+        let lost = self.dev("phone").r.store.lost_chats();
+        self.steps.as_mut().unwrap().push(json!({"check": {"shown": shown, "stored": stored, "lost": lost}}));
     }
 }
 
@@ -145,7 +146,7 @@ fn cases() -> Value {
 fn the_shared_cases_are_what_this_core_does() {
     let about = "A lost chat is kept and hidden (D-453, SYNC 6.5). Made by crates/chorus-core/src/sync/kept/tests/shared.rs. \
             Every step is one thing the host does, then saves: `open` (from what it stored) and connect, a `frame` read, \
-        a `create`, the socket `closed`; `out` is what the core wants sent. `check`: the texts in view, and the stored rows by id with their seq.";
+        a `create`, the socket `closed`; `out` is what the core wants sent. `check`: the texts in view, the stored rows by id with their seq, and the lost chats as the screens are told of them.";
     // one step a line, for the diff
     let mut text = json!({"about": about, "device_id": "phone", "node": 1, "caps": [CAP_ACCESS1]}).to_string();
     text.truncate(text.len() - 1);
@@ -226,6 +227,8 @@ fn the_shared_cases_run_through_the_text_api() {
                 let mut shown: Vec<&str> = messages.values().filter_map(|m| m["fields"]["text"].as_str()).collect();
                 shown.sort_unstable();
                 assert_eq!(json!(shown), check["shown"], "{name}, step {n}");
+                let lost: Value = serde_json::from_str(&r.lost_chats()).unwrap();
+                assert_eq!(lost, check["lost"], "{name}, step {n}");
             }
         }
     }

@@ -25,13 +25,13 @@ const waitOf = (c: Client) => (c as unknown as { storageWait: string | null }).s
 /** Everything in the database, as a value to compare. */
 const everything = (idb: FakeIdb) => Object.fromEntries([...idb.stores].map(([n, s]) => [n, Object.fromEntries([...s.data].map(([k, v]) => [k, structuredClone(v)]))]));
 
-describe('the storage upgrade from version 2 to 3', () => {
-  it('a_fresh_browser_gets_every_store_at_version_3', async () => {
+describe('the storage upgrade from version 2', () => {
+  it('a_fresh_browser_gets_every_store_at_this_version', async () => {
     const idb = new FakeIdb();
     const p = await persistOf('A', idb);
-    expect(p.DB_VERSION).toBe(3);
+    expect(p.DB_VERSION).toBe(4);
     await p.loadHead();
-    expect(idb.version).toBe(3);
+    expect(idb.version).toBe(4);
     expect([...idb.stores.keys()].sort()).toEqual(['blob_uploads', 'kv', 'ops']);
   });
 
@@ -40,7 +40,7 @@ describe('the storage upgrade from version 2 to 3', () => {
     const before = everything(idb);
     const p = await persistOf('A', idb);
     const head = await p.loadHead();
-    expect(idb.version).toBe(3);
+    expect(idb.version).toBe(4);
     // the upgrade itself rewrote nothing: the older rows and metadata are read as they are
     expect(everything(idb)).toEqual(before);
     expect(idb.commits).toEqual([]);
@@ -76,7 +76,7 @@ describe('the storage upgrade from version 2 to 3', () => {
     await settle(20);
     expect(started).toBe(true);
     expect(waitOf(a)).toBeNull();
-    expect(idb.version).toBe(3);
+    expect(idb.version).toBe(4);
     expect(messages(a)).toEqual(m.map((o) => o.entity_id).sort());
     // an older Chorus opening now is refused by the version, never handed the newer rows
     await expect(idb.open('stale', 'chorus', 2)).rejects.toMatchObject({ name: 'VersionError' });
@@ -92,8 +92,23 @@ describe('the storage upgrade from version 2 to 3', () => {
     expect(everything(idb)).toEqual(before);
     // the next read opens again (nothing cached from the failed open)
     await p.loadHead();
-    expect(idb.version).toBe(3);
+    expect(idb.version).toBe(4);
     expect(everything(idb)).toEqual(before);
+    const a = await tab('A2', idb);
+    await a.start();
+    await settle();
+    expect(messages(a)).toEqual(m.map((o) => o.entity_id).sort());
+  });
+
+  // version 4 is the fence for the rows of a lost chat (D-453): a Chorus from before it would show them again,
+  // offer them to a restored server or let go of them
+  it('a_version_3_browser_is_taken_over_and_its_chorus_is_refused_from_then_on', async () => {
+    const { idb, m } = await seededBrowser();
+    (await idb.open('old', 'chorus', 3)).close();
+    const before = everything(idb);
+    await (await persistOf('A', idb)).loadHead();
+    expect(everything(idb)).toEqual(before);
+    await expect(idb.open('stale', 'chorus', 3)).rejects.toMatchObject({ name: 'VersionError' });
     const a = await tab('A2', idb);
     await a.start();
     await settle();
@@ -107,13 +122,13 @@ describe('the storage upgrade from version 2 to 3', () => {
     await settle();
     const s = FakeSocket.all[0];
     expect(s.readyState).toBe(FakeSocket.OPEN);
-    // a later Chorus asks for version 4: this tab lets go of its handle, its lock and its socket
-    const later = idb.open('later', 'chorus', 4);
+    // a later Chorus asks for version 5: this tab lets go of its handle, its lock and its socket
+    const later = idb.open('later', 'chorus', 5);
     await settle();
     expect(waitOf(a)).toBe('newer');
     expect(s.readyState).toBe(3);
     await later;
-    expect(idb.version).toBe(4);
+    expect(idb.version).toBe(5);
     const sent = s.sent.length;
     const commits = idb.commits.length;
     // an edit now could never be saved (r19): with localStorage full it was reported made, then the

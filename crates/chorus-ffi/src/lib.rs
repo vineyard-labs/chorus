@@ -848,6 +848,12 @@ impl CoreReplica {
         self.lock().last_leaves(&account_id)
     }
 
+    /// The chats this account lost (D-453; JSON `{since: {id: ms}, last: {id: ms}, rows: {channel, space}}`, `{}`
+    /// while there are none): what the chat list greys and an opened one says.
+    pub fn lost_chats(&self) -> String {
+        self.lock().lost_chats()
+    }
+
     /// All the held-changes screens show (JSON `{on, checking, settling, quarantined, paused, waiting_remaps,
     /// items, outcomes, ops}`; I2b): `on` is false, and the rest empty, unless the server sent held evidence.
     pub fn held_view(&self) -> Result<String, CoreError> {

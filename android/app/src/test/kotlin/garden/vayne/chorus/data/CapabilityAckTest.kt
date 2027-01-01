@@ -235,12 +235,12 @@ class CapabilityAckTest {
     }
 
     @Test fun helloStatesEveryScreenThisBuildHasAndChorusWiresTheGate() {
-        assertEquals(listOf("ident1", "ident2", "ident3", "ident4", "ident4m"), CapabilityAck.STATED_CAPS)
+        assertEquals(listOf("ident1", "ident2", "ident3", "ident4", "ident4m", "access1"), CapabilityAck.STATED_CAPS)
         val id = uniffi.chorus_ffi.newId(1765000000000uL, ByteArray(10).also { it[9] = 1.toByte() })
         uniffi.chorus_ffi.CoreReplica(id, 1u).use { r ->
             r.setCaps(JSONArray(CapabilityAck.STATED_CAPS).toString())
             val hello = JSONObject(r.connect("""{"wall":1765000000000,"mono":null,"boot_id":null}""", "test"))
-            assertEquals(setOf("ident1", "ident2", "ident3", "ident4", "ident4m"), strings(hello.getJSONArray("caps")).toSet())
+            assertEquals(setOf("ident1", "ident2", "ident3", "ident4", "ident4m", "access1"), strings(hello.getJSONArray("caps")).toSet())
         }
         val src = requireNotNull(File(requireNotNull(System.getProperty("chorus.manifest"))).parentFile)
             .resolve("kotlin/garden/vayne/chorus/data/Chorus.kt").readText()

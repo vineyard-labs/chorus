@@ -232,6 +232,8 @@ class Model(
     previous: Model? = null,
     internal val authorshipProjection: JSONObject? = identityProjection,
     internal val identityKey: List<Any?> = emptyList(),
+    /** The chats this account can't view any more (D-453); none of them is in [channels]. */
+    val lost: LostChats = LostChats.NONE,
 ) {
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
     internal class Answers {
@@ -452,7 +454,7 @@ class Model(
 
         /** [lineage] and [duals]: the last model's, kept while the rows they read stand. */
         fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId), lineage: Lineage? = null,
-            now: Long = System.currentTimeMillis(), duals: Duals? = null, previous: Model? = null): Model {
+            now: Long = System.currentTimeMillis(), duals: Duals? = null, previous: Model? = null, lost: LostChats = LostChats.NONE): Model {
             val members = rows(p, "member")
                 .filter { (_, f) -> !f.present("deleted_at") }
                 .map { (id, f) ->
@@ -660,7 +662,8 @@ class Model(
                     ChecklistCheck(f.optString("message_id"), f.optString("item_id"), f.optBoolean("done"), f.optString("member_id")) },
                 customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId,
                 identityProjection = inputs.takeIf { chats }, previous = previous,
-                authorshipProjection = inputs, identityKey = key)
+                authorshipProjection = inputs, identityKey = key,
+                lost = lost.with({ parse(it, accountId, typingNames, lineage, now, duals, previous?.lost?.names) }, p))
         }
     }
 }

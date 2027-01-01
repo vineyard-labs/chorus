@@ -28,6 +28,8 @@
   import More from './lib/ui/More.svelte';
   import Notifications from './lib/ui/Notifications.svelte';
   import { inbox, refreshInbox } from './lib/inbox-state.svelte';
+  import { withoutLost } from './lib/lost-chats';
+  import { lost } from './lib/lost-state.svelte';
   import { readMarks, showsPref, unread as unreadCount, withHeldWaiting } from './lib/inbox';
   import { held } from './lib/held-state.svelte';
   import { heldWatch } from './lib/held-watch';
@@ -157,7 +159,7 @@
     const base = inbox.account === sync.accountId ? inbox.items : [];
     const devices = new Map(Object.entries(projection.rows.device ?? {}).map(([id, row]) => [id, String(row.fields.name ?? '')]));
     const heldRow = person ? null : heldNotification(held.view, devices, sync.device?.device_id);
-    const items = withHeldWaiting(base, heldRow);
+    const items = withHeldWaiting(withoutLost(base, lost.view), heldRow);
     const reader = selfMember(projection)?.id ?? bodyAuthors(projection, sync.accountId)[0] ?? members(projection)[0]?.id;
     const read = (reader && readMarks(projection.rows.pref, sync.accountId).get(reader)) || { until: 0, ids: [] };
     return unreadCount(items, read, showsPref(projection.rows.pref, sync.accountId));

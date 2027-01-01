@@ -218,6 +218,7 @@ class Chorus private constructor(private val ctx: Context) {
         heldTimer = null
         _heldMessages.value = emptyMap()
         _keepEverything.value = store.get("setting:keep_everything") != "false"
+        lostRemoved = LostChats.removed(store.get(LostChats.REMOVED))
         _lastSynced.value = store.get(LAST_SYNCED)?.toLongOrNull()
         _fixedIssues.value = SyncIssues.parseFixed(store.get(SyncIssues.KEY))
         val dev = store.get("device")?.let { runCatching { DeviceRecord.fromJson(it) }.getOrNull() }
@@ -817,7 +818,7 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals, previous = _model.value)
+            val next = replicaModel(r, dev.accountId, typingNames, lostRemoved, p, _model.value)
             _model.value = next
             wakeAt(next)
             maintainSchedule()
@@ -828,6 +829,17 @@ class Chorus private constructor(private val ctx: Context) {
             }
             onModel?.invoke(next)
         }
+    }
+
+    /** Chats taken off this device's list (store thread only). */
+    private var lostRemoved: Map<String, Long> = emptyMap()
+
+    /** Take lost chats off this device's list (D-568). Nothing held of them goes, and a chat that is back is listed
+     * again. Other devices keep theirs until it is removed there. */
+    suspend fun removeLostChats(ids: Collection<String>) = withContext(dispatcher) {
+        lostRemoved = _model.value.lost.removing(ids)
+        store.put(LostChats.REMOVED, JSONObject(lostRemoved).toString())
+        rebuild()
     }
 
     private var lineageTimer: Job? = null // store thread only
@@ -1083,7 +1095,13 @@ class Chorus private constructor(private val ctx: Context) {
         if (signedOut) return@withContext Model.Empty
         val r = replica ?: return@withContext Model.Empty
         val dev = device ?: return@withContext Model.Empty
-        Model.parse(JSONObject(r.projection()), dev.accountId, typingNames)
+        replicaModel(r, dev.accountId, typingNames, lostRemoved)
+    }
+
+    /** The chats this account lost, once what this phone keeps is read; null when nothing can be said of them (not set up,
+     * signed out, storage that failed). */
+    suspend fun lostChats(): LostChats? = withContext(dispatcher) {
+        if (signedOut || _status.value == Status.StorageError) null else replica?.let { LostChats.of(it, lostRemoved) }
     }
 
     private fun storageFailed(e: Exception) {

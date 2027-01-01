@@ -55,7 +55,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
         }
         return '[]';
       }, held: () => '[]', restoringBlobs: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
-      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
+      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '', lostChats: () => '{}',
     }),
   },
 }));
@@ -121,7 +121,7 @@ async function live(serverAhead = 0, welcome: Record<string, unknown> = {}) {
 
 it('says in its hello which screens this build has (IDENTITY §11.2)', async () => {
   await live();
-  expect(caps.at(-1)).toBe('["ident1","ident2","ident3","ident4","ident4m"]');
+  expect(caps.at(-1)).toBe('["ident1","ident2","ident3","ident4","ident4m","access1"]');
 });
 
 describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
@@ -267,7 +267,7 @@ describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
     expect(snapshot.acknowledges('ident4')).toBe(true);
     expect(snapshot.mayWrite('ident2')).toBe(true);
     expect(snapshot.mayWrite('ident4')).toBe(true);
-    expect(snapshot.statedCaps).toEqual(['ident1', 'ident2', 'ident3', 'ident4', 'ident4m']);
+    expect(snapshot.statedCaps).toEqual(['ident1', 'ident2', 'ident3', 'ident4', 'ident4m', 'access1']);
     stop();
   });
 

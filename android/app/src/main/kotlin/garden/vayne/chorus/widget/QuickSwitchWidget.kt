@@ -245,8 +245,11 @@ class QuickSwitchWidget : AppWidgetProvider() {
         fun install(ctx: Context) {
             val app = ctx.applicationContext
             var lastKey: Any? = null
+            var lost: Set<String>? = null
             Chorus.get(app).onModel = { m ->
                 PinnedShortcuts.refresh(app, m)
+                // a chat lost or given back changes what the unread widget counts (D-453)
+                if (lost != m.lost.since.keys) { if (lost != null || m.lost.since.isNotEmpty()) UnreadWidget.refreshAll(app, m); lost = m.lost.since.keys }
                 // only redraw when something the widget shows changed
                 val key = listOf(m.current, m.members.map { Triple(it.id, it.shownName, Triple(it.color, it.glyph, it.avatarBlob)) }, m.groups, m.membership, m.switches.size,
                     m.namedFronts?.resolved, m.namedFronts?.layers, m.accountPrefs.frontingDisplay, m.states)

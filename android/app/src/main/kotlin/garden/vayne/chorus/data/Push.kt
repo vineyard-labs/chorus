@@ -18,10 +18,12 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
@@ -49,6 +51,10 @@ object Push {
     const val CHANNEL_SWITCHES = "switches"
     const val CHANNEL_MESSAGES = "messages"
     const val CHANNEL_POSTS = "posts"
+    /** A push this phone can only say waits ([tellable]). */
+    private const val WAITING = "waiting"
+    /** How long a push waits for what this phone keeps to be read: a broadcast has ten seconds. */
+    private const val UNTIL_READ_MS = 8_000L
 
     private const val REUPLOAD_INTERVAL_MS = 15 * 60_000L
 
@@ -439,30 +445,58 @@ object Push {
         }
     }
 
-    internal suspend fun show(ctx: Context, p: JSONObject) {
-        val kind = p.optString("t")
-        if (kind == "sync") {
+    /** The model, once it is loaded; a notification does not wait long for it. */
+    private suspend fun modelNow(ctx: Context): Model {
+        val chorus = Chorus.get(ctx)
+        return chorus.model.value.takeIf { it !== Model.Empty } ?: within(1_500L) { chorus.awaitModel() } ?: Model.Empty
+    }
+
+    /** What [ask] says, or null when it fails or takes longer than [limit]. Asked on its own, since waiting for the store's
+     * thread can't be cancelled while that is at work. */
+    internal suspend fun <T> within(limit: Long, ask: suspend () -> T?): T? {
+        val answer = scope.async { runCatching { ask() }.getOrNull() }
+        return withTimeoutOrNull(limit) { answer.await() }
+    }
+
+    /**
+     * What is told of push [p] now that this phone says these chats are [lost] (D-453): it may have been sent before. Null:
+     * nothing, it is about one of them. With [lost] null (this phone can't say), only that something waits: no name, no
+     * words, no chat to open.
+     */
+    internal fun tellable(p: JSONObject, lost: LostChats?): JSONObject? {
+        val chat = p.optString("channel_id")
+        return when {
+            chat.isEmpty() -> p
+            lost == null -> JSONObject().put("t", WAITING).put("title", "Chorus").put("text", "Something new is waiting in Chorus.")
+            lost.quiet(chat, timeOf(p)) -> null
+            else -> p
+        }
+    }
+
+    private fun timeOf(p: JSONObject): Long? =
+        p.optJSONObject("time")?.let { t -> t.optLong("at", 0L).takeIf { it > 0 && t.optString("precision") != "none" } }
+
+    internal suspend fun show(ctx: Context, pushed: JSONObject) {
+        if (pushed.optString("t") == "sync") {
             SyncWork.enqueue(ctx)
             scope.launch { runCatching { NotifyCheck.onTickle(ctx) } }
             return
         }
         // this phone doesn't ring for this kind (F7.13)
-        Rings.keyOf(p)?.let { if (!Rings.isOn(ctx, it)) return }
+        Rings.keyOf(pushed)?.let { if (!Rings.isOn(ctx, it)) return }
+        // nothing new is told about a chat we can't view any more, in a process this push just started either (D-453)
+        val lost = if (pushed.optString("channel_id").isEmpty()) null else within(UNTIL_READ_MS) { Chorus.get(ctx).lostChats() }
+        val p = tellable(pushed, lost) ?: return
+        val kind = p.optString("t")
+        val at = timeOf(p)
         ensureChannels(ctx)
         Rings.noteShown(ctx, System.currentTimeMillis())
         val isMessage = kind == "message"
-        val highPriority = isMessage || kind == "test"
-        val time = p.optJSONObject("time")
-        val at = time?.optLong("at", 0L)?.takeIf { it > 0 && time.optString("precision") != "none" }
+        val highPriority = isMessage || kind == "test" || kind == WAITING
         val nm = ctx.getSystemService(NotificationManager::class.java)
 
         val n = if (isMessage) {
-            val chorus = Chorus.get(ctx)
-            val model = if (chorus.status.value == garden.vayne.chorus.data.Status.Loading && chorus.device != null) {
-                kotlinx.coroutines.withTimeoutOrNull(1_500L) { runCatching { chorus.awaitModel() }.getOrNull() } ?: chorus.model.value
-            } else {
-                chorus.model.value
-            }
+            val model = modelNow(ctx)
             val spec = NotificationIcons.resolveSpec(p, model)
             val key = if (spec.channelId.isNotEmpty()) "chat:${spec.channelId}" else p.optString("message_id").ifEmpty { "chorus" }
             val noteId = key.hashCode()
@@ -479,7 +513,7 @@ object Push {
             val open = PendingIntent.getActivity(
                 ctx, noteId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val cleanIcon = NotificationIcons.renderChatIcon(ctx, chorus.device, spec)
+            val cleanIcon = NotificationIcons.renderChatIcon(ctx, Chorus.get(ctx).device, spec)
             val shortcutId = NotificationIcons.publishConversationShortcut(ctx, spec, cleanIcon, openIntent)
             val largeIcon = if (shortcutId != null) cleanIcon else NotificationIcons.withChorusBadge(ctx, cleanIcon)
 
@@ -551,7 +585,7 @@ object Push {
                 tap,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val builder = NotificationCompat.Builder(ctx, Rings.channelOf(p) ?: if (alert) CHANNEL_POSTS else if (highPriority) CHANNEL_MESSAGES else CHANNEL_SWITCHES)
+            val builder = NotificationCompat.Builder(ctx, Rings.channelOf(pushed) ?: if (alert) CHANNEL_POSTS else if (highPriority) CHANNEL_MESSAGES else CHANNEL_SWITCHES)
                 .setSmallIcon(garden.vayne.chorus.R.drawable.ic_stat_chorus)
                 .setColor(NotificationIcons.BRAND_COLOR)
                 .setContentTitle(p.optString("title", "Chorus"))

@@ -540,7 +540,9 @@ in a toast.
 - IndexedDB through `idb`; object stores mirror DATA_MODEL tables with indexes for the hot
   queries (`message: [channel_id, occurred_at, id]`, `front_interval: [account_id, start_at]`…).
 - Service worker precaches the app shell and fonts; the app is fully usable offline after first
-  load. Update flow: "A new version of Chorus is ready · Reload".
+  load. Update flow: "A new version of Chorus is ready · Reload". It shows a push about a chat only after
+  reading in IndexedDB (kv `lost`, never creating or holding the database) that the chat is not lost
+  (SYNC §6.5 "A lost chat"); otherwise the notification only says that something is waiting.
 - Virtualised lists for messages/members/timeline; images lazy with blurhash-like placeholders
   (average colour from the thumbnail).
 - Charts (Insights): a small SVG chart layer (no heavy chart library); data from the same views.

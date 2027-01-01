@@ -94,6 +94,8 @@ export interface Changes {
   removed?: string[];
   /** the core's metadata as its text (`meta_json`): stored as the string it is */
   meta_json?: string;
+  /** the chats this account lost (`lostChats().since`) once all of this is applied; absent: not known now */
+  lost?: Record<string, number>;
   hlc_last: string;
 }
 
@@ -120,8 +122,10 @@ const DB = 'chorus';
  * (`{id, record_format: 1, json}`) and the metadata its text (D-488 phase 2C). Older code (2) cannot
  * read them, and IndexedDB refuses it once the database is at 3 (`VersionError`): the version is the
  * fence that keeps an older tab or a stale cached bundle from writing rows it does not understand.
+ * 4: saved rows may be of a chat this account lost (D-453, SYNC §6.5 "A lost chat"), which 3 would show
+ * again, offer to the server or let go of. Nothing is stated to a server (`access1`) before this fence.
  */
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 let dbp: Promise<IDBPDatabase> | null = null;
 
 /** Why this tab's storage is waiting or gone: `blocked`, a tab of an older Chorus holds the database
@@ -155,7 +159,7 @@ class StorageGone extends Error {
 }
 
 /**
- * The schema steps. Each creates what a version adds and changes no saved data: 3 adds nothing at all,
+ * The schema steps. Each creates what a version adds and changes no saved data: 3 and 4 add nothing at all,
  * since older rows and metadata stay readable as they are (the core reads both forms) until a save
  * rewrites them. A step that fails or is interrupted aborts the whole upgrade, and the database
  * stays at the old version with all of its data (IndexedDB's versionchange transaction).
@@ -166,7 +170,7 @@ export function upgradeSchema(d: { createObjectStore(name: string, o?: { keyPath
     d.createObjectStore('kv');
   }
   if (oldVersion < 2) d.createObjectStore('blob_uploads', { keyPath: 'hash' });
-  // 2 → 3: nothing to create or rewrite (see DB_VERSION)
+  // 2 → 3 and 3 → 4: nothing to create or rewrite (see DB_VERSION)
 }
 
 function db(): Promise<IDBPDatabase> {
@@ -211,6 +215,8 @@ export interface Snapshot {
   digest: string;
   /** the core's `shownKey()` when it was taken: what the read rule depended on (SYNC §6.5) */
   shown?: string;
+  /** the core's `lostChats()` when it was taken, so a lost chat is listed as soon as the others */
+  lost?: string;
   at: number;
 }
 
@@ -483,6 +489,8 @@ export async function save(ch: Changes, fence: Fence): Promise<number | null> {
     for (const id of ch.removed ?? []) void ops.delete(id);
     const kv = tx.objectStore('kv');
     if (ch.meta_json !== undefined) void kv.put(ch.meta_json, 'meta');
+    // for the service worker, which has no core to ask (plugins/service-worker.ts)
+    if (ch.lost) void kv.put(ch.lost, 'lost');
     void kv.put(ch.hlc_last, 'hlc');
     if (ch.ops.length || ch.removed?.length || ch.meta_json !== undefined) {
       commit = (((await kv.get(COMMIT)) as number | undefined) ?? 0) + 1;
@@ -528,9 +536,14 @@ export async function importJournalled(ids: string[], plan: (stored: ReadonlyMap
 }
 
 /** The device record: a renewal or a sign-out of the device it names (`onBehalf('device', {
- * device })`), or an enrolment (`enrolling`). */
+ * device })`), or an enrolment (`enrolling`). Signed out, nothing may be told of the kept copy: what the
+ * service worker reads goes with it (it checks the record too, for a save that lands after this one). */
 export async function saveDevice(dev: DeviceRecord, fence: Fence): Promise<void> {
-  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(dev, 'device'));
+  await write(['kv'], fence, (tx) => {
+    const kv = tx.objectStore('kv');
+    void kv.put(dev, 'device');
+    if (dev.signed_out) void kv.delete('lost');
+  });
 }
 
 /** A file staged for its account (`onBehalf('upload', { account })`, taken when staging began). */

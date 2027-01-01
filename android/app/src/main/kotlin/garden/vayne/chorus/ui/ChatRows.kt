@@ -25,13 +25,18 @@ import garden.vayne.chorus.data.memberName
 internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, directory: Map<String, SpaceInfo>,
     foreignAuthors: Map<String, ForeignAuthor>, privateCards: Map<String, ForeignAuthor>,
     /** Other accounts' reads of our messages (D-131), for the tick on our last message. */
-    receipts: Map<String, List<ReadMark>> = emptyMap()): List<ChatListRow> {
+    receipts: Map<String, List<ReadMark>> = emptyMap(),
+    /** With the chats we can't view any more, greyed (D-453): the chat list alone. */
+    withLost: Boolean = false): List<ChatListRow> {
     val ownIds = model.knownMemberIds
     val prefs = model.accountPrefs
-    val exclusions = deviceChatGuard(model, accountId, viewingAs)
-    return model.channels.mapNotNull { candidate ->
+    val all = model.lost.names?.takeIf { withLost } ?: model
+    val exclusions = deviceChatGuard(all, accountId, viewingAs)
+    return all.channels.mapNotNull { candidate ->
         if (candidate.kind == "thread") return@mapNotNull null // threads live under their parent
-        val home = model.spaces.find { it.id == candidate.spaceId } ?: return@mapNotNull null
+        val lost = model.lost.since[candidate.id]
+        if (lost != null && model.lost.offList(candidate.id)) return@mapNotNull null
+        val home = all.spaces.find { it.id == candidate.spaceId } ?: return@mapNotNull null
         // a member's private chats only while one of them is here (D-097, D-098)
         if (!exclusions.acting && !ChatOrganize.privateVisible(candidate, home, model.current, viewingAs, prefs.hidePrivate, ownIds,
                 inside = { garden.vayne.chorus.data.Subsystems.including(model, it) }, lineage = model.lineage)) return@mapNotNull null
@@ -42,7 +47,8 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
                 (clearedAt == null || it.occurredAt > clearedAt)
         }
         // cleared for us: gone until something newer arrives
-        if (clearedAt != null && visible.isEmpty()) return@mapNotNull null
+        val lastLost = model.lost.last[candidate.id]?.takeIf { lost != null } ?: 0L
+        if (clearedAt != null && visible.isEmpty() && lastLost <= clearedAt) return@mapNotNull null
         val reader = if (!model.accountPrefs.readPerMember) "" else viewingAs ?: ReadTracking.readersFor(model, candidate.id, true).firstOrNull().orEmpty()
         val marks = model.readMarks[candidate.id].orEmpty()
         val unread = visible.count { ReadTracking.needsMark(it.occurredAt, it.id, marks, reader) }
@@ -50,7 +56,7 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
         val partner = partnerAccount?.shownName
         // a private chat (D-098): titled by their member on their side, by the friend on ours
         val sides = ChatManage.sides(candidate, home, ownIds)
-        val siblings = model.channels.count { it.spaceId == home.id && it.kind != "thread" }
+        val siblings = all.channels.count { it.spaceId == home.id && it.kind != "thread" }
         val title = if (sides != null) sides.theirs.mapNotNull { privateCards[it]?.name ?: foreignAuthors[it]?.name }
                 .joinToString(" & ").ifEmpty { partner ?: candidate.name }
             else if (home.kind == "dm") partner ?: home.name
@@ -74,8 +80,9 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
             // whose it is on our side now: an heir's, or whoever keeps it open
             whose = sides?.mine?.takeIf { it.isNotEmpty() }?.let { ChatManage.privateChatState(candidate, model, ownIds).members }
                 ?.mapNotNull { model.member(it)?.shownName }?.joinToString(" & ")?.ifEmpty { null },
-            archived = ChatOrganize.archived(prefs.archivedChats[candidate.id], latest?.occurredAt),
+            archived = ChatOrganize.archived(prefs.archivedChats[candidate.id], latest?.occurredAt ?: lastLost),
             icon = ChatPresentation.rowIcon(sides, home.kind, partnerAccount, privateCards.values) { privateCards[it] ?: foreignAuthors[it] },
-            grouped = sides == null && ChatOrganize.groupsInto(home.kind, siblings))
-    }.let { rows -> ChatOrganize.order(rows, prefs.chatPins, { it.channel.id }, { it.latest?.occurredAt ?: 0L }, { it.title }) }
+            grouped = sides == null && ChatOrganize.groupsInto(home.kind, siblings),
+            lost = lost, at = latest?.occurredAt ?: lastLost)
+    }.let { rows -> ChatOrganize.order(rows, prefs.chatPins, { it.channel.id }, { it.at }, { it.title }) }
 }

@@ -7,6 +7,7 @@ use crate::hlc::Hlc;
 use crate::replica::{DeviceNow, NewOp, Replica};
 use serde_json::{Value, json};
 
+mod screens;
 mod shared;
 
 const SPACE: &str = "space:01a0c27d-1e3f-7abc-8def-0123456789ab";
@@ -926,17 +927,26 @@ fn without_the_capability_everything_is_as_before() {
     assert!(!serde_json::to_string(&read).unwrap().contains("access"));
 }
 
-/// An older reader can display or demote signed rows on reconcile. Neither host may
-/// opt in before the IndexedDB and Room downgrade fences are in place.
+/// An older reader can display or demote kept rows on reconcile, so a host states the capability only
+/// behind its IndexedDB or Room downgrade fence (version 4).
 #[test]
-fn hosts_do_not_enable_access_before_the_storage_fences() {
-    for source in [
-        include_str!("../../../../../web/src/lib/sync/caps.ts"),
-        include_str!("../../../../../android/app/src/main/kotlin/garden/vayne/chorus/data/CapabilityAck.kt"),
-    ] {
-        assert!(source.contains("STATED_CAPS"));
-        assert!(!source.contains(CAP_ACCESS1));
+fn hosts_state_access_only_behind_the_storage_fences() {
+    /// The number right after the last `name` in `source`.
+    fn version(source: &str, name: &str) -> u32 {
+        let rest = source.rsplit_once(name).expect(name).1;
+        rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
     }
+    for (caps, quote) in [
+        (include_str!("../../../../../web/src/lib/sync/caps.ts"), '\''),
+        (include_str!("../../../../../android/app/src/main/kotlin/garden/vayne/chorus/data/CapabilityAck.kt"), '"'),
+    ] {
+        let list = caps.lines().find(|l| l.contains("val STATED_CAPS") || l.contains("const STATED_CAPS")).unwrap();
+        assert!(list.contains(&format!("{quote}{CAP_ACCESS1}{quote}")), "{list}");
+    }
+    let web = include_str!("../../../../../web/src/lib/sync/persist.ts");
+    assert!(version(web, "export const DB_VERSION = ") >= 4);
+    let room = include_str!("../../../../../android/app/src/main/kotlin/garden/vayne/chorus/data/ReplicaDatabase.kt");
+    assert!(version(room, "StoredSealKey::class], version = ") >= 4);
 }
 
 /// A copy with a server receipt is kept whole.
