@@ -6,10 +6,29 @@
 // work. Only our own records are read: a friend's never is (§4.8).
 import { createSubscriber } from 'svelte/reactivity';
 import { core, type Heirs, type LineageReading, type ReadMark, type VoteGroup } from './core';
+import type { RecordedRemap } from './remap-input';
 import { memberMarks } from './data';
 import { sync, type Projection } from './sync/client';
 
 type Rows = Record<string, { exists: boolean; fields: Record<string, unknown> }>;
+
+/** One-to-one remap in effect (not reversed, started, no end date, recreated/replaced, past=heirs). */
+export function oneToOneRemap(r: RecordedRemap, now = Date.now()): { from: string; to: string } | null {
+  if (r.reversed || r.until_at !== null || r.effective_at > now || r.entries.length !== 1) return null;
+  const e = r.entries[0];
+  if (e.mode !== 'recreated' && e.mode !== 'replaced') return null;
+  if (e.past !== 'heirs') return null;
+  if (e.from.length !== 1 || e.to.length !== 1 || e.from[0] === e.to[0]) return null;
+  return { from: e.from[0], to: e.to[0] };
+}
+
+/** Archive confirmation needs only whether this member is in an active one-to-one remap. */
+export function inShareableRemap(source: { remaps: () => RecordedRemap[] }, memberId: string, now: number): boolean {
+  return source.remaps().some((r) => {
+    const pair = oneToOneRemap(r, now);
+    return pair !== null && (pair.from === memberId || pair.to === memberId);
+  });
+}
 
 /** One change of a remap that is not reversed. */
 export interface Change {

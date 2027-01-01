@@ -3,6 +3,7 @@
 import copyFixture from '../../../fixtures/remap_share_copy.json';
 import { apiFetch } from './http';
 import { audienceLabel, type Audience } from './profile-audience';
+import { inShareableRemap } from './lineage';
 import type { Preview, RecordedRemap } from './remap-input';
 import { sync } from './sync/client';
 import { apiBase } from './sync/device';
@@ -45,6 +46,11 @@ export interface ShareApiDeps {
   online?: boolean;
 }
 
+// A failed follow-up cannot tell us whether an earlier write reached the server.
+export function stopStillNeeded(previous: boolean, error: string | null): boolean {
+  return error === 'no_answer' || (previous && error !== null && error !== 'conflict');
+}
+
 export function fillCopy(template: string, vars: Record<string, string>): string {
   return template.replace(/\{(\w+)\}/g, (_, key: string) => vars[key] ?? `{${key}}`);
 }
@@ -74,28 +80,14 @@ export function archiveShareNote(from: string): string {
   return fillCopy(SHARE_COPY.companions.archive_note, { from });
 }
 
-/** One-to-one remap in effect (not reversed, started, no end date, recreated/replaced, past=heirs). */
-export function oneToOneRemap(r: RecordedRemap, now = Date.now()): { from: string; to: string } | null {
-  if (r.reversed || r.until_at !== null || r.effective_at > now || r.entries.length !== 1) return null;
-  const e = r.entries[0];
-  if (e.mode !== 'recreated' && e.mode !== 'replaced') return null;
-  if (e.past !== 'heirs') return null;
-  if (e.from.length !== 1 || e.to.length !== 1 || e.from[0] === e.to[0]) return null;
-  return { from: e.from[0], to: e.to[0] };
-}
-
 /** A13 / M4: archive note only when this device's lineage has a one-to-one remap in effect naming the member. */
 export function archiveRemapShareNote(
-  remaps: RecordedRemap[],
+  source: { remaps: () => RecordedRemap[] },
   memberId: string,
   name: string,
   now = Date.now(),
 ): string | null {
-  const hit = remaps.some((r) => {
-    const pair = oneToOneRemap(r, now);
-    return pair !== null && (pair.from === memberId || pair.to === memberId);
-  });
-  return hit ? archiveShareNote(name) : null;
+  return inShareableRemap(source, memberId, now) ? archiveShareNote(name) : null;
 }
 
 /** A13: preview note only for a settled one-to-one remap with no end date and past=heirs. */

@@ -7,11 +7,11 @@
     changeLine, emptyRemaps, names, remapAppliedArchives, remapAppliedMoves, remapRecordedToast, remapWaitingEdits, reverseBatch, STALE, waitingRemapsLine,
   } from '../remap';
   import { held } from '../held-state.svelte';
+  import { oneToOneRemap } from '../lineage';
   import { ownMembers, type RecordedRemap } from '../remap-input';
   import {
     deleteRemapSharing,
     fetchRemapSharing,
-    oneToOneRemap,
     SHARE_COPY,
     sharedWithLine,
     type ShareApiDeps,

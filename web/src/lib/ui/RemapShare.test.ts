@@ -7,7 +7,7 @@ import fixture from '../../../../fixtures/remap_share_copy.json';
 import { core, loadCore } from '../core';
 import type { Preview, RecordedRemap } from '../remap-input';
 import {
-  archiveRemapShareNote,
+  archiveRemapShareNote as archiveNote,
   deleteRemapSharing,
   fetchRemapSharing,
   isOneToOnePreview,
@@ -17,6 +17,7 @@ import {
   sharedWithLine,
   shareFiveLines,
   stopBody,
+  stopStillNeeded,
   type ShareItem,
   type ShareListResponse,
 } from '../remap-share';
@@ -146,6 +147,15 @@ describe('RemapShareSheet', () => {
     expect(text).toContain(fixture.errors.check_again);
     expect(text).toContain(fixture.stop.confirm);
     expect(html).not.toMatch(/<button[^>]*disabled[^>]*>[^<]*Stop sharing/);
+  });
+
+  it('keeps Stop after an inconclusive retry until an authoritative answer', () => {
+    const pending = stopStillNeeded(false, 'no_answer');
+    expect(pending).toBe(true);
+    expect(stopStillNeeded(pending, 'offline')).toBe(true);
+    expect(stopStillNeeded(pending, 'error')).toBe(true);
+    expect(stopStillNeeded(pending, 'conflict')).toBe(false);
+    expect(stopStillNeeded(pending, null)).toBe(false);
   });
 
   it('keeps Stop sharing in reach when a Save got no answer on a previously off share', () => {
@@ -365,6 +375,8 @@ describe('companion prompts (A13, M4)', () => {
   it('archive note shows only for a one-to-one remap in effect naming the member', () => {
     const now = 1_800_000_000_000;
     const valid = makeRemap({ effective_at: now - 1000 });
+    const archiveRemapShareNote = (rows: RecordedRemap[], id: string, name: string, at: number) =>
+      archiveNote({ remaps: () => rows }, id, name, at);
     expect(archiveRemapShareNote([valid], 'wren', 'Wren', now)).toBe(
       'If you share Wren’s remap with friends, that stops. Unarchiving Wren doesn’t start it again.',
     );

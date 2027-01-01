@@ -60,16 +60,21 @@ internal fun ChatLinkEmbeds(text: String, entities: String, chorus: Chorus, mode
             if (local != null) QuoteEmbed(local, model, onOpen = { open(ChorusLinks.linkTo(base, "post", t.id)) }, gone = "Post unavailable")
             else {
                 val dev = chorus.device
-                val remote by produceState<Result<ThreadReply?>?>(
-                    ChatLinkPostCache.get(dev?.accountId, t.id),
-                    t.id, dev?.accountId, dev?.session,
-                ) {
-                    if (value == null && dev != null) {
-                        value = runCatching { PostThreads.load(dev, t.id).root }
-                            .also { ChatLinkPostCache.put(dev.accountId, t.id, it) }
+                // produceState keys restart the producer but retain its previous value.
+                key(dev?.accountId, dev?.session, t.id) {
+                    val remote by produceState(ChatLinkPostCache.get(dev?.accountId, t.id)) {
+                        if (value == null && dev != null) {
+                            value = try {
+                                Result.success(PostThreads.load(dev, t.id).root)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure<ThreadReply?>(e)
+                            }.also { ChatLinkPostCache.put(dev.accountId, t.id, it) }
+                        }
                     }
+                    remote?.let { r -> ThreadQuote(t.id, r.getOrNull(), model, { open(ChorusLinks.linkTo(base, "post", it)) }, gone = "Post unavailable") }
                 }
-                remote?.let { r -> ThreadQuote(t.id, r.getOrNull(), model, { open(ChorusLinks.linkTo(base, "post", it)) }, gone = "Post unavailable") }
             }
         }
         else -> LinkedMessage(linked(t.id), model, nameOf, onJump)
