@@ -97,7 +97,6 @@ pub enum Row {
         /// false = shown only because unselected items are "visible".
         selected: bool,
         /// The time to show, after overrides; `None` = hidden.
-        #[serde(default)]
         at: Option<i64>,
         /// Whether the item this replies to is on stage (else the client hides the reply bar).
         reply_shown: bool,

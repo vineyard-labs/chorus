@@ -866,7 +866,7 @@ pub const STREAM_STOPPED: &str = "sync stream stopped at a refused frame; reconn
 /// A saved row as a record-aware host stores it: the record's id (its key), the format and the
 /// complete record as Rust wrote it.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename = "strict", deny_unknown_fields)]
 struct SavedRowIn {
     id: String,
     record_format: u8,
@@ -1481,7 +1481,7 @@ impl JsonReplica {
     /// `{"can_erase": "<item id>"}`.
     pub fn held_answer(&mut self, question: &str) -> Result<String, String> {
         #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
+        #[serde(rename = "strict", deny_unknown_fields)]
         struct Question {
             #[serde(default)]
             view: bool,

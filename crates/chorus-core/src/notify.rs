@@ -987,10 +987,8 @@ pub enum PartOfDay {
 /// `precision` tells the client how to render it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Displayed {
-    #[serde(default)]
     pub at: Option<i64>,
     pub precision: Precision,
-    #[serde(default)]
     pub part: Option<PartOfDay>,
 }
 

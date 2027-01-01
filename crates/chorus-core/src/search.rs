@@ -34,9 +34,7 @@ pub struct Query {
     #[serde(rename = "in")]
     pub channels: Vec<String>,
     pub has: Vec<String>,
-    #[serde(default)]
     pub before: Option<TimeRef>,
-    #[serde(default)]
     pub after: Option<TimeRef>,
     pub pinned: bool,
 }

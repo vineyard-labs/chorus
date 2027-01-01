@@ -597,19 +597,14 @@ where
 pub struct RemapRow {
     pub id: String,
     pub effective_at: i64,
-    #[serde(default)]
     pub until_at: Option<i64>,
     /// `full`, `partial` or `local`.
     pub scope: String,
-    #[serde(default)]
     pub root_id: Option<String>,
-    #[serde(default)]
     pub maintainer_id: Option<String>,
-    #[serde(default)]
     pub visibility: Option<Value>,
     pub companion_ids: Vec<String>,
     /// Set while the winning `remap.reverse` says `reversed: true` (§4.7).
-    #[serde(default)]
     pub reversed_at: Option<i64>,
     /// The create's HLC: the second key of §4.2's total order.
     pub hlc: Hlc,

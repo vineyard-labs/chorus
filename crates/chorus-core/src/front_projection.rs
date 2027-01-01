@@ -24,9 +24,7 @@ pub struct Current {
 /// It is rebuildable from the original account operations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppendGuard {
-    #[serde(default)]
     pub last_write: Option<(Hlc, String)>,
-    #[serde(default)]
     pub latest_presence_at: Option<i64>,
     pub targets: BTreeSet<String>,
     /// I2 (IDENTITY §8.3): per front, the largest acked presence/control seq from each device in

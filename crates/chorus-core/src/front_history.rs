@@ -22,7 +22,7 @@ use crate::op::{self, Op};
 /// A sparse field patch. Explicit null restores a purpose's legacy default; missing leaves it
 /// unchanged. New fronts still start with explicit defaults (including no notification layers).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename = "strict", deny_unknown_fields)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -43,7 +43,7 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Resu
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename = "strict", deny_unknown_fields)]
 pub struct LayerPatch {
     pub layer_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -610,10 +610,8 @@ pub struct Interval {
     pub is_primary: bool,
     pub position: usize,
     pub start_at: i64,
-    #[serde(default)]
     pub end_at: Option<i64>,
     pub start_switch_id: String,
-    #[serde(default)]
     pub end_switch_id: Option<String>,
     pub start_tz_offset_min: i32,
 }

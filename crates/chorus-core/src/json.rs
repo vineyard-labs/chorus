@@ -3,8 +3,8 @@
 //! `serde_json::Value` is a complete deserializer: for each type it compiles the struct from an array beside the
 //! struct from an object, and a case for every JSON kind. Most of that can only end in an error, and core has some
 //! 200 types. Here a type compiles the one case it can use; the rest (which kind was it, what was expected, an array
-//! of fields in order) is answered by functions that exist once. What is accepted and what an error says are
-//! `serde_json`'s (`tests.rs` compares them).
+//! of fields in order) is answered by functions that exist once. What is accepted is what `serde_json` accepts, and an
+//! error says the same; of several faults in one value, it may name another one first (`tests.rs`).
 
 use serde::de::{self, DeserializeOwned, DeserializeSeed, Error as _, Expected, Unexpected, Visitor};
 use serde_json::{Error, Map, Number, Value, map};
@@ -56,7 +56,7 @@ fn fields(v: Value, name: &str, names: &'static [&'static str], want: &dyn Expec
         Value::Array(a) => names.iter().map(|n| n.to_string()).zip(a).collect(),
         v => return Err(wrong(&v, want)),
     };
-    if STRICT.contains(&name)
+    if name == STRICT
         && let Some(k) = held.keys().find(|k| !names.contains(&k.as_str()))
     {
         return Err(Error::unknown_field(k, names));
@@ -64,16 +64,16 @@ fn fields(v: Value, name: &str, names: &'static [&'static str], want: &dyn Expec
     Ok(Fields { held, listed, names: names.iter(), absent: None })
 }
 
-/// The types with `deny_unknown_fields`: an unknown member is theirs to refuse, and serde refuses it only in the
-/// reader this module does without. `choke_points.rs` holds this to the source. A signed op's body is not here: it
-/// keeps serde's reader (`server_auth`).
-#[doc(hidden)]
-pub const STRICT: &[&str] = &["Definition", "LayerPatch", "ProjectionDigest", "Question", "SavedRowIn"];
+/// The name a type with `deny_unknown_fields` goes by (`#[serde(rename = "strict", deny_unknown_fields)]`): serde
+/// refuses an unknown member only in the reader this module does without, so it is refused here. The type says so
+/// itself: two types may share a Rust name, one strict and one not. `choke_points.rs` holds every type to it. A signed
+/// op's body does without: it keeps serde's reader (`server_auth`).
+const STRICT: &str = "strict";
 
 /// A struct read member by member in the order of its fields. serde's derive makes two readers: a loop over an
 /// object's names, and a straight line over an array. The second is the smaller, and asks for one element
-/// for each field: here it gets the member of that name, or nothing when there is none, which takes the field's
-/// default (an `Option` needs a `#[serde(default)]` for that; `choke_points.rs` looks for one without).
+/// for each field: here it gets the member of that name. An absent one reads as it does from an object: an `Option` is
+/// `None`, and any other field gets nothing, which takes its default or is refused.
 struct Fields {
     held: Map<String, Value>,
     listed: bool,
@@ -104,9 +104,17 @@ impl<'de> de::SeqAccess<'de> for Fields {
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
         match self.next() {
             Some(v) => seed.deserialize(v).map(Some),
+            None if !self.listed && is_option::<T::Value>() => seed.deserialize(Json(Value::Null)).map(Some),
             None => Ok(None),
         }
     }
+}
+
+/// Whether a field's type is an `Option`, which alone may be absent without a default. One read by a function of its own
+/// (`deserialize_with`) has a type serde makes for it, so it takes its default: there absent and null can differ.
+/// The name is a constant, so each field compiles one answer.
+fn is_option<T>() -> bool {
+    std::any::type_name::<T>().starts_with("core::option::Option<")
 }
 
 #[inline(never)]

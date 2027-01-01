@@ -1860,3 +1860,36 @@ fn emoji_valid_name_delegates_to_core_rule() {
     assert!(!emoji_valid_name("two-words"));
     assert!(!emoji_valid_name(&"x".repeat(33)));
 }
+
+/// A saved stage is a client's own object: it holds its channel, and whatever a newer client adds.
+#[test]
+fn a_stage_plan_takes_what_both_clients_send() {
+    use serde_json::json;
+    let items = r#"[{"id":"a","authors":["m"],"at":1,"reply_to":null},{"id":"b","authors":["n"],"at":2,"reply_to":"a"},
+        {"id":"c","authors":["n"],"at":3,"reply_to":"a"}]"#;
+    let plan = |definition: Value| stage_plan(items, &definition.to_string());
+    // Android's StagePlan.definition for a stage not saved yet: every key, and an empty channel
+    let android = json!({"channel_id": "", "selected": ["a", "c"], "unselected": "context", "only_members": null,
+        "reply_depth": null, "redact_names": false, "fake_names": {"m": {"label": "B", "color": null}},
+        "time": {"mode": "real"}, "blackout": {"a": [[0, 2]]},
+        "render": {"style": "chorus", "theme": "auto", "width": "phone", "blur_avatars": false, "hide_counts": false}});
+    // what core answered before json::from_value
+    let drawn = json!({"rows": [
+        {"kind": "item", "id": "a", "selected": true, "at": 1, "reply_shown": false, "blackout": [[0, 2]]},
+        {"kind": "context", "ids": ["b"], "count": 1},
+        {"kind": "item", "id": "c", "selected": true, "at": 3, "reply_shown": true}],
+        "names": {"m": {"label": "B", "color": null}}});
+    assert_eq!(serde_json::from_str::<Value>(&plan(android.clone()).unwrap()).unwrap(), drawn);
+    // the web's Stage.svelte opening one it saved: the channel's id, and no keys it left out
+    let web = json!({"selected": ["a", "c"], "unselected": "context", "only_members": null, "redact_names": false,
+        "fake_names": {"m": {"label": "B"}}, "time": {"mode": "real"}, "blackout": {"a": [[0, 2]]},
+        "render": {"style": "chorus"}, "channel_id": "0192f8c2-0000-7000-8000-0000000000c1"});
+    assert_eq!(serde_json::from_str::<Value>(&plan(web).unwrap()).unwrap(), drawn);
+    let mut newer = android;
+    newer["made_by_a_newer_client"] = json!({"any": ["thing"]});
+    assert_eq!(serde_json::from_str::<Value>(&plan(newer).unwrap()).unwrap(), drawn);
+    assert_eq!(stage_plan("[]", r#"{"channel_id":"general"}"#).unwrap(), r#"{"rows":[],"names":{}}"#);
+    // a front's definition, of the same Rust name, still refuses what it does not know
+    let front = crate::json::from_value::<crate::front_history::Definition>(json!({"name": "n", "channel_id": ""}));
+    assert!(front.unwrap_err().to_string().starts_with("unknown field `channel_id`"));
+}
