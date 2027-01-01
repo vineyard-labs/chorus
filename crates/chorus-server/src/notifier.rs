@@ -586,7 +586,15 @@ pub(crate) fn ceiling_for(
     account: &str,
     follow: &Follow,
 ) -> anyhow::Result<(Ceiling, BTreeSet<String>)> {
-    let default = default_ceiling(conn, account)?;
+    ceiling_with_default(conn, account, follow, &default_ceiling(conn, account)?)
+}
+
+pub(crate) fn ceiling_with_default(
+    conn: &Connection,
+    account: &str,
+    follow: &Follow,
+    default: &Value,
+) -> anyhow::Result<(Ceiling, BTreeSet<String>)> {
     let mut st = conn.prepare_cached(
         "SELECT b.id, b.ceiling FROM bucket b JOIN bucket_assignment a ON a.bucket_id = b.id
          WHERE b.account_id = ?1 AND a.follower_account_id = ?2 AND a.is_present = 1 AND b.deleted_at IS NULL",
@@ -596,7 +604,7 @@ pub(crate) fn ceiling_for(
     let ceilings: Vec<Value> = rows.iter().map(|(_, c)| serde_json::from_str(c).unwrap_or(json!({}))).collect();
     let refs: Vec<&Value> = ceilings.iter().collect();
     let buckets = rows.into_iter().map(|(id, _)| id).collect();
-    Ok((notify::effective_ceiling(&default, &refs, &follow.ceiling), buckets))
+    Ok((notify::effective_ceiling(default, &refs, &follow.ceiling), buckets))
 }
 
 pub(crate) fn policies(conn: &Connection, account: &str) -> anyhow::Result<BTreeMap<String, MemberPolicy>> {

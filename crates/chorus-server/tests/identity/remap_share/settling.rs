@@ -306,33 +306,7 @@ fn cards_search_and_reactions_follow_release_and_stop() {
     let w = ready("read_cards");
     let c = &w.conn;
     make_account(c, &uid(90), "outside");
-    access::scope::grant(c, &w.acct, &format!("space:{}", w.space)).unwrap();
-    access::scope::grant(c, &w.bob, &format!("space:{}", w.space)).unwrap();
-    for (n, kind, body) in [
-        (710, "channel.create", json!({"space_id":w.space,"kind":"text","name":"general"})),
-        (711, "message.send", json!({"channel_id":uid(710),"authors":[w.kit],"text":"hello","entities":[]})),
-    ] {
-        let mut op = mk_op(&w.s1, n, kind, 1, Some(&uid(n)), 0, body);
-        op.scope = format!("space:{}", w.space);
-        push(c, &w.s1, op, T, false);
-    }
-    let post = json!({"text":"garden","authors":[w.kit],"visibility":{"mode":"server"}});
-    push(c, &w.s1, mk_op(&w.s1, 712, "post.create", 1, Some(&uid(712)), 0, post), T, false);
-    c.execute(
-        "UPDATE member SET display_name='Wren',color='#abcdef',avatar_blob='avatar',sigils=json_array('W') WHERE id=?1",
-        [&w.kit],
-    )
-    .unwrap();
-    c.execute("UPDATE member SET display_name='Ember' WHERE id=?1", [&w.kb]).unwrap();
-    c.execute("UPDATE member SET visibility=?1 WHERE id=?2", params![json!({"mode":"private"}).to_string(), w.kc])
-        .unwrap();
-    c.execute("INSERT INTO reaction(target_type,target_id,emoji,member_id,added_hlc) VALUES ('post',?1,'A',?2,'1'),('post',?1,'B',?3,'1')",params![uid(712),w.kit,w.kc]).unwrap();
-    c.execute("INSERT INTO post(id,account_id,occurred_at) VALUES (?1,?2,1)", params![uid(713), w.bob]).unwrap();
-    c.execute(
-        "INSERT INTO reaction(target_type,target_id,emoji,member_id,added_hlc) VALUES ('post',?1,'A',?2,'1')",
-        params![uid(713), w.kit],
-    )
-    .unwrap();
+    seed_cards(&w);
     let read = |v: &str| {
         let chat = access::redact::message_author_cards(c, v, &uid(711)).unwrap();
         let post = posts::one(c, v, &uid(712)).unwrap().unwrap();
@@ -395,24 +369,7 @@ fn follower_labels_preserve_recorded_history_stats_and_order() {
     let w = ready("read_fronts");
     let c = &w.conn;
     c.execute("UPDATE member SET display_name='Ember' WHERE id=?1", [&w.kb]).unwrap();
-    let ceiling = json!({"fronts":[uid(81)],"share_history":true,"share_stats":true});
-    c.execute("UPDATE follow SET ceiling=?1 WHERE follower_account_id=?2", params![ceiling.to_string(), w.bob])
-        .unwrap();
-    let entry = |id: &str, name: &str| json!({"t":"subject","subject_type":"member","subject_id":id,"level":"front","is_primary":true,"name":name,"color":"red","glyph":"W","avatar_blob":"avatar","state":{"tags":["quiet"]}});
-    let mut entries = json!([entry(&w.kit,"Wren"),entry(&w.kit,"Group"),entry(&w.kit,"State"),{"t":"someone","level":"front","name":"Someone"}]);
-    entries[1]["subject_type"] = json!("group");
-    entries[2]["subject_type"] = json!("state");
-    for id in [String::new(), uid(81)] {
-        c.execute("INSERT OR REPLACE INTO follower_front_view(follower_account_id,target_account_id,front_id,entries,displayed_since,revealed_at) VALUES (?1,?2,?3,?4,123,456)",params![w.bob,w.acct,id,entries.to_string()]).unwrap();
-    }
-    let day = 86_400_000;
-    let today = T - T.rem_euclid(day);
-    for (i, (id, name)) in
-        [(&w.kit, "Wren"), (&w.kb, "Ember"), (&w.kit, "Mixed"), (&w.kc, "Mixed")].into_iter().enumerate()
-    {
-        let at = today - (4 - i as i64) * day;
-        c.execute("INSERT INTO follower_front_log(follower_account_id,target_account_id,revealed_at,displayed,entries) VALUES (?1,?2,?3,?4,?5)",params![w.bob,w.acct,at,json!({"at":at,"precision":"exact","part":null}).to_string(),json!([entry(id,name)]).to_string()]).unwrap();
-    }
+    seed_fronts(&w, &w.bob);
     let read = || chorus_server::notifier::follower_view_at(c, &w.bob, &w.acct, T).unwrap().unwrap();
     let before = read();
     assert_eq!(before["history"].as_array().unwrap().len(), 3);
@@ -454,3 +411,59 @@ fn follower_labels_preserve_recorded_history_stats_and_order() {
 }
 
 mod delivery;
+
+fn seed_cards(w: &World) {
+    use chorus_server::access;
+    let c = &w.conn;
+    access::scope::grant(c, &w.acct, &format!("space:{}", w.space)).unwrap();
+    access::scope::grant(c, &w.bob, &format!("space:{}", w.space)).unwrap();
+    for (n, kind, body) in [
+        (710, "channel.create", json!({"space_id":w.space,"kind":"text","name":"general"})),
+        (711, "message.send", json!({"channel_id":uid(710),"authors":[w.kit],"text":"hello","entities":[]})),
+    ] {
+        let mut op = mk_op(&w.s1, n, kind, 1, Some(&uid(n)), 0, body);
+        op.scope = format!("space:{}", w.space);
+        push(c, &w.s1, op, T, false);
+    }
+    let post = json!({"text":"garden","authors":[w.kit],"visibility":{"mode":"server"}});
+    push(c, &w.s1, mk_op(&w.s1, 712, "post.create", 1, Some(&uid(712)), 0, post), T, false);
+    c.execute(
+        "UPDATE member SET display_name='Wren',color='#abcdef',avatar_blob='avatar',sigils=json_array('W') WHERE id=?1",
+        [&w.kit],
+    )
+    .unwrap();
+    c.execute("UPDATE member SET display_name='Ember' WHERE id=?1", [&w.kb]).unwrap();
+    c.execute("UPDATE member SET visibility=?1 WHERE id=?2", params![json!({"mode":"private"}).to_string(), w.kc])
+        .unwrap();
+    c.execute("INSERT INTO reaction(target_type,target_id,emoji,member_id,added_hlc) VALUES ('post',?1,'A',?2,'1'),('post',?1,'B',?3,'1')",params![uid(712),w.kit,w.kc]).unwrap();
+    c.execute("INSERT INTO post(id,account_id,occurred_at) VALUES (?1,?2,1)", params![uid(713), w.bob]).unwrap();
+    c.execute(
+        "INSERT INTO reaction(target_type,target_id,emoji,member_id,added_hlc) VALUES ('post',?1,'A',?2,'1')",
+        params![uid(713), w.kit],
+    )
+    .unwrap();
+}
+
+fn seed_fronts(w: &World, reader: &str) {
+    let c = &w.conn;
+    let ceiling = json!({"fronts":[uid(81)],"share_history":true,"share_stats":true});
+    c.execute("UPDATE follow SET ceiling=?1 WHERE follower_account_id=?2", params![ceiling.to_string(), reader])
+        .unwrap();
+    let entry = |id: &str, name: &str| json!({"t":"subject","subject_type":"member","subject_id":id,"level":"front","is_primary":true,"name":name,"color":"red","glyph":"W","avatar_blob":"avatar","state":{"tags":["quiet"]}});
+    let mut entries = json!([entry(&w.kit,"Wren"),entry(&w.kit,"Group"),entry(&w.kit,"State"),{"t":"someone","level":"front","name":"Someone"}]);
+    entries[1]["subject_type"] = json!("group");
+    entries[2]["subject_type"] = json!("state");
+    for id in [String::new(), uid(81)] {
+        c.execute("INSERT OR REPLACE INTO follower_front_view(follower_account_id,target_account_id,front_id,entries,displayed_since,revealed_at) VALUES (?1,?2,?3,?4,123,456)",params![reader,w.acct,id,entries.to_string()]).unwrap();
+    }
+    let day = 86_400_000;
+    let today = T - T.rem_euclid(day);
+    for (i, (id, name)) in
+        [(&w.kit, "Wren"), (&w.kb, "Ember"), (&w.kit, "Mixed"), (&w.kc, "Mixed")].into_iter().enumerate()
+    {
+        let at = today - (4 - i as i64) * day;
+        c.execute("INSERT INTO follower_front_log(follower_account_id,target_account_id,revealed_at,displayed,entries) VALUES (?1,?2,?3,?4,?5)",params![reader,w.acct,at,json!({"at":at,"precision":"exact","part":null}).to_string(),json!([entry(id,name)]).to_string()]).unwrap();
+    }
+}
+
+mod proof;

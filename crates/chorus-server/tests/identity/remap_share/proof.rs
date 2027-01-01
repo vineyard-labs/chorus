@@ -1,0 +1,316 @@
+use super::*;
+use chorus_server::{access, api_data::Principal, notifier, posts, space_fronts};
+
+fn surfaces(w: &World, reader: &str) -> Vec<String> {
+    let c = &w.conn;
+    let search = posts::PostSearch { q: "garden".into(), ..Default::default() };
+    [
+        json!(access::redact::message_author_cards(c, reader, &uid(711)).unwrap()),
+        access::redact::authors(c, reader, &w.space).unwrap(),
+        posts::one(c, reader, &uid(712)).unwrap().unwrap(),
+        posts::list(c, reader, &posts::PostQuery::default()).unwrap(),
+        posts::search(c, &Principal::owner(reader), &search).unwrap(),
+        posts::activity(c, reader, None, 20).unwrap(),
+        json!(notifier::follower_view_at(c, reader, &w.acct, T).unwrap()),
+        space_fronts::list(c, reader, &w.space).unwrap(),
+        notifier::list(c, reader, 20).unwrap(),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect()
+}
+
+#[test]
+fn every_read_matches_its_own_unshared_bytes() {
+    let _on = share::enable_for_test();
+    let w = ready("surface_matrix");
+    let c = &w.conn;
+    seed_cards(&w);
+    // The outsider can actually read the same content, including whole-day history and stats.
+    let outsider = uid(70);
+    for reader in [&w.bob, &outsider] {
+        seed_fronts(&w, reader);
+    }
+    c.execute(
+        "INSERT INTO space_member(space_id,account_id,joined_hlc) VALUES (?1,?2,'1')",
+        params![w.space, outsider],
+    )
+    .unwrap();
+    access::scope::grant(c, &outsider, &format!("space:{}", w.space)).unwrap();
+    c.execute("UPDATE space_sharing SET fronts=1", []).unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO space_front_view(space_id,account_id,entries)
+        SELECT ?1,target_account_id,entries FROM follower_front_view WHERE follower_account_id=?2 AND front_id=''",
+        params![w.space, w.bob],
+    )
+    .unwrap();
+    c.execute("INSERT INTO bucket(id,account_id) VALUES (?1,?2)", params![uid(80), w.acct]).unwrap();
+    c.execute(
+        "INSERT INTO bucket_assignment(bucket_id,follower_account_id,added_hlc) VALUES (?1,?2,'1')",
+        params![uid(80), w.bob],
+    )
+    .unwrap();
+    for (n, reader, follow) in [(800, &w.bob, 4), (801, &outsider, 71)] {
+        let q = json!({"target_account_id":w.acct,"follow_id":uid(follow),"view":[],"names":{},
+          "diff_arrived":[],"diff_left":[],"occurred_at":T,"tz_offset_min":0,"notify":"default",
+          "draws":{"delay":0,"extra":0,"late":0,"jitter":0},"state":"held","text":"Wren is fronting"});
+        c.execute("INSERT INTO notification(id,recipient_account_id,kind,payload,created_at,due_at,delivered_at) VALUES(?1,?2,'switch',?3,?4,?4,?4)",params![uid(n),reader,q.to_string(),T]).unwrap();
+    }
+    let all = || [&w.acct, &outsider, &w.bob].map(|reader| surfaces(&w, reader));
+    let plain = all();
+    for reader in [1, 2] {
+        for index in [0, 1, 2, 3, 4, 6, 7, 8] {
+            assert!(plain[reader][index].contains("Wren"), "{reader} {index}: {}", plain[reader][index]);
+        }
+    }
+    let item = share::list(c, &w.acct, T).unwrap().items.remove(0);
+    share::put(c, &w.acct, &uid(100), Some(&item.expect), &json!({"mode":"buckets","bucket_ids":[uid(80)]}), T)
+        .unwrap();
+    let due = group(&w).1;
+    share::minute_pass(c, due - 1).unwrap();
+    assert_eq!(all(), plain);
+    share::minute_pass(c, due).unwrap();
+    let released = all();
+    assert_eq!(released[..2], plain[..2]);
+    for index in 0..8 {
+        assert_ne!(released[2][index], plain[2][index], "route {index}");
+        assert!(released[2][index].contains("Ember"));
+    }
+    assert_eq!(released[2][8], plain[2][8]); // already delivered
+    {
+        let _off = share::disable_for_test();
+        assert_eq!(all(), plain);
+    }
+    assert_eq!(all(), released);
+    {
+        let _off = share::disable_for_test();
+        share::stop(c, &w.acct, &uid(100), due + 1).unwrap();
+    }
+    assert_eq!(all(), plain);
+}
+
+// Compare the queue by source time. Queue ids and draws are local to each
+// database, so use fixed delay ranges and identify digest parents by time.
+fn trace(w: &World) -> Vec<String> {
+    w.conn
+        .prepare(
+            "SELECT json_array(n.created_at,n.due_at,n.delivered_at,n.cancelled_at,
+        parent.created_at,json_extract(n.payload,'$.state'),json_extract(n.payload,'$.text'))
+        FROM notification n LEFT JOIN notification parent ON parent.id=n.collapsed_into
+        WHERE n.kind='switch' AND n.recipient_account_id=?1 ORDER BY n.created_at,n.rowid",
+        )
+        .unwrap()
+        .query_map([&w.bob], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
+    use crate::identity_held::switch_op;
+    let _on = share::enable_for_test();
+    const HOUR: i64 = 3_600_000;
+    let day = T - T.rem_euclid(24 * HOUR) + 24 * HOUR;
+    for seed in [11_u64, 37, 93] {
+        let mut rng = seed;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            rng >> 32
+        };
+        let plain = ready("plain_history");
+        let shared = ready("shared_history");
+        let twins = [&plain, &shared];
+        for w in twins {
+            let c = &w.conn;
+            c.execute("UPDATE member SET display_name='Wren' WHERE id=?1", [&w.kit]).unwrap();
+            c.execute("UPDATE member SET display_name='Ember' WHERE id=?1", [&w.kb]).unwrap();
+            c.execute(
+                "UPDATE follow SET ceiling=?1,prefs=?2 WHERE follower_account_id=?3",
+                params![
+                    json!({"delay":{"min_s":10,"max_s":10},"max_per_day":1}).to_string(),
+                    json!({"quiet_hours":{"from":"23:00","to":"08:00"},"tz_offset_min":0}).to_string(),
+                    w.bob
+                ],
+            )
+            .unwrap();
+            c.execute("UPDATE space_sharing SET fronts=1", []).unwrap();
+        }
+        let view = |w: &World| {
+            json!([
+                notifier::follower_view_at(&w.conn, &w.bob, &w.acct, day).unwrap(),
+                space_fronts::list(&w.conn, &w.bob, &w.space).unwrap()
+            ])
+        };
+        let compare = || {
+            let a = trace(&plain);
+            let b = trace(&shared);
+            assert_eq!(a, b.iter().map(|s| s.replace("Ember", "Wren")).collect::<Vec<_>>(), "seed {seed}");
+        };
+        let mut at = day + 7 * HOUR;
+        let mut active = false;
+        for i in 0..18 {
+            let mut before = view(&shared);
+            if i == 0 || i == 12 {
+                save(&shared, at);
+                assert_eq!(view(&shared), before);
+            }
+            if i == 9 {
+                share::stop(&shared.conn, &shared.acct, &uid(100), at).unwrap();
+                active = false;
+                before = view(&shared);
+                assert_eq!(before, view(&plain));
+            }
+            let choice = if i == 0 { 0 } else { next() % 3 };
+            for w in twins {
+                let id = [&w.kit, &w.rin, &w.kc][choice as usize];
+                let n = ((at - T) / 1000 + 100) as u64;
+                push(&w.conn, &w.s1, switch_op(&w.s1, n, id, at), at, false);
+            }
+            compare();
+            assert_eq!(view(&shared), before);
+            for delta in [14_999, 15_000, 24_999, 25_000] {
+                let previous = view(&shared);
+                for w in twins {
+                    w.deliver(at + delta);
+                }
+                compare();
+                let after = view(&shared);
+                if delta != 15_000 {
+                    assert_eq!(after[1], previous[1]);
+                }
+                if delta != 25_000 {
+                    assert_eq!(after[0], previous[0]);
+                }
+                if !active {
+                    assert_eq!(after, view(&plain));
+                }
+            }
+            if i == 0 || i == 12 {
+                let due = group(&shared).1;
+                let waiting = view(&shared);
+                share::minute_pass(&shared.conn, due - 1).unwrap();
+                assert_eq!(view(&shared), waiting);
+                share::minute_pass(&shared.conn, due).unwrap();
+                active = true;
+                assert_eq!(flags(&shared), Some((true, true)));
+                if i == 0 {
+                    assert!(waiting.to_string().contains("Wren"));
+                    assert!(view(&shared).to_string().contains("Ember"));
+                    assert!(trace(&shared).join("").contains("held"));
+                }
+                at = due;
+            }
+            if i == 0 {
+                at = day + 8 * HOUR;
+                for w in twins {
+                    w.deliver(at);
+                }
+                compare();
+                assert!(trace(&shared).join("").contains("Ember"));
+            }
+            at += (30 + (next() % 300) as i64) * 1000;
+        }
+        assert!(trace(&shared).join("").contains("digest"));
+        for w in twins {
+            w.deliver(day + 21 * HOUR);
+            let inbox = notifier::list(&w.conn, &w.bob, 100).unwrap();
+            assert_eq!(inbox["items"].as_array().unwrap().len(), 2);
+            let folded: i64 = w
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM notification WHERE recipient_account_id=?1 AND collapsed_into IS NOT NULL",
+                    [&w.bob],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(folded > 1);
+        }
+        compare();
+    }
+}
+
+#[test]
+fn remap_share_read_settle_and_ingest_budgets() {
+    use std::time::{Duration, Instant};
+    let _on = share::enable_for_test();
+    let w = ready("share_cost");
+    let c = &w.conn;
+    seed_cards(&w);
+    let tx = c.unchecked_transaction().unwrap();
+    for n in 0..298 {
+        let reader = uid(2000 + n);
+        make_account(&tx, &reader, &format!("reader{n}"));
+        tx.execute(
+            "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
+            VALUES (?1,?2,?3,'active','{}','{}',0)",
+            params![uid(3000 + n), reader, w.acct],
+        )
+        .unwrap();
+    }
+    for n in 1000..1100 {
+        let body = json!({"text":"garden","authors":[w.kit,w.rin],"visibility":{"mode":"server"}});
+        push(&tx, &w.s1, mk_op(&w.s1, n, "post.create", 1, Some(&uid(n)), 0, body), T, false);
+    }
+    tx.commit().unwrap();
+    save(&w, T);
+    let due = group(&w).1;
+    assert_eq!(group(&w), (300, due, None));
+    let start = Instant::now();
+    share::minute_pass(c, due).unwrap();
+    let settle = start.elapsed();
+    assert_eq!(group(&w), (300, due, Some(due)));
+    let start = Instant::now();
+    let page = posts::list(c, &w.bob, &posts::PostQuery { limit: Some(100), ..Default::default() }).unwrap();
+    let posts = start.elapsed();
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert!(items.iter().all(|p| p["author_cards"][0]["name"] == "Ember" && p["author_cards"][1]["name"] == "Rin"));
+    let start = Instant::now();
+    let cards = access::redact::authors(c, &w.bob, &w.space).unwrap();
+    let authors = start.elapsed();
+    assert!(cards["members"].as_array().unwrap().iter().any(|m| m["name"] == "Ember"));
+    let ops: Vec<_> = (5000..7000)
+        .map(|n| {
+            let mut op = mk_op(
+                &w.s1,
+                n,
+                "read.mark",
+                1,
+                None,
+                0,
+                json!({"channel_id":uid(710),"message_id":uid(711),"message_at":T,"reader_member_id":""}),
+            );
+            op.scope = format!("space:{}", w.space);
+            op
+        })
+        .collect();
+    let start = Instant::now();
+    for chunk in ops.chunks(100) {
+        let tx = c.unchecked_transaction().unwrap();
+        for op in chunk {
+            push(&tx, &w.s1, op.clone(), op.device_at, false);
+        }
+        tx.commit().unwrap();
+    }
+    let rate = ops.len() as f64 / start.elapsed().as_secs_f64();
+    println!("share: 100 posts {posts:?}, authors {authors:?}, 300 readers {settle:?}, read.mark {rate:.0} ops/s");
+    // SPEC §9 sets the ingestion floor. Use its first-screen allowance as
+    // a local ceiling for each read, and the minute worker interval for settlement.
+    assert!(posts <= Duration::from_millis(150));
+    assert!(authors <= Duration::from_millis(150));
+    assert!(settle < Duration::from_secs(60));
+    assert!(rate >= 2000.);
+}
+
+// The throughput floor alone would miss a cheap extra query on every op.
+#[test]
+fn ordinary_ops_return_after_the_kind_check() {
+    let source = include_str!("../../../src/remap/share.rs");
+    let body = source.split_once("pub(crate) fn on_op(").unwrap().1.split_once('{').unwrap().1;
+    let prefix = body.split_once('}').unwrap().0;
+    assert_eq!(
+        prefix.split_whitespace().collect::<String>(),
+        r#"letkind=o.kind.as_str();if!matches!(kind,"member.archive"|"member.delete"|"remap.reverse"){returnOk(());"#
+    );
+}
