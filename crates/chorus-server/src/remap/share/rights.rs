@@ -75,10 +75,11 @@ impl<'a> Snapshot<'a> {
                 name = profiles::shown_name(row.get(2)?, row.get(3)?).unwrap_or_default();
             }
         }
-        let default = notify::effective_ceiling(&notifier::default_ceiling(conn, owner)?, &[], &json!({}));
+        let base = notifier::default_ceiling(conn, owner)?;
+        let default = notify::effective_ceiling(&base, &[], &json!({}));
         let mut paths = BTreeMap::<String, Paths>::new();
         for follow in notifier::active_follows_for(conn, owner, reader)? {
-            let path = notifier::ceiling_for(conn, owner, &follow)?;
+            let path = notifier::ceiling_with_default(conn, owner, &follow, &base)?;
             paths.entry(follow.follower).or_default().follows.push(path);
         }
         for (id, delay) in space_fronts::sharing_readers(conn, owner, reader)? {
