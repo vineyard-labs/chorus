@@ -122,6 +122,16 @@ describe('opened', () => {
     expect(body).not.toContain('<textarea');
   });
 
+  it('is headed as its row: by the space\'s name where it is the only chat there', () => {
+    const club = (chats: Record<string, string>): LostChats => ({
+      ...gone(), since: Object.fromEntries(Object.keys(chats).map((id) => [id, SINCE])),
+      rows: { channel: Object.fromEntries(Object.entries(chats).map(([id, name]) => [id, channel(name, { space_id: 'club' })])), space: { club: row({ kind: 'shared', name: 'Club' }) } } as never,
+    });
+    const head = (view: LostChats) => /<h1[^>]*>([^<]*)<\/h1>/.exec(room(draw(account(true), view, 'den')))![1];
+    expect(head(club({ den: 'general' }))).toBe('Club');
+    expect(head(club({ den: 'general', art: 'art' }))).toBe('# general');
+  });
+
   it('one this device cannot name says so too, and no other chat opens in its place', () => {
     const body = draw(account(true), { ...gone(), rows: none.rows }, 'den');
     expect(room(body)).toMatch(/<h1[^>]*>Chat<\/h1>/);

@@ -132,7 +132,10 @@
   const lostTitle = $derived.by(() => {
     const home = spaces(listed).find((s) => s.id === lostChat?.space_id);
     const name = !lostChat ? 'Chat' : lostPrivate ? (lostHere?.back ? 'Chat' : 'Private chat') : lostChat.kind === 'thread' ? 'Thread'
-      : home?.kind === 'dm' ? spaceTitle(home, directory.get(home.id), sync.accountId) : lostChat.name ?? '';
+      : home?.kind === 'dm' ? spaceTitle(home, directory.get(home.id), sync.accountId)
+      // as its row in the list says: the space's only chat carries the space's name
+      : home?.kind === 'shared' && channels(listed).filter((c) => c.space_id === home.id && !c.archived && c.kind !== 'thread').length <= 1 ? home.name
+      : lostChat.name ?? '';
     return formatHeadTitle(lostPrivate, lostChat, home?.kind, name);
   });
   function unlist(id: string) {
