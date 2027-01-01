@@ -272,11 +272,11 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
                                 chorus.create("member.unarchive", id, JSONObject(), expectedEditorOwner = owner); editor.finish(); onDone()
                             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message }
                         } else actions.launch {
-                            archiveShareNote = try {
-                                RemapShare.archiveRemapShareNote(chorus.remapContext().history, id, shown, System.currentTimeMillis())
-                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                            catch (e: Exception) { error = e.message ?: e.toString(); null }
-                            confirmArchive = true
+                            error = null
+                            RemapShare.beforeArchive({ chorus.remapContext().history }, id, shown, failed = { error = it }) {
+                                archiveShareNote = it
+                                confirmArchive = true
+                            }
                         }
                     }.padding(vertical = 12.dp))
             }

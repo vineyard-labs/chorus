@@ -2,6 +2,7 @@ package garden.vayne.chorus.data
 
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -206,5 +207,27 @@ class RemapShareTest {
         assertFalse(RemapShare.isOneToOnePreviewJson(preview(past = "keep")))
         assertFalse(RemapShare.isOneToOnePreviewJson(preview(mode = "merged")))
         assertFalse(RemapShare.isOneToOnePreviewJson(preview(to = listOf("ember", "ash"))))
+    }
+
+    @Test
+    fun archivingDoesNotAskWhenTheRemapsCannotBeRead() = runBlocking {
+        val remap = JSONObject("""{"reversed":false,"effective_at":1,"until_at":null,
+            "entries":[{"mode":"replaced","past":"heirs","from":["rook"],"to":["vale"]}]}""")
+        suspend fun press(id: String, remaps: suspend () -> List<JSONObject>): List<String> {
+            val said = mutableListOf<String>()
+            RemapShare.beforeArchive(remaps, id, "Rook", failed = { said += "failed: $it" }) { said += "asks: $it" }
+            return said
+        }
+        assertEquals(listOf("asks: " + RemapShare.archiveShareNote("Rook")), press("rook") { listOf(remap) })
+        assertEquals(listOf("asks: null"), press("kai") { listOf(remap) })
+        assertEquals(listOf("failed: the log is locked"), press("rook") { throw IllegalStateException("the log is locked") })
+        assertEquals("one without words still says something", listOf("failed: java.io.IOException"), press("rook") { throw IOException() })
+        // the editor left meanwhile: neither
+        assertTrue(runCatching { press("rook") { throw CancellationException() } }.exceptionOrNull() is CancellationException)
+        // and the editor has no other way to the question
+        val editor = File("src/main/kotlin/garden/vayne/chorus/ui/MemberEditor.kt").readText()
+        val asking = editor.substringAfter("RemapShare.beforeArchive(").substringBefore("}.padding")
+        assertTrue("confirmArchive = true" in asking)
+        assertEquals(2, editor.split("confirmArchive = true").size)
     }
 }

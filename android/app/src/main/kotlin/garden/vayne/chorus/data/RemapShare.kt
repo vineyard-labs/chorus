@@ -143,6 +143,25 @@ object RemapShare {
         return if (hit) archiveShareNote(name) else null
     }
 
+    /** Archiving [name] asks first, with the sharing note where it applies. When this device's remaps can't be read
+     * nobody can say whether sharing stops, so it says what went wrong ([failed]) and does not [ask]. */
+    suspend fun beforeArchive(
+        remaps: suspend () -> List<JSONObject>,
+        memberId: String,
+        name: String,
+        failed: (String) -> Unit,
+        ask: (note: String?) -> Unit,
+    ) {
+        val note = try {
+            archiveRemapShareNote(remaps(), memberId, name)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return failed(e.message ?: e.toString())
+        }
+        ask(note)
+    }
+
     /** A13: preview note only for a settled one-to-one remap with no end date and past=heirs. */
     internal fun isOneToOnePreview(preview: RemapPreview): Boolean = isOneToOnePreviewJson(preview.result)
 
