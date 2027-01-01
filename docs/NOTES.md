@@ -1391,3 +1391,12 @@ that later time, and may ping though it was silent. Left for the simpler model.
 Use `bucket.set` to create a bucket in a fixture. Ingest can store an unknown `bucket.create` op
 without projecting a bucket, so a test that only purges it can pass without exercising a real audience.
 Removing one of two buckets must clear the share during purge. The minute pass accepts a surviving bucket.
+
+## Remap sharing: a write without an answer (I3x, 2027-01-01)
+
+- A PUT nobody answered may still arrive. An "off" read with the same `expect` does not rule it out; only an answered
+  Stop or another revision does. Both clients keep such writes in one holder per Remap page (web `RemapSharePage` in
+  `remap-share-page.svelte.ts`, Android `data/RemapSharePage.kt`), not in the sheet, which is closed and reopened.
+- A list read while a write starts or ends is older than that write's answer: it is asked for again, never applied.
+- What the server says about a remap's sharing is from before a change that is still in the outbox. `remaps()` in core says
+  `pending: true` for a remap whose create, companion or reversal is not taken yet; the page asks again when that goes.

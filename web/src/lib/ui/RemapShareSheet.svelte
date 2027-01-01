@@ -1,134 +1,56 @@
 <script lang="ts">
   // "Share this remap" sheet (I3x A13, M5): exact five explanation lines, one audience choice
   // (sent as a list for buckets), Save / Stop sharing, and explicit offline / no-answer states.
+  // What it knows lives in the page's RemapSharePage, so closing and reopening loses nothing.
   import { untrack } from 'svelte';
   import type { BucketRow } from '../data';
   import { audienceLabel, type Audience } from '../profile-audience';
-  import {
-    deleteRemapSharing,
-    fetchRemapSharing,
-    putRemapSharing,
-    readersNoneNote,
-    SHARE_COPY,
-    shareFiveLines,
-    stopBody,
-    stopStillNeeded,
-    type ShareApiDeps,
-    type ShareItem,
-  } from '../remap-share';
+  import { readersNoneNote, SHARE_COPY, shareFiveLines } from '../remap-share';
+  import type { RemapSharePage, ShareNames } from '../remap-share-page.svelte';
   import AudienceMenuSheet from './AudienceMenuSheet.svelte';
+  import RemapShareNotice from './RemapShareNotice.svelte';
+  import RemapShareStop from './RemapShareStop.svelte';
   import Sheet from './Sheet.svelte';
   import Button from './kit/Button.svelte';
-  import ConfirmSheet from './kit/ConfirmSheet.svelte';
   import FormCard from './kit/FormCard.svelte';
   import FormNote from './kit/FormNote.svelte';
   import ValueRow from './kit/ValueRow.svelte';
 
-  export type ShareSheetNotice = {
-    kind: 'offline' | 'no_answer' | 'conflict' | 'error';
-    message: string;
-  };
-
-  let {
-    remapId,
-    fromName,
-    toName,
-    item,
-    buckets,
-    apiDeps,
-    initialError = null,
-    initialSaved = false,
-    onupdated,
-    onclose,
-  }: {
+  let { page, remapId, names, buckets, ontoast, onclose }: {
+    page: RemapSharePage;
     remapId: string;
-    fromName: string;
-    toName: string;
-    item: ShareItem;
+    names: ShareNames;
     buckets: BucketRow[];
-    apiDeps?: ShareApiDeps;
-    initialError?: ShareSheetNotice | null;
-    initialSaved?: boolean;
-    onupdated: (updated: ShareItem, toast?: string) => void;
+    ontoast: (text: string) => void;
     onclose: () => void;
   } = $props();
 
-  let current = $state<ShareItem>(untrack(() => item));
-  let audience = $state<Audience>(
-    untrack(() => (item.audience && item.audience.mode !== 'private' ? item.audience : { mode: 'friends' })),
-  );
+  const item = $derived(page.item(remapId));
+  const shared = (): Audience | null => (item?.audience && item.audience.mode !== 'private' ? item.audience : null);
+  let audience = $state<Audience>(untrack(() => shared() ?? { mode: 'friends' }));
   let picking = $state(false);
   let confirmStop = $state(false);
-  let busy = $state<'save' | 'stop' | 'check' | null>(null);
-  let notice = $state<ShareSheetNotice | null>(untrack(() => initialError));
-  let uncertain = $state(untrack(() => initialError?.kind === 'no_answer'));
-  function report(error: ShareSheetNotice | null) {
-    uncertain = stopStillNeeded(uncertain, error?.kind ?? null);
-    notice = error;
-  }
-  let saved = $state(untrack(() => initialSaved));
+  let saved = $state(false);
 
+  const busy = $derived(page.busy(remapId));
+  const canSave = $derived(page.canSave(remapId));
   const bucketNames = $derived(new Map(buckets.map((b) => [b.id, b.name])));
-  const lines = $derived(shareFiveLines(fromName, toName));
-  const pickedLabel = $derived(audienceLabel(audience, bucketNames));
-  const canStop = $derived(current.state === 'on' || uncertain);
-  const showReadersNone = $derived(current.state === 'on' && current.readers === 'none');
+  const lines = $derived(shareFiveLines(names.from, names.to));
+
+  // another revision came (saved, a conflict, a check): show who it is shared with now
+  let seen = untrack(() => item?.expect);
+  $effect.pre(() => {
+    if (item?.expect === seen) return;
+    seen = item?.expect;
+    audience = shared() ?? untrack(() => audience);
+  });
 
   async function save() {
-    busy = 'save';
     saved = false;
-    notice = null;
-    const res = await putRemapSharing(remapId, current.expect, audience, apiDeps);
-    busy = null;
-    if (res.ok) {
-      current = res.data;
-      if (res.data.audience && res.data.audience.mode !== 'private') audience = res.data.audience;
-      report(null);
-      saved = true;
-      onupdated(res.data, SHARE_COPY.sheet.saved);
-      return;
-    }
-    if (res.kind === 'conflict' && res.item) {
-      current = res.item;
-      if (res.item.audience && res.item.audience.mode !== 'private') audience = res.item.audience;
-      onupdated(res.item);
-    }
-    report({ kind: res.kind, message: res.message });
-  }
-
-  async function checkAgain() {
-    busy = 'check';
-    const res = await fetchRemapSharing(apiDeps);
-    busy = null;
-    if (!res.ok) {
-      report({ kind: res.kind, message: res.message });
-      return;
-    }
-    const found = res.data.items.find((x) => x.remap_id === remapId);
-    if (found) {
-      current = found;
-      if (found.audience && found.audience.mode !== 'private') audience = found.audience;
-      report(null);
-      onupdated(found);
-    } else {
-      report({ kind: 'no_answer', message: SHARE_COPY.errors.no_answer });
-    }
-  }
-
-  async function stop() {
-    busy = 'stop';
-    saved = false;
-    const res = await deleteRemapSharing(remapId, toName, apiDeps);
-    busy = null;
-    confirmStop = false;
-    if (res.ok) {
-      current = res.data;
-      report(null);
-      onupdated(res.data, SHARE_COPY.stop.stopped);
-      onclose();
-      return;
-    }
-    report({ kind: res.kind, message: res.message });
+    const res = await page.save(remapId, audience, names);
+    if (!res?.ok) return;
+    saved = true;
+    ontoast(SHARE_COPY.sheet.saved);
   }
 </script>
 
@@ -140,36 +62,29 @@
   <FormCard label={SHARE_COPY.sheet.audience_label}>
     <ValueRow
       label={SHARE_COPY.sheet.audience_label}
-      value={pickedLabel}
-      disabled={!!busy}
+      value={audienceLabel(audience, bucketNames)}
+      disabled={!!busy || !canSave}
       onclick={() => (picking = true)}
     />
   </FormCard>
 
-  {#if saved}
+  {#if saved && item?.state === 'on'}
     <FormNote icon="check" text={SHARE_COPY.sheet.saved} />
   {/if}
-  {#if showReadersNone}
-    <FormNote warning icon="alert" text={readersNoneNote(fromName, toName)} />
+  {#if item?.state === 'on' && item.readers === 'none'}
+    <FormNote warning icon="alert" text={readersNoneNote(names.from, names.to)} />
   {/if}
-  {#if !current.can_share && current.reason && !notice}
-    <p class="reason">{current.reason}</p>
+  {#if item && !item.can_share && item.reason && !page.notice(remapId)}
+    <p class="reason">{item.reason}</p>
   {/if}
-  {#if notice}
-    <div class="notice" role="alert">
-      <p>{notice.message}</p>
-      {#if uncertain}
-        <Button size="sm" disabled={!!busy} onclick={checkAgain}>{SHARE_COPY.errors.check_again}</Button>
-      {/if}
-    </div>
-  {/if}
+  <RemapShareNotice {page} {remapId} />
 
   {#snippet footer()}
     <div class="actions">
-      <Button variant="primary" disabled={!!busy || (!current.can_share && current.state !== 'on')} onclick={save}>
-        {SHARE_COPY.sheet.save_button}
-      </Button>
-      {#if canStop}
+      {#if canSave}
+        <Button variant="primary" disabled={!!busy} onclick={save}>{SHARE_COPY.sheet.save_button}</Button>
+      {/if}
+      {#if page.canStop(remapId)}
         <Button variant="danger" disabled={busy === 'stop'} onclick={() => (confirmStop = true)}>
           {SHARE_COPY.stop.confirm}
         </Button>
@@ -192,23 +107,12 @@
 {/if}
 
 {#if confirmStop}
-  <ConfirmSheet
-    danger
-    layer={1}
-    title={SHARE_COPY.stop.title}
-    message={stopBody(fromName, toName)}
-    confirm={SHARE_COPY.stop.confirm}
-    cancel={SHARE_COPY.stop.cancel}
-    busy={busy === 'stop'}
-    onconfirm={stop}
-    onclose={() => (confirmStop = false)}
-  />
+  <RemapShareStop {page} {remapId} {names} layer={1} onclose={() => { confirmStop = false; saved = false; }}
+    onstopped={() => { ontoast(SHARE_COPY.stop.stopped); onclose(); }} />
 {/if}
 
 <style>
   .lines { margin: 0; padding: 0 0 0 20px; display: grid; gap: var(--s-2); font-size: var(--fs-md); line-height: 21px; color: var(--ink); }
   .reason { margin: 0; padding-inline: var(--s-1); color: var(--ink-3); font-size: var(--fs-sm); line-height: 18px; }
-  .notice { display: grid; gap: var(--s-2); justify-items: start; padding: 10px var(--s-3); border-radius: var(--r-row); border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--line)); background: color-mix(in srgb, var(--danger) 10%, var(--surface)); color: var(--ink); font-size: var(--fs-md); }
-  .notice p { margin: 0; }
   .actions { display: grid; gap: 6px; width: 100%; }
 </style>

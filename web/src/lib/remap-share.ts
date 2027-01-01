@@ -18,6 +18,9 @@ export interface ShareItem {
   state: ShareState;
   expect: string;
   audience: Audience | null;
+  /** The two members as the server names them while it is on. */
+  from_name?: string | null;
+  to_name?: string | null;
   readers: ShareReaders;
   can_share: boolean;
   reason: string | null;
@@ -44,11 +47,6 @@ export interface ShareApiDeps {
   base?: string;
   session?: string;
   online?: boolean;
-}
-
-// A failed follow-up cannot tell us whether an earlier write reached the server.
-export function stopStillNeeded(previous: boolean, error: string | null): boolean {
-  return error === 'no_answer' || (previous && error !== null && error !== 'conflict');
 }
 
 export function fillCopy(template: string, vars: Record<string, string>): string {

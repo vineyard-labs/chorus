@@ -1,7 +1,7 @@
 <script lang="ts">
   // Members › Advanced › Remap (IDENTITY §4.7, §4.11; slice I3b; I3x A13, M6): every remap in the
   // order they apply, Reverse and Apply again, optional sharing controls, and the way into a new one.
-  import { onMount, untrack } from 'svelte';
+  import { untrack } from 'svelte';
   import { buckets } from '../data';
   import {
     changeLine, emptyRemaps, names, remapAppliedArchives, remapAppliedMoves, remapRecordedToast, remapWaitingEdits, reverseBatch, STALE, waitingRemapsLine,
@@ -9,18 +9,13 @@
   import { held } from '../held-state.svelte';
   import { oneToOneRemap } from '../lineage';
   import { ownMembers, type RecordedRemap } from '../remap-input';
-  import {
-    deleteRemapSharing,
-    fetchRemapSharing,
-    SHARE_COPY,
-    sharedWithLine,
-    type ShareApiDeps,
-    type ShareItem,
-    type ShareListResponse,
-  } from '../remap-share';
+  import { SHARE_COPY, sharedWithLine, type ShareApiDeps, type ShareListResponse } from '../remap-share';
+  import { RemapSharePage, type ShareNames } from '../remap-share-page.svelte';
   import { dateText, memberNames, spanText } from '../remap-words';
   import { sync, type Projection } from '../sync/client';
+  import RemapShareNotice from './RemapShareNotice.svelte';
   import RemapShareSheet from './RemapShareSheet.svelte';
+  import RemapShareStop from './RemapShareStop.svelte';
   import RemapSheet from './RemapSheet.svelte';
   import Button from './kit/Button.svelte';
   import ConfirmSheet from './kit/ConfirmSheet.svelte';
@@ -48,7 +43,8 @@
     update(here);
     return { update };
   }
-  const remaps = $derived.by(() => { void projection; return sync.remaps(); });
+  let heard = $state(0);
+  const remaps = $derived.by(() => { void projection; void heard; return sync.remaps(); });
   const remapIds = $derived(new Set(remaps.map((r) => r.id)));
   const waiting = $derived(waitingRemapsLine(held.view));
   const empty = $derived(remaps.length ? null : emptyRemaps(held.view));
@@ -70,62 +66,27 @@
   let unarchive = $state<string[]>([]);
   let error = $state('');
 
-  // I3x M6: ask GET /remaps/sharing once when the Remap page opens.
-  let sharingMode = $state<'on' | 'off' | null>(untrack(() => initialSharing?.mode ?? null));
-  let shareItems = $state<ShareItem[]>(untrack(() => initialSharing?.items ?? []));
-  let shareOpen = $state.raw<{ remap: RecordedRemap; item: ShareItem; from: string; to: string } | null>(null);
-  let stopOtherError = $state('');
-  let stoppingOther = $state<string | null>(null);
-
-  const shareById = $derived(new Map(shareItems.map((item) => [item.remap_id, item])));
-  const otherShares = $derived(
-    sharingMode === 'on'
-      ? shareItems.filter((item) => item.state === 'on' && !remapIds.has(item.remap_id))
-      : [],
-  );
-
-  onMount(() => {
-    if (initialSharing !== null) return;
-    let cancelled = false;
-    void fetchRemapSharing(shareApiDeps).then((res) => {
-      if (cancelled) return;
-      if (res.ok && res.data.mode === 'on') {
-        sharingMode = res.data.mode;
-        shareItems = res.data.items;
-      } else {
-        sharingMode = null;
-        shareItems = [];
-      }
-    });
-    return () => { cancelled = true; };
+  // I3x M6: GET /remaps/sharing when the page opens, and once more after a change of ours has arrived.
+  const sharing = untrack(() => new RemapSharePage(shareApiDeps, initialSharing));
+  $effect(() => {
+    const now = remaps;
+    untrack(() => sharing.observe(now, sync.status === 'live'));
   });
+  // the answer to a change moves no row, so the list is read again while one is on its way
+  $effect(() => sync.subscribe(() => { if (sharing.waiting) heard++; }));
+  const otherShares = $derived(sharing.others(remapIds));
+  let shareOpen = $state.raw<{ id: string; names: ShareNames } | null>(null);
+  let stopping = $state.raw<{ id: string; names: ShareNames } | null>(null);
 
-  function updateShareItem(updated: ShareItem, toast?: string) {
-    const next = shareItems.filter((x) => x.remap_id !== updated.remap_id);
-    shareItems = [...next, updated];
-    if (toast) said = toast;
-    if (shareOpen && shareOpen.remap.id === updated.remap_id) {
-      shareOpen = { ...shareOpen, item: updated };
-    }
-  }
-
-  function openShare(r: RecordedRemap, item: ShareItem) {
+  function openShare(r: RecordedRemap) {
     const pair = oneToOneRemap(r);
-    const from = pair ? name(pair.from) : name(r.entries[0]?.from[0] ?? '');
-    const to = pair ? name(pair.to) : name(r.entries[0]?.to[0] ?? '');
-    shareOpen = { remap: r, item, from, to };
+    shareOpen = { id: r.id, names: {
+      from: name(pair?.from ?? r.entries[0]?.from[0] ?? ''), to: name(pair?.to ?? r.entries[0]?.to[0] ?? ''),
+    } };
   }
-
-  async function stopOther(item: ShareItem) {
-    stoppingOther = item.remap_id;
-    stopOtherError = '';
-    const res = await deleteRemapSharing(item.remap_id, 'the new name', shareApiDeps);
-    stoppingOther = null;
-    if (res.ok) {
-      updateShareItem(res.data, SHARE_COPY.stop.stopped);
-    } else {
-      stopOtherError = res.message;
-    }
+  function closeShare() {
+    if (shareOpen) sharing.closed(shareOpen.id);
+    shareOpen = null;
   }
 
   const what = (r: RecordedRemap) => (r.scope === 'full' ? 'Everyone' : r.scope === 'local' ? `Inside ${name(r.root ?? '')}` : 'Some members');
@@ -175,7 +136,7 @@
   {#if empty}<EmptyState icon="swap" label={empty} action="New remap" onaction={start} />{/if}
   {#each remaps as r (r.id)}
     {@const shown = all.has(r.id) || r.entries.length <= 5 ? r.entries : r.entries.slice(0, 4)}
-    {@const share = sharingMode === 'on' ? shareById.get(r.id) : undefined}
+    {@const share = sharing.mode === 'on' ? sharing.item(r.id) : undefined}
     <article aria-label="Remap, {dateText(r.effective_at)}" class:at={r.id === at} tabindex="-1" use:pointed={r.id === at}>
       <div class="head">
         <strong>{spanText(r.effective_at, r.until_at)}</strong>
@@ -190,10 +151,10 @@
       {/if}
       <div class="actions">
         <Button size="sm" onclick={() => ask(r)}>{r.reversed ? 'Apply again' : 'Reverse'}</Button>
-        {#if share?.state === 'on'}
-          <Button size="sm" onclick={() => openShare(r, share)}>{SHARE_COPY.list.sharing_button}</Button>
+        {#if share?.state === 'on' || sharing.isUnresolved(r.id)}
+          <Button size="sm" onclick={() => openShare(r)}>{SHARE_COPY.list.sharing_button}</Button>
         {:else if share?.can_share}
-          <Button size="sm" onclick={() => openShare(r, share)}>{SHARE_COPY.list.share_button}</Button>
+          <Button size="sm" onclick={() => openShare(r)}>{SHARE_COPY.list.share_button}</Button>
         {/if}
       </div>
     </article>
@@ -201,12 +162,13 @@
 
   {#if otherShares.length}
     <SectionLabel label={SHARE_COPY.list.other_heading} />
-    {#if stopOtherError}<p class="error" role="alert">{stopOtherError}</p>{/if}
-    {#each otherShares as item (item.remap_id)}
-      <article aria-label="{SHARE_COPY.list.other_heading}, {sharedWithLine(item.audience, bucketNames)}">
-        <p class="share-line">{sharedWithLine(item.audience, bucketNames)}</p>
+    {#each otherShares as { item, names: who } (item.remap_id)}
+      <article aria-label="{SHARE_COPY.list.other_heading}, {who.from} → {who.to}">
+        <ul><li>{who.from} → {who.to}</li></ul>
+        {#if item.state === 'on'}<p class="share-line">{sharedWithLine(item.audience, bucketNames)}</p>{/if}
+        <RemapShareNotice page={sharing} remapId={item.remap_id} />
         <div class="actions">
-          <Button size="sm" variant="danger" disabled={stoppingOther === item.remap_id} onclick={() => stopOther(item)}>
+          <Button size="sm" variant="danger" disabled={sharing.busy(item.remap_id) === 'stop'} onclick={() => (stopping = { id: item.remap_id, names: who })}>
             {SHARE_COPY.list.stop_button}
           </Button>
         </div>
@@ -218,16 +180,10 @@
 {#if creating}<RemapSheet {projection} {dark} onclose={() => (creating = false)} onrecorded={recorded} />{/if}
 
 {#if shareOpen}
-  <RemapShareSheet
-    remapId={shareOpen.remap.id}
-    fromName={shareOpen.from}
-    toName={shareOpen.to}
-    item={shareOpen.item}
-    buckets={bucketRows}
-    apiDeps={shareApiDeps}
-    onupdated={updateShareItem}
-    onclose={() => (shareOpen = null)}
-  />
+  <RemapShareSheet page={sharing} remapId={shareOpen.id} names={shareOpen.names} buckets={bucketRows} ontoast={(text) => (said = text)} onclose={closeShare} />
+{/if}
+{#if stopping}
+  <RemapShareStop page={sharing} remapId={stopping.id} names={stopping.names} onstopped={() => (said = SHARE_COPY.stop.stopped)} onclose={() => (stopping = null)} />
 {/if}
 
 {#if asking?.reversed}

@@ -17,10 +17,11 @@ import {
   sharedWithLine,
   shareFiveLines,
   stopBody,
-  stopStillNeeded,
   type ShareItem,
   type ShareListResponse,
+  type ShareApiDeps,
 } from '../remap-share';
+import { RemapSharePage } from '../remap-share-page.svelte';
 import type { Words } from '../remap-preview';
 import { sync, type Projection } from '../sync/client';
 import RemapList from './RemapList.svelte';
@@ -128,123 +129,76 @@ describe('shared copy fixture conformance (A13)', () => {
   });
 });
 
+const names = { from: 'Wren', to: 'Ember' };
+const answering = (fetch: () => Promise<Response>, online = true): ShareApiDeps => ({
+  fetch: vi.fn(fetch), base: 'https://example.test/api/v1', session: 'tok', online,
+});
+const lost = () => answering(async () => { throw new TypeError('failed to fetch'); });
+const sheetOf = (page: RemapSharePage, remapId: string) =>
+  plain(render(RemapShareSheet, { props: { page, remapId, names, buckets: [], ontoast: () => {}, onclose: () => {} } }).body);
+
+// The sequences through the mounted page are in RemapShareMounted.test.ts.
 describe('RemapShareSheet', () => {
-  it('keeps Stop sharing in reach when the server did not answer (already shared)', () => {
-    const html = render(RemapShareSheet, {
-      props: {
-        remapId: 'remap-1',
-        fromName: 'Wren',
-        toName: 'Ember',
-        item: sharedItem,
-        buckets: [],
-        initialError: { kind: 'no_answer', message: fixture.errors.no_answer },
-        onupdated: () => {},
-        onclose: () => {},
-      },
-    }).body;
-    const text = plain(html);
-    expect(text).toContain(fixture.errors.no_answer);
-    expect(text).toContain(fixture.errors.check_again);
-    expect(text).toContain(fixture.stop.confirm);
-    expect(html).not.toMatch(/<button[^>]*disabled[^>]*>[^<]*Stop sharing/);
+  it.each([sharedItem, unsharedItem])('keeps Stop sharing and Check again in reach after a Save without an answer ($state)', async (item) => {
+    const page = new RemapSharePage(lost(), { mode: 'on', items: [item] });
+    await page.save(item.remap_id, { mode: 'friends' }, names);
+    const text = sheetOf(page, item.remap_id);
+    for (const word of [fixture.errors.no_answer, fixture.errors.check_again, fixture.stop.confirm, fixture.sheet.save_button]) expect(text).toContain(word);
   });
 
-  it('keeps Stop after an inconclusive retry until an authoritative answer', () => {
-    const pending = stopStillNeeded(false, 'no_answer');
-    expect(pending).toBe(true);
-    expect(stopStillNeeded(pending, 'offline')).toBe(true);
-    expect(stopStillNeeded(pending, 'error')).toBe(true);
-    expect(stopStillNeeded(pending, 'conflict')).toBe(false);
-    expect(stopStillNeeded(pending, null)).toBe(false);
-  });
-
-  it('keeps Stop sharing in reach when a Save got no answer on a previously off share', () => {
-    const html = render(RemapShareSheet, {
-      props: {
-        remapId: 'remap-2',
-        fromName: 'Wren',
-        toName: 'Ember',
-        item: unsharedItem,
-        buckets: [],
-        initialError: { kind: 'no_answer', message: fixture.errors.no_answer },
-        onupdated: () => {},
-        onclose: () => {},
-      },
-    }).body;
-    const text = plain(html);
-    expect(text).toContain(fixture.errors.no_answer);
-    expect(text).toContain(fixture.errors.check_again);
-    expect(text).toContain(fixture.stop.confirm);
-  });
-
-  it('renders the exact five lines, saved notice, and readers:none warning', () => {
-    const html = render(RemapShareSheet, {
-      props: {
-        remapId: 'remap-1',
-        fromName: 'Wren',
-        toName: 'Ember',
-        item: { ...sharedItem, readers: 'none' },
-        buckets: [{ id: 'b1', name: 'Friends', icon: 'users', color: '#4488cc', sort_order: 0 } as never],
-        initialSaved: true,
-        onupdated: () => {},
-        onclose: () => {},
-      },
-    }).body;
-    const text = plain(html);
+  it('renders the exact five lines and the readers:none warning only when nobody can see it', () => {
+    const text = sheetOf(new RemapSharePage(undefined, { mode: 'on', items: [{ ...sharedItem, readers: 'none' }] }), 'remap-1');
     for (const line of shareFiveLines('Wren', 'Ember')) expect(text).toContain(line);
-    expect(text).toContain(fixture.sheet.saved);
     expect(text).toContain(readersNoneNote('Wren', 'Ember'));
+    expect(sheetOf(new RemapSharePage(undefined, { mode: 'on', items: [sharedItem] }), 'remap-1')).not.toContain('Nobody you chose can see it yet.');
   });
 
-  it('hides the readers:none warning when some readers can see it', () => {
-    const text = plain(
-      render(RemapShareSheet, {
-        props: {
-          remapId: 'remap-1',
-          fromName: 'Wren',
-          toName: 'Ember',
-          item: sharedItem,
-          buckets: [],
-          onupdated: () => {},
-          onclose: () => {},
-        },
-      }).body,
-    );
-    expect(text).not.toContain('Nobody you chose can see it yet.');
+  it('offers no Save when the server says it cannot be shared, and says why', () => {
+    const reason = 'Sharing is switched off on this server right now.';
+    const text = sheetOf(new RemapSharePage(undefined, { mode: 'on', items: [{ ...sharedItem, can_share: false, reason }] }), 'remap-1');
+    expect(text).toContain(reason);
+    expect(text).toContain(fixture.stop.confirm);
+    expect(text).not.toMatch(/\bSave\b/);
   });
 
-  it('renders offline Share and offline Stop copy', () => {
-    const shareText = plain(
-      render(RemapShareSheet, {
-        props: {
-          remapId: 'remap-2',
-          fromName: 'Wren',
-          toName: 'Ember',
-          item: unsharedItem,
-          buckets: [],
-          initialError: { kind: 'offline', message: fixture.errors.offline_share },
-          onupdated: () => {},
-          onclose: () => {},
-        },
-      }).body,
-    );
-    expect(shareText).toContain('You’re offline. Connect to share this.');
+  it('renders offline Share and offline Stop copy', async () => {
+    const page = new RemapSharePage(answering(async () => new Response(), false), { mode: 'on', items: [sharedItem, unsharedItem] });
+    await page.save('remap-2', { mode: 'friends' }, names);
+    expect(sheetOf(page, 'remap-2')).toContain('You’re offline. Connect to share this.');
+    expect(sheetOf(page, 'remap-2')).not.toContain(fixture.stop.confirm);
+    await page.stop('remap-1', names);
+    expect(sheetOf(page, 'remap-1')).toContain('You’re offline. They keep seeing Ember until you connect and stop sharing.');
+  });
+});
 
-    const stopText = plain(
-      render(RemapShareSheet, {
-        props: {
-          remapId: 'remap-1',
-          fromName: 'Wren',
-          toName: 'Ember',
-          item: sharedItem,
-          buckets: [],
-          initialError: { kind: 'offline', message: 'You’re offline. They keep seeing Ember until you connect and stop sharing.' },
-          onupdated: () => {},
-          onclose: () => {},
-        },
-      }).body,
-    );
-    expect(stopText).toContain('You’re offline. They keep seeing Ember until you connect and stop sharing.');
+describe('RemapSharePage', () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const live = { ...sharedItem, remap_id: 'remap-2', expect: 'rev-2' };
+
+  it('a list read across a write is not believed: it is asked for again', async () => {
+    let first!: (r: Response) => void;
+    const lists: Promise<Response>[] = [new Promise((done) => (first = done)), Promise.resolve(json({ mode: 'on', items: [live] }))];
+    const fetch = vi.fn(async (_: string, init?: RequestInit) => (init?.method === 'PUT' ? json(live) : lists.shift()!));
+    const page = new RemapSharePage({ fetch, base: '', session: '', online: true }, { mode: 'on', items: [unsharedItem] });
+    const reading = page.refresh();
+    await page.save('remap-2', { mode: 'friends' }, names);
+    first(json({ mode: 'on', items: [unsharedItem] }));
+    await reading;
+    expect(page.item('remap-2')).toEqual(live);
+    expect(lists).toEqual([]);
+  });
+
+  it('Stop beside a Save that hangs wins, whatever the Save says later', async () => {
+    let late!: (r: Response) => void;
+    const stopped = { ...unsharedItem, expect: 'rev-3' };
+    const fetch = vi.fn(async (_: string, init?: RequestInit) => (init?.method === 'PUT' ? new Promise<Response>((done) => (late = done)) : json(stopped)));
+    const page = new RemapSharePage({ fetch, base: '', session: '', online: true }, { mode: 'on', items: [{ ...live, expect: 'rev-1' }] });
+    const saving = page.save('remap-2', { mode: 'followers' }, names);
+    await page.stop('remap-2', names);
+    late(json(live));
+    expect(await saving).toBeNull();
+    expect(page.item('remap-2')).toEqual(stopped);
+    expect(page.canStop('remap-2')).toBe(false);
   });
 });
 
@@ -354,7 +308,7 @@ describe('RemapList sharing surface', () => {
   it('shows Shared with / Sharing…, Share…, and Other shared remaps fallback', () => {
     const r1 = makeRemap({ id: 'remap-1' });
     const r2 = makeRemap({ id: 'remap-2' });
-    const orphan: ShareItem = { ...sharedItem, remap_id: 'remap-orphan', audience: { mode: 'followers' } };
+    const orphan: ShareItem = { ...sharedItem, remap_id: 'remap-orphan', audience: { mode: 'followers' }, from_name: 'Ash', to_name: 'Birch' };
     const spy = vi.spyOn(sync, 'remaps').mockReturnValue([r1, r2]);
     try {
       const sharing: ShareListResponse = { mode: 'on', items: [sharedItem, unsharedItem, orphan] };
@@ -363,7 +317,7 @@ describe('RemapList sharing surface', () => {
       expect(text).toContain(fixture.list.sharing_button);
       expect(text).toContain(fixture.list.share_button);
       expect(text).toContain(fixture.list.other_heading);
-      expect(text).toContain('Shared with Followers');
+      expect(text).toContain('Ash → Birch Shared with Followers');
       expect(text).toContain(fixture.list.stop_button);
     } finally {
       spy.mockRestore();
