@@ -47,7 +47,7 @@ const off = (id: string) => ({ remap_id: id, state: 'off', expect: 'none:b', aud
 const on = (id: string, more: object = {}) => ({ ...off(id), state: 'on', expect: `rev-${id}`, audience: { mode: 'friends' }, readers: 'some', ...more });
 
 /** The mounted page over a server that holds `items`. `lose`: how the next write goes without an answer. */
-async function opened(remaps: object[], items: object[], body: (page: Page) => Promise<void>): Promise<void> {
+async function opened(remaps: object[], items: object[], body: (page: Page) => Promise<void>, status = 'live'): Promise<void> {
   const page = await browser.newPage();
   page.setDefaultTimeout(8000);
   const errors: string[] = [];
@@ -86,7 +86,7 @@ async function opened(remaps: object[], items: object[], body: (page: Page) => P
       };
     }, [remaps, items] as const);
     await page.addScriptTag({ content: code });
-    await page.evaluate(() => (window as any).open());
+    await page.evaluate((now) => { (window as any).sync.status = now; (window as any).open(); }, status);
     await body(page);
     expect(errors).toEqual([]);
   } finally { await page.close(); }
@@ -239,6 +239,24 @@ it('sharing found switched off by Check again takes Save away too', async () => 
     await page.getByRole('button', { name: SAVE, exact: true }).waitFor({ state: 'detached' });
     expect([await count(page, CHECK), await count(page, STOP)]).toEqual([1, 1]);
   });
+}, 30_000);
+
+it('a page opened before the connection is up (a reload) asks when it comes up, once', async () => {
+  await opened([remap('r1')], [on('r1')], async (page) => {
+    const status = (to: string) => page.evaluate((now) => { const w = window as any; w.sync.status = now; w.sync.tell(); }, to);
+    await page.getByRole('button', { name: 'Reverse' }).waitFor();
+    await status('connecting');
+    expect([await asked(page, 'GET'), await count(page, SHARE), await count(page, SHARING)]).toEqual([0, 0, 0]);
+    await status('live');
+    await page.getByText('Shared with Friends').waitFor();
+    await press(page, SHARING);
+    await sheet(page).getByRole('button', { name: STOP, exact: true }).waitFor();
+    // what is known is not asked for again at each reconnect (M6)
+    await status('offline');
+    await status('live');
+    await page.waitForTimeout(50);
+    expect(await asked(page, 'GET')).toBe(1);
+  }, 'offline');
 }, 30_000);
 
 it('asks again once a made, reversed or reapplied remap has arrived, and not before', async () => {

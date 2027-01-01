@@ -66,14 +66,17 @@
   let unarchive = $state<string[]>([]);
   let error = $state('');
 
-  // I3x M6: GET /remaps/sharing when the page opens, and once more after a change of ours has arrived.
+  // I3x M6: GET /remaps/sharing when the page opens (or the line comes up, for a page opened without it),
+  // and once more after a change of ours has arrived.
   const sharing = untrack(() => new RemapSharePage(shareApiDeps, initialSharing));
+  let live = $state(sync.status === 'live');
   $effect(() => {
     const now = remaps;
+    void live;
     untrack(() => sharing.observe(now, sync.status === 'live'));
   });
   // the answer to a change moves no row, so the list is read again while one is on its way
-  $effect(() => sync.subscribe(() => { if (sharing.waiting) heard++; }));
+  $effect(() => sync.subscribe(() => { live = sync.status === 'live'; if (sharing.waiting) heard++; }));
   const otherShares = $derived(sharing.others(remapIds));
   let shareOpen = $state.raw<{ id: string; names: ShareNames } | null>(null);
   let stopping = $state.raw<{ id: string; names: ShareNames } | null>(null);

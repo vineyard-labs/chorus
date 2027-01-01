@@ -44,6 +44,7 @@ export class RemapSharePage {
   private reading = false;
   private again = false;
   private opened = false;
+  private live = false;
   /** Each remap as it was when the server was last asked, and those with a change not yet taken. */
   private asked = new Map<string, boolean>();
   private changing = new Set<string>();
@@ -78,10 +79,12 @@ export class RemapSharePage {
   /** A change of a remap is still on its way, so news of the connection matters. */
   get waiting(): boolean { return this.changing.size > 0; }
 
-  /** Asks when the page opens, and again once the server has a remap made, reversed or applied again
-   *  here (that counts as opening it anew): until then its answer would be from before the change. */
+  /** Asks when the page opens, when the connection comes up and the server could not be asked before, and
+   *  again once the server has a remap made, reversed or applied again here (that counts as opening it
+   *  anew): until then its answer would be from before the change. */
   observe(remaps: readonly RecordedRemap[], live: boolean): void {
-    let due = !this.opened;
+    let due = !this.opened || (live && !this.live && this.mode === null);
+    this.live = live;
     for (const r of remaps) {
       if (r.pending) this.changing.add(r.id);
       else if (this.changing.has(r.id) || (this.opened && this.asked.get(r.id) !== r.reversed)) {
