@@ -767,9 +767,10 @@
 
 ## Deploy and ops
 
-- Linux `-NoBuild` once replaced UI-PROFILE with an older `web/dist`. Pack and deploy now expect
-  `build-info.json` from a Linux pack build matching HEAD. Use `-WebCommit <sha>` for an intentional
-  split release. For an unstamped legacy bundle, verify its origin first since the SHA is taken on trust.
+- Linux `-NoBuild` once replaced UI-PROFILE with an older `web/dist`. Pack and deploy now expect a stamp matching
+  HEAD on the web bundle and on the Linux program, and print what the staged APK is. Name an intentional split release
+  with `-WebCommit`/`-ServerCommit <sha>`; without a stamp that SHA is taken on trust (OPS §9, "Stamps"). A program built
+  or copied into the target folder by hand has no fitting stamp, so copy `chorus-server.build-info.json` with it.
 
 - Production is `ns2-up-net-nz` (Linux, Caddy, public; SSH tailnet-only as root).
   `pwsh scripts/deploy-linux.ps1 [-Android] [-NoBuild]` builds the static musl server in Docker

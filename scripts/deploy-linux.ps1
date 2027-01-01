@@ -7,20 +7,36 @@
 #   pwsh scripts/deploy-linux.ps1 -NoBuild     reuse the last Linux build and web bundle
 #   pwsh scripts/deploy-linux.ps1 -Remote root@other-server
 #
+# -WebCommit, -ServerCommit, -Server, -AndroidVersion and -AllowDirty go to pack-linux.ps1, which explains them.
+# What is sent is the bundle that this run packed.
+#
 # The Android app is staged in the PC install's app\android (deploy.ps1 -AndroidOnly) and packed
 # from there, as pack-linux.ps1 always has.
-param([switch]$NoBuild, [switch]$Android, [string]$Remote = 'root@ns2-up-net-nz', [string]$WebCommit)
+param(
+    [switch]$NoBuild,
+    [switch]$Android,
+    [string]$Remote = 'root@ns2-up-net-nz',
+    [switch]$AllowDirty,
+    [string]$WebCommit,
+    [string]$ServerCommit,
+    [string]$Server,
+    [string]$AndroidVersion
+)
 $ErrorActionPreference = 'Stop'
 
 if ($Android) {
-    & (Join-Path $PSScriptRoot 'deploy.ps1') -AndroidOnly
+    & (Join-Path $PSScriptRoot 'deploy.ps1') -AndroidOnly -AllowDirty:$AllowDirty
     if ($LASTEXITCODE) { throw 'Android build failed' }
 }
 $packArgs = @{}
-if ($PSBoundParameters.ContainsKey('WebCommit')) { $packArgs.WebCommit = $WebCommit }
+foreach ($name in 'AllowDirty', 'WebCommit', 'ServerCommit', 'Server', 'AndroidVersion') {
+    if ($PSBoundParameters.ContainsKey($name)) { $packArgs[$name] = $PSBoundParameters[$name] }
+}
 if ($NoBuild) { $packArgs.NoBuild = $true }
-& (Join-Path $PSScriptRoot 'pack-linux.ps1') @packArgs
-$tar = Get-ChildItem 'F:\DunBuild\chorus-linux\chorus-linux-*.tar.gz' | Sort-Object LastWriteTime | Select-Object -Last 1
+$tar = $null
+& (Join-Path $PSScriptRoot 'pack-linux.ps1') @packArgs -PassThru | ForEach-Object {
+    if ($_ -is [IO.FileInfo]) { $tar = $_ } else { Write-Host $_ }
+}
 if (-not $tar) { throw 'no bundle to send' }
 
 Write-Host "== $($tar.Name) -> $Remote" -ForegroundColor Cyan

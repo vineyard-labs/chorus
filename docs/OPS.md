@@ -802,6 +802,20 @@ updates). What differs from the PC:
   and registry cache in `F:\DunBuild\chorus-linux`), builds the web app, and writes
   `chorus-linux-<git describe>.tar.gz` with `install.sh`, `files/` and `README.txt`.
   `-WithData` adds `chorus-server backup` output from the PC install as `import/`.
+- **Stamps**: each build says which commit it came from, and packing refuses what doesn't fit
+  (`scripts/build-stamp.ps1`). A stamp holds `commit`, `dirty`, `builtAt` and, for a single file, its `sha256`.
+
+  | What | Stamp | Packing with `-NoBuild` |
+  | --- | --- | --- |
+  | Web app | `web/dist/build-info.json` (also served by the site) | refused unless it is from HEAD; from another commit: `-WebCommit <sha>` |
+  | Linux program | `chorus-server.build-info.json` beside it, and in the bundle's `app/` | the same with `-ServerCommit <sha>`; always refused when the sha256 differs |
+  | Android app | `app\android\build-info.json` in the PC install, from `deploy.ps1 -Android` or `-AndroidOnly` | version, sha256 and commit are printed; refused only with `-AndroidVersion 0.1.<n>` if it is another version or its files don't belong together |
+
+  - Something without a stamp is packed only when its commit is named. That is taken on trust, so compare the printed
+    `app-*.js` name or sha256 with what you expect.
+  - A checkout with uncommitted or untracked files, or one that moves to another commit during the build, gets no stamp. `-AllowDirty`
+    builds anyway, marks the stamp, and is needed again to pack it with `-NoBuild`.
+  - `deploy-linux.ps1` takes the same options and sends the bundle that run packed, not the newest in the folder.
 - **Test**: `pwsh scripts/test-linux.ps1 [-Keep]` boots a throwaway Debian 12 container running
   systemd (Docker in WSL, `deploy/linux/test/`), installs the newest bundle for
   `https://localhost` (Caddy's local CA), checks HTTPS, headers, the sync WebSocket and the
@@ -914,6 +928,14 @@ older program refuses it ("this database was written by a newer build") and chan
 If the release has a fault, try the variable first when only sharing is at fault. Otherwise install the **fallback**: the
 same code built with `ENABLED = false` in `crates/chorus-server/src/remap/share.rs`. Build it before the deploy and keep it
 beside the release. Never put back an older program or a `pre-migrate-<ms>.db`.
+
+```powershell
+# before the release's own build, on a branch whose one commit more is that line (only the program is built)
+pwsh scripts/pack-linux.ps1 -ServerOnly
+Copy-Item F:\DunBuild\chorus-linux\target\x86_64-unknown-linux-musl\release\chorus-server* <folder>   # with its stamp
+# to install it: from the release's checkout, with the release's web and Android app
+pwsh scripts/deploy-linux.ps1 -NoBuild -Server <folder>\chorus-server -ServerCommit <the fallback's commit>
+```
 
 **After a restore** every share is off, also one that was on in the backup, because somebody may have stopped it since.
 The command says "Remap sharing is off after a restore. Share again if you want to." Tell the people who shared: only they can turn it

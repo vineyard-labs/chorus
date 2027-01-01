@@ -5,15 +5,17 @@
 #   pwsh scripts/deploy.ps1 -Android   also build and publish the Android app for in-app updates
 #   pwsh scripts/deploy.ps1 -AndroidOnly   only build and publish the Android app; the server and
 #                                          web app keep running untouched
+#   -AllowDirty   build the Android app although the checkout has uncommitted changes
 #
 # Target layout (docs/OPS.md §1):
 #   app\chorus-server.exe   the server (a running one is renamed aside; it notices and exits,
 #                           and the service starts the new one — no admin needed per deploy)
 #   app\web\                the built PWA, served straight from disk
-#   app\android\            chorus.apk + chorus.json (version, sha256) for in-app updates
+#   app\android\            chorus.apk + chorus.json (version, sha256) for in-app updates, and build-info.json
+#                           (the commit the APK was built from, for pack-linux.ps1)
 #   data\                   database, blobs — never touched by deploys
 #   install.cmd             one-time service + Caddy setup (double-click; asks for admin)
-param([switch]$NoBuild, [switch]$Android, [switch]$AndroidOnly, [string]$Target = (Join-Path $HOME 'selfhost\chorus'))
+param([switch]$NoBuild, [switch]$Android, [switch]$AndroidOnly, [switch]$AllowDirty, [string]$Target = (Join-Path $HOME 'selfhost\chorus'))
 $ErrorActionPreference = 'Stop'
 # chorus.vayne.garden moved to ns2-up-net-nz (D-094); this only updates the PC's fallback copy
 if (-not $AndroidOnly) {
@@ -21,6 +23,8 @@ if (-not $AndroidOnly) {
 }
 if ($AndroidOnly) { $Android = $true }
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'build-stamp.ps1')
+if ($Android -and -not $NoBuild) { $source = Get-BuildSource $root -AllowDirty:$AllowDirty }
 
 # Build off the small C: drive when the F: build area exists (C: filling up made a deploy stop
 # before copying anything). Its own target dir: a dev server running from another one locks it.
@@ -75,6 +79,12 @@ if ($Android) {
     $outRoot = if ($env:CHORUS_GRADLE_BUILD_DIR) { Join-Path $env:CHORUS_GRADLE_BUILD_DIR 'app' } else { Join-Path $root 'android\app\build' }
     $apk = Get-ChildItem (Join-Path $outRoot 'outputs\apk\release') -Filter *.apk -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $apk) { throw "no release APK under $outRoot" }
+    # The stamp lies beside the built APK, so -NoBuild still knows where that one came from.
+    $apkStamp = Join-Path $apk.DirectoryName 'build-info.json'
+    if (-not $NoBuild) { Write-BuildStamp $apkStamp $source $root $apk.FullName -AllowDirty:$AllowDirty }
+    $stamp = Read-BuildStamp $apkStamp
+    if ($stamp -and $stamp.sha256 -ne (Get-Sha256 $apk.FullName)) { $stamp = $null }
+    if (-not $stamp) { Write-Warning "No stamp for $($apk.FullName): its version is taken from HEAD, and its commit is not recorded." }
 }
 
 $app = Join-Path $Target 'app'
@@ -97,7 +107,9 @@ if ($Android) {
     $dir = Join-Path $app 'android'
     New-Item -ItemType Directory -Force $dir | Out-Null
     Copy-Item $apk.FullName (Join-Path $dir 'chorus.apk') -Force
-    $count = [int](git -C $root rev-list --count HEAD)
+    $published = Join-Path $dir 'build-info.json'
+    if ($stamp) { Copy-Item -LiteralPath $apkStamp $published -Force } else { Remove-Item -LiteralPath $published -ErrorAction Ignore }
+    $count = [int](git -C $root rev-list --count $(if ($stamp) { $stamp.commit } else { 'HEAD' }))
     $meta = [ordered]@{
         version_code = $count
         version_name = "0.1.$count"
