@@ -73,7 +73,7 @@ fn simple_remap(s: &Session, n: u64, id: &str, from: &str, to: &str, effective_a
 }
 
 fn bucket_op(s: &Session, n: u64, id: &str, name: &str) -> Op {
-    mk_op(s, n, "bucket.create", 1, Some(id), 0, json!({"name": name}))
+    mk_op(s, n, "bucket.set", 1, Some(id), 0, json!({"name": name}))
 }
 
 fn share_state(conn: &Connection, account: &str, remap_id: &str) -> Option<(String, String)> {
@@ -526,6 +526,17 @@ fn purge_member_remap_account_and_no_export() {
     let (_, _, r3_op) = make_pair(&conn, &uid(14), &uid(15), &uid(103));
     let (_, _, _) = make_pair(&conn, &uid(16), &uid(17), &uid(104));
 
+    make_pair(&conn, &uid(18), &uid(19), &uid(105));
+    let first = push(&conn, &s, bucket_op(&s, 16, &uid(201), "First"), T, false);
+    push(&conn, &s, bucket_op(&s, 17, &uid(202), "Second"), T, false);
+    let revision =
+        share::list(&conn, &acct, T).unwrap().items.into_iter().find(|i| i.remap_id == uid(105)).unwrap().expect;
+    let audience = json!({"mode":"buckets","bucket_ids":[uid(201),uid(202)]});
+    share::put(&conn, &acct, &uid(105), Some(&revision), &audience, T).unwrap();
+    // A surviving bucket must not keep the purged id in a live audience.
+    purge::run(&cfg, &mut conn, &purge::Target::Op(first.id), "test").unwrap();
+    assert!(share_state(&conn, &acct, &uid(105)).is_none());
+
     // Export check: neither `remap_share` nor `remap_share_reader` rows enter SQLite export.
     let exp_bytes = exports::sqlite_copy(&conn, &acct, dir.path()).unwrap();
     let exp_path = dir.path().join("export.sqlite");
@@ -880,7 +891,7 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     srv.abort();
 }
 
-/// R1 Astra finding 1: purging an unrelated entity with the same ID (e.g. a `bucket.create`
+/// R1 Astra finding 1: purging an unrelated entity with the same ID (e.g. a `bucket.set`
 /// matching a stopped remap ID or a live share's endpoint, or another account's `remap.create`)
 /// must preserve the Stop revision, reject a delayed PUT with 409, and retain unrelated live
 /// shares and readers.
@@ -931,9 +942,9 @@ fn unrelated_purge_preserves_stop_revision_and_live_shares() {
     .unwrap();
 
     // Push unrelated ops sharing bare IDs:
-    // 1) A's bucket.create with entity_id == rid_x
-    // 2) A's bucket.create with entity_id == m3 (R_live's from_id)
-    // 3) B's bucket.create with entity_id == m4 (R_live's to_id)
+    // 1) A's bucket.set with entity_id == rid_x
+    // 2) A's bucket.set with entity_id == m3 (R_live's from_id)
+    // 3) B's bucket.set with entity_id == m4 (R_live's to_id)
     let b_same_x = push(&conn, &sa, bucket_op(&sa, 7, &rid_x, "SameAsX"), T + 4, false);
     let b_same_m3 = push(&conn, &sa, bucket_op(&sa, 8, &m3, "SameAsM3"), T + 5, false);
     let b_other_m4 = push(&conn, &sb, bucket_op(&sb, 101, &m4, "OtherSameAsM4"), T + 6, false);

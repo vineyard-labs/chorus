@@ -44,7 +44,7 @@ pub const ERR_BAD_BUCKET: &str = "That bucket doesn’t exist anymore. Choose an
 pub const ERR_DAMAGED: &str = "This remap can’t be shared right now.";
 
 /// Purge SQL rules for `data_locations::TABLES` (D-443, A10).
-/// Scoped by op owner and kind (`remap.create` for `remap_id`, `member.create` for endpoints) so
+/// Match each reference by owner and op kind (remap, endpoints or audience buckets) so
 /// purging an unrelated entity (e.g. a bucket with the same id) never deletes a `remap_share` row.
 pub const PURGE_SHARE_ACCOUNT: &str = "DELETE FROM remap_share WHERE account_id = ?1";
 pub const PURGE_SHARE_OP: &str = "DELETE FROM remap_share
@@ -56,6 +56,9 @@ pub const PURGE_SHARE_OP: &str = "DELETE FROM remap_share
           AND (
               (op.kind = 'remap.create' AND op.entity_id = remap_share.remap_id)
               OR (op.kind = 'member.create' AND op.entity_id IN (remap_share.from_id, remap_share.to_id))
+              OR (op.kind IN ('bucket.set', 'bucket.create') AND op.entity_id IN (
+                  SELECT value FROM json_each(remap_share.audience, '$.bucket_ids')
+              ))
           )
     )";
 pub const PURGE_SHARE_HELD: &str = "DELETE FROM remap_share
