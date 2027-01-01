@@ -500,6 +500,36 @@ impl MemStore {
         offered
     }
 
+    /// What the screens show of the chats this account can't view now (D-453, SYNC §6.5 "A lost chat"), and the
+    /// one answer to "is this chat lost, and since when" for both hosts: `since`, every lost chat and thread;
+    /// `rows`, the `channel` rows of those this device holds and nobody deleted, and the `space` rows they are
+    /// in, as a projection has them (so each host reads them as it reads any); `last`, when the newest message it
+    /// holds of one was written, which keeps the chat's place in the list. Nothing anybody wrote is in it.
+    /// `{}` while nothing is lost.
+    pub(crate) fn lost_chats(&self) -> Value {
+        let since: BTreeMap<&str, i64> =
+            self.access.iter().filter(|(_, s)| **s > 0).map(|(chat, s)| (chat.as_str(), *s)).collect();
+        if since.is_empty() {
+            return serde_json::json!({});
+        }
+        let mut last = BTreeMap::<&str, i64>::new();
+        for r in self.kept.values().filter(|r| sends(r)) {
+            if let Some(chat) = about(r).0.filter(|c| since.contains_key(c)) {
+                let at = last.entry(chat).or_default();
+                *at = r.time().max(*at);
+            }
+        }
+        let names = |o: &&Op| o.kind.starts_with("channel.") || o.kind.starts_with("space.");
+        let shown = self.ops.values().map(Record::op).filter(names).filter(|o| self.admits(o, Read::Content));
+        let mut rows = crate::model::project(self.kept.values().map(Record::op).filter(names).chain(shown)).rows;
+        let mut table = |name: &str| rows.remove(name).unwrap_or_default();
+        let (mut channels, mut spaces) = (table("channel"), table("space"));
+        let has = |r: &crate::model::Row, key: &str| r.fields.get(key).is_some_and(|v| !v.is_null());
+        channels.retain(|id, r| r.exists && !has(r, "deleted_at") && since.contains_key(id.as_str()));
+        spaces.retain(|id, _| channels.values().any(|c| c.fields.get("space_id").and_then(Value::as_str) == Some(id)));
+        serde_json::json!({"since": since, "last": last, "rows": {"channel": channels, "space": spaces}})
+    }
+
     pub(super) fn unplaced_for_read(&self, id: &str) -> bool {
         self.lost.uncertain.contains(id)
     }

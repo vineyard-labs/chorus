@@ -7,6 +7,7 @@ use crate::hlc::Hlc;
 use crate::replica::{DeviceNow, NewOp, Replica};
 use serde_json::{Value, json};
 
+mod screens;
 mod shared;
 
 const SPACE: &str = "space:01a0c27d-1e3f-7abc-8def-0123456789ab";

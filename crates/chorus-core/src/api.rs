@@ -1447,6 +1447,12 @@ impl JsonReplica {
         }
     }
 
+    /// The chats this account lost, for the screens (D-453; JSON `{since, last, rows: {channel, space}}`, `{}`
+    /// while there are none): [`crate::sync::MemStore::lost_chats`].
+    pub fn lost_chats(&self) -> String {
+        js(&self.0.store.lost_chats())
+    }
+
     /// The mask the on-demand front histories of `account_id` fold under: the held view's, for the
     /// account this device syncs as; `None` (today's fold) otherwise.
     fn held_mask(&mut self, account_id: &str) -> Option<crate::front_history::Mask> {

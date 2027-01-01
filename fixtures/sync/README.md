@@ -11,7 +11,7 @@ Each case is a list of steps. Do one, then save as the app does:
 - `frame`: read this frame at `now`; `out` is what the core wants sent.
 - `create`: write this op at `device` time with these `random` bytes; `out` as above.
 - `check`: `shown`, the message texts in view, sorted; `stored`, every stored row's id with its `seq` (negative or
-  0: kept and hidden; null: not sent yet).
+  0: kept and hidden; null: not sent yet); `lost`, what the core tells the screens of the lost chats (`lostChats`).
 
 Run by Rust (`sync/kept/tests/shared.rs`), web (`web/src/lib/sync/access.test.ts`) and Android (`LostChatTest`), each over
 its own storage. The Rust test makes the file from the reference server: `CHORUS_FIXTURES_BLESS=1`, then
