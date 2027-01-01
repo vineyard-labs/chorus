@@ -87,7 +87,8 @@ class RemapSharePageTest {
         assertEquals(RemapShare.SHARE_BUTTON, page.button("r1"))
         s.lose = Lose.Answer
         assertFalse(page.save("r1", friends, names))
-        page.closed("r1")
+        page.openDrawer("r1", names)
+        page.closeDrawer()
         // as the drawer reads it when it opens again
         assertEquals(RemapShare.SHARING_BUTTON, page.button("r1"))
         assertEquals(RemapShare.NO_ANSWER, page.notice("r1")?.message)
@@ -108,7 +109,8 @@ class RemapSharePageTest {
         page.check("r1")
         assertEquals("Still not sure this was saved. You can check again or stop sharing.", page.notice("r1")?.message)
         page.refresh()
-        page.closed("r1")
+        page.openDrawer("r1", names)
+        page.closeDrawer()
         assertEquals("still so when it opens again", RemapShare.STILL_UNSURE, page.notice("r1")?.message)
         assertTrue(page.canStop("r1") && page.canCheck("r1"))
         s.lose = Lose.Late // another one without an answer, and nothing was checked since
@@ -125,6 +127,42 @@ class RemapSharePageTest {
         // the PUT arrives now, and is refused
         assertEquals(409, runCatching { s.late!!() }.exceptionOrNull().let { (it as ApiException).status })
         assertEquals("off", s.state("r1"))
+    }
+
+    /** Switching between light and dark makes the screen anew; the page stays, and the drawer and its choice with it. */
+    @Test fun theOpenDrawerAndWhoIsChosenInItStayWithThePage() = runBlocking {
+        val s = Server(off("r1"), on("r2", "Kit", "Kb").put("audience", JSONObject().put("mode", "followers")))
+        val page = s.opened()
+        assertNull(page.drawer)
+        page.openDrawer("r1", names)
+        val drawer = page.drawer!!
+        assertEquals(listOf("r1", names, friends), listOf(drawer.id, drawer.names, drawer.audience))
+        val close = Audience("buckets", listOf("b1"))
+        drawer.audience = close
+        drawer.follow(page.item("r1")) // drawn again over the same revision
+        assertEquals(close, page.drawer!!.audience)
+        // another device shared it meanwhile: who it is shared with now
+        s.call("PUT", "/remaps/r1/sharing", JSONObject().put("expect", "none:b").put("audience", JSONObject().put("mode", "server")))
+        page.refresh()
+        drawer.follow(page.item("r1"))
+        assertEquals(Audience("server"), drawer.audience)
+        // stopped: what was shown stays chosen
+        assertTrue(page.stop("r1", names))
+        drawer.follow(page.item("r1"))
+        assertEquals(Audience("server"), drawer.audience)
+        page.closeDrawer()
+        assertNull(page.drawer)
+        page.openDrawer("r2", ShareNames("Kit", "Kb"))
+        assertEquals("another one starts from its own", Audience("followers"), page.drawer!!.audience)
+    }
+
+    /** Each drawer is a window of its own, and a screen made anew opens them in the order they are written: the
+     * page written last covered the share drawer (seen on the emulator: the state was there, under the page). */
+    @Test fun theShareDrawerIsWrittenAfterThePageItLiesOn() {
+        val list = java.io.File("src/main/kotlin/garden/vayne/chorus/ui/RemapList.kt").readText()
+        val page = list.indexOf("Drawer(close, \"Remap\"")
+        assertTrue(page > 0)
+        for (over in listOf("RemapShareDrawer(", "RemapShareStop(")) assertTrue(over, list.indexOf(over) > page)
     }
 
     @Test fun aScreenGoneMidWriteLeavesItOpen() = runBlocking {

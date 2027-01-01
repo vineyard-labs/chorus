@@ -100,7 +100,6 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
             }
         }
     }
-    var shareTarget by remember { mutableStateOf<Pair<String, ShareNames>?>(null) }
     var stopping by remember { mutableStateOf<Pair<String, ShareNames>?>(null) }
     val bucketNames = remember(model.sharingBuckets) { model.sharingBuckets.toMap() }
     // the status too: going offline changes what core can say about the ones that wait, and brings no new model
@@ -129,15 +128,6 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
     }
     fun name(id: String) = model.member(id)?.shownName ?: gone[id] ?: "Someone"
     val remapIds = remember(history) { history.orEmpty().map { it.getString("id") }.toSet() }
-    shareTarget?.let { (id, names) ->
-        RemapShareDrawer(model, sharing, session.viewModelScope, id, names, onToast = { note = it }) {
-            sharing.closed(id)
-            shareTarget = null
-        }
-    }
-    stopping?.let { (id, names) ->
-        RemapShareStop(sharing, session.viewModelScope, id, names, onStopped = { note = RemapShare.STOPPED }) { stopping = null }
-    }
     Drawer(close, "Remap", footer = { DrawerButton("New remap", { session.forgetDraft(); creating = true }) }) {
         RemapText("Record when members change: who went dormant, who was created again, who took over. Nothing already written is changed.")
         note?.let { FormNote(it) }
@@ -185,7 +175,7 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
                         }
                         DrawerButton(if (reversed) "Apply again" else "Reverse", { reversing = row }, ButtonKind.Neutral)
                         sharing.button(id)?.let { label ->
-                            DrawerButton(label, { shareTarget = id to shareNames(row, ::name) }, ButtonKind.Neutral)
+                            DrawerButton(label, { sharing.openDrawer(id, shareNames(row, ::name)) }, ButtonKind.Neutral)
                         }
                     }
                 }
@@ -218,6 +208,11 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
                 }
             }
         }
+    }
+    // after the page, never before it: when the screen is made anew all open drawers open at once, and the last is on top
+    sharing.drawer?.let { open -> RemapShareDrawer(model, sharing, session.viewModelScope, open, onToast = { note = it }) }
+    stopping?.let { (id, names) ->
+        RemapShareStop(sharing, session.viewModelScope, id, names, onStopped = { note = RemapShare.STOPPED }) { stopping = null }
     }
 }
 

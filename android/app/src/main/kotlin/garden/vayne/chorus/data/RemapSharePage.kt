@@ -9,6 +9,21 @@ internal data class ShareNotice(val kind: ShareApiErrorKind, val message: String
 internal data class ShareNames(val from: String, val to: String)
 internal data class OtherShare(val item: ShareItem, val names: ShareNames)
 
+/** The share drawer that is open: what it is about, and who is chosen in it. */
+internal class ShareDrawer(val id: String, val names: ShareNames, item: ShareItem?) {
+    var audience by mutableStateOf(sharedWith(item) ?: Audience("friends"))
+    private var seen = item?.expect
+
+    /** Another revision came (saved, a conflict, a check): show who it is shared with now. */
+    fun follow(item: ShareItem?) {
+        if (seen == item?.expect) return
+        seen = item?.expect
+        sharedWith(item)?.let { audience = it }
+    }
+
+    private fun sharedWith(item: ShareItem?): Audience? = item?.audience?.takeIf { it.mode != "private" }
+}
+
 /**
  * What the Remap page knows about sharing while it is open (I3x A13, M6; the web's `RemapSharePage`): one
  * holder for the list, the drawer and "Other shared remaps", so closing a drawer forgets nothing. One per
@@ -47,6 +62,18 @@ internal class RemapSharePage(
     /** Each remap as it was when the server was last asked, and those with a change not yet taken. */
     private val asked = mutableMapOf<String, Boolean>()
     private val changing = mutableSetOf<String>()
+
+    /** Here and not in the screen: switching between light and dark, or turning the phone, makes the screen anew. */
+    var drawer by mutableStateOf<ShareDrawer?>(null)
+        private set
+
+    fun openDrawer(id: String, names: ShareNames) { drawer = ShareDrawer(id, names, item(id)) }
+
+    /** What the drawer said goes, what nobody answered stays. */
+    fun closeDrawer() {
+        drawer?.let { notices = notices - it.id }
+        drawer = null
+    }
 
     fun item(id: String): ShareItem? = items[id] ?: unresolved[id]?.item
     fun isUnresolved(id: String) = id in unresolved
@@ -160,9 +187,6 @@ internal class RemapSharePage(
             }
         }
     }
-
-    /** The drawer of [id] closes: what it said goes, what nobody answered stays. */
-    fun closed(id: String) { notices = notices - id }
 
     private fun done(id: String, what: Busy) { if (busy(id) == what) working = working - id }
 

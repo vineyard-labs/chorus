@@ -18,6 +18,7 @@ import garden.vayne.chorus.data.Audience
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.RemapShare
 import garden.vayne.chorus.data.RemapSharePage
+import garden.vayne.chorus.data.ShareDrawer
 import garden.vayne.chorus.data.ShareNames
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
@@ -35,21 +36,16 @@ internal fun RemapShareDrawer(
     model: Model,
     page: RemapSharePage,
     scope: CoroutineScope,
-    remapId: String,
-    names: ShareNames,
+    open: ShareDrawer,
     onToast: (String) -> Unit,
-    onClose: () -> Unit,
 ) {
     val p = LocalChorusPalette.current
+    val remapId = open.id
+    val names = open.names
+    val onClose = page::closeDrawer
     val item = page.item(remapId)
-    val shared = item?.audience?.takeIf { it.mode != "private" }
-    var audience by remember(remapId) { mutableStateOf(shared ?: Audience("friends")) }
-    // another revision came (saved, a conflict, a check): show who it is shared with now
-    var seen by remember(remapId) { mutableStateOf(item?.expect) }
-    if (seen != item?.expect) {
-        seen = item?.expect
-        shared?.let { audience = it }
-    }
+    open.follow(item)
+    val audience = open.audience
     var pickingAudience by remember { mutableStateOf(false) }
     var confirmStop by remember { mutableStateOf(false) }
     var saved by remember { mutableStateOf(false) }
@@ -121,24 +117,24 @@ internal fun RemapShareDrawer(
                     selected = audience.mode == "buckets" && audience.buckets == listOf(b.id),
                     leading = { BucketTile(b.icon, b.color, 22.dp) },
                 ) {
-                    audience = Audience("buckets", listOf(b.id))
+                    open.audience = Audience("buckets", listOf(b.id))
                     pickingAudience = false
                 }
             }
             MenuRow("Friends", R.drawable.ic_users, selected = audience.mode == "friends") {
-                audience = Audience("friends")
+                open.audience = Audience("friends")
                 pickingAudience = false
             }
             MenuRow("Followers", R.drawable.ic_users, selected = audience.mode == "followers") {
-                audience = Audience("followers")
+                open.audience = Audience("followers")
                 pickingAudience = false
             }
             MenuRow("Following", R.drawable.ic_users, selected = audience.mode == "following") {
-                audience = Audience("following")
+                open.audience = Audience("following")
                 pickingAudience = false
             }
             MenuRow("Everyone here", R.drawable.ic_globe, selected = audience.mode == "server") {
-                audience = Audience("server")
+                open.audience = Audience("server")
                 pickingAudience = false
             }
         }
