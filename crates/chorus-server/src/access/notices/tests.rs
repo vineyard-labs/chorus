@@ -296,3 +296,21 @@ fn a_restored_server_never_repeats_a_time_ahead_of_its_clock() {
     }
     assert!(lost.is_empty() && device.lost_channels().is_empty(), "{:?}", device.access);
 }
+
+/// A chat that a late create moved to another space goes from the one and comes to the other in one change.
+#[test]
+fn a_chat_that_moved_to_another_space_is_gone_first_and_then_back() {
+    let c = club();
+    let at = |space: &str| BTreeSet::from([("a1".into(), "c1".into(), space.into(), "c1".into())]);
+    let told = record_delta(&c, &at("s"), &at("s2"), Some(1), 500).unwrap();
+    let told: Vec<_> = told
+        .into_iter()
+        .map(|(_, f)| match f {
+            Frame::Access { space, state, since, .. } => (space, state, since),
+            f => panic!("{f:?}"),
+        })
+        .collect();
+    assert_eq!(told, [("s".into(), "gone".into(), 500), ("s2".into(), "back".into(), 501)]);
+    let logged = since(&c, "a1", 0).unwrap();
+    assert_eq!(logged.iter().map(|n| (&*n.space, &*n.state)).collect::<Vec<_>>(), [("s2", "back")], "the latest");
+}

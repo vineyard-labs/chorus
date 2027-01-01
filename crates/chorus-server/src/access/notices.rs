@@ -224,11 +224,6 @@ fn record_delta(
     let after_keys: BTreeSet<(&str, &str, &str)> =
         after.iter().map(|(a, c, s, _)| (a.as_str(), c.as_str(), s.as_str())).collect();
     let mut out = Vec::new();
-    if before_keys == after_keys {
-        return Ok(out);
-    }
-    // one for all: a chat comes or goes once in a change
-    let since = stamp(conn, at)?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO access_notice(account_id,channel_id,space_id,kind,at,seq)
         SELECT ?1,?2,?3,?4,?5,?6
@@ -238,6 +233,12 @@ fn record_delta(
     )?;
     for (kind, delta) in [("gone", before_keys.difference(&after_keys)), ("back", after_keys.difference(&before_keys))]
     {
+        let mut delta = delta.peekable();
+        if delta.peek().is_none() {
+            continue;
+        }
+        // one for all that go, and a later one for all that come: a chat that moved to another space does both
+        let since = stamp(conn, at)?;
         for &(account, channel, space) in delta {
             if stmt.execute(params![account, channel, space, kind, since, seq])? > 0 {
                 out.push((
