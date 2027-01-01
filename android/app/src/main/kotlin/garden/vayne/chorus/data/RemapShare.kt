@@ -83,8 +83,11 @@ object RemapShare {
     const val APPLY_AGAIN_NOTE = "It isn’t shared again by itself."
     const val PREVIEW_NOTE = "You can share it afterwards on the Remap page."
 
+    /** Both braces escaped: Android's regex engine refuses a bare `}`, the PC's takes it (`scripts/test_kotlin_regex.py`). */
+    private val PLACE = Regex("\\{(\\w+)\\}")
+
     fun fillCopy(template: String, vars: Map<String, String>): String =
-        Regex("\\{(\\w+)}").replace(template) { m -> vars[m.groupValues[1]] ?: m.value }
+        PLACE.replace(template) { m -> vars[m.groupValues[1]] ?: m.value }
 
     fun shareFiveLines(from: String, to: String): List<String> =
         FIVE_LINES.map { fillCopy(it, mapOf("from" to from, "to" to to)) }

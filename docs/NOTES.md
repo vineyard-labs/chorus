@@ -759,6 +759,9 @@
   reconciles a send by looking for the chosen post id in the op log, never by retrying blindly.
 - `am kill` right after Home may leave the process alive; check the PID changed.
 
+- **Android's regex engine is ICU, not the PC's Java.** It refuses a bare `{` or `}` ("Syntax error in regexp pattern"), which
+  Java reads as itself, so unit tests pass and the phone crashes (`RemapShare.fillCopy`, 2027-01-02: Share… and the Remap page).
+  Escape both braces. `scripts/test_kotlin_regex.py` scans the app's patterns; `t.py` runs it with every Android change.
 - Emulator text entry: `adb shell input text` into a fresh field can trigger Android's "Try out your stylus" tutorial, which eats the input. `adb shell settings put secure stylus_handwriting_enabled 0` (emulator only) stops it (2026-11-08, UI20).
 - A drag handle inside a `Drawer` needs `scroll = false`: the drawer's `verticalScroll` takes the vertical drag before a child's `detectDragGestures` does, so rows never move (Home sections, 2026-11-08, UI21). Keep such drawers short enough not to need scrolling.
 - The headless emulator can hang at boot with qemu stuck near 175 MB: kill it, delete `~/.android/avd/<name>.avd/*.lock`, and relaunch with `-no-snapshot -gpu swiftshader_indirect` (2026-11-08, UI21).

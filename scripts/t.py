@@ -265,6 +265,8 @@ def main(argv=None):
         if android is not None:
             gradle = os.path.join(ROOT, 'android', 'gradlew.bat' if os.name == 'nt' else 'gradlew')
             import verify
+            # what the JVM tests cannot see: their Java takes patterns that Android's regex engine refuses
+            commands.append(([sys.executable, '-m', 'unittest', 'test_kotlin_regex'], os.path.join(ROOT, 'scripts')))
             commands.append((verify.ffi_build(PROFILE), ROOT))
             classes = [a for name in android for a in ('--tests', f'*.{name}')]
             task = [':app:testDebugUnitTest', *classes] if classes else [':app:compileDebugKotlin']
