@@ -42,15 +42,15 @@ fn notice_budget_and_clock_in_a_fifty_by_two_hundred_space() {
         let elapsed = started.elapsed();
         assert!(elapsed < std::time::Duration::from_secs(2), "single-root 50-member diff took {elapsed:?}");
         let empty = std::collections::BTreeMap::new();
-        let notices = welcome(&c, "a1", &caps, &empty, false, 100).unwrap().notices.list();
+        let notices = welcome(&c, "a1", &caps, &empty, &Default::default(), false, 100).unwrap().notices.list();
         assert_eq!(notices.len(), 1);
         assert_eq!(since(&c, "a1", cursor).unwrap(), notices);
-        cursor = welcome(&c, "a1", &caps, &empty, false, 100).unwrap().cursor.unwrap();
+        cursor = welcome(&c, "a1", &caps, &empty, &Default::default(), false, 100).unwrap().cursor.unwrap();
         assert!(since(&c, "a1", cursor).unwrap().is_empty());
         assert_eq!(notices[0].since, 42 + i as i64);
         assert_eq!(notices[0].state, if i == 1 { "back" } else { "gone" });
-        assert!(welcome(&c, "a1", &[], &empty, false, 100).unwrap().notices.is_empty());
-        assert!(welcome(&c, "stranger", &caps, &empty, false, 100).unwrap().notices.is_empty());
+        assert!(welcome(&c, "a1", &[], &empty, &Default::default(), false, 100).unwrap().notices.is_empty());
+        assert!(welcome(&c, "stranger", &caps, &empty, &Default::default(), false, 100).unwrap().notices.is_empty());
     }
 }
 
@@ -137,44 +137,70 @@ fn welcome_known_channels_never_persists_or_discloses_unseen_channels() {
     )
     .unwrap();
 
+    // The log has the op that made each real chat. Its id is what a prober can't know.
+    for (i, (space, ch)) in [("s", "c1"), ("s_out", "c_out"), ("s_guest", "c_guest_hidden")].into_iter().enumerate() {
+        create_op(&c, i as i64 + 1, &format!("made-{ch}"), space, ch);
+    }
+
     let caps = vec![CAP_ACCESS1.to_string()];
-    let probe = |space: &str, ch: &str, reconcile: bool| {
-        let mut known = std::collections::BTreeMap::new();
-        known.insert(space.to_string(), vec![ch.to_string()]);
-        let w = welcome(&c, "a1", &caps, &known, reconcile, 500).unwrap();
+    let probe = |space: &str, ch: &str, creates: &[&str], lost: Option<i64>, reconcile: bool| {
+        let creates = creates.iter().map(|id| id.to_string()).collect();
+        let known = KnownChannels::from([(space.to_string(), [(ch.to_string(), creates)].into())]);
+        let lost = lost.map(|at| (ch.to_string(), at)).into_iter().collect();
+        let w = welcome(&c, "a1", &caps, &known, &lost, reconcile, 500).unwrap();
         // Normalize the probed channel ID so real-hidden and nonexistent answers must be identical.
         w.notices.list().into_iter().map(|n| (n.space, n.state, n.since, n.channel == ch)).collect::<Vec<_>>()
     };
+    let gone = |space: &str, at: i64| vec![(space.to_string(), "gone".to_string(), at, true)];
 
     for reconcile in [false, true] {
-        // Inside member space (`can_space_view == true`): real hidden vs nonexistent must match.
-        let real_in = probe("s", "c1", reconcile);
-        let fake_in = probe("s", "c_nonexistent", reconcile);
-        assert_eq!(real_in, fake_in, "reconcile={reconcile}: inside member space must be indistinguishable");
-        if reconcile {
-            assert!(real_in.is_empty(), "reconcile with space view skips both real hidden and nonexistent");
-        } else {
-            assert_eq!(real_in, vec![("s".into(), "gone".into(), 500, true)]);
+        // `may_view`: whether the account has space-level view there.
+        for (space, real, may_view) in
+            [("s", "c1", true), ("s_out", "c_out", false), ("s_guest", "c_guest_hidden", false)]
+        {
+            let label = format!("reconcile={reconcile} space={space}");
+            // no proof, a made-up one, and the real id of another chat's create: a real hidden chat and
+            // one that does not exist must match whatever the hello claims
+            let other = if real == "c1" { "made-c_out" } else { "made-c1" };
+            for creates in [&[][..], &["made-up"][..], &[other][..], &["made-up", other][..]] {
+                for lost in [None, Some(300), Some(900), Some(i64::MAX)] {
+                    let answer = probe(space, real, creates, lost, reconcile);
+                    assert_eq!(answer, probe(space, "c_nonexistent", creates, lost, reconcile), "{label} {creates:?}");
+                    if may_view && !creates.is_empty() {
+                        assert!(answer.is_empty(), "{label}: a chat the log never had may be one a backup lacks");
+                    } else {
+                        // a loss the device has heard of keeps its time
+                        assert_eq!(answer, gone(space, lost.unwrap_or(500)), "{label} {creates:?}");
+                    }
+                }
+            }
+            // the proof a device that could view it has: lost, not missing
+            let proof = format!("made-{real}");
+            assert_eq!(probe(space, real, &[&proof], None, reconcile), gone(space, 500), "{label}");
+            assert_eq!(probe(space, real, &["made-up", &proof], None, reconcile), gone(space, 500), "{label}");
         }
-
-        // Outside account's spaces: real hidden vs nonexistent must match.
-        let real_out = probe("s_out", "c_out", reconcile);
-        let fake_out = probe("s_out", "c_out_nonexistent", reconcile);
-        assert_eq!(real_out, fake_out, "reconcile={reconcile}: outside space must be indistinguishable");
-        assert_eq!(real_out, vec![("s_out".into(), "gone".into(), 500, true)]);
-
-        // Inside guest space (`can_space_view == false`): real hidden vs nonexistent must match.
-        let real_guest = probe("s_guest", "c_guest_hidden", reconcile);
-        let fake_guest = probe("s_guest", "c_guest_nonexistent", reconcile);
-        assert_eq!(real_guest, fake_guest, "reconcile={reconcile}: guest space must be indistinguishable");
-        assert_eq!(real_guest, vec![("s_guest".into(), "gone".into(), 500, true)]);
+        // A chat in view that the device hides: it hears so, but after a restore it has dropped that itself.
+        assert!(probe("s", "c2", &[], None, reconcile).is_empty());
+        let back = probe("s", "c2", &[], Some(900), reconcile);
+        assert_eq!(back, if reconcile { vec![] } else { vec![("s".into(), "back".into(), 901, true)] });
     }
 
     // Zero rows persisted to `access_notice`; reconnect with empty `known_channels` sees nothing.
     let rows: i64 = c.query_row("SELECT count(*) FROM access_notice", [], |r| r.get(0)).unwrap();
     assert_eq!(rows, 0, "welcome must never persist access_notice rows from known_channels");
     assert!(since(&c, "a1", 0).unwrap().is_empty());
-    let empty = std::collections::BTreeMap::new();
-    assert!(welcome(&c, "a1", &caps, &empty, false, 600).unwrap().notices.is_empty());
-    assert!(welcome(&c, "a1", &caps, &empty, true, 600).unwrap().notices.is_empty());
+    for reconcile in [false, true] {
+        let empty = welcome(&c, "a1", &caps, &Default::default(), &Default::default(), reconcile, 600).unwrap();
+        assert!(empty.notices.is_empty());
+    }
+}
+
+fn create_op(c: &Connection, seq: i64, id: &str, space: &str, channel: &str) {
+    let op: Op = serde_json::from_value(serde_json::json!({
+        "id": id, "scope": format!("space:{space}"), "entity_id": channel, "kind": "channel.create",
+        "hlc": chorus_core::hlc::Hlc::new(seq as u64, 0, 1), "device_at": 1, "occurred_at": 1, "received_at": 1,
+        "account_id": "owner", "device_id": "d", "payload": {"space_id": space, "kind": "text"}
+    }))
+    .unwrap();
+    crate::oplog::insert(c, &op, false, false).unwrap();
 }

@@ -46,6 +46,12 @@ impl AccessNotice {
     }
 }
 
+/// `hello.known_channels`: space → channel or thread → the ids of the `channel.create` ops this device
+/// holds of it. Such an id is the proof that this account could view the chat: it is random, and the server
+/// sends it only with the chat. So the server may say of a proven chat whether it still has it, which is
+/// what tells a chat that was taken away from one that a restored backup lacks. Empty: no proof held.
+pub type KnownChannels = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+
 /// `welcome.access`, as it came: read when it is used. (Read and written as a [`Value`], whose code every
 /// client has already: a derive of the list cost the web core more than all the rules below.)
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -503,21 +509,23 @@ impl MemStore {
         self.lost.has(o)
     }
 
-    /// Confirmed, kept, or restoring channel and thread IDs this device already holds in `space:`
-    /// scopes, grouped by `space_id` (sorted and deduplicated). Excludes unsent local drafts so a
-    /// brand-new offline `channel.create` is never marked lost before it is pushed.
-    pub(super) fn known_space_channels(&self) -> BTreeMap<String, Vec<String>> {
-        let mut by_space: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    /// [`KnownChannels`] of the confirmed, kept and restoring rows. An unsent op is no evidence: a
+    /// chat made offline is never marked lost before it is pushed.
+    pub(super) fn known_space_channels(&self) -> KnownChannels {
+        let mut known = KnownChannels::new();
         for r in self.ops.values().chain(self.kept.values()) {
             if !(r.seq.is_some() || self.is_restoring(&r.id)) {
                 continue;
             }
             let Some(space) = r.scope.strip_prefix("space:") else { continue };
             if let Some(ch) = about(r).0.filter(|c| !c.is_empty()) {
-                by_space.entry(space.to_string()).or_default().insert(ch.to_string());
+                let creates = known.entry(space.to_string()).or_default().entry(ch.to_string()).or_default();
+                if r.kind == "channel.create" {
+                    creates.push(r.id.clone());
+                }
             }
         }
-        by_space.into_iter().map(|(s, chs)| (s, chs.into_iter().collect())).collect()
+        known
     }
 }
 

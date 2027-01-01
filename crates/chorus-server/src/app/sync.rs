@@ -408,10 +408,25 @@ impl SocketSession {
             return Ok(SocketStep::Close);
         }
         match (&self.me, frame) {
-            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, fence, caps, known_channels, .. }) => {
+            (
+                None,
+                Frame::Hello {
+                    token,
+                    epoch,
+                    cursors,
+                    clock,
+                    outbox,
+                    window,
+                    fence,
+                    caps,
+                    known_channels,
+                    lost_channels,
+                    ..
+                },
+            ) => {
                 self.window = window;
                 let caps = crate::accounts::known_caps(&caps);
-                let h = HelloIn { epoch, cursors, clock, outbox, window, fence, caps, known_channels };
+                let h = HelloIn { epoch, cursors, clock, outbox, window, fence, caps, known_channels, lost_channels };
                 match hello_start(s, queue, &token, &h, &self.gone) {
                     Ok(HelloStart::Ready { session, gated, catchup }) => {
                         if self.gone.load(Acquire) {
@@ -1280,8 +1295,9 @@ struct HelloIn {
     /// What the device's core states (`hello.caps`, ENCRYPTION §9.1), of what this server knows
     /// (`accounts::known_caps`).
     caps: Vec<String>,
-    /// Channels this `access1` device already holds locally, grouped by `space_id` (D-453).
-    known_channels: BTreeMap<String, Vec<String>>,
+    /// The chats this `access1` device holds, and those of them it hides (D-453).
+    known_channels: chorus_core::sync::KnownChannels,
+    lost_channels: BTreeMap<String, i64>,
 }
 
 fn hello_start(
@@ -1333,8 +1349,15 @@ fn hello_start(
         scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
     let server_epoch = s.epoch(&conn);
     let reconcile = should_reconcile(h.epoch.as_deref(), &server_epoch, &scopes, &h.cursors, &max_seq);
-    let welcome_notices =
-        crate::access::notices::welcome(&conn, &who.account_id, &h.caps, &h.known_channels, reconcile, now)?;
+    let welcome_notices = crate::access::notices::welcome(
+        &conn,
+        &who.account_id,
+        &h.caps,
+        &h.known_channels,
+        &h.lost_channels,
+        reconcile,
+        now,
+    )?;
     let session = ingest::Session {
         caps: h.caps.clone(),
         account_id: who.account_id.clone(),
@@ -2078,7 +2101,7 @@ fn fan_out_with(
                         && crate::access::notices::enabled(&p.caps)
                         && let Some(prev_since) = p.ephemeral_gone.remove(channel)
                     {
-                        let since = (*at).max(1).max(prev_since + 1);
+                        let since = (*at).max(1).max(prev_since.saturating_add(1));
                         p.queue.frame(crate::access::notices::back_frame(channel, space, since));
                     }
                 }

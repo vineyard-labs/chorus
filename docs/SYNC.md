@@ -294,6 +294,9 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
                                   // `seal1` = envelopes v1). Absent = none. A device below what its
                                   // account needs (`account.needs`) is the version gate's (§6.5).
                                   // The server keeps only the names it knows, once each
+// and, only from a device that states `access1` (D-453, §6.5 "A lost chat"):
+// "known_channels":{"<space>":{"<channel or thread>":["<id of its channel.create op>"]}},
+// "lost_channels":{"<channel or thread it hides>":1789999000000}
 
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
@@ -982,11 +985,17 @@ kept, never deleted. *The server and core support this. No released app states `
 - **A restored server** (`reconcile`) sends its whole list of lost chats in the welcome, and a chat not on it
   is not lost. Nothing of a hidden chat is pushed to it before the chat is back; a restore copy still waiting
   in the outbox when its chat goes (saved before the app closed, say) leaves the outbox and is hidden too.
-  When a restored backup predates a grant or an offline loss predates the server's notice log, the server never
-  enumerates hidden channels to fill gaps; instead, an `access1` device lists its already-known local channels
-  in `hello.known_channels` (omitted for non-`access1` devices) so the server answers current view eligibility
-  for those channels alone in `welcome.access` before `reconcile` offers restore copies or repair runs, and the
-  device also keeps previously synced ops of a lost `space:` scope hidden in `kept`.
+- **A loss the log does not know** (the backup predates the grant, or the loss predates the log). The server
+  never names a hidden chat by itself. An `access1` device lists the chats it holds in `hello.known_channels`,
+  each with the ids of its `channel.create` ops, and the welcome answers for those alone, before a restore copy
+  or a repair goes. The answer is `gone` for each the account can't view, except one that is *merely missing*:
+  the device gave such an id, the log does not have it, and the account may view the space. A restored backup
+  lacks that chat and the device's copies bring it back, also over an ordinary hello after the connection
+  dropped mid-restore. The id is the proof of having seen the chat: it is random and reaches a device only with
+  the chat. Without a right one, a hidden chat and one that never existed get the same answer on every hello.
+  A hello writes nothing to the log, so a grant made while the device is away leaves no `back` there: the
+  device says what it hides in `hello.lost_channels`, and the welcome answers `back` for what it can view
+  again. The device also keeps the synced ops of a whole lost `space:` scope hidden in `kept`.
 - **Order the server owes:** `gone` before the `caught` that no longer counts the chat and before the
   `scope` that removes its space; `back` after neither. In `welcome` the list comes first by itself.
 - **Older and newer apps.** A core from before this stops at a frame type it does not know, so `access` goes

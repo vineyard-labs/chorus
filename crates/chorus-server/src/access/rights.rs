@@ -183,7 +183,7 @@ pub fn can_space_sql(account: &str, space: &str, perm: &str) -> String {
 }
 
 /// Space-level `view` eligibility for an account in `space` without a channel row (used by
-/// `access::notices::welcome` on `reconcile` so members can restore post-backup channels while
+/// `access::notices::welcome`, so members can bring back a channel a restored backup lacks while
 /// guests cannot).
 pub(crate) fn can_space_view(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<bool> {
     can_space(conn, account, space, "view")

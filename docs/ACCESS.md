@@ -1014,7 +1014,9 @@ edge is settled as the earliest applicable floor (Q54, 2026-11-24).
   hides the channel and its threads, keeps everything it has, and says "No longer available since
   <time>"; `back` shows it again and the ordinary catch-up fills the gap. A notice is only ever
   written for a channel the account could receive just before (never for a channel it never saw),
-  so it leaks nothing. The log is not access state (nothing reads it to decide access); it is
+  so it leaks nothing. A loss the log lacks (older than the log, or than the backup it came from) is answered in
+  the welcome only, for the chats the device lists (`notices::welcome`, SYNC §6.5 "A loss
+  the log does not know"); a hello never writes the log. The log is not access state (nothing reads it to decide access); it is
   registered in the data-location registry (ids only) and purged with the account.
 
 ### 4.6 The recorded root, and the indexes

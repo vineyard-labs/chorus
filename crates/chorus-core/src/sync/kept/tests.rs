@@ -1262,3 +1262,50 @@ fn reconcile_first_hears_of_loss_before_pushing_an_unplaced_edit() {
     assert!(w.server.log.iter().any(|o| o.id == edit));
     w.agree();
 }
+
+#[test]
+fn a_hello_states_what_it_holds_with_proof_and_what_it_hides() {
+    let mut w = World::new();
+    w.write("friend", "message.send", &id(1), json!({"channel_id": CHAT, "authors": [], "text": "hi", "entities": []}));
+    let offline = id(9);
+    w.dev("phone").r.disconnect();
+    w.write("phone", "channel.create", &offline, json!({"space_id": &SPACE[6..], "kind": "text", "name": "mine"}));
+    let store = &mut w.dev("phone").r.store;
+    let create = |chat: &str| -> Vec<String> {
+        store
+            .ops
+            .values()
+            .filter(|o| o.kind == "channel.create" && o.entity() == Some(chat))
+            .map(|o| o.id.clone())
+            .collect()
+    };
+    let (chat, other) = (create(CHAT), create(OTHER));
+    assert_eq!((chat.len(), other.len(), create(&offline).len()), (1, 1, 1));
+    // a chat made offline is not stated: nobody has it yet
+    let all = |chat: &[String]| {
+        KnownChannels::from([(SPACE[6..].into(), [(CHAT.into(), chat.to_vec()), (OTHER.into(), other.clone())].into())])
+    };
+    assert_eq!(store.known_channels(), all(&chat));
+    assert!(store.lost_channels().is_empty());
+
+    // hidden rows prove it as well
+    let notice = |state: &str, since| AccessNotice {
+        channel: CHAT.into(),
+        space: SPACE[6..].into(),
+        state: state.into(),
+        since,
+    };
+    store.take_access(vec![notice(GONE, T0)], false);
+    assert!(chat.iter().all(|id| store.kept.contains_key(id)));
+    assert_eq!(store.known_channels(), all(&chat));
+    assert_eq!(store.lost_channels(), [(CHAT.to_string(), T0)].into());
+    store.take_access(vec![notice("back", T0 + 1)], false);
+    assert!(store.lost_channels().is_empty());
+
+    // a chat it never got the create of has no proof
+    for id in &chat {
+        store.ops.remove(id);
+        store.kept.remove(id);
+    }
+    assert_eq!(store.known_channels(), all(&[]));
+}

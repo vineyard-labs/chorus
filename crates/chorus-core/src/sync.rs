@@ -23,7 +23,7 @@ use crate::time::{self, ClockSample};
 
 mod kept;
 mod mem_access;
-pub use kept::{AccessNotice, AccessNotices, CAP_ACCESS1, GONE};
+pub use kept::{AccessNotice, AccessNotices, CAP_ACCESS1, GONE, KnownChannels};
 
 /// Max ops per push batch.
 pub const BATCH_OPS: usize = 500;
@@ -258,11 +258,16 @@ pub enum Frame {
         /// compares it with what the device's account needs ([`gates_met`]). Empty: nothing.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         caps: Vec<String>,
-        /// Channels this `access1` device already holds locally, grouped by `space_id` (D-453,
-        /// SYNC §6.5), so the server can answer current view eligibility for them without
-        /// enumerating unseen chats. Omitted for non-`access1` devices.
+        /// The channels and threads this `access1` device holds something of ([`KnownChannels`],
+        /// D-453, SYNC §6.5 "A lost chat"), so the server can say which of them are lost without
+        /// naming a chat the device never saw. Omitted for non-`access1` devices.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        known_channels: BTreeMap<String, Vec<String>>,
+        known_channels: KnownChannels,
+        /// Those this device hides now, each since when ([`MemStore::access`]): a loss the server
+        /// said only in a welcome is in no log, so a grant made while the device was away is news
+        /// only the device can ask for.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        lost_channels: BTreeMap<String, i64>,
     },
     Welcome {
         server_time: i64,
@@ -985,9 +990,12 @@ pub trait ClientStore {
     /// Keep confirmed ops of whole channels omitted from a repair of `scope` hidden instead of
     /// sweeping them (e.g. a loss that predated the server's notice log while this device was offline).
     fn keep_omitted_channels(&mut self, _scope: &str, _keep: &BTreeSet<String>) {}
-    /// Channels this device already holds locally, grouped by `space_id`, so an `access1` device
-    /// can ask the server for current view eligibility on `Hello` without enumerating unseen chats.
-    fn known_channels(&self) -> BTreeMap<String, Vec<String>> {
+    /// What `hello.known_channels` of an `access1` device says.
+    fn known_channels(&self) -> KnownChannels {
+        BTreeMap::new()
+    }
+    /// What `hello.lost_channels` of an `access1` device says.
+    fn lost_channels(&self) -> BTreeMap<String, i64> {
         BTreeMap::new()
     }
     /// What this device knows about the creating op of `id`'s entity, for an `unknown_parent`
@@ -1710,6 +1718,7 @@ impl ClientEngine {
             fence: self.fence,
             caps: self.caps.clone(),
             known_channels: if self.access1() { store.known_channels() } else { BTreeMap::new() },
+            lost_channels: if self.access1() { store.lost_channels() } else { BTreeMap::new() },
         }
     }
 
@@ -3709,8 +3718,11 @@ impl ClientStore for MemStore {
     fn keep_omitted_channels(&mut self, scope: &str, keep: &BTreeSet<String>) {
         self.keep_omitted_channels_hidden(scope, keep);
     }
-    fn known_channels(&self) -> BTreeMap<String, Vec<String>> {
+    fn known_channels(&self) -> KnownChannels {
         self.known_space_channels()
+    }
+    fn lost_channels(&self) -> BTreeMap<String, i64> {
+        self.access.iter().filter(|(_, since)| **since > 0).map(|(chat, since)| (chat.clone(), *since)).collect()
     }
     fn trim_ids(&mut self, window: i64, ids: &[String]) {
         for id in ids {

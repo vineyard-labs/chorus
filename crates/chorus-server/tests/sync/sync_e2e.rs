@@ -387,6 +387,7 @@ async fn bad_token_is_refused() {
         fence: None,
         caps: Vec::new(),
         known_channels: Default::default(),
+        lost_channels: Default::default(),
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
     let Some(Ok(Message::Text(t))) = ws.next().await else { panic!("no reply") };
@@ -7292,7 +7293,7 @@ async fn crafted_known_channels_cannot_probe_hidden_channels_or_poison_notice_lo
         c.execute("DELETE FROM access_notice", []).unwrap();
     }
 
-    let send_hello = |who: &Value, known: std::collections::BTreeMap<String, Vec<String>>, reconcile: bool| {
+    let send_hello = |who: &Value, known: chorus_core::sync::KnownChannels, reconcile: bool| {
         let base = s.base.clone();
         let device_id = who["device_id"].as_str().unwrap().to_string();
         let token = who["session"].as_str().unwrap().to_string();
@@ -7313,6 +7314,7 @@ async fn crafted_known_channels_cannot_probe_hidden_channels_or_poison_notice_lo
                 fence: None,
                 caps: vec![chorus_core::sync::CAP_ACCESS1.into()],
                 known_channels: known,
+                lost_channels: Default::default(),
             };
             ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
             let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
@@ -7333,24 +7335,26 @@ async fn crafted_known_channels_cannot_probe_hidden_channels_or_poison_notice_lo
     };
 
     for reconcile in [false, true] {
-        // Inside member's space (`can_space_view == true`).
-        let real_in = send_hello(&member, [(club.clone(), vec![ch_hidden_in.clone()])].into(), reconcile).await;
-        let fake_in = send_hello(&member, [(club.clone(), vec![ch_fake_in.clone()])].into(), reconcile).await;
-        assert_eq!(
-            normalize(real_in, &ch_hidden_in),
-            normalize(fake_in, &ch_fake_in),
-            "reconcile={reconcile}: real hidden vs nonexistent inside space must be indistinguishable"
-        );
+        for proof in [vec![], vec![new_id(17, [9; 10])]] {
+            let probe = |space: &String, ch: &String| [(space.clone(), [(ch.clone(), proof.clone())].into())].into();
+            // Inside member's space (`can_space_view == true`).
+            let real_in = send_hello(&member, probe(&club, &ch_hidden_in), reconcile).await;
+            let fake_in = send_hello(&member, probe(&club, &ch_fake_in), reconcile).await;
+            assert_eq!(
+                normalize(real_in, &ch_hidden_in),
+                normalize(fake_in, &ch_fake_in),
+                "reconcile={reconcile}: real hidden vs nonexistent inside space must be indistinguishable"
+            );
 
-        // Outside member's spaces.
-        let real_out =
-            send_hello(&member, [(secret_space.clone(), vec![ch_hidden_out.clone()])].into(), reconcile).await;
-        let fake_out = send_hello(&member, [(secret_space.clone(), vec![ch_fake_out.clone()])].into(), reconcile).await;
-        assert_eq!(
-            normalize(real_out, &ch_hidden_out),
-            normalize(fake_out, &ch_fake_out),
-            "reconcile={reconcile}: real hidden vs nonexistent outside space must be indistinguishable"
-        );
+            // Outside member's spaces.
+            let real_out = send_hello(&member, probe(&secret_space, &ch_hidden_out), reconcile).await;
+            let fake_out = send_hello(&member, probe(&secret_space, &ch_fake_out), reconcile).await;
+            assert_eq!(
+                normalize(real_out, &ch_hidden_out),
+                normalize(fake_out, &ch_fake_out),
+                "reconcile={reconcile}: real hidden vs nonexistent outside space must be indistinguishable"
+            );
+        }
     }
 
     // Zero rows persisted in `access_notice`.
@@ -7365,4 +7369,193 @@ async fn crafted_known_channels_cannot_probe_hidden_channels_or_poison_notice_lo
         assert!(send_hello(&member, Default::default(), reconcile).await.is_empty());
         assert!(send_hello(&member_second, Default::default(), reconcile).await.is_empty());
     }
+}
+
+/// What a stale-epoch upgrade must do for a member whose space survived (D-453 B2 round 4): the notice
+/// table is empty, one known chat (with its thread) is denied and another is merely missing from the
+/// backup. Nothing of the denied one is ever offered as a restore copy, the missing one comes back whole,
+/// and a later grant while the device is away is heard. `cut`: the connection drops right after the
+/// reconcile welcome, so the restore goes on over an ordinary hello.
+async fn stale_epoch_upgrade_with_a_denied_and_a_missing_channel(name: &str, cut: bool) {
+    let s = start_file(name).await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 181, "owner9").await;
+    let member = enrol(&s, auth::InviteKind::Person, None, 182, "member9").await;
+    let mut phone = Device::new(&owner, 181);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let mut member_dev = Device::new(&member, 182);
+    member_dev.engine.caps.push(chorus_core::sync::CAP_ACCESS1.into());
+    member_dev.connect(&s).await;
+    member_dev.drain(Q).await;
+
+    let http = reqwest::Client::new();
+    let post = async |path: &str, who: &Value, body: Value| -> String {
+        let url = format!("http://{}/api/v1{path}", s.base);
+        let r = http.post(url).bearer_auth(who["session"].as_str().unwrap()).json(&body).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let owner_acct = phone.scope("account:");
+    let kai = new_id(1, [183; 10]);
+    phone.create("member.create", &owner_acct, &kai, json!({"name": "Kai"})).await;
+    let follow = post("/follows", &member, json!({"target": "owner9"})).await;
+    phone.drain(Q).await;
+    phone.create("follow.accept", &owner_acct, &follow, json!({})).await;
+    phone.drain(Q).await;
+    let club =
+        post("/spaces", &owner, json!({"kind": "shared", "name": "Club", "accounts": [member["account_id"]]})).await;
+    let scope = format!("space:{club}");
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+
+    // In the backup: a chat with both people's words, and a thread under one of them.
+    let (ch_denied, ch_thread, ch_missing) = (new_id(18, [1; 10]), new_id(18, [2; 10]), new_id(18, [3; 10]));
+    let (msg_root, msg_own, msg_reply) = (new_id(18, [4; 10]), new_id(18, [5; 10]), new_id(18, [6; 10]));
+    let (msg_missing, msg_missing_own) = (new_id(18, [7; 10]), new_id(18, [8; 10]));
+    let say = |channel: &str, authors: Value| json!({"channel_id": channel, "authors": authors, "text": "words", "entities": []});
+    let mut denied_ops = Vec::new();
+    denied_ops.push(
+        phone
+            .create("channel.create", &scope, &ch_denied, json!({"space_id": club, "kind": "text", "name": "mods"}))
+            .await,
+    );
+    denied_ops.push(phone.create("message.send", &scope, &msg_root, say(&ch_denied, json!([kai]))).await);
+    phone.drain(Q).await;
+    denied_ops.push(
+        phone
+            .create(
+                "channel.create",
+                &scope,
+                &ch_thread,
+                json!({"space_id": club, "kind": "thread", "name": "aside", "parent_message_id": msg_root}),
+            )
+            .await,
+    );
+    phone.drain(Q).await;
+    denied_ops.push(phone.create("message.send", &scope, &msg_reply, say(&ch_thread, json!([kai]))).await);
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+    denied_ops.push(member_dev.create("message.send", &scope, &msg_own, say(&ch_denied, json!([]))).await);
+    member_dev.drain(Q).await;
+
+    let backups = common::TestDir::new(&format!("{name}-backup"));
+    let backup = chorus_server::backup::create(&s.state.cfg, Some(backups.path())).unwrap();
+
+    // After it: a whole new chat, which only the member's device will still have.
+    let mut missing_ops = vec![
+        phone
+            .create("channel.create", &scope, &ch_missing, json!({"space_id": club, "kind": "text", "name": "new"}))
+            .await,
+    ];
+    missing_ops.push(phone.create("message.send", &scope, &msg_missing, say(&ch_missing, json!([kai]))).await);
+    phone.drain(Q).await;
+    member_dev.drain(Q).await;
+    missing_ops.push(member_dev.create("message.send", &scope, &msg_missing_own, say(&ch_missing, json!([]))).await);
+    member_dev.drain(Q).await;
+    for id in denied_ops.iter().chain(&missing_ops) {
+        assert!(member_dev.store.ops.get(id).is_some_and(|o| o.seq.is_some()), "{id} must be synced first");
+    }
+    member_dev.disconnect();
+    phone.disconnect();
+
+    let mut cfg = s.state.cfg.clone();
+    cfg.server.data_dir = backups.join("restored");
+    chorus_server::backup::restore(&backup, &cfg.server.data_dir).unwrap();
+    let conn = db::open(&cfg.db_path()).unwrap();
+    let restored = serve_file(conn, cfg, backups).await;
+
+    // The owner's device was wiped; the restored server takes the chat from the member, before 0053.
+    phone.store = MemStore::default();
+    phone.engine = ClientEngine::new(owner["device_id"].as_str().unwrap());
+    phone.connect(&restored).await;
+    phone.drain(Q).await;
+    let everyone = |deny: Value| json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": deny});
+    phone.create("channel.set_permission", &scope, &ch_denied, everyone(json!(["view"]))).await;
+    phone.drain(Q).await;
+    restored.state.db.lock().unwrap().execute("DELETE FROM access_notice", []).unwrap();
+
+    member_dev.connect(&restored).await;
+    let mut outbound = Vec::new();
+    let welcome = loop {
+        let Some(frame) = next_frame(member_dev.ws.as_mut().unwrap()).await else { panic!("no welcome") };
+        let out = member_dev.engine.on_frame(&mut member_dev.store, frame.clone());
+        outbound.extend(out.iter().cloned());
+        if let Frame::Welcome { reconcile, scopes, access, .. } = frame {
+            assert!(reconcile && scopes.contains(&scope), "a reconcile that keeps the space");
+            if !cut {
+                member_dev.send(out).await;
+            }
+            break access.list();
+        }
+    };
+    if cut {
+        // nothing of what it offered arrived: the new epoch is saved, the copies still wait
+        member_dev.disconnect();
+        member_dev.connect(&restored).await;
+    }
+    let gone: std::collections::BTreeSet<&str> =
+        welcome.iter().filter(|n| n.state == "gone").map(|n| n.channel.as_str()).collect();
+    assert_eq!(gone, [ch_denied.as_str(), ch_thread.as_str()].into(), "gone: the denied chat and its thread only");
+    let (frames, more) = drain_with_outbound(&mut member_dev, Q).await;
+    if cut {
+        let again = frames.iter().any(|f| matches!(f, Frame::Welcome { reconcile: false, .. }));
+        assert!(again, "the second hello must be an ordinary one");
+    }
+    outbound.extend(more);
+
+    // From the first batch on, every push.
+    let pushed: std::collections::BTreeSet<&str> = outbound
+        .iter()
+        .filter_map(|f| match f {
+            Frame::Push { ops, .. } => Some(ops),
+            _ => None,
+        })
+        .flatten()
+        .map(|o| o.id.as_str())
+        .collect();
+    for id in &denied_ops {
+        assert!(!pushed.contains(id.as_str()), "{id} of the denied chat must never be offered");
+        assert!(member_dev.store.kept.contains_key(id), "{id} of the denied chat must be kept");
+    }
+    for id in &missing_ops {
+        assert!(pushed.contains(id.as_str()), "{id} of the missing chat must be offered");
+        assert!(member_dev.store.ops.get(id).is_some_and(|o| o.seq.is_some()), "{id} must be confirmed again");
+    }
+    let shown = |d: &Device, message: &str| {
+        model::project(d.store.visible()).rows.get("message").is_some_and(|m| m.contains_key(message))
+    };
+    assert!(shown(&member_dev, &msg_missing) && shown(&member_dev, &msg_missing_own));
+    for message in [&msg_root, &msg_own, &msg_reply] {
+        assert!(!shown(&member_dev, message));
+    }
+    phone.drain(Q).await;
+    assert!(shown(&phone, &msg_missing) && shown(&phone, &msg_missing_own), "the chat is back for everybody");
+    let digest = |d: &Device| d.store.digest(&scope);
+    let member_id = member["account_id"].as_str().unwrap().to_string();
+    let server = |s: &Server| {
+        let c = s.state.db.lock().unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM access_notice", [], |r| r.get(0)).unwrap();
+        (rows, chorus_server::digests::digest_in(&c, &member_id, &scope, None).unwrap())
+    };
+    assert_eq!(server(&restored), (0, digest(&member_dev)), "no row written by a hello, and equal digests");
+
+    // The loss was only ever said in the welcome: a grant made while the device is away is heard too.
+    member_dev.disconnect();
+    phone.create("channel.set_permission", &scope, &ch_denied, everyone(json!([]))).await;
+    phone.drain(Q).await;
+    member_dev.connect(&restored).await;
+    member_dev.drain(Q).await;
+    for message in [&msg_root, &msg_own, &msg_reply, &msg_missing] {
+        assert!(shown(&member_dev, message), "{message} must show after the grant");
+    }
+    assert_eq!(server(&restored).1, digest(&member_dev));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_epoch_upgrade_never_offers_a_denied_channel_and_recovers_a_missing_one() {
+    stale_epoch_upgrade_with_a_denied_and_a_missing_channel("access-stale-epoch", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_cut_off_after_its_welcome_still_recovers_a_missing_channel() {
+    stale_epoch_upgrade_with_a_denied_and_a_missing_channel("access-stale-epoch-cut", true).await;
 }
