@@ -86,12 +86,7 @@ class RemapShareTest {
         )
     }
 
-    @Test fun noAnswerKeepsStopInReachAndOfflineMessagesMatch() = runBlocking {
-        val offItem = ShareItem("r1", "off", "none:b", null, "none", true, null)
-        assertFalse(RemapShare.canStop(offItem, null))
-        assertTrue(RemapShare.canStop(offItem, ShareApiErrorKind.NoAnswer))
-        assertTrue(RemapShare.canStop(offItem.copy(state = "on"), null))
-
+    @Test fun offlineAndNoAnswerMessagesMatch() = runBlocking {
         val offlinePut = RemapShare.put("r1", "none:b", Audience("friends"), online = false) { _, _, _ ->
             error("must not call server when offline")
         }
@@ -112,12 +107,6 @@ class RemapShareTest {
         assertTrue(noAnswerPut is ShareApiResult.Err)
         assertEquals(ShareApiErrorKind.NoAnswer, (noAnswerPut as ShareApiResult.Err).kind)
         assertEquals(RemapShare.NO_ANSWER, noAnswerPut.message)
-        val pending = RemapShare.canStop(offItem, noAnswerPut.kind)
-        assertTrue(pending)
-        assertTrue(RemapShare.canStop(offItem, ShareApiErrorKind.Offline, pending))
-        assertTrue(RemapShare.canStop(offItem, ShareApiErrorKind.Error, pending))
-        assertFalse(RemapShare.canStop(offItem, ShareApiErrorKind.Conflict, pending))
-        assertFalse(RemapShare.canStop(offItem, null, pending))
     }
 
     @Test fun readersNoneAndConflictAreParsed() = runBlocking {

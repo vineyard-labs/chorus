@@ -37,6 +37,17 @@ internal class RemapSession : androidx.lifecycle.ViewModel() {
     var exported by mutableStateOf(false)
     fun leaveHeirs() { input = "" }
 
+    private var sharing: Pair<String, RemapSharePage>? = null
+
+    /** What the open Remap page knows of sharing: it goes with the page, not with a phone that is turned. */
+    fun sharing(owner: String, open: () -> RemapSharePage): RemapSharePage =
+        sharing?.takeIf { it.first == owner }?.second ?: open().also { sharing = owner to it }
+
+    fun pageClosed() {
+        forgetDraft()
+        sharing = null
+    }
+
     fun forgetDraft() {
         draft = null
         change = null
