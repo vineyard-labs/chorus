@@ -43,12 +43,13 @@ self.addEventListener('fetch', (e) => {
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch (_) {}
-  e.waitUntil((async () => notify(d, d.t === 'sync' || !!d.channel_id && !await readable(d.channel_id)))());
+  e.waitUntil((async () => notify(d, d.t === 'sync' || !!d.channel_id && !await readable(d.channel_id).catch(() => false)))());
 });
 
 // Whether this browser's copy says the account can read a chat (D-453, SYNC §6.5 "A lost chat"): a push sent before the
-// chat was lost may come after. Not known (nothing saved, no answer in time): no. The app alone makes the database, and
-// may have to upgrade it: this read never creates it and never holds it open.
+// chat was lost, or this browser signed out, may come after. Not known (nothing saved, no answer in time, no access to
+// storage): no. The app alone makes the database, and may have to upgrade it: this read never creates it and never holds
+// it open.
 function readable(chat) {
   return new Promise((done) => {
     const timer = setTimeout(() => done(false), 1500);
@@ -60,9 +61,10 @@ function readable(chat) {
       const db = open.result;
       db.onversionchange = () => db.close();
       try {
-        const lost = db.transaction('kv').objectStore('kv').get('lost');
-        lost.onsuccess = () => say(!!lost.result && lost.result[chat] === undefined);
-        lost.onerror = () => say(false);
+        const tx = db.transaction('kv');
+        const device = tx.objectStore('kv').get('device'), lost = tx.objectStore('kv').get('lost');
+        tx.oncomplete = () => say(!!device.result && !device.result.signed_out && !!lost.result && lost.result[chat] === undefined);
+        tx.onabort = () => say(false);
       } catch (_) { say(false); }
       db.close(); // once the read is done
     };

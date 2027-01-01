@@ -1016,8 +1016,9 @@ kept, never deleted. *The server and core support this; web and Android state `a
 - **A push sent before the loss can come after it**, to a browser with no tab open or a phone with no process.
   What it says is shown only once this device's copy says the chat is readable. The web's service worker has no
   core: `save` writes `since` to the kv record `lost` in the transaction of the metadata it comes from, and the
-  worker reads that. Android waits for the replica to open (up to 8 s) and asks it. Where the copy cannot say (no
-  record yet, a failed or slow read, an erased copy) the notification says only that something is waiting, names
+  worker reads that, and the device record with it: a signed-out browser keeps its copy until the wipe and tells
+  nothing of it (the sign-out removes `lost` in its own transaction). Android waits for the replica to open (up to 8 s) and asks it. Where the copy cannot say (no
+  record yet, a failed, refused or slow read, an erased or signed-out copy) the notification says only that something is waiting, names
   nothing and opens no chat. For a lost chat Android shows nothing; a browser has to show something for each push, so
   there it is that same notification. Every model Android makes of the replica carries what is lost
   (`replicaModel`), so a widget drawn in a new process leaves those chats out too.

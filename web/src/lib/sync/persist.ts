@@ -536,9 +536,14 @@ export async function importJournalled(ids: string[], plan: (stored: ReadonlyMap
 }
 
 /** The device record: a renewal or a sign-out of the device it names (`onBehalf('device', {
- * device })`), or an enrolment (`enrolling`). */
+ * device })`), or an enrolment (`enrolling`). Signed out, nothing may be told of the kept copy: what the
+ * service worker reads goes with it (it checks the record too, for a save that lands after this one). */
 export async function saveDevice(dev: DeviceRecord, fence: Fence): Promise<void> {
-  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(dev, 'device'));
+  await write(['kv'], fence, (tx) => {
+    const kv = tx.objectStore('kv');
+    void kv.put(dev, 'device');
+    if (dev.signed_out) void kv.delete('lost');
+  });
 }
 
 /** A file staged for its account (`onBehalf('upload', { account })`, taken when staging began). */

@@ -137,6 +137,27 @@ it('which chats are lost is saved with the metadata that says so, for the servic
   expect(kv(idb)).toBeUndefined();
 });
 
+it('a sign-out takes that record with it, and one linked again says it anew', async () => {
+  const idb = await denBrowser();
+  await losing(idb);
+  const p = await persistOf('out', idb);
+  const { device: dev } = await p.loadHead();
+  const mine = p.onBehalf('device', { device: dev!.device_id });
+  await p.saveDevice({ ...dev!, session: 's2' }, mine); // a renewal is no sign-out
+  expect(kv(idb)).toEqual({ [CHANNEL]: LOSS });
+  const before = idb.commits.length;
+  await p.saveDevice({ ...dev!, signed_out: { at: 1, wipe_at: null, offset: 0 } }, mine);
+  expect(kv(idb)).toBeUndefined();
+  expect(idb.commits.length).toBe(before + 1); // both or neither
+  expect(idb.keys('ops').length).toBeGreaterThan(0); // the kept copy stays until its wipe
+  await p.saveDevice(dev!, mine);
+  browser();
+  await open('B', idb);
+  FakeSocket.all.at(-1)!.frame({ ...welcome('e1', false), access: [{ channel: CHANNEL, space: SPACE.slice(6), state: 'gone', since: LOSS }] });
+  await settle();
+  expect(kv(idb)).toEqual({ [CHANNEL]: LOSS });
+});
+
 it('a loss whose save failed is there with the next one that lands', async () => {
   const idb = await denBrowser();
   const a = await open('A', idb);

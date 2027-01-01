@@ -36,7 +36,7 @@ afterAll(async () => {
   await Promise.race([browser?.close(), new Promise((r) => setTimeout(r, 15_000))]);
 }, 30_000);
 
-// a push may have been sent before its chat was lost, and come after (D-453, SYNC §6.5 "A lost chat")
+// a push may have been sent before its chat was lost, or this browser signed out, and come after (D-453, SYNC §6.5 "A lost chat")
 it('a push about a chat tells of it only while this browser can say it is readable', async () => {
   const page = await browser.newPage();
   page.setDefaultTimeout(20_000);
@@ -58,16 +58,18 @@ it('a push about a chat tells of it only while this browser can say it is readab
     return shown;
   }, { t: 'message', kind: 'mention', id: 'n', title: 'Robin in #den', text: 'the words', channel_id: 'den', message_id: 'm', ...more });
   /** What the app saved last (`persist.ts` `save`), in the database it made. */
-  const saved = (lost: object | null) => page.evaluate((lost) => new Promise<void>((ok, no) => {
+  const saved = (lost: object | null, device: object | null = { device_id: 'd1' }) => page.evaluate(([lost, device]) => new Promise<void>((ok, no) => {
     const open = indexedDB.open('chorus');
     open.onerror = () => no(open.error);
     open.onsuccess = () => {
       const tx = open.result.transaction('kv', 'readwrite');
-      if (lost) tx.objectStore('kv').put(lost, 'lost'); else tx.objectStore('kv').delete('lost');
+      for (const [key, value] of [['lost', lost], ['device', device]] as const) {
+        if (value) tx.objectStore('kv').put(value, key); else tx.objectStore('kv').delete(key);
+      }
       tx.oncomplete = () => { open.result.close(); ok(); };
       tx.onerror = () => no(tx.error);
     };
-  }), lost);
+  }), [lost, device] as const);
 
   await saved(null); // a copy that doesn't say
   expect(await push()).toEqual(waits);
@@ -78,6 +80,23 @@ it('a push about a chat tells of it only while this browser can say it is readab
   expect(await push({ t: 'poll', kind: 'poll_nudge' })).toEqual(waits);
   expect(await push({ channel_id: undefined, post_id: 'p' })).toEqual(['Robin in #den', 'the words', '/#/journal/post/p']);
   await saved({}); // and back
+  expect(await push()).toEqual(told);
+
+  // signed out from elsewhere: the copy waits for its wipe, and a save that was under way may land after
+  const out = { device_id: 'd1', signed_out: { at: 1, wipe_at: null, offset: 0 } };
+  await saved(null, out);
+  expect(await push()).toEqual(waits);
+  await saved({}, out);
+  expect(await push()).toEqual(waits);
+  await saved({}, null);
+  expect(await push()).toEqual(waits);
+  await saved({});
+  expect(await push()).toEqual(told);
+
+  // a browser that refuses storage says so by throwing: there is a notification all the same
+  await worker.evaluate(() => Object.defineProperty(self, 'indexedDB', { configurable: true, get() { throw new DOMException('denied', 'SecurityError'); } }));
+  expect(await push()).toEqual(waits);
+  await worker.evaluate(() => { delete (self as { indexedDB?: unknown }).indexedDB; });
   expect(await push()).toEqual(told);
 
   // nothing kept here (never set up, or erased): the worker says so little, and leaves the making of it to the app
