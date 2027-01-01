@@ -1,22 +1,38 @@
 use super::*;
-use chorus_server::{access, api_data::Principal, notifier, posts, space_fronts};
+use chorus_server::{access, api_data::Principal, api_journal, feeds, notifier, posts, search, space_fronts};
 
-fn surfaces(w: &World, reader: &str) -> Vec<String> {
+fn surfaces(w: &World, reader: &str) -> std::collections::BTreeMap<&'static str, String> {
     let c = &w.conn;
+    let principal = Principal::owner(reader);
+    let message = search::MessageQuery { q: "hello".into(), ..Default::default() };
+    let reply = posts::one(c, reader, &uid(714)).unwrap().unwrap();
+    let page = posts::list(c, reader, &posts::PostQuery::default()).unwrap();
+    let context =
+        |n, field: &str| page["items"].as_array().unwrap().iter().find(|v| v["id"] == uid(n)).unwrap()[field].clone();
     let search = posts::PostSearch { q: "garden".into(), ..Default::default() };
     [
-        json!(access::redact::message_author_cards(c, reader, &uid(711)).unwrap()),
-        access::redact::authors(c, reader, &w.space).unwrap(),
-        posts::one(c, reader, &uid(712)).unwrap().unwrap(),
-        posts::list(c, reader, &posts::PostQuery::default()).unwrap(),
-        posts::search(c, &Principal::owner(reader), &search).unwrap(),
-        posts::activity(c, reader, None, 20).unwrap(),
-        json!(notifier::follower_view_at(c, reader, &w.acct, T).unwrap()),
-        space_fronts::list(c, reader, &w.space).unwrap(),
-        notifier::list(c, reader, 20).unwrap(),
+        ("cards", json!(access::redact::message_author_cards(c, reader, &uid(711)).unwrap())),
+        ("authors", access::redact::authors(c, reader, &w.space).unwrap()),
+        ("post", posts::one(c, reader, &uid(712)).unwrap().unwrap()),
+        ("parent", context(714, "parent")),
+        ("quoted", context(715, "quoted")),
+        ("list", page),
+        ("search", posts::search(c, &principal, &search).unwrap()),
+        ("activity", posts::activity(c, reader, None, 20).unwrap()),
+        ("follower", json!(notifier::follower_view_at(c, reader, &w.acct, T).unwrap())),
+        ("strip", space_fronts::list(c, reader, &w.space).unwrap()),
+        ("message", search::message_by_id(c, &principal, &uid(711)).unwrap().unwrap()),
+        ("messages", search::messages(c, &principal, &message).unwrap()),
+        ("replies", json!(posts::replies(c, reader, &uid(712), 1).unwrap())),
+        ("ancestors", json!(posts::ancestors(c, reader, &reply).unwrap())),
+        ("quotes", json!(posts::quotes(c, reader, &uid(712)).unwrap())),
+        ("feed", feeds::items(c, &principal, &uid(716), &Default::default()).unwrap().unwrap()),
+        ("profile", api_journal::profile(c, &principal, reader).unwrap().unwrap()),
+        ("timeline", api_journal::list_timeline(c, &principal, reader, &Default::default()).unwrap().unwrap()),
+        ("inbox", notifier::list(c, reader, 20).unwrap()),
     ]
-    .iter()
-    .map(Value::to_string)
+    .into_iter()
+    .map(|(name, value)| (name, value.to_string()))
     .collect()
 }
 
@@ -56,11 +72,48 @@ fn every_read_matches_its_own_unshared_bytes() {
           "draws":{"delay":0,"extra":0,"late":0,"jitter":0},"state":"held","text":"Wren is fronting"});
         c.execute("INSERT INTO notification(id,recipient_account_id,kind,payload,created_at,due_at,delivered_at) VALUES(?1,?2,'switch',?3,?4,?4,?4)",params![uid(n),reader,q.to_string(),T]).unwrap();
     }
-    let all = || [&w.acct, &outsider, &w.bob].map(|reader| surfaces(&w, reader));
+    for (n, key, value) in [(714, "reply_to", json!(uid(712))), (715, "quote", json!({"post_id":uid(712)}))] {
+        let body = json!({"text":"garden","authors":[w.kit],"visibility":{"mode":"server"},(key):value});
+        push(c, &w.s1, mk_op(&w.s1, n, "post.create", 1, Some(&uid(n)), 0, body), T, false);
+    }
+    let ast = chorus_core::feed::parse("garden").unwrap();
+    c.execute(
+        "INSERT INTO feed(id,account_id,query,query_ast,visibility) VALUES(?1,?2,'garden',?3,?4)",
+        params![uid(716), w.acct, json!(ast).to_string(), json!({"mode":"server"}).to_string()],
+    )
+    .unwrap();
+    // The journal reads only one's own lists and profiles. Each highlights Alice's post.
+    for reader in [&w.acct, &outsider, &w.bob] {
+        c.execute("INSERT INTO member(id,account_id,name,created_at) VALUES(?1,?1,'Reader',1)", [reader]).unwrap();
+        c.execute(
+            "INSERT INTO highlight(profile_member_id,post_id,added_hlc) VALUES(?1,?2,'1')",
+            params![reader, uid(712)],
+        )
+        .unwrap();
+        c.execute("INSERT INTO member_list(id,account_id) VALUES(?1,?1)", [reader]).unwrap();
+        c.execute(
+            "INSERT INTO member_list_item(list_id,member_id,added_hlc) VALUES(?1,?2,'1')",
+            params![reader, w.kit],
+        )
+        .unwrap();
+    }
+    let all = || {
+        // The owner's preview intentionally follows the reader, including at release.
+        for (reader, id) in [(&w.bob, 4), (&outsider, 71)] {
+            assert_eq!(
+                notifier::view_of_follower(c, &w.acct, &uid(id)).unwrap().unwrap(),
+                notifier::follower_view(c, reader, &w.acct).unwrap().unwrap()
+            );
+        }
+        [&w.acct, &outsider, &w.bob].map(|reader| surfaces(&w, reader))
+    };
     let plain = all();
     for reader in [1, 2] {
-        for index in [0, 1, 2, 3, 4, 6, 7, 8] {
-            assert!(plain[reader][index].contains("Wren"), "{reader} {index}: {}", plain[reader][index]);
+        for (route, value) in &plain[reader] {
+            if reader == 1 && *route == "activity" {
+                continue;
+            }
+            assert!(value.contains("Wren"), "{reader} {route}: {value}");
         }
     }
     let item = share::list(c, &w.acct, T).unwrap().items.remove(0);
@@ -72,11 +125,14 @@ fn every_read_matches_its_own_unshared_bytes() {
     share::minute_pass(c, due).unwrap();
     let released = all();
     assert_eq!(released[..2], plain[..2]);
-    for index in 0..8 {
-        assert_ne!(released[2][index], plain[2][index], "route {index}");
-        assert!(released[2][index].contains("Ember"));
+    for (&route, value) in &released[2] {
+        if route == "inbox" {
+            assert_eq!(*value, plain[2][route]); // already delivered
+        } else {
+            assert_ne!(*value, plain[2][route], "{route}");
+            assert!(value.contains("Ember"), "{route}: {value}");
+        }
     }
-    assert_eq!(released[2][8], plain[2][8]); // already delivered
     {
         let _off = share::disable_for_test();
         assert_eq!(all(), plain);
