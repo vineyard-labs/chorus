@@ -150,7 +150,8 @@ class RemapV2Test {
         assertEquals("Checking held changes. Some may not be listed yet.", emptyRemaps(JSONObject().put("on", true).put("checking", true)))
         assertNull(emptyRemaps(JSONObject().put("on", true).put("checking", true).put("waiting_remaps", 1)))
         val list = File(requireNotNull(System.getProperty("chorus.manifest"))).parentFile!!.resolve("kotlin/garden/vayne/chorus/ui/RemapList.kt").readText()
-        assertTrue("going offline brings no new model, only a new status", list.contains("LaunchedEffect(model, creating, reversing, status)"))
+        assertTrue("going offline brings no new model, only a new status; nor does the server taking what was sent, only upToDate",
+            list.contains("LaunchedEffect(model, creating, reversing, status, upToDate)"))
 
         fun edit(kind: String, entity: String?) = JSONObject().put("kind", kind).put("entity_id", entity)
         fun row(edits: List<JSONObject>, unpacked: String = "[]", trash: List<String> = emptyList()) = JSONObject()
