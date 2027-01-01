@@ -1144,3 +1144,6 @@ mod settling;
 
 #[path = "remap_share/purge.rs"]
 mod bucket_purge;
+
+#[path = "remap_share/names.rs"]
+mod names;

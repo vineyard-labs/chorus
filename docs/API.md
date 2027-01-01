@@ -379,9 +379,12 @@ DELETE /alerts/{member}/{account}          say no, or stop their alerts (not tol
                                            "requested") → 204
 GET  /remaps/sharing                       device-session-only (`who`), `Cache-Control: private, no-store`
                                            (D-565, D-566, D-567): `{mode: "on"|"off", items: [{remap_id,
-                                           state: "on"|"off", expect, audience, readers: "none"|"some",
-                                           can_share, reason}]}` for all owned remaps (including held ones)
-                                           plus retained share rows.
+                                           state: "on"|"off", expect, audience, from_name, to_name,
+                                           readers: "none"|"some", can_share, reason}]}` for all owned
+                                           remaps (including held ones) plus retained share rows.
+                                           `from_name`/`to_name`: the owner's own names of the two members
+                                           while it is on (null when off, or when a member's row is gone), so
+                                           a device without the remap can say which one it stops.
 PUT  /remaps/{id}/sharing                  device-session-only (`writing`), `Cache-Control: private, no-store`:
                                            `{expect, audience}` → updated item. Refusals in order: 503
                                            `not_on_this_server_yet` (switched off), 404 `not_found`, 409

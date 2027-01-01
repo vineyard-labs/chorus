@@ -144,6 +144,10 @@ pub struct Item {
     pub state: &'static str,
     pub expect: String,
     pub audience: Option<Value>,
+    /// Who the share names, as the owner reads them now, so a device that has not got the remap can
+    /// still say which one it is. Only while it is on; null for a member whose row is gone.
+    pub from_name: Option<String>,
+    pub to_name: Option<String>,
     pub readers: &'static str,
     pub can_share: bool,
     pub reason: Option<String>,
@@ -243,6 +247,12 @@ fn load_member(conn: &Connection, account: &str, member_id: &str) -> rusqlite::R
         Ok(MemberInfo { name: shown, deleted: deleted.is_some(), archived: archived.is_some() })
     })
     .optional()
+}
+
+/// The owner's own name for one endpoint of a live share. Damage here never hides the share itself.
+fn endpoint_name(conn: &Connection, account: &str, member_id: Option<&str>) -> Option<String> {
+    let member = load_member(conn, account, member_id?).ok().flatten()?;
+    Some(member.name).filter(|name| !name.trim().is_empty())
 }
 
 /// Validate and canonicalize an audience JSON value (A4, Plan 3 §3).
@@ -401,6 +411,10 @@ fn build_item(ctx: &ItemCtx<'_>, remap_id: &str, remap: Option<&Remap>) -> Item 
     } else {
         None
     };
+    let named = |id: fn(&ShareRow) -> Option<&str>| {
+        endpoint_name(ctx.conn, ctx.account, row.filter(|_| state == "on").and_then(id))
+    };
+    let (from_name, to_name) = (named(|r| r.from_id.as_deref()), named(|r| r.to_id.as_deref()));
     let (can_share, reason) = if !ctx.enabled {
         (false, Some(ERR_SWITCHED_OFF.into()))
     } else {
@@ -410,7 +424,7 @@ fn build_item(ctx: &ItemCtx<'_>, remap_id: &str, remap: Option<&Remap>) -> Item 
         }
     };
     let readers = if row.is_some_and(|r| r.readers) { "some" } else { "none" };
-    Item { remap_id: remap_id.to_string(), state, expect, audience, readers, can_share, reason }
+    Item { remap_id: remap_id.to_string(), state, expect, audience, from_name, to_name, readers, can_share, reason }
 }
 
 /// `GET /remaps/sharing` (A4): all owned creates (including held or damaged ones) union retained
@@ -509,6 +523,8 @@ pub fn put(
         state: "on",
         expect: rev,
         audience: Some(canonical),
+        from_name: endpoint_name(conn, account, Some(&from_id)),
+        to_name: endpoint_name(conn, account, Some(&to_id)),
         readers,
         can_share: true,
         reason: None,
@@ -565,6 +581,8 @@ pub fn stop(conn: &Connection, account: &str, remap_id: &str, now: i64) -> Resul
         state: "off",
         expect: rev,
         audience: None,
+        from_name: None,
+        to_name: None,
         readers: "none",
         can_share,
         reason,

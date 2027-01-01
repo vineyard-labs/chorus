@@ -13,6 +13,9 @@ data class ShareItem(
     val readers: String,
     val canShare: Boolean,
     val reason: String?,
+    /** The two members as the server names them while it is on. */
+    val fromName: String? = null,
+    val toName: String? = null,
 )
 
 /** Response of `GET /remaps/sharing` (I3x A4, M6). */
@@ -156,11 +159,6 @@ object RemapShare {
         return f.isNotBlank() && t.isNotBlank() && f != t
     }
 
-    /** Whether Stop sharing must remain in reach (when currently shared, or after a no-answer error). */
-    fun canStop(item: ShareItem, errorKind: ShareApiErrorKind?, previous: Boolean = false): Boolean =
-        item.state == "on" || errorKind == ShareApiErrorKind.NoAnswer ||
-            (previous && errorKind != null && errorKind != ShareApiErrorKind.Conflict)
-
     fun parseItem(j: JSONObject): ShareItem? {
         val remapId = j.optString("remap_id").takeIf { j.has("remap_id") && !j.isNull("remap_id") && it.isNotEmpty() }
             ?: return null
@@ -170,7 +168,8 @@ object RemapShare {
         val readers = if (j.optString("readers") == "some") "some" else "none"
         val canShare = j.optBoolean("can_share")
         val reason = j.optString("reason").takeIf { j.has("reason") && !j.isNull("reason") && it.isNotBlank() }
-        return ShareItem(remapId, state, expect, audience, readers, canShare, reason)
+        fun name(key: String) = j.optString(key).takeIf { !j.isNull(key) && it.isNotBlank() }
+        return ShareItem(remapId, state, expect, audience, readers, canShare, reason, name("from_name"), name("to_name"))
     }
 
     fun parseList(j: JSONObject): ShareListResponse? {
@@ -219,9 +218,6 @@ object RemapShare {
         }
     }
 
-    suspend fun fetch(dev: DeviceRecord, online: Boolean): ShareApiResult<ShareListResponse> =
-        fetch(online) { method, path, body -> Api.call(method, dev.base, path, body, dev.session) }
-
     /** `PUT /remaps/{id}/sharing` (A3/A4: sends `expect` and `audience`). */
     suspend fun put(
         remapId: String,
@@ -247,15 +243,6 @@ object RemapShare {
         }
     }
 
-    suspend fun put(
-        dev: DeviceRecord,
-        remapId: String,
-        expect: String,
-        audience: Audience,
-        online: Boolean,
-    ): ShareApiResult<ShareItem> =
-        put(remapId, expect, audience, online) { method, path, body -> Api.call(method, dev.base, path, body, dev.session) }
-
     /** `DELETE /remaps/{id}/sharing` (A3: no `expect`; Stop always wins). */
     suspend fun delete(
         remapId: String,
@@ -276,12 +263,4 @@ object RemapShare {
             ShareApiResult.Err(ShareApiErrorKind.NoAnswer, NO_ANSWER)
         }
     }
-
-    suspend fun delete(
-        dev: DeviceRecord,
-        remapId: String,
-        toName: String,
-        online: Boolean,
-    ): ShareApiResult<ShareItem> =
-        delete(remapId, toName, online) { method, path, body -> Api.call(method, dev.base, path, body, dev.session) }
 }

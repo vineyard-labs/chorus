@@ -69,6 +69,8 @@ export interface RecordedRemap {
   companions: { id: string; kind: string; entity_id: string | null }[];
   plan?: RemapPlan;
   unpacked?: RemapUnpackedPart[];
+  /** Its create, a companion or a reversal is still on its way to the server. */
+  pending?: true;
 }
 
 /** When each recorded remap starts, to date a held reversal of one. */

@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import garden.vayne.chorus.data.*
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
@@ -72,7 +73,7 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
     }
     val session = remember(host) { androidx.lifecycle.ViewModelProvider(host)[RemapSession::class.java] }
     DisposableEffect(host) {
-        onDispose { if (!host.isChangingConfigurations) session.forgetDraft() }
+        onDispose { if (!host.isChangingConfigurations) session.pageClosed() }
     }
     if (owner != chorus.editorOwner || model.isPerson) {
         LaunchedEffect(Unit) { close() }
@@ -84,43 +85,32 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
     var gone by remember { mutableStateOf(emptyMap<String, String>()) }
     var held by remember { mutableStateOf<JSONObject?>(null) }
     val status by chorus.status.collectAsState()
-    val online = status == Status.Live
     val review = LocalHeldReview.current
     var note by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    // I3x M6: ask GET /remaps/sharing once when the Remap page opens.
-    var sharingMode by remember { mutableStateOf<String?>(null) }
-    var shareItems by remember { mutableStateOf<List<ShareItem>>(emptyList()) }
-    var shareTarget by remember { mutableStateOf<Pair<JSONObject, ShareItem>?>(null) }
-    var stopOtherError by remember { mutableStateOf<String?>(null) }
-    var stoppingOther by remember { mutableStateOf<String?>(null) }
-    val shareScope = rememberCoroutineScope()
+    val upToDate by chorus.upToDate.collectAsState()
+    // I3x M6: GET /remaps/sharing when the page opens, and once more after a change of ours has arrived
+    val sharing = remember(session, owner) {
+        session.sharing(owner) {
+            val mine = { chorus.device?.takeIf { chorus.editorOwner == owner } }
+            RemapSharePage(online = { mine() != null && chorus.status.value == Status.Live }) { method, path, body ->
+                val dev = mine() ?: throw java.io.IOException("the account changed")
+                Api.call(method, dev.base, path, body, dev.session)
+            }
+        }
+    }
+    var shareTarget by remember { mutableStateOf<Pair<String, ShareNames>?>(null) }
+    var stopping by remember { mutableStateOf<Pair<String, ShareNames>?>(null) }
     val bucketNames = remember(model.sharingBuckets) { model.sharingBuckets.toMap() }
-    LaunchedEffect(owner) {
-        val dev = chorus.device ?: return@LaunchedEffect
-        val res = RemapShare.fetch(dev, online = chorus.status.value == Status.Live)
-        if (res is ShareApiResult.Ok && res.data.mode == "on") {
-            sharingMode = "on"
-            shareItems = res.data.items
-        } else {
-            sharingMode = null
-            shareItems = emptyList()
-        }
-    }
-    fun updateShareItem(updated: ShareItem, toast: String?) {
-        shareItems = shareItems.filterNot { it.remapId == updated.remapId } + updated
-        if (toast != null) note = toast
-        shareTarget?.let { (r, _) ->
-            if (r.getString("id") == updated.remapId) shareTarget = r to updated
-        }
-    }
     // the status too: going offline changes what core can say about the ones that wait, and brings no new model
-    LaunchedEffect(model, creating, reversing, status) {
+    // and so does the server taking what was sent: then it can be asked about sharing
+    LaunchedEffect(model, creating, reversing, status, upToDate) {
         if (!creating && reversing == null) try {
             val context = chorus.remapContext()
             held = chorus.heldView()
             gone = context.goneNames
             history = context.history
+            if (sharing.observe(context.history, status == Status.Live)) session.viewModelScope.launch { sharing.refresh() }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = "Nothing was changed. ${e.message}" }
     }
@@ -137,27 +127,15 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
         return
     }
     fun name(id: String) = model.member(id)?.shownName ?: gone[id] ?: "Someone"
-    val shareById = remember(shareItems) { shareItems.associateBy { it.remapId } }
     val remapIds = remember(history) { history.orEmpty().map { it.getString("id") }.toSet() }
-    val otherShares = remember(sharingMode, shareItems, remapIds) {
-        if (sharingMode == "on") shareItems.filter { it.state == "on" && it.remapId !in remapIds } else emptyList()
+    shareTarget?.let { (id, names) ->
+        RemapShareDrawer(model, sharing, session.viewModelScope, id, names, onToast = { note = it }) {
+            sharing.closed(id)
+            shareTarget = null
+        }
     }
-    shareTarget?.let { (row, item) ->
-        val pair = RemapShare.oneToOneRemap(row)
-        val firstEntry = row.rowsOf("entries").firstOrNull()
-        val fromName = pair?.let { name(it.first) } ?: firstEntry?.idsOf("from")?.firstOrNull()?.let(::name) ?: "Someone"
-        val toName = pair?.let { name(it.second) } ?: firstEntry?.idsOf("to")?.firstOrNull()?.let(::name) ?: "Someone"
-        RemapShareDrawer(
-            chorus = chorus,
-            model = model,
-            remapId = row.getString("id"),
-            fromName = fromName,
-            toName = toName,
-            item = item,
-            online = online,
-            onUpdated = ::updateShareItem,
-            onClose = { shareTarget = null },
-        )
+    stopping?.let { (id, names) ->
+        RemapShareStop(sharing, session.viewModelScope, id, names, onStopped = { note = RemapShare.STOPPED }) { stopping = null }
     }
     Drawer(close, "Remap", footer = { DrawerButton("New remap", { session.forgetDraft(); creating = true }) }) {
         RemapText("Record when members change: who went dormant, who was created again, who took over. Nothing already written is changed.")
@@ -195,8 +173,8 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
                         if (short) DrawerButton("Show all ${entries.size}", { all = true }, ButtonKind.Quiet)
                         if (reversed) FormNote("Reversed")
                         if (waitsForEdits(row)) FormNote("Waiting to apply edits")
-                        val share = if (sharingMode == "on") shareById[row.getString("id")] else null
-                        if (share?.state == "on") {
+                        val id = row.getString("id")
+                        sharing.shown(id)?.let { share ->
                             Text(
                                 RemapShare.sharedWithLine(share.audience, bucketNames),
                                 color = LocalChorusPalette.current.ink2,
@@ -205,52 +183,49 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
                             )
                         }
                         DrawerButton(if (reversed) "Apply again" else "Reverse", { reversing = row }, ButtonKind.Neutral)
-                        if (share?.state == "on") {
-                            DrawerButton(RemapShare.SHARING_BUTTON, { shareTarget = row to share }, ButtonKind.Neutral)
-                        } else if (share?.canShare == true) {
-                            DrawerButton(RemapShare.SHARE_BUTTON, { shareTarget = row to share }, ButtonKind.Neutral)
+                        sharing.button(id)?.let { label ->
+                            DrawerButton(label, { shareTarget = id to shareNames(row, ::name) }, ButtonKind.Neutral)
                         }
                     }
                 }
             }
         }
-        if (otherShares.isNotEmpty()) {
-            SectionLabel(RemapShare.OTHER_HEADING)
-            stopOtherError?.let { FormNote(it, warning = true) }
-            otherShares.forEach { item ->
-                key("other-share:${item.remapId}") {
-                    FormCard {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // not before this device's own list is read: every share would be another one
+        val otherShares = if (history == null) emptyList() else sharing.others(remapIds)
+        if (otherShares.isNotEmpty()) SectionLabel(RemapShare.OTHER_HEADING)
+        otherShares.forEach { (item, names) ->
+            key("other-share:${item.remapId}") {
+                FormCard {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RemapText("${names.from} → ${names.to}")
+                        if (item.state == "on") {
                             Text(
                                 RemapShare.sharedWithLine(item.audience, bucketNames),
                                 color = LocalChorusPalette.current.ink2,
                                 fontSize = 13.sp,
                                 lineHeight = 18.sp,
                             )
-                            DrawerButton(
-                                RemapShare.STOP_BUTTON,
-                                onClick = {
-                                    val dev = chorus.device ?: return@DrawerButton
-                                    stoppingOther = item.remapId
-                                    stopOtherError = null
-                                    shareScope.launch {
-                                        val res = RemapShare.delete(dev, item.remapId, "the new name", online = online)
-                                        stoppingOther = null
-                                        when (res) {
-                                            is ShareApiResult.Ok -> updateShareItem(res.data, RemapShare.STOPPED)
-                                            is ShareApiResult.Err -> stopOtherError = res.message
-                                        }
-                                    }
-                                },
-                                kind = ButtonKind.Danger,
-                                enabled = stoppingOther != item.remapId,
-                            )
                         }
+                        RemapShareSaid(sharing, session.viewModelScope, item.remapId)
+                        DrawerButton(
+                            RemapShare.STOP_BUTTON,
+                            onClick = { stopping = item.remapId to names },
+                            kind = ButtonKind.Danger,
+                            enabled = sharing.busy(item.remapId) != RemapSharePage.Busy.Stop,
+                        )
                     }
                 }
             }
         }
     }
+}
+
+/** Who a card's share is about: the pair it can be shared as, or else its first change. */
+private fun shareNames(row: JSONObject, name: (String) -> String): ShareNames {
+    val pair = RemapShare.oneToOneRemap(row)
+    val entry = row.rowsOf("entries").firstOrNull()
+    fun of(id: String?) = id?.let(name) ?: "Someone"
+    return ShareNames(of(pair?.first ?: entry?.idsOf("from")?.firstOrNull()), of(pair?.second ?: entry?.idsOf("to")?.firstOrNull()))
 }
 
 /** Opens Front history at Waiting for you; null where nothing can. */
