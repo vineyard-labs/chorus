@@ -110,20 +110,32 @@ if (-not $AndroidOnly) {
 
 # Android: phones on the tailnet offer this the next time Chorus opens (and check every 12 h on Wi-Fi)
 if ($Android) {
+    # Made complete beside the one that is there, then put in its place whole: an interruption never leaves a mixture.
     $dir = Join-Path $app 'android'
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    Copy-Item -LiteralPath $apk (Join-Path $dir 'chorus.apk') -Force
-    Copy-Item -LiteralPath $apkStamp (Join-Path $dir 'build-info.json') -Force
+    $new = "$dir.new"
+    $old = "$dir.old"
+    if (Test-Path -LiteralPath $new) { Remove-Item -Recurse -Force -LiteralPath $new }
+    New-Item -ItemType Directory $new | Out-Null
+    Copy-Item -LiteralPath $apk (Join-Path $new 'chorus.apk')
+    Copy-Item -LiteralPath $apkStamp (Join-Path $new 'build-info.json')
+    if ((Get-Sha256 (Join-Path $new 'chorus.apk')) -cne $stamp.sha256) { throw "$apk changed while it was copied" }
     $meta = [ordered]@{
         version_code = $identity.versionCode
         version_name = $identity.versionName
         sha256 = $stamp.sha256
-        size = (Get-Item (Join-Path $dir 'chorus.apk')).Length
+        size = (Get-Item -LiteralPath (Join-Path $new 'chorus.apk')).Length
         # the update drawer's "What's new" (F10.5): up to three plain lines, none when the file is empty
         changelog = (@(Get-Content (Join-Path $root 'android\whats-new.txt') -ErrorAction SilentlyContinue |
             Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') } | Select-Object -First 3) -join "`n")
     }
-    [IO.File]::WriteAllText((Join-Path $dir 'chorus.json'), ($meta | ConvertTo-Json))
+    [IO.File]::WriteAllText((Join-Path $new 'chorus.json'), ($meta | ConvertTo-Json))
+    # the last one stays in android.old until the new one is in place
+    if (Test-Path -LiteralPath $dir) {
+        if (Test-Path -LiteralPath $old) { Remove-Item -Recurse -Force -LiteralPath $old }
+        Rename-Item -LiteralPath $dir (Split-Path $old -Leaf)
+    }
+    Rename-Item -LiteralPath $new (Split-Path $dir -Leaf)
+    if (Test-Path -LiteralPath $old) { Remove-Item -Recurse -Force -LiteralPath $old }
     Write-Host "Published Android $($meta.version_name) ($([math]::Round($meta.size / 1MB, 1)) MB)."
 }
 

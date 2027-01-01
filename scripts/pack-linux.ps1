@@ -13,6 +13,7 @@
 #   -ServerCommit <sha>      the Linux program is from this commit
 #   -Server <file>           pack this Linux program, with the stamp beside it, not the last one built
 #   -AndroidVersion 0.1.<n>  refuse any other staged Android app, and one without a fitting stamp
+#   -ApkSha256 <hex>         refuse any other staged APK: two builds can have the same version
 #   -AllowDirty              stamp, or pack, a build of uncommitted changes
 #
 # Output: <Out>\chorus-linux-<version>.tar.gz. Copy it to the server, then:
@@ -24,7 +25,7 @@ param(
     [switch]$AllowDirty,
     # also return the finished bundle as a file object (deploy-linux.ps1)
     [switch]$PassThru,
-    # the lock that deploy-linux.ps1 already holds on $Out
+    # the lock that deploy-linux.ps1 already holds
     [IO.FileStream]$Lock,
     [string]$Out = 'F:\DunBuild\chorus-linux',
     [string]$Image = 'rust:1.98-bookworm',
@@ -34,7 +35,8 @@ param(
     [ValidatePattern('^[0-9a-fA-F]{7,40}$')][string]$ServerCommit,
     # an empty value, out of a variable that isn't set, must not mean "not given"
     [ValidateNotNullOrEmpty()][string]$Server,
-    [ValidatePattern('^0\.1\.[1-9]\d*$')][string]$AndroidVersion
+    [ValidatePattern('^0\.1\.[1-9]\d*$')][string]$AndroidVersion,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ApkSha256
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -44,7 +46,7 @@ $infoPath = Join-Path $dist 'build-info.json'
 if (-not $NoBuild -and ($WebCommit -or $ServerCommit -or $Server)) {
     throw '-WebCommit, -ServerCommit and -Server name something already built: use them with -NoBuild'
 }
-if ($ServerOnly -and ($NoBuild -or $WithData -or $AndroidVersion)) { throw '-ServerOnly only builds the Linux program' }
+if ($ServerOnly -and ($NoBuild -or $WithData -or $AndroidVersion -or $ApkSha256)) { throw '-ServerOnly only builds the Linux program' }
 if ([WildcardPattern]::ContainsWildcardCharacters($Out)) { throw "-Out may not hold [ ] * or ?: $Out" }
 # Only a build is stamped, so only a build needs a clean checkout.
 $source = Get-BuildSource $root -AllowDirty:($AllowDirty -or $NoBuild)
@@ -79,10 +81,13 @@ function Confirm-Build([string]$What, [string]$StampPath, [string]$Expected, [st
     }
 }
 
-# The staged Android app: its files must belong together and, with -AndroidVersion, be that version.
+# The staged Android app: its files must belong together, and be the one that was asked for. Only an app from before there
+# were stamps may lack one, and not with -AndroidVersion.
 function Confirm-Android([string]$Folder) {
     $apk = Join-Path $Folder 'chorus.apk'
-    if (-not (Test-Path -LiteralPath $apk)) { throw "chorus.json is staged without its chorus.apk" }
+    foreach ($name in 'chorus.apk', 'chorus.json') {
+        if (-not (Test-Path -LiteralPath (Join-Path $Folder $name))) { throw "The staged Android app ($PcInstall) has no $name. Publish it again." }
+    }
     $real = Get-ApkIdentity $apk
     $sha = Get-Sha256 $apk
     $stamp = Read-BuildStamp (Join-Path $Folder 'build-info.json') apk
@@ -99,14 +104,13 @@ function Confirm-Android([string]$Folder) {
         foreach ($name in $facts.Keys | Sort-Object) {
             if (-not (Test-Same $told.$name $facts[$name])) { "$name in chorus.json isn't the APK's" }
         }
-        if (-not $stamp) { 'it has no stamp' } elseif (-not (Test-ApkStamp $stamp $apk $real)) { 'its stamp is about another APK' }
+        if ($stamp -and -not (Test-ApkStamp $stamp $apk $real)) { 'its stamp is about another APK' }
         if ($AndroidVersion -and $real.versionName -cne $AndroidVersion) { "expected $AndroidVersion" }
+        if ($AndroidVersion -and -not $stamp) { 'it has no stamp' }
+        if ($ApkSha256 -and $sha -ne $ApkSha256) { "expected sha256 $ApkSha256" }
     )
-    if ($problems) {
-        $text = "The staged Android app ($PcInstall): $($problems -join '; ')"
-        if ($AndroidVersion) { throw $text }
-        Write-Warning $text
-    }
+    if ($problems) { throw "The staged Android app ($PcInstall): $($problems -join '; ')" }
+    if (-not $stamp) { Write-Warning 'The staged Android app has no stamp, so nothing says what it was built from.' }
 }
 
 function ToWsl([string]$p) {
@@ -118,7 +122,7 @@ $target = Join-Path $Out 'target'
 $registry = Join-Path $Out 'cargo-registry'
 New-Item -ItemType Directory -Force $Out, $target, $registry | Out-Null
 $mine = $null
-if (-not $Lock) { $mine = Lock-Output $Out }
+if (-not $Lock) { $mine = Lock-Packing }
 try {
     $bin = Join-Path $target 'x86_64-unknown-linux-musl\release\chorus-server'
     if ($Server) { $bin = (Resolve-Path -LiteralPath $Server).ProviderPath }
@@ -179,11 +183,14 @@ try {
     Write-Host "   sha256 $(Get-Sha256 $packed)"
 
     $android = Join-Path $PcInstall 'app\android'
-    if (Test-Path -LiteralPath (Join-Path $android 'chorus.json')) {
+    $parts = 'chorus.apk', 'chorus.json', 'build-info.json' | ForEach-Object { Join-Path $android $_ }
+    if ($parts | Where-Object { Test-Path -LiteralPath $_ }) {
         Copy-Item -Recurse -LiteralPath $android (Join-Path $app 'android')
         Confirm-Android (Join-Path $app 'android')
-    } elseif ($AndroidVersion) {
-        throw "No Android update files in $android (expected $AndroidVersion)"
+    } elseif ($AndroidVersion -or $ApkSha256) {
+        throw "No Android update files in $android (expected $AndroidVersion $ApkSha256)"
+    } elseif (Test-Path -LiteralPath "$android.old") {
+        throw "Publishing the Android app was interrupted: the one from before is in $android.old. Publish it again."
     } else {
         Write-Host "   (no Android update files in $android; in-app updates stay off until deploy.ps1 -Android)" -ForegroundColor DarkGray
     }

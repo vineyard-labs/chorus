@@ -7,8 +7,9 @@
 #   pwsh scripts/deploy-linux.ps1 -NoBuild     reuse the last Linux build and web bundle
 #   pwsh scripts/deploy-linux.ps1 -Remote root@other-server
 #
-# -WebCommit, -ServerCommit, -Server, -AndroidVersion and -AllowDirty go to pack-linux.ps1, which explains them.
-# What is sent is the bundle that this run packed; a second pack or deploy is refused until this one is done.
+# -WebCommit, -ServerCommit, -Server, -AndroidVersion, -ApkSha256 and -AllowDirty go to pack-linux.ps1, which explains them.
+# What is sent is the bundle that this run packed; a second pack or deploy on this PC is refused until
+# this one is done. Another PC is not stopped, so deploy to one server from one PC only.
 # With -Android it must hold the app built just now.
 #
 # The Android app is staged in the PC install's app\android (deploy.ps1 -AndroidOnly) and packed
@@ -22,14 +23,14 @@ param(
     [string]$ServerCommit,
     [string]$Server,
     [string]$AndroidVersion,
+    [string]$ApkSha256,
     [string]$Out = 'F:\DunBuild\chorus-linux'
 )
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'build-stamp.ps1')
-New-Item -ItemType Directory -Force $Out | Out-Null
-$lock = Lock-Output $Out
+$lock = Lock-Packing
 try {
     $packArgs = @{ Out = $Out; Lock = $lock }
     $tar = $null
@@ -38,7 +39,7 @@ try {
         if ($LASTEXITCODE) { throw 'Android build failed' }
         if (-not $PSBoundParameters.ContainsKey('AndroidVersion')) { $packArgs.AndroidVersion = "0.1.$(Get-CommitCount $root HEAD)" }
     }
-    foreach ($name in 'AllowDirty', 'WebCommit', 'ServerCommit', 'Server', 'AndroidVersion') {
+    foreach ($name in 'AllowDirty', 'WebCommit', 'ServerCommit', 'Server', 'AndroidVersion', 'ApkSha256') {
         if ($PSBoundParameters.ContainsKey($name)) { $packArgs[$name] = $PSBoundParameters[$name] }
     }
     if ($NoBuild) { $packArgs.NoBuild = $true }

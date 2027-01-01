@@ -118,17 +118,20 @@ function Test-ApkStamp($Stamp, [string]$Apk, $Identity) {
     $Stamp.sha256 -ceq (Get-Sha256 $Apk) -and $Stamp.versionCode -eq $Identity.versionCode -and $Stamp.versionName -ceq $Identity.versionName
 }
 
-# One pack or deploy at a time: they share the output folder and the paths on the server. Windows lets go of the
-# lock when its process ends, however it ends. The caller disposes of what this returns.
-function Lock-Output([string]$Folder) {
-    $path = Join-Path $Folder 'pack.lock'
+# One pack or deploy at a time on this PC, whatever their output folders: they share web/dist, the staged Android app
+# and the paths on the server. Windows lets go of the lock when its process ends, however it ends. The caller
+# disposes of what this returns.
+function Lock-Packing {
+    $folder = Join-Path $env:LOCALAPPDATA 'Chorus'
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    $path = Join-Path $folder 'pack.lock'
     try { $lock = [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'Read') } catch [IO.IOException] {
         $by = 'it does not say which'
         try {
             $reader = [IO.StreamReader]::new([IO.File]::Open($path, 'Open', 'Read', 'ReadWrite'))
             try { $by = $reader.ReadToEnd() } finally { $reader.Dispose() }
         } catch [IO.IOException] { }
-        throw "Another pack or deploy is using $Folder ($by). Run this again when it is done."
+        throw "Another pack or deploy is running on this PC ($by). Run this again when it is done."
     }
     $lock.SetLength(0)
     $lock.Write([Text.Encoding]::UTF8.GetBytes("process $PID, $(Get-Date -Format 'yyyy-MM-dd HH:mm')"))

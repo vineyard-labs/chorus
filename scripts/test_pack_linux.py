@@ -40,6 +40,7 @@ def newest(pattern):
 
 
 AAPT2, ANDROID_JAR = newest("build-tools/*/aapt2.exe"), newest("platforms/*/android.jar")
+SDK = Path(AAPT2).parents[2] if AAPT2 else ""
 
 
 def sha256(path):
@@ -58,7 +59,7 @@ class PackLinux(unittest.TestCase):
         self.write("android/AndroidManifest.xml", MANIFEST)
         self.write("web/package.json")
         shutil.copytree(SCRIPTS.parent / "deploy/linux", root / "deploy/linux")
-        self.write(".gitignore", b"/out/\n/pc/\n/gradle/\n/jdk/\n/sent/\ndist/\n")
+        self.write(".gitignore", b"/out*/\n/local/\n/pc/\n/gradle/\n/jdk/\n/sent/\ndist/\n")
         self.write("jdk/bin/java.exe")
         self.program = self.write(PROGRAM, b"from before stamps")
         self.stamp = Path(f"{self.program}.build-info.json")
@@ -84,6 +85,8 @@ class PackLinux(unittest.TestCase):
     def run_script(self, success, command, setup=BUILDS.replace("DURING", "")):
         env = os.environ | {"JAVA_HOME": str(self.root / "jdk"), "GRADLE_USER_HOME": str(self.root / "gradle/home"),
                             "CHORUS_GRADLE_BUILD_DIR": str(self.root / "gradle"),
+                            # the lock of this PC lies there: not the real one
+                            "LOCALAPPDATA": str(self.root / "local"), "ANDROID_HOME": str(SDK),
                             "TEST_AAPT2": str(AAPT2), "TEST_ANDROID_JAR": str(ANDROID_JAR)}
         result = subprocess.run(["pwsh", "-NoProfile", "-Command", "$PSStyle.OutputRendering = 'PlainText'\n" + setup + command],
                                 cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -205,10 +208,52 @@ class PackLinux(unittest.TestCase):
             (staged / "chorus.json").write_text(json.dumps(json.loads(told) | {field: value}))
             self.assertIn(f"{field} in chorus.json", self.pack(False, strict + "2"))
         self.assertIn("expected 0.1.3", self.pack(False, strict + "3"))
-        self.assertIn("WARNING: The staged Android app", self.pack(True))
+        self.assertIn("version_name in chorus.json", self.pack(False))  # without a version too
         (staged / "chorus.json").write_bytes(told)
         (staged / "build-info.json").unlink()
         self.assertIn("no stamp", self.pack(False, strict + "2"))
+        # an app from before stamps
+        self.assertIn("WARNING: The staged Android app has no stamp", self.pack(True))
+        self.pack(True, f"-NoBuild -ApkSha256 {apk.upper()}")
+        # the same version, another build
+        self.assertIn("expected sha256", self.pack(False, "-NoBuild -ApkSha256 " + "0" * 64))
+        for name in ("chorus.json", "chorus.apk"):
+            (staged / name).unlink()
+            text = self.pack(False, "-NoBuild -ApkSha256 " + apk)
+            self.assertIn("No Android update files" if name == "chorus.apk" else "has no chorus.json", text)
+
+    @unittest.skipUnless(AAPT2 and ANDROID_JAR, "the Android SDK")
+    def test_an_interrupted_publication_ships_nothing_mixed(self):
+        staged = self.root / "pc/app/android"
+        everything = lambda folder: {p.name: p.read_bytes() for p in folder.iterdir()}
+        self.publish(True)
+        (staged / "build-info.json").unlink()  # published before there were stamps
+        self.commit()
+        self.pack(True, "")
+        before = everything(staged)
+        self.write("note.txt")
+        publish = "./scripts/deploy.ps1 -AndroidOnly -AllowDirty -Target $PWD/pc"
+        stops = """function NAME {
+          if ("$args" -match 'PATTERN') { throw 'interrupted' }; Microsoft.PowerShell.Management\\NAME @args }
+        """
+        for pattern in ("chorus.apk", "build-info.json"):
+            stop = stops.replace("NAME", "Copy-Item").replace("PATTERN", pattern)
+            self.assertIn("interrupted", self.run_script(False, stop + publish))
+            self.assertEqual(before, everything(staged))
+        self.assertIn("no stamp", self.pack(True))  # the app from before, whole
+        # a mixture, as an older deploy.ps1 or a copy by hand could leave it
+        mixture = self.root / "pc/app/android.new"
+        shutil.copy(mixture / "chorus.apk", staged)
+        self.assertIn("sha256 in chorus.json", self.pack(False))
+        (staged / "chorus.apk").write_bytes(before["chorus.apk"])
+        # between the two renames
+        stop = stops.replace("NAME", "Rename-Item").replace("PATTERN", "android.new")
+        self.assertIn("interrupted", self.run_script(False, stop + publish))
+        self.assertEqual(before, everything(self.root / "pc/app/android.old"))
+        self.assertIn("was interrupted", self.pack(False))
+        self.run_script(True, publish)
+        self.assertEqual(["android"], [p.name for p in (self.root / "pc/app").iterdir()])
+        self.assertIn("uncommitted changes", self.pack(False))
 
     @unittest.skipUnless(AAPT2 and ANDROID_JAR, "the Android SDK")
     def test_a_dirty_android_app_stays_dirty_in_a_clean_checkout(self):
@@ -257,13 +302,21 @@ class PackLinux(unittest.TestCase):
         self.assertEqual(before, (self.info.read_bytes(), self.program.read_bytes()))
 
     def test_only_one_pack_or_deploy_at_a_time(self):
-        other = ". ./scripts/build-stamp.ps1; $theirs = Lock-Output $PWD/out; "
+        other = ". ./scripts/build-stamp.ps1; $theirs = Lock-Packing; "
         pack = "./scripts/pack-linux.ps1 -Out $PWD/out -PcInstall $PWD/pc"
         for command in (pack, "./scripts/deploy-linux.ps1 -Out $PWD/out"):
-            self.assertRegex(self.run_script(False, other + command), r"Another pack or deploy is using .*\(process \d+, 20")
+            self.assertRegex(self.run_script(False, other + command), r"Another pack or deploy is running .*\(process \d+, 20")
         self.assertEqual([], self.bundles())
         # one that fails lets go, also within the same shell
         self.run_script(True, f"try {{ {pack} -NoBuild }} catch {{ 'refused' }}; {pack}")
+        # a deploy that is talking to the server, and another one with a folder of its own
+        second = "pwsh -NoProfile -Command \"./scripts/deploy-linux.ps1 -NoBuild -Out $PWD/out2 *>&1\""
+        remote = ("function scp { $global:LASTEXITCODE = 0 }; function ssh { if (\"$args\" -match 'chorus-ask') { Write-Host (" + second +
+                  ") }; 'up'; $global:LASTEXITCODE = 0 }; ")
+        text = self.run_script(True, remote + "./scripts/deploy-linux.ps1 -NoBuild -Out $PWD/out")
+        self.assertIn("Another pack or deploy is running", text)
+        self.assertIn("== running: up", text)
+        self.assertFalse((self.root / "out2").exists())
 
     @unittest.skipUnless(AAPT2 and ANDROID_JAR, "the Android SDK")
     def test_deploy_with_android_sends_the_app_it_built(self):

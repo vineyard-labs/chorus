@@ -235,7 +235,7 @@
   `verify.py` defaults the Cargo target there; `deploy.ps1` uses `F:\DunBuild\chorus-target-deploy`.
   A `Chorus\target` on C: has filled the drive twice; delete it if it appears.
 - `deploy.ps1 -AndroidOnly` (called by `deploy-linux.ps1 -Android`) copies the APK into
-  `C:\Users\pcuser\selfhost\chorus\app\android`, so an Android deploy needs ~50 MB free on C:.
+  `C:\Users\pcuser\selfhost\chorus\app\android`, so an Android deploy needs ~120 MB free on C: (the new app lies beside the old one until it is whole).
 - F: fills too. Safe to delete: `F:\DunBuild\chorus-target\debug` (46 GB once), any `incremental`
   folder, `cargo clean --profile dev`. Not Chorus's, leave alone: `F:\DunBuild\target`.
   Keep usage down with `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only`,

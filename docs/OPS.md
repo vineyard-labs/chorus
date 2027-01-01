@@ -810,7 +810,7 @@ updates). What differs from the PC:
   | --- | --- | --- |
   | Web app | `web/dist/build-info.json` (also served by the site) | refused unless it is from HEAD; from another commit: `-WebCommit <sha>` |
   | Linux program | `chorus-server.build-info.json` beside it, and in the bundle's `app/` | the same with `-ServerCommit <sha>`; always refused when the sha256 differs |
-  | Android app | `app\android\build-info.json` in the PC install, from `deploy.ps1 -Android` or `-AndroidOnly` | version, sha256 and commit are printed. With `-AndroidVersion 0.1.<n>` refused unless the APK itself is that version and its stamp and `chorus.json` are about it; without, those are warnings |
+  | Android app | `app\android\build-info.json` in the PC install, from `deploy.ps1 -Android` or `-AndroidOnly` | refused unless APK, `chorus.json` and stamp belong together; an app from before there were stamps may lack one, with a warning. `-AndroidVersion 0.1.<n>`: only that version, with a stamp. `-ApkSha256 <hex>`: only that very file, since two builds can have one version |
 
   - Something without a stamp is packed only when its commit is named. That is taken on trust, so compare the printed
     `app-*.js` name or sha256 with what you expect.
@@ -818,8 +818,11 @@ updates). What differs from the PC:
     builds anyway, marks the stamp, and is needed again to pack it with `-NoBuild`, or to publish that APK again.
   - `deploy.ps1 -Android -NoBuild` publishes an APK only with its stamp, and as the version it is. An older app may be used again that
     way, or by staging its saved `app\android` folder whole.
-  - One pack or deploy at a time: both hold `pack.lock` in the output folder, and a second one is refused. Windows lets go of it when
-    the process ends, so there is never one to delete.
+  - Publishing makes the three files in `app\android.new` and then renames the folder, so an interruption leaves the old app or none, never
+    a mixture. If `app\android` is missing and `android.old` is there, packing says so: publish again.
+  - One pack or deploy at a time on a PC, whatever the `-Out` folders: both hold `%LOCALAPPDATA%\Chorus\pack.lock`, and a second one is refused.
+    Windows lets go of it when the process ends, so there is never one to delete. Another PC is not stopped: they would share the upload
+    folder on the server, so deploy to one server from one PC.
   - `deploy-linux.ps1` takes the same options and sends the bundle that run packed, not the newest in the folder.
 - **Test**: `pwsh scripts/test-linux.ps1 [-Keep]` boots a throwaway Debian 12 container running
   systemd (Docker in WSL, `deploy/linux/test/`), installs the newest bundle for
@@ -941,9 +944,10 @@ Copy-Item F:\DunBuild\chorus-linux\target\x86_64-unknown-linux-musl\release\chor
 # after the release's Android build: keep its app, for another one may be staged by then
 Copy-Item -Recurse <PC install>\app\android <folder>\android
 
+# also write down the sha256 of the program and of the APK somewhere else, and compare before installing
 # to install it: from the release's checkout and web bundle, with the release's own Android app staged again
 Copy-Item <folder>\android\* <PC install>\app\android\ -Force   # three files, the stamp among them
-pwsh scripts/deploy-linux.ps1 -NoBuild -Server <folder>\chorus-server -ServerCommit <the fallback's commit> -AndroidVersion 0.1.<n>
+pwsh scripts/deploy-linux.ps1 -NoBuild -Server <folder>\chorus-server -ServerCommit <the fallback's commit> -AndroidVersion 0.1.<n> -ApkSha256 <the hash written down when it was built>
 ```
 
 **After a restore** every share is off, also one that was on in the backup, because somebody may have stopped it since.
