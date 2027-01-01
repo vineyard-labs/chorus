@@ -56,10 +56,10 @@ fn fields(v: Value, name: &str, names: &'static [&'static str], want: &dyn Expec
         Value::Array(a) => names.iter().map(|n| n.to_string()).zip(a).collect(),
         v => return Err(wrong(&v, want)),
     };
-    if STRICT.contains(&name) {
-        if let Some(k) = held.keys().find(|k| !names.contains(&k.as_str())) {
-            return Err(Error::unknown_field(k, names));
-        }
+    if STRICT.contains(&name)
+        && let Some(k) = held.keys().find(|k| !names.contains(&k.as_str()))
+    {
+        return Err(Error::unknown_field(k, names));
     }
     Ok(Fields { held, listed, names: names.iter(), absent: None })
 }
