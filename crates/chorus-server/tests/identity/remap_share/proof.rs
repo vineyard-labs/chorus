@@ -162,13 +162,22 @@ fn trace(w: &World) -> Vec<String> {
         .unwrap()
 }
 
+fn recorded(w: &World, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut stmt = w.conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1,2,3")).unwrap();
+    let columns = stmt.column_count();
+    stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<_>>>())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 #[test]
 fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
     use crate::identity_held::switch_op;
     let _on = share::enable_for_test();
     const HOUR: i64 = 3_600_000;
     let day = T - T.rem_euclid(24 * HOUR) + 24 * HOUR;
-    for seed in [11_u64, 37, 93] {
+    for (seed, capped) in [11_u64, 37, 93].into_iter().flat_map(|seed| [(seed, true), (seed, false)]) {
         let mut rng = seed;
         let mut next = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -181,15 +190,17 @@ fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
             let c = &w.conn;
             c.execute("UPDATE member SET display_name='Wren' WHERE id=?1", [&w.kit]).unwrap();
             c.execute("UPDATE member SET display_name='Ember' WHERE id=?1", [&w.kb]).unwrap();
-            c.execute(
-                "UPDATE follow SET ceiling=?1,prefs=?2 WHERE follower_account_id=?3",
-                params![
-                    json!({"delay":{"min_s":10,"max_s":10},"max_per_day":1}).to_string(),
-                    json!({"quiet_hours":{"from":"23:00","to":"08:00"},"tz_offset_min":0}).to_string(),
-                    w.bob
-                ],
-            )
-            .unwrap();
+            if capped {
+                c.execute(
+                    "UPDATE follow SET ceiling=?1,prefs=?2 WHERE follower_account_id=?3",
+                    params![
+                        json!({"delay":{"min_s":10,"max_s":10},"max_per_day":1}).to_string(),
+                        json!({"quiet_hours":{"from":"23:00","to":"08:00"},"tz_offset_min":0}).to_string(),
+                        w.bob
+                    ],
+                )
+                .unwrap();
+            }
             c.execute("UPDATE space_sharing SET fronts=1", []).unwrap();
         }
         let view = |w: &World| {
@@ -198,12 +209,27 @@ fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
                 space_fronts::list(&w.conn, &w.bob, &w.space).unwrap()
             ])
         };
-        let compare = || {
+        let compare = |events: &[(i64, bool)]| {
+            for table in ["follower_front_view", "follower_front_log", "space_front_view"] {
+                assert_eq!(recorded(&plain, table), recorded(&shared, table), "{table}, seed {seed}");
+            }
             let a = trace(&plain);
             let b = trace(&shared);
-            assert_eq!(a, b.iter().map(|s| s.replace("Ember", "Wren")).collect::<Vec<_>>(), "seed {seed}");
+            // Predict from the plain delivery. A real Ember is already Ember there.
+            assert_eq!(a.len(), b.len());
+            for (row, actual) in a.iter().zip(b) {
+                let mut expected: Value = serde_json::from_str(row).unwrap();
+                if let Some(at) = expected[2].as_i64()
+                    && events.iter().rev().find(|(t, _)| *t <= at).is_some_and(|(_, on)| *on)
+                    && let Some(text) = expected[6].as_str()
+                {
+                    expected[6] = json!(text.replace("Wren", "Ember"));
+                }
+                assert_eq!(expected.to_string(), actual, "seed {seed}, capped {capped}");
+            }
         };
         let mut at = day + 7 * HOUR;
+        let mut events = Vec::new();
         let mut active = false;
         for i in 0..18 {
             let mut before = view(&shared);
@@ -213,24 +239,31 @@ fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
             }
             if i == 9 {
                 share::stop(&shared.conn, &shared.acct, &uid(100), at).unwrap();
+                events.push((at, false));
                 active = false;
                 before = view(&shared);
                 assert_eq!(before, view(&plain));
             }
-            let choice = if i == 0 { 0 } else { next() % 3 };
+            compare(&events);
+            // Force Wren while waiting, released and stopped, then the real Ember.
+            let choice = match i {
+                0 | 2 | 10 | 12 | 16 => 0,
+                1 | 3 | 9 | 11 | 15 => 3,
+                _ => next() % 4,
+            };
             for w in twins {
-                let id = [&w.kit, &w.rin, &w.kc][choice as usize];
+                let id = [&w.kit, &w.rin, &w.kc, &w.kb][choice as usize];
                 let n = ((at - T) / 1000 + 100) as u64;
                 push(&w.conn, &w.s1, switch_op(&w.s1, n, id, at), at, false);
             }
-            compare();
+            compare(&events);
             assert_eq!(view(&shared), before);
             for delta in [14_999, 15_000, 24_999, 25_000] {
                 let previous = view(&shared);
                 for w in twins {
                     w.deliver(at + delta);
                 }
-                compare();
+                compare(&events);
                 let after = view(&shared);
                 if delta != 15_000 {
                     assert_eq!(after[1], previous[1]);
@@ -246,26 +279,48 @@ fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
                 let due = group(&shared).1;
                 let waiting = view(&shared);
                 share::minute_pass(&shared.conn, due - 1).unwrap();
+                compare(&events);
                 assert_eq!(view(&shared), waiting);
                 share::minute_pass(&shared.conn, due).unwrap();
+                events.push((due, true));
+                compare(&events);
                 active = true;
                 assert_eq!(flags(&shared), Some((true, true)));
                 if i == 0 {
                     assert!(waiting.to_string().contains("Wren"));
                     assert!(view(&shared).to_string().contains("Ember"));
-                    assert!(trace(&shared).join("").contains("held"));
+                    if capped {
+                        assert!(trace(&shared).join("").contains("held"));
+                    }
                 }
                 at = due;
             }
-            if i == 0 {
+            if i == 0 && capped {
                 at = day + 8 * HOUR;
                 for w in twins {
                     w.deliver(at);
                 }
-                compare();
+                compare(&events);
                 assert!(trace(&shared).join("").contains("Ember"));
             }
             at += (30 + (next() % 300) as i64) * 1000;
+        }
+        if !capped {
+            let deliveries =
+                trace(&plain).into_iter().map(|row| serde_json::from_str::<Value>(&row).unwrap()).collect::<Vec<_>>();
+            for (start, end) in
+                [(day, events[0].0), (events[0].0, events[1].0), (events[1].0, events[2].0), (events[2].0, i64::MAX)]
+            {
+                assert!(
+                    deliveries.iter().any(|row| row[2].as_i64().is_some_and(|t| (start..end).contains(&t))
+                        && row[6].as_str().is_some_and(|t| t.contains("Wren"))),
+                    "{deliveries:?}"
+                );
+            }
+            assert!(
+                deliveries.iter().any(|row| row[2].is_number() && row[6].as_str().is_some_and(|t| t.contains("Ember")))
+            );
+            continue;
         }
         assert!(trace(&shared).join("").contains("digest"));
         for w in twins {
@@ -282,7 +337,7 @@ fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
                 .unwrap();
             assert!(folded > 1);
         }
-        compare();
+        compare(&events);
     }
 }
 
