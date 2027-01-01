@@ -6695,11 +6695,11 @@ async fn reconcile_retained_space_never_pushes_restore_copies_from_lost_channel(
     assert!(guest_dev.store.access.get(&ch_b).copied().unwrap_or(0) > 0, "persistent loss state recorded for B");
 }
 
-/// D-453 B2 Round 2 High 2: pre-0053 offline upgrade (empty `access_notice` log) for BOTH an
+/// D-453 B2 Round 2 High 2: pre-0055 offline upgrade (empty `access_notice` log) for BOTH an
 /// own-created channel and an other-created channel with mixed authors, a pending draft, reopen
 /// from saved state, and clean restoration on re-grant.
 #[tokio::test(flavor = "multi_thread")]
-async fn pre_0053_upgrade_offline_creator_and_non_creator_with_draft_reopen_and_regrant() {
+async fn pre_0055_upgrade_offline_creator_and_non_creator_with_draft_reopen_and_regrant() {
     let s = start().await;
     let owner = enrol(&s, auth::InviteKind::System, None, 161, "owner7").await;
     let member = enrol(&s, auth::InviteKind::Person, None, 162, "member7").await;
@@ -6828,7 +6828,7 @@ async fn pre_0053_upgrade_offline_creator_and_non_creator_with_draft_reopen_and_
     }
     phone.drain(Q).await;
 
-    // Simulate pre-0053 upgrade: empty `access_notice` table.
+    // Simulate pre-0055 upgrade: empty `access_notice` table.
     {
         let c = s.state.db.lock().unwrap();
         c.execute("DELETE FROM access_notice", []).unwrap();
@@ -6959,11 +6959,11 @@ async fn pre_0053_upgrade_offline_creator_and_non_creator_with_draft_reopen_and_
     }
 }
 
-/// D-453 B2 Finding 3b: pre-0053 upgrade with an offline `access1` device (empty `access_notice` table)
+/// D-453 B2 Finding 3b: pre-0055 upgrade with an offline `access1` device (empty `access_notice` table)
 /// keeps previously synced messages hidden both when a whole space was lost and when a channel inside
 /// a retained space was lost while offline.
 #[tokio::test(flavor = "multi_thread")]
-async fn pre_0053_upgrade_with_offline_device_keeps_lost_chats_hidden() {
+async fn pre_0055_upgrade_with_offline_device_keeps_lost_chats_hidden() {
     let s = start().await;
     let owner = enrol(&s, auth::InviteKind::System, None, 131, "owner4").await;
     let member = enrol(&s, auth::InviteKind::Person, None, 132, "member4").await;
@@ -7040,7 +7040,7 @@ async fn pre_0053_upgrade_with_offline_device_keeps_lost_chats_hidden() {
     member_dev.disconnect();
     guest_dev.disconnect();
 
-    // Losses happen while offline (simulating pre-0053 server: clear `access_notice` after).
+    // Losses happen while offline (simulating pre-0055 server: clear `access_notice` after).
     phone
         .create(
             "channel.set_permission",
@@ -7287,7 +7287,7 @@ async fn crafted_known_channels_cannot_probe_hidden_channels_or_poison_notice_lo
         .await;
     phone.drain(Q).await;
 
-    // Clear any notice created when `ch_hidden_in` was denied (simulate never-visible / pre-0053).
+    // Clear any notice created when `ch_hidden_in` was denied (simulate never-visible / pre-0055).
     {
         let c = s.state.db.lock().unwrap();
         c.execute("DELETE FROM access_notice", []).unwrap();
@@ -7463,7 +7463,7 @@ async fn stale_epoch_upgrade_with_a_denied_and_a_missing_channel(name: &str, cut
     let conn = db::open(&cfg.db_path()).unwrap();
     let restored = serve_file(conn, cfg, backups).await;
 
-    // The owner's device was wiped; the restored server takes the chat from the member, before 0053.
+    // The owner's device was wiped; the restored server takes the chat from the member, before 0055.
     phone.store = MemStore::default();
     phone.engine = ClientEngine::new(owner["device_id"].as_str().unwrap());
     phone.connect(&restored).await;
