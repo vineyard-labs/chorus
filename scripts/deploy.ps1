@@ -1,11 +1,11 @@
 # Build Chorus and copy it into the self-hosting folder (default ~\selfhost\chorus).
 #
 #   pwsh scripts/deploy.ps1            build (release) + copy
-#   pwsh scripts/deploy.ps1 -NoBuild   copy the existing build only
+#   pwsh scripts/deploy.ps1 -NoBuild   copy the existing build only (an APK only with its stamp)
 #   pwsh scripts/deploy.ps1 -Android   also build and publish the Android app for in-app updates
 #   pwsh scripts/deploy.ps1 -AndroidOnly   only build and publish the Android app; the server and
 #                                          web app keep running untouched
-#   -AllowDirty   build the Android app although the checkout has uncommitted changes
+#   -AllowDirty   build or publish an Android app with uncommitted changes in it
 #
 # Target layout (docs/OPS.md §1):
 #   app\chorus-server.exe   the server (a running one is renamed aside; it notices and exits,
@@ -77,14 +77,20 @@ if (-not $AndroidOnly) {
 }
 if ($Android) {
     $outRoot = if ($env:CHORUS_GRADLE_BUILD_DIR) { Join-Path $env:CHORUS_GRADLE_BUILD_DIR 'app' } else { Join-Path $root 'android\app\build' }
-    $apk = Get-ChildItem (Join-Path $outRoot 'outputs\apk\release') -Filter *.apk -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $apk) { throw "no release APK under $outRoot" }
+    $apkFolder = Join-Path $outRoot 'outputs\apk\release'
+    $apk = Get-ReleaseApk $apkFolder
+    $identity = Get-ApkIdentity $apk
     # The stamp lies beside the built APK, so -NoBuild still knows where that one came from.
-    $apkStamp = Join-Path $apk.DirectoryName 'build-info.json'
-    if (-not $NoBuild) { Write-BuildStamp $apkStamp $source $root $apk.FullName -AllowDirty:$AllowDirty }
-    $stamp = Read-BuildStamp $apkStamp
-    if ($stamp -and $stamp.sha256 -ne (Get-Sha256 $apk.FullName)) { $stamp = $null }
-    if (-not $stamp) { Write-Warning "No stamp for $($apk.FullName): its version is taken from HEAD, and its commit is not recorded." }
+    $apkStamp = Join-Path $apkFolder 'build-info.json'
+    if (-not $NoBuild) { Write-BuildStamp $apkStamp $source $root $apk $identity -AllowDirty:$AllowDirty }
+    $stamp = Read-BuildStamp $apkStamp apk
+    if (-not $stamp) { throw "No stamp for ${apk}, so nothing says what it was built from. Build it again." }
+    if (-not (Test-ApkStamp $stamp $apk $identity)) { throw "$apkStamp is about another APK. Build it again." }
+    if ($stamp.dirty -and -not $AllowDirty) { throw "$apk was built with uncommitted changes. Build it again, or pass -AllowDirty." }
+    $count = Get-CommitCount $root $stamp.commit
+    if ($identity.versionCode -ne $count -or $identity.versionName -cne "0.1.$count") {
+        throw "$apk says $($identity.versionName) ($($identity.versionCode)), but its commit $($stamp.commit) is 0.1.$count"
+    }
 }
 
 $app = Join-Path $Target 'app'
@@ -106,14 +112,12 @@ if (-not $AndroidOnly) {
 if ($Android) {
     $dir = Join-Path $app 'android'
     New-Item -ItemType Directory -Force $dir | Out-Null
-    Copy-Item $apk.FullName (Join-Path $dir 'chorus.apk') -Force
-    $published = Join-Path $dir 'build-info.json'
-    if ($stamp) { Copy-Item -LiteralPath $apkStamp $published -Force } else { Remove-Item -LiteralPath $published -ErrorAction Ignore }
-    $count = [int](git -C $root rev-list --count $(if ($stamp) { $stamp.commit } else { 'HEAD' }))
+    Copy-Item -LiteralPath $apk (Join-Path $dir 'chorus.apk') -Force
+    Copy-Item -LiteralPath $apkStamp (Join-Path $dir 'build-info.json') -Force
     $meta = [ordered]@{
-        version_code = $count
-        version_name = "0.1.$count"
-        sha256 = (Get-FileHash (Join-Path $dir 'chorus.apk') -Algorithm SHA256).Hash.ToLower()
+        version_code = $identity.versionCode
+        version_name = $identity.versionName
+        sha256 = $stamp.sha256
         size = (Get-Item (Join-Path $dir 'chorus.apk')).Length
         # the update drawer's "What's new" (F10.5): up to three plain lines, none when the file is empty
         changelog = (@(Get-Content (Join-Path $root 'android\whats-new.txt') -ErrorAction SilentlyContinue |

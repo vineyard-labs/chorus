@@ -369,7 +369,7 @@ class MayUseTests(InAFolder):
 
     def test_the_deploy_script_asks_before_it_installs(self):
         text = DEPLOY.read_text(encoding="utf-8")
-        order = ["$packArgs.NoBuild = $true", "ask-linux-bundle.sh", "ssh $Remote $ask\nif ($LASTEXITCODE) { throw",
+        order = ["$packArgs.NoBuild = $true", "ask-linux-bundle.sh", "ssh $Remote $ask\n    if ($LASTEXITCODE) { throw",
                  "chorus/install.sh; ", "ssh $Remote $remoteScript"]
         self.assertEqual(sorted(order, key=text.index), order)
         # the name of the key is the one the server writes

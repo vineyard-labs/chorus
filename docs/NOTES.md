@@ -286,6 +286,9 @@
   edit Rust source with the editor tool, not sed/python.
 - Run the deploy scripts from PowerShell. `pack-linux.ps1` calls `tar.exe` expecting Windows'
   bsdtar; a deploy where GNU tar answered failed packing (2026-11-03).
+- PowerShell checks that pass by mistake (the packing stamps, 2027-01-02): `$true -ne 'text'` is false, so compare a value
+  from JSON only after checking its type; `[1-element list].field` is that of the element, and a list out of `ConvertFrom-Json -NoEnumerate`
+  also `-is [pscustomobject]`; `@($items).Name` of one item is a string, whose `[0]` is a letter. `scripts/build-stamp.ps1` has the readers.
 - Python helper scripts: Windows paths in ordinary string literals turn `\a \b \r \0` into
   control bytes (this corrupted `deploy.ps1` once). Use raw strings.
 - Python `open(p, 'w')` on Windows writes CRLF. Git stores LF (`.gitattributes`), but the working
