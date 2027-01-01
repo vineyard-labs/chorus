@@ -62,14 +62,19 @@ internal fun RemapShareDrawer(
     val bucketNames = remember(model.sharingBuckets) { model.sharingBuckets.toMap() }
     val lines = remember(fromName, toName) { RemapShare.shareFiveLines(fromName, toName) }
     val pickedLabel = audience.label(bucketNames)
-    val canStop = RemapShare.canStop(current, notice?.kind)
+    // A failed follow-up cannot tell us whether an earlier write reached the server.
+    var canStop by remember(remapId) { mutableStateOf(RemapShare.canStop(item, null)) }
+    fun report(error: ShareNotice?) {
+        canStop = RemapShare.canStop(current, error?.kind, canStop)
+        notice = error
+    }
     val showReadersNone = current.state == "on" && current.readers == "none"
 
     fun save() {
         val dev = chorus.device
         if (dev == null || !online) {
             saved = false
-            notice = ShareNotice(ShareApiErrorKind.Offline, RemapShare.OFFLINE_SHARE)
+            report(ShareNotice(ShareApiErrorKind.Offline, RemapShare.OFFLINE_SHARE))
             return
         }
         busy = "save"
@@ -82,6 +87,7 @@ internal fun RemapShareDrawer(
                 is ShareApiResult.Ok -> {
                     current = res.data
                     res.data.audience?.takeIf { it.mode != "private" }?.let { audience = it }
+                    report(null)
                     saved = true
                     onUpdated(res.data, RemapShare.SAVED)
                 }
@@ -91,7 +97,7 @@ internal fun RemapShareDrawer(
                         res.item.audience?.takeIf { it.mode != "private" }?.let { audience = it }
                         onUpdated(res.item, null)
                     }
-                    notice = ShareNotice(res.kind, res.message)
+                    report(ShareNotice(res.kind, res.message))
                 }
             }
         }
@@ -100,7 +106,7 @@ internal fun RemapShareDrawer(
     fun checkAgain() {
         val dev = chorus.device
         if (dev == null || !online) {
-            notice = ShareNotice(ShareApiErrorKind.Offline, RemapShare.OFFLINE_SHARE)
+            report(ShareNotice(ShareApiErrorKind.Offline, RemapShare.OFFLINE_SHARE))
             return
         }
         busy = "check"
@@ -113,14 +119,14 @@ internal fun RemapShareDrawer(
                     if (found != null) {
                         current = found
                         found.audience?.takeIf { it.mode != "private" }?.let { audience = it }
-                        notice = null
+                        report(null)
                         onUpdated(found, null)
                     } else {
-                        notice = ShareNotice(ShareApiErrorKind.NoAnswer, RemapShare.NO_ANSWER)
+                        report(ShareNotice(ShareApiErrorKind.NoAnswer, RemapShare.NO_ANSWER))
                     }
                 }
                 is ShareApiResult.Err -> {
-                    notice = ShareNotice(res.kind, res.message)
+                    report(ShareNotice(res.kind, res.message))
                 }
             }
         }
@@ -131,7 +137,7 @@ internal fun RemapShareDrawer(
         if (dev == null || !online) {
             confirmStop = false
             saved = false
-            notice = ShareNotice(ShareApiErrorKind.Offline, RemapShare.offlineStopNote(toName))
+            report(ShareNotice(ShareApiErrorKind.Offline, RemapShare.offlineStopNote(toName)))
             return
         }
         busy = "stop"
@@ -148,7 +154,7 @@ internal fun RemapShareDrawer(
                     onClose()
                 }
                 is ShareApiResult.Err -> {
-                    notice = ShareNotice(res.kind, res.message)
+                    report(ShareNotice(res.kind, res.message))
                 }
             }
         }
@@ -200,7 +206,7 @@ internal fun RemapShareDrawer(
         }
         notice?.let { n ->
             FormNote(n.message, warning = true)
-            if (n.kind == ShareApiErrorKind.NoAnswer) {
+            if (n.kind == ShareApiErrorKind.NoAnswer || (canStop && current.state == "off")) {
                 DrawerButton(
                     RemapShare.CHECK_AGAIN,
                     onClick = ::checkAgain,

@@ -17,6 +17,7 @@ import {
   sharedWithLine,
   shareFiveLines,
   stopBody,
+  stopStillNeeded,
   type ShareItem,
   type ShareListResponse,
 } from '../remap-share';
@@ -146,6 +147,15 @@ describe('RemapShareSheet', () => {
     expect(text).toContain(fixture.errors.check_again);
     expect(text).toContain(fixture.stop.confirm);
     expect(html).not.toMatch(/<button[^>]*disabled[^>]*>[^<]*Stop sharing/);
+  });
+
+  it('keeps Stop after an inconclusive retry until an authoritative answer', () => {
+    const pending = stopStillNeeded(false, 'no_answer');
+    expect(pending).toBe(true);
+    expect(stopStillNeeded(pending, 'offline')).toBe(true);
+    expect(stopStillNeeded(pending, 'error')).toBe(true);
+    expect(stopStillNeeded(pending, 'conflict')).toBe(false);
+    expect(stopStillNeeded(pending, null)).toBe(false);
   });
 
   it('keeps Stop sharing in reach when a Save got no answer on a previously off share', () => {

@@ -112,7 +112,12 @@ class RemapShareTest {
         assertTrue(noAnswerPut is ShareApiResult.Err)
         assertEquals(ShareApiErrorKind.NoAnswer, (noAnswerPut as ShareApiResult.Err).kind)
         assertEquals(RemapShare.NO_ANSWER, noAnswerPut.message)
-        assertTrue(RemapShare.canStop(offItem, noAnswerPut.kind))
+        val pending = RemapShare.canStop(offItem, noAnswerPut.kind)
+        assertTrue(pending)
+        assertTrue(RemapShare.canStop(offItem, ShareApiErrorKind.Offline, pending))
+        assertTrue(RemapShare.canStop(offItem, ShareApiErrorKind.Error, pending))
+        assertFalse(RemapShare.canStop(offItem, ShareApiErrorKind.Conflict, pending))
+        assertFalse(RemapShare.canStop(offItem, null, pending))
     }
 
     @Test fun readersNoneAndConflictAreParsed() = runBlocking {

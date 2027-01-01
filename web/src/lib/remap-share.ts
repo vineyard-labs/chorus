@@ -45,6 +45,11 @@ export interface ShareApiDeps {
   online?: boolean;
 }
 
+// A failed follow-up cannot tell us whether an earlier write reached the server.
+export function stopStillNeeded(previous: boolean, error: string | null): boolean {
+  return error === 'no_answer' || (previous && error !== null && error !== 'conflict');
+}
+
 export function fillCopy(template: string, vars: Record<string, string>): string {
   return template.replace(/\{(\w+)\}/g, (_, key: string) => vars[key] ?? `{${key}}`);
 }
