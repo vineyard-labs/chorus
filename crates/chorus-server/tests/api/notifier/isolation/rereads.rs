@@ -246,9 +246,8 @@ fn a_held_alert_retrying_in_a_second_quiet_window_waits_again() {
     let mut worker = Worker::default();
     assert!(s.said(&worker.pass(&s.c, FIRST)).is_empty());
     assert_eq!(s.reveals(&a), 1);
-    let original_displayed: Option<i64> = s
-        .c
-        .query_row("SELECT displayed_since FROM follower_front_view WHERE follower_account_id = ?1", [&v.id], |r| {
+    let original_displayed: Option<i64> =
+        s.c.query_row("SELECT displayed_since FROM follower_front_view WHERE follower_account_id = ?1", [&v.id], |r| {
             r.get(0)
         })
         .unwrap();
@@ -260,10 +259,9 @@ fn a_held_alert_retrying_in_a_second_quiet_window_waits_again() {
     assert!(s.said(&worker.pass(&s.c, second_end - 1)).is_empty());
     assert_eq!(s.said(&worker.pass(&s.c, second_end)), [says("v", "a is fronting")]);
     assert_eq!(s.reveals(&a), 1);
-    let displayed_after: Option<i64> = s
-        .c
-        .query_row("SELECT displayed_time FROM notification WHERE delivered_at IS NOT NULL", [], |r| r.get(0))
-        .unwrap();
+    let displayed_after: Option<i64> =
+        s.c.query_row("SELECT displayed_time FROM notification WHERE delivered_at IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
     assert_eq!(displayed_after, original_displayed);
 }
 
@@ -277,9 +275,8 @@ fn blob_payloads_are_not_falsely_delivered_or_cancelled() {
     s.follow(&c, &b, json!({}));
     s.switch(&a, &[&a.member], NOW);
     s.switch(&b, &[&b.member], NOW + 1000);
-    let blob_switch_id: String = s
-        .c
-        .query_row(
+    let blob_switch_id: String =
+        s.c.query_row(
             "SELECT id FROM notification WHERE kind = 'switch' AND json_extract(payload, '$.target_account_id') = ?1",
             [&a.id],
             |r| r.get(0),
@@ -290,14 +287,13 @@ fn blob_payloads_are_not_falsely_delivered_or_cancelled() {
     let club = s.space(&b, &[&c]);
     s.mention(&club, &b, &c, NOW);
     s.mention(&club, &b, &c, NOW + 1000);
-    let mention_ids: Vec<String> = s
-        .c
-        .prepare("SELECT id FROM notification WHERE kind = 'mention' ORDER BY id")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let mention_ids: Vec<String> =
+        s.c.prepare("SELECT id FROM notification WHERE kind = 'mention' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
     let blob_mention_id = &mention_ids[0];
     s.c.execute("UPDATE notification SET payload = CAST(payload AS BLOB), due_at = 1 WHERE id = ?1", [blob_mention_id])
         .unwrap();
@@ -308,9 +304,8 @@ fn blob_payloads_are_not_falsely_delivered_or_cancelled() {
     assert_eq!(s.said(&pass), [says("c", "b is fronting"), says("c", "@x")]);
 
     for id in [&blob_switch_id, blob_mention_id] {
-        let (delivered, cancelled): (Option<i64>, Option<i64>) = s
-            .c
-            .query_row("SELECT delivered_at, cancelled_at FROM notification WHERE id = ?1", [id], |r| {
+        let (delivered, cancelled): (Option<i64>, Option<i64>) =
+            s.c.query_row("SELECT delivered_at, cancelled_at FROM notification WHERE id = ?1", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
