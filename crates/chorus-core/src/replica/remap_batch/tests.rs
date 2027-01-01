@@ -509,3 +509,48 @@ fn the_remap_list_has_the_plan_and_what_became_of_it() {
     assert_eq!(r["id"], json!(id(60)));
     assert!(r.get("plan").is_none() && r.get("unpacked").is_none(), "{r}");
 }
+
+/// The list says which remap has a change the server has not taken yet: its create, a companion of it or a
+/// reversal. Once all of it is taken it says nothing, so a client asks about sharing only then.
+#[test]
+fn the_remap_list_says_what_is_still_on_its_way() {
+    let mut j = JsonReplica::new("tab", 3);
+    j.0.on_frame(welcome("E", false, false), 0);
+    let old = acked(1, 1, "remap.create", Some(&id(61)), remap_payload(&id(20), json!({"effective_at": 500})));
+    j.0.on_frame(ops_frame(&[old]), 0);
+    let waiting = |j: &mut JsonReplica| -> Vec<bool> {
+        let listed: Value = serde_json::from_str(&j.remaps(&account())).unwrap();
+        listed["remaps"].as_array().unwrap().iter().map(|r| r["pending"] == true).collect()
+    };
+    assert_eq!(waiting(&mut j), [false]);
+
+    let now = DeviceNow { now: 1000, tz_offset_min: 0, mono: None, boot_id: None };
+    let batch = vec![
+        (id(10), new_op("member.create", Some(&id(19)), json!({"name": "Kb"}))),
+        (
+            id(12),
+            new_op(
+                "remap.create",
+                Some(&id(18)),
+                remap_payload(&id(19), json!({"effective_at": 900, "companion_ids": [id(10), id(13)]})),
+            ),
+        ),
+        (id(13), new_op("member.archive", Some(&kit()), json!({}))),
+    ];
+    let (_, frames) = j.0.create_batch_with(batch, &now, Egress::Unsigned).unwrap();
+    assert_eq!(waiting(&mut j), [false, true]);
+    let sent = pushes(crate::sync::legacy(frames));
+    let [(batch, ops)] = &sent[..] else { panic!("one push, got {sent:?}") };
+    let (batch, ops) = pushes(take(&mut j.0, batch, &ops[..2], 2)).remove(0);
+    assert_eq!(kinds(&ops), ["member.archive"]);
+    assert_eq!(waiting(&mut j), [false, true], "its archive is not there yet");
+    take(&mut j.0, &batch, &ops, 4);
+    assert_eq!(waiting(&mut j), [false, false]);
+
+    let (_, out) = write(&mut j.0, "remap.reverse", Some(&id(61)), json!({"reversed": true}), 2000);
+    assert_eq!(waiting(&mut j), [true, false]);
+    for (batch, ops) in pushes(out) {
+        take(&mut j.0, &batch, &ops, 5);
+    }
+    assert_eq!(waiting(&mut j), [false, false]);
+}

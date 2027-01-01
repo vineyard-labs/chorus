@@ -15,7 +15,7 @@ use crate::hlc::{Hlc, HlcClock};
 use crate::op::{self, Known, Op};
 use crate::server_auth::{self, FormatError, Record};
 use crate::speaker::{self, Options, Speaker};
-use crate::sync::Frame;
+use crate::sync::{ClientStore as _, Frame};
 use crate::text::{self, MentionTarget, Resolver, Rich};
 use crate::{feed, model};
 
@@ -1253,9 +1253,17 @@ impl JsonReplica {
     /// device holds (`[{id, kind, entity_id}]`): `{"remaps": […]}`, which is also a `Config`'s
     /// `lineage` as it stands. A remap with a plan (D-548) also has its `plan` as written and `unpacked`,
     /// what the server recorded of each part it has unpacked (`[{part, outcomes}]`; empty: none yet).
+    /// `pending: true` while its create, a companion or a reversal is still on its way: what the server
+    /// says about the remap (its sharing) is from before that change.
     pub fn remaps(&mut self, account_id: &str) -> String {
         let mut out = String::from("{\"remaps\":[");
-        for (i, r) in self.0.remaps(account_id).iter().enumerate() {
+        let remaps = self.0.remaps(account_id);
+        let store = &self.0.store;
+        let changing: Vec<&str> = (store.pending_records(false).chain(store.pending_records(true)))
+            .filter(|o| o.kind == "remap.create" || o.kind == "remap.reverse")
+            .filter_map(|o| o.entity_id.as_deref())
+            .collect();
+        for (i, r) in remaps.iter().enumerate() {
             // Joined as text: one serializer for a remap, the preview's (wasm size, NOTES).
             let remap = js(r);
             out.push_str(if i == 0 { "" } else { "," });
@@ -1267,6 +1275,9 @@ impl JsonReplica {
                 out.push_str(&js(plan));
                 out.push_str(",\"unpacked\":");
                 out.push_str(&js(&unpacked));
+            }
+            if changing.contains(&r.id.as_str()) || r.companion_ids.iter().any(|id| store.unaccepted(id)) {
+                out.push_str(",\"pending\":true");
             }
             out.push('}');
         }
