@@ -266,6 +266,24 @@ A follower must not learn more, or earlier, from **any** surface than from their
 under the ceiling. Surfaces: profile "fronting now" badge, member "last fronted", stats, history,
 feeds, API tokens, SSE stream, view sync.
 
+**Shared remap names (D-565–567).** Releasing a name is a separate change. It sends no ping.
+PUT and the minute pass admit readers who meet the audience, can open both profiles and may see
+the replacement on a follow or the space strip. The strip uses the default ceiling and no buckets.
+Readers admitted together wait for the longest delay across their permitting follows and shared
+front strips, even on paths that cannot announce the replacement. Each space contributes its
+chosen delay through 1.5 times that delay. Use the usual settle time, default switch timing and
+both members' extra delays. At the deadline, reuse the group's original draws and acceptance time
+with today's delays. A later deadline moves everyone together. A shorter delay or a departing
+reader never brings the release forward. A released reader keeps the name while rights hold.
+Each read checks rights again. Settlement drops readers who lost access, so rejoining starts a
+fresh wait. With sharing switched off the pass continues and reads return no shared names.
+
+Switches (including quiet hours and each digest item), chat alerts and post or reply alerts
+use the recipient's released names at delivery. The inbox keeps that text even after Stop.
+A switch uses only names permitted on the follow. Its recorded view, names, diff, route and
+timing stay unchanged. Chat still withholds member names under D-133. Post subscriptions,
+the selected face's member id and the linked post stay with the recorded authors.
+
 Rules:
 
 1. The server maintains `follower_front_view` per (follower, account, granted front; '' = Body). It is updated **only at

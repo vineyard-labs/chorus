@@ -1054,16 +1054,26 @@ pub fn sender_builds_on_this_thread() -> u64 {
 
 /// What a notification's `sender` shows for `o`'s authors: each name (shown name, else
 /// "Someone", joined with " & ") and the first author's card.
-fn sender_parts(conn: &Connection, o: &Op) -> anyhow::Result<(Value, String, AuthorCard)> {
+fn sender_parts(
+    conn: &Connection,
+    o: &Op,
+    shared: &BTreeMap<String, crate::remap::share::SharedName>,
+) -> anyhow::Result<(Value, String, AuthorCard)> {
     SENDER_BUILDS.with(|n| n.set(n.get() + 1));
     let author_ids: Vec<&str> =
         o.payload.get("authors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     let mut authors = Vec::new();
     for m in &author_ids {
-        authors.push(name_of(conn, m)?.unwrap_or_else(|| "Someone".into()));
+        authors.push(match shared.get(*m) {
+            Some(name) => name.name.clone(),
+            None => name_of(conn, m)?.unwrap_or_else(|| "Someone".into()),
+        });
     }
     let who = if authors.is_empty() { "Someone".to_string() } else { authors.join(" & ") };
     let card = match author_ids.first() {
+        Some(m) if shared.contains_key(*m) => {
+            AuthorCard { glyph: Some(first_glyph(&shared[*m].name, false)), ..Default::default() }
+        }
         Some(m) => author_card(conn, m)?,
         None => AuthorCard::default(),
     };
@@ -1113,7 +1123,12 @@ impl<'o> ShownSender<'o> {
         Self { o, names, named: None, withheld: None }
     }
 
-    fn for_recipient(&mut self, conn: &Connection, recipient: &str) -> anyhow::Result<Sender> {
+    fn for_recipient(
+        &mut self,
+        conn: &Connection,
+        recipient: &str,
+        names: impl FnOnce(&str) -> anyhow::Result<BTreeMap<String, crate::remap::share::SharedName>>,
+    ) -> anyhow::Result<Sender> {
         let withhold = self.names.withheld_from(conn, recipient)?;
         let slot = if withhold { &mut self.withheld } else { &mut self.named };
         if let Some(sender) = slot {
@@ -1121,7 +1136,8 @@ impl<'o> ShownSender<'o> {
         }
         let built = match self.o.account_id.as_deref() {
             Some(author) if withhold => withheld_sender(conn, author)?,
-            _ => sender_parts(conn, self.o)?,
+            Some(author) => sender_parts(conn, self.o, &names(author)?)?,
+            None => sender_parts(conn, self.o, &BTreeMap::new())?,
         };
         Ok(slot.insert(built).clone())
     }
@@ -1156,7 +1172,7 @@ fn queue(
             Kept::Open => None,
             Kept::Members(members) => Some(members),
         };
-        let (sender, who, first_author) = senders.for_recipient(conn, &recipient)?;
+        let (sender, who, first_author) = senders.for_recipient(conn, &recipient, |_| Ok(BTreeMap::new()))?;
         let (title, chat) =
             chat_visual(conn, meta, channel_id, &recipient, o.account_id.as_deref(), &who, &first_author)?;
         let mut payload = json!({
@@ -1376,6 +1392,13 @@ fn deliver_row(conn: &Connection, now: i64, id: &str, recipient: &str) -> anyhow
         crate::access::notify::Delivery::Deliver => None,
         crate::access::notify::Delivery::InChat(channel, policy) => Some((channel, policy)),
     };
+    let shared = |owner: &str| crate::remap::share::names(conn, recipient, owner);
+    if matches!(kind, "post" | "post_reply")
+        && let Some(owner) = p["account_id"].as_str()
+    {
+        let names = shared(owner)?;
+        payload_changed = crate::post_alerts::refresh_sender(conn, &mut p, &names)?;
+    }
     // A ping that names the author's members (`title`, `sender`) is decided at delivery, not
     // copied at enqueue: D-133's sharing rule as it is now, so a share withdrawn in between
     // never delivers a member's name or avatar, and one restored in between delivers them
@@ -1394,7 +1417,7 @@ fn deliver_row(conn: &Connection, now: i64, id: &str, recipient: &str) -> anyhow
         };
         let kind_now = kind_now.flatten();
         let (sender, who, card) =
-            ShownSender::new(&op, space.as_deref(), kind_now.as_deref()).for_recipient(conn, recipient)?;
+            ShownSender::new(&op, space.as_deref(), kind_now.as_deref()).for_recipient(conn, recipient, shared)?;
         let meta = load_channel_meta(conn, channel)?;
         let (title, chat) = chat_visual(conn, &meta, channel, recipient, op.account_id.as_deref(), &who, &card)?;
         if p.get("sender") != Some(&sender) || p.get("title").and_then(Value::as_str) != Some(title.as_str()) {

@@ -1146,6 +1146,11 @@ const RULES: &[Rule] = &[
                 reason: "`notify_member:<id>` fallback through lineage ancestors",
             },
             FnAllow {
+                file: "crates/chorus-server/src/remap/share/settle.rs",
+                func: "valid",
+                reason: "D-567: revalidate the exact projection in each share transaction, without a cached lineage",
+            },
+            FnAllow {
                 file: "crates/chorus-server/src/access/identity.rs",
                 func: "load_config",
                 reason: "the Config loader reads the account's lineage through `remap::load`",
@@ -1365,6 +1370,11 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/remap.rs",
                 func: "HAS_ANY",
                 reason: "the account remap presence probe",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "has_owned_create",
+                reason: "keyed ownership check for remap::share Stop without decoding projection fields",
             },
             FnAllow {
                 file: "crates/chorus-server/src/remap/plan.rs",
@@ -2640,9 +2650,9 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 out.push(format!("{rel}:{}: winning_reversal called outside remap.rs (fn `{func}`)", idx + 1));
             }
 
-            // 3. Lineage loader choke point: only `remap::load` may call `lineage::from_rows`/`from_projection`.
+            // 3. Lineage loader choke point: only `remap::load` / `remap::load_with_held` may call `lineage::from_rows`/`from_projection`.
             if (code.contains("lineage::from_rows") || code.contains("lineage::from_projection"))
-                && !(rel == "crates/chorus-server/src/remap.rs" && func == "load")
+                && !(rel == "crates/chorus-server/src/remap.rs" && matches!(func, "load" | "load_with_held"))
             {
                 out.push(format!("{rel}:{}: unfiltered lineage reader outside remap::load (fn `{func}`)", idx + 1));
             }

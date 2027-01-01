@@ -12,7 +12,7 @@ import org.json.JSONObject
 
 /** A refused REST call: the server's error [code], and the whole answer ([body]) for the few
  * errors that carry more (`signed_out`'s times, D-152). */
-class ApiException(message: String, val code: String = "", val body: JSONObject? = null) : Exception(message)
+class ApiException(message: String, val code: String = "", val body: JSONObject? = null, val status: Int = 0) : Exception(message)
 
 /** What an invite is for, peeked without using it (D-093): [kind] `system`, `person` or `device`,
  * "" from a server that can't say; for a device invite the account it links to (D-153), when known. */
@@ -49,7 +49,7 @@ object Api {
                 if (!r.isSuccessful) {
                     val e = j.optJSONObject("error")
                     if (r.code == 429) Notices.slowDown(Notices.retryAfter(r.header("Retry-After")))
-                    throw ApiException(e?.optString("message")?.ifEmpty { null } ?: "HTTP ${r.code}", e?.optString("code").orEmpty(), j)
+                    throw ApiException(e?.optString("message")?.ifEmpty { null } ?: "HTTP ${r.code}", e?.optString("code").orEmpty(), j, r.code)
                 }
                 j
             }

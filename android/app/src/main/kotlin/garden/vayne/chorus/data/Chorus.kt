@@ -1343,6 +1343,8 @@ class Chorus private constructor(private val ctx: Context) {
     private fun signOut(record: SignedOutRecord) {
         try { store.put(SIGNED_OUT, record.toJson()) } catch (e: Exception) { storageFailed(e); return }
         _signedOut.value = record
+        RemotePosts.clear()
+        garden.vayne.chorus.ui.ChatLinkPostCache.clear()
         clearCapabilities()
         transition(SyncLink.Event.RenewalDone(SyncLink.Renewal.Refused))
         val now = System.currentTimeMillis()
@@ -1399,6 +1401,8 @@ class Chorus private constructor(private val ctx: Context) {
         heldTimer?.cancel()
         heldTimer = null
         clearTyping()
+        RemotePosts.clear()
+        garden.vayne.chorus.ui.ChatLinkPostCache.clear()
         _receipts.value = emptyMap()
         clearCapabilities()
         runCatching { store.close() }

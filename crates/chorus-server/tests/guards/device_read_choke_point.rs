@@ -8,7 +8,7 @@
 //!
 //! The scan fails when:
 //! 1. core decides "another account's restore copy" a second time: `self.account.` / `store.account.`
-//!    compared with an op's `account_id` anywhere but `MemStore::admits`;
+//!    compared with an op's `account_id` anywhere but `MemStore::admits_placed`;
 //! 2. the host-facing surface reads stored ops past the rule: a `fn` of `replica.rs` or its modules other than the
 //!    sync machinery named in `ENGINE` touches `store.ops` or `store.rejected`, or `api.rs`, the wasm
 //!    or the UniFFI binding touches them at all; or any of them touches `store.kept`, what is hidden of a lost
@@ -127,7 +127,7 @@ fn scan_rust(rel: &str, text: &str) -> Vec<String> {
         let body: String = code[*a..*b].iter().collect();
         let author = body.contains("account_id");
         let mine = body.contains("self.account.") || body.contains("store.account.");
-        if author && mine && !(rel == SYNC && name == "admits") {
+        if author && mine && !(rel == SYNC && name == "admits_placed") {
             v.push(format!(
                 "{rel}:{}: `fn {name}` compares an op's author with this account: a second read rule (use `MemStore::readable`)",
                 line_of(&lexed.chars, *a)

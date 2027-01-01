@@ -322,7 +322,8 @@ pub(crate) fn store_unpacked(conn: &Connection, o: &mut Op, now: i64) -> anyhow:
         return store(conn, o, false, false, false, now).map(drop);
     }
     o.seq = Some(oplog::insert(conn, o, false, false)?);
-    project::after_insert_fronts_later(conn, o)
+    project::after_insert_fronts_later(conn, o)?;
+    crate::remap::share::on_op(conn, o, now)
 }
 
 /// Store the record that closes an unpacked part, and do once what its ops ([`store_unpacked`]) left:
@@ -415,6 +416,9 @@ fn store(
         crate::identity_release::before_membership_change(conn, o)?;
     }
     project::after_insert_shifted(conn, o, shifted)?;
+    // D-567 (I3x, A6): archive, delete (either member) and reverse end live shares in the
+    // changing transaction, whatever the op's clock, preserved, unproven or held standing.
+    crate::remap::share::on_op(conn, o, now)?;
     // what an accepted root does beyond its projection: the account's pending Links (E2a)
     crate::keys::applied(conn, o)?;
     // D-485: a restored emoji whose name a live one holds was stored under the first free `name_2`;

@@ -88,6 +88,9 @@ fn run_notifier(state: AppState, every: std::time::Duration) {
                     use std::sync::atomic::Ordering;
                     if now / 60_000 != LAST_SWEEP.load(Ordering::Relaxed) / 60_000 {
                         LAST_SWEEP.store(now, Ordering::Relaxed);
+                        if let Err(e) = crate::remap::share::minute_pass(&conn, now) {
+                            tracing::error!(error = %e, "remap sharing pass failed");
+                        }
                         if let Err(e) = crate::blobs::expire_uploads_with(
                             &conn,
                             &state.cfg,

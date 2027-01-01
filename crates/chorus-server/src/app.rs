@@ -370,6 +370,9 @@ pub struct Shared {
     /// a socket's work runs on lane threads; `app/work.rs`). Starts as the thread that opens the server has it.
     #[cfg(any(test, feature = "test-hooks"))]
     pub ident3_for_test: std::sync::atomic::AtomicBool,
+    /// Tests only: whether every lane task runs with remap sharing on (`remap::share::set_enabled_for_test`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub remap_sharing_for_test: std::sync::atomic::AtomicBool,
 }
 
 pub type AppState = Arc<Shared>;
@@ -423,6 +426,8 @@ impl Shared {
             blob_sweep: blobs::SweepState::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             ident3_for_test: std::sync::atomic::AtomicBool::new(crate::held::is_enabled()),
+            #[cfg(any(test, feature = "test-hooks"))]
+            remap_sharing_for_test: std::sync::atomic::AtomicBool::new(crate::remap::share::is_enabled()),
         }))
     }
 

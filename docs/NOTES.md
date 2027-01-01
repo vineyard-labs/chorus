@@ -1385,3 +1385,9 @@ that later time, and may ping though it was silent. Left for the simpler model.
   `write::judge` said. A new test that pushes ops should use it instead of `ingest::accept`.
 - An author's own message still opens by its id in a chat that shows them nothing (D-453, until it lands), so "the
   page is what `messages::one` says" holds only for a chat that lists at all.
+
+## Remap sharing and bucket purge (I3x, 2027-01-01)
+
+Use `bucket.set` to create a bucket in a fixture. Ingest can store an unknown `bucket.create` op
+without projecting a bucket, so a test that only purges it can pass without exercising a real audience.
+Removing one of two buckets must clear the share during purge. The minute pass accepts a surviving bucket.

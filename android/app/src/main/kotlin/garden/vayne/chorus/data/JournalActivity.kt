@@ -58,14 +58,27 @@ object JournalActivityApi {
     suspend fun refresh(dev: DeviceRecord): JournalActivity = load(dev).also { latest.value = dev.accountId to it }
 }
 
-/** Other accounts' posts read once and kept for this process: what our own posts quote. */
+/** Other accounts' posts read once and kept per account for this process: what our own posts quote. */
 object RemotePosts {
-    private val cache = java.util.concurrent.ConcurrentHashMap<String, ThreadReply>()
+    private val cache = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, ThreadReply>()
 
-    fun cached(id: String): ThreadReply? = cache[id]
+    fun cached(accountId: String?, id: String): ThreadReply? =
+        accountId?.let { cache[it to id] }
+
+    internal fun put(accountId: String, id: String, reply: ThreadReply) {
+        cache[accountId to id] = reply
+    }
+
+    fun clear() {
+        cache.clear()
+    }
 
     /** The post as this reader may read it now, or null (unreadable, gone or offline). */
-    suspend fun get(dev: DeviceRecord, id: String): ThreadReply? = cache[id] ?: try {
-        PostThreads.parseDetail(Api.call("GET", dev.base, "/posts/$id?depth=0", null, dev.session)).root?.also { cache[id] = it }
-    } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
+    suspend fun get(dev: DeviceRecord, id: String): ThreadReply? {
+        val key = dev.accountId to id
+        return cache[key] ?: try {
+            PostThreads.parseDetail(Api.call("GET", dev.base, "/posts/$id?depth=0", null, dev.session))
+                .root?.also { cache[key] = it }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
+    }
 }

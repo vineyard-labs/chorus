@@ -190,6 +190,7 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
     var sigilOpen by remember { mutableStateOf(false) }
     var customColour by remember { mutableStateOf(false) }
     var confirmArchive by remember { mutableStateOf(false) }
+    var archiveShareNote by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().background(p.bg).imePadding()) {
         SubpageBar(if (baseline == null) "New member" else "Edit member", display.ifBlank { name }.ifBlank { null }, ::close)
         (error ?: editor.error)?.let { Text(it, color = p.danger, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
@@ -270,7 +271,13 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
                             if (!dirty || persist()) try {
                                 chorus.create("member.unarchive", id, JSONObject(), expectedEditorOwner = owner); editor.finish(); onDone()
                             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message }
-                        } else confirmArchive = true
+                        } else actions.launch {
+                            archiveShareNote = try {
+                                RemapShare.archiveRemapShareNote(chorus.remapContext().history, id, shown, System.currentTimeMillis())
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: Exception) { null }
+                            confirmArchive = true
+                        }
                     }.padding(vertical = 12.dp))
             }
             Spacer(Modifier.height(12.dp))
@@ -298,7 +305,10 @@ internal fun MemberEditor(chorus: Chorus, model: Model, member: Member?, onDone:
         }
     }
     if (confirmArchive) ConfirmDrawer("Archive $shown?",
-        "$shown stays in your history, chats and posts, and can be restored any time. They leave the switcher and member list.",
+        listOfNotNull(
+            "$shown stays in your history, chats and posts, and can be restored any time. They leave the switcher and member list.",
+            archiveShareNote,
+        ).joinToString("\n\n"),
         "Archive", {
             confirmArchive = false
             actions.launch {

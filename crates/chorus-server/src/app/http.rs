@@ -7,6 +7,7 @@ mod data;
 mod follows;
 mod integrations;
 mod reads;
+mod remaps;
 mod spaces;
 
 use auth::*;
@@ -14,6 +15,7 @@ use data::*;
 use follows::*;
 use integrations::*;
 use reads::*;
+use remaps::*;
 use spaces::*;
 
 /// Name the lock class of a request by its method and path (the `/api/v1` prefix is stripped by
@@ -111,6 +113,13 @@ pub fn router(state: AppState) -> Router {
         .route("/accounts/{id}/alerts", get(person_alerts).put(person_alert_request).delete(person_alert_cancel))
         .route("/alerts", get(alerts_incoming))
         .route("/alerts/{member}/{account}", put(alert_approve).delete(alert_decline))
+        .route("/remaps/sharing", get(remaps_sharing_list).layer(axum::middleware::map_response(remaps::no_store)))
+        .route(
+            "/remaps/{id}/sharing",
+            put(remaps_sharing_put)
+                .delete(remaps_sharing_delete)
+                .layer(axum::middleware::map_response(remaps::no_store)),
+        )
         .route(
             "/blobs/{hash}",
             get(blobs::get_blob)

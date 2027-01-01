@@ -1332,6 +1332,8 @@ fn stage(
         crate::held::advance_erase_fence(&conn, max_seq)?;
         // ACCESS-0 (D-448): a restored copy starts a fresh identity cache generation
         db::rotate_generation(&conn)?;
+        // D-567 (I3x, A10): sharing is off after a restore; clear readers and rotate every revision
+        crate::remap::share::on_restore(&conn, crate::now_ms())?;
         // a new line of history: copies are never compared across a restore (round 7 item 2)
         db::set_meta(&conn, BRANCH_ID, &restored.branch)?;
         db::set_meta(&conn, RESTORED_FROM_BRANCH, &restored.from)?;

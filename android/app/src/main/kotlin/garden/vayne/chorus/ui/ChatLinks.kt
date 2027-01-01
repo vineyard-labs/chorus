@@ -29,8 +29,21 @@ import java.util.concurrent.ConcurrentHashMap
  *  then opens in the browser. Provided by the activity, so every rich text gets it. */
 internal val LocalChorusLinks = compositionLocalOf<(String) -> Boolean> { { false } }
 
-/** Other accounts' linked posts, read once per app run through the server's audience check. */
-private val remotePosts = ConcurrentHashMap<String, Result<ThreadReply?>>()
+/** Other accounts' linked posts, read once per account per app run through the server's audience check. */
+internal object ChatLinkPostCache {
+    private val entries = ConcurrentHashMap<Pair<String, String>, Result<ThreadReply?>>()
+
+    fun get(accountId: String?, postId: String): Result<ThreadReply?>? =
+        accountId?.let { entries[it to postId] }
+
+    fun put(accountId: String, postId: String, value: Result<ThreadReply?>) {
+        entries[accountId to postId] = value
+    }
+
+    fun clear() {
+        entries.clear()
+    }
+}
 
 /** What a message links to (D-109), under its text like a quote, at most three: a post from the
  *  replica or the server (as its audience allows), or a message only where [linked] says this
@@ -47,8 +60,14 @@ internal fun ChatLinkEmbeds(text: String, entities: String, chorus: Chorus, mode
             if (local != null) QuoteEmbed(local, model, onOpen = { open(ChorusLinks.linkTo(base, "post", t.id)) }, gone = "Post unavailable")
             else {
                 val dev = chorus.device
-                val remote by produceState<Result<ThreadReply?>?>(remotePosts[t.id], t.id, dev?.session) {
-                    if (value == null && dev != null) value = runCatching { PostThreads.load(dev, t.id).root }.also { remotePosts[t.id] = it }
+                val remote by produceState<Result<ThreadReply?>?>(
+                    ChatLinkPostCache.get(dev?.accountId, t.id),
+                    t.id, dev?.accountId, dev?.session,
+                ) {
+                    if (value == null && dev != null) {
+                        value = runCatching { PostThreads.load(dev, t.id).root }
+                            .also { ChatLinkPostCache.put(dev.accountId, t.id, it) }
+                    }
                 }
                 remote?.let { r -> ThreadQuote(t.id, r.getOrNull(), model, { open(ChorusLinks.linkTo(base, "post", it)) }, gone = "Post unavailable") }
             }
