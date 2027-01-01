@@ -20,7 +20,7 @@ use super::*;
 use serde_json::Value;
 
 /// The capability of a device that keeps and hides a chat it lost, and says so (D-453): the server
-/// sends `access` notices only to a device that stated it. No host states it before it shows them.
+/// sends `access` notices only to a device that stated it. Both hosts do, behind a fence an older app's storage refuses.
 pub const CAP_ACCESS1: &str = "access1";
 
 /// [`AccessNotice::state`]: the account may no longer view the chat.

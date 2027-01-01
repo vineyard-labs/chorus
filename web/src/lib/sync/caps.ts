@@ -6,7 +6,7 @@
 // writable state, the client's own `hello.caps` statement, and the active server/account.
 
 /** Exact capability names this build implements and states in `hello.caps` (D-536). */
-export const STATED_CAPS: readonly string[] = ['ident1', 'ident2', 'ident3', 'ident4', 'ident4m'];
+export const STATED_CAPS: readonly string[] = ['ident1', 'ident2', 'ident3', 'ident4', 'ident4m', 'access1'];
 
 /** What a tab stated whose bus message doesn't say: every version before the message said it (D-556 (f)). */
 export const STATED_BEFORE_IT_WAS_SAID: readonly string[] = ['ident2', 'ident4'];
