@@ -909,7 +909,7 @@ The variable only turns it off. Any other value, or none, leaves the program's o
 | What was set | stays. Archiving, deleting or reversing still ends a share, and the minute pass goes on |
 | Switched on again | names that were released show again at once, without a new wait |
 
-**The way back.** Once the release with migrations `0054_remap_share` and `0055_access_notice` has started on the data, an
+**The way back.** Once the release with migrations `0054_remap_share`, `0055_access_notice` and `0056_item_attachment_lookup` has started on the data, an
 older program refuses it ("this database was written by a newer build") and changes nothing; a backup made since is refused the same way.
 If the release has a fault, try the variable first when only sharing is at fault. Otherwise install the **fallback**: the
 same code built with `ENABLED = false` in `crates/chorus-server/src/remap/share.rs`. Build it before the deploy and keep it

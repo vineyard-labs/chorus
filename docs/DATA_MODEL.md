@@ -806,6 +806,7 @@ CREATE TABLE item_attachment (
   owner_id TEXT NOT NULL, attachment_id TEXT NOT NULL, position INTEGER NOT NULL,
   PRIMARY KEY (owner_type, owner_id, attachment_id)
 );
+CREATE INDEX IF NOT EXISTS item_attachment_by_attachment ON item_attachment(attachment_id);
 
 -- Full-text search (server; Android keeps its own FTS table for local scopes).
 -- These FTS5 tables store their own content; the projector writes matching rowids explicitly.

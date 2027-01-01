@@ -83,6 +83,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // D-453 (ACCESS §4.5): who lost or regained which chat, and when. Built as 0053, moved to 0055 because
     // 0054 merged first.
     ("0055_access_notice", include_str!("../migrations/0055_access_notice.sql")),
+    ("0056_item_attachment_lookup", include_str!("../migrations/0056_item_attachment_lookup.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -838,6 +839,17 @@ mod tests {
         assert!(error.contains("no SQLite name"), "{error}");
         assert!(!dest.exists(), "a failed name left an empty file behind");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn attachment_carrier_lookup_seeks_by_file() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let plan: String = c.query_row(
+            "EXPLAIN QUERY PLAN SELECT owner_id FROM item_attachment WHERE owner_type='message' AND attachment_id=?1",
+            ["file"], |row| row.get(3),
+        ).unwrap();
+        assert!(plan.contains("item_attachment_by_attachment"), "{plan}");
     }
 
     #[test]
