@@ -104,10 +104,16 @@ class RemapSharePageTest {
         val page = s.opened()
         s.lose = Lose.Late
         page.save("r1", friends, names)
+        assertEquals(RemapShare.NO_ANSWER, page.notice("r1")?.message)
         page.check("r1")
+        assertEquals("Still not sure this was saved. You can check again or stop sharing.", page.notice("r1")?.message)
         page.refresh()
         page.closed("r1")
+        assertEquals("still so when it opens again", RemapShare.STILL_UNSURE, page.notice("r1")?.message)
         assertTrue(page.canStop("r1") && page.canCheck("r1"))
+        s.lose = Lose.Late // another one without an answer, and nothing was checked since
+        page.save("r1", friends, names)
+        assertEquals(RemapShare.NO_ANSWER, page.notice("r1")?.message)
         s.online = false // what fails after it takes nothing away either
         assertFalse(page.stop("r1", names))
         assertEquals("You’re offline. They keep seeing Ember until you connect and stop sharing.", page.notice("r1")?.message)
@@ -141,7 +147,7 @@ class RemapSharePageTest {
         assertFalse(page.stop("y", ShareNames("Ash", "Birch")))
         page.check("y")
         assertTrue(page.canCheck("y"))
-        assertEquals(RemapShare.NO_ANSWER, page.notice("y")?.message)
+        assertEquals(RemapShare.STILL_UNSURE, page.notice("y")?.message)
         assertEquals("the other row says nothing", null, page.notice("x"))
         s.late!!()
         page.check("y")
@@ -280,6 +286,10 @@ class RemapSharePageTest {
         s.items.getValue("x").put("to_name", JSONObject.NULL)
         page.check("x")
         assertEquals(listOf(ShareNames("Wren", "Someone")), page.others(emptySet()).map { it.names })
+        s.items.getValue("x").put("from_name", JSONObject.NULL)
+        page.check("x")
+        val gone = page.others(emptySet()).single().names
+        assertTrue(RemapShare.stopBody(gone.from, gone.to).startsWith("They see Someone again. "))
     }
 
     @Test fun aStopWithoutAnAnswerIsSettledByAListBesideIt() = runBlocking {

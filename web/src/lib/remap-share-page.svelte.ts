@@ -14,11 +14,13 @@ import {
 export interface ShareNotice { kind: 'offline' | 'no_answer' | 'conflict' | 'error'; message: string }
 export interface ShareNames { from: string; to: string }
 type Busy = 'save' | 'stop' | 'check';
-/** A write without an answer: the revision it was sent over, and what it was about. */
-interface Unresolved { expect: string; item: ShareItem; names: ShareNames }
+/** A write without an answer: the revision it was sent over, what it was about, and whether Check again has
+ *  since found nothing that settles it. */
+interface Unresolved { expect: string; item: ShareItem; names: ShareNames; checked?: boolean }
 
 const SWITCHED_OFF = 'not_on_this_server_yet';
 const NO_ANSWER: ShareNotice = { kind: 'no_answer', message: SHARE_COPY.errors.no_answer };
+const STILL_UNSURE: ShareNotice = { kind: 'no_answer', message: SHARE_COPY.errors.still_unsure };
 const NOT_FOUND = 'not_found';
 const NOBODY = 'Someone';
 
@@ -55,7 +57,10 @@ export class RemapSharePage {
   item(id: string): ShareItem | undefined { return this.items.get(id) ?? this.unresolved.get(id)?.item; }
   isUnresolved(id: string): boolean { return this.unresolved.has(id); }
   busy(id: string): Busy | null { return this.working.get(id) ?? null; }
-  notice(id: string): ShareNotice | null { return this.notices.get(id) ?? (this.isUnresolved(id) ? NO_ANSWER : null); }
+  notice(id: string): ShareNotice | null {
+    const open = this.unresolved.get(id);
+    return this.notices.get(id) ?? (open ? (open.checked ? STILL_UNSURE : NO_ANSWER) : null);
+  }
   canStop(id: string): boolean { return this.item(id)?.state === 'on' || this.isUnresolved(id); }
   canSave(id: string): boolean { return this.mode !== 'off' && !!this.item(id)?.can_share; }
 
@@ -139,7 +144,9 @@ export class RemapSharePage {
       return;
     }
     this.accept(res.data);
-    this.notices = put(this.notices, id, this.items.has(id) ? null : NO_ANSWER);
+    const open = this.unresolved.get(id);
+    if (open) this.unresolved = put(this.unresolved, id, { ...open, checked: true });
+    this.notices = put(this.notices, id, open || this.items.has(id) ? null : NO_ANSWER);
   }
 
   /** The sheet of `id` closes: what it said goes, what nobody answered stays. */
@@ -156,7 +163,7 @@ export class RemapSharePage {
     // what the server does not list it has not got: Stop stays for an open write, but nothing it was about
     this.notices = new Map([...this.notices].filter(([id]) => this.items.has(id)));
     this.unresolved = new Map([...this.unresolved].map(([id, open]) => [id, this.items.has(id) ? open : {
-      expect: open.expect, names: { from: NOBODY, to: NOBODY },
+      expect: open.expect, checked: open.checked, names: { from: NOBODY, to: NOBODY },
       item: { ...open.item, state: 'off', audience: null, from_name: null, to_name: null, readers: 'none', can_share: false, reason: null },
     }]));
   }
