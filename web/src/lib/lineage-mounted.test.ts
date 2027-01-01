@@ -14,7 +14,7 @@ const mocks: Record<string, string> = {
     const on = rows.remaps.some((r) => r.effective_at <= at);
     return { ids: [on ? 'ember' : id], recorded_as: on ? id : null, ended: false, why: [] };
   }) };`,
-  client: `export const sync = { accountId: 'me', status: 'live', remaps: () => window.remaps };`,
+  client: `export const sync = { accountId: 'me', status: 'live', subscribe: () => () => {}, remaps: () => window.remaps };`,
   empty: `<script>let props = $props();</script>`,
   probe: `<script>
     import { authorText, lineageOf } from '${root}/src/lib/lineage.ts';
