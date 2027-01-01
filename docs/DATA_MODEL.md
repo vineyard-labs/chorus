@@ -1086,6 +1086,12 @@ chat or thread, written only by `access::notices` (ACCESS §4.5). Only a loss st
 did it, NULL after a purge. `at` comes from `server_meta.access_notice_at`, the last time given to any notice, so
 it only ever grows. No user text, never exported, erased with the account.
 
+What stays (the current rule, D-453's "ids only"): purging a chat or a space keeps its notices, so the channel and space ids remain in this table
+until the account they were given to is erased. That is how a device that was away still learns to hide the chat. Nothing trims the
+table: every loss and return adds a row. A welcome sends only the latest state of each chat. The cursor of a connection's first catch-up
+is the table's `rowid`, which `VACUUM` may renumber; it is never stored, and the next welcome repeats the latest state. Changing
+both is ACCESS-NOTICE-TRIM on the board.
+
 #### Server-only remap sharing register (migration 0054, D-565, D-566, D-567)
 
 Two `STRICT` tables outside `project::DERIVED`, sync and exports, owned exclusively by
