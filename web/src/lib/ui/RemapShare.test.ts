@@ -7,7 +7,7 @@ import fixture from '../../../../fixtures/remap_share_copy.json';
 import { core, loadCore } from '../core';
 import type { Preview, RecordedRemap } from '../remap-input';
 import {
-  archiveRemapShareNote,
+  archiveRemapShareNote as archiveNote,
   deleteRemapSharing,
   fetchRemapSharing,
   isOneToOnePreview,
@@ -375,6 +375,8 @@ describe('companion prompts (A13, M4)', () => {
   it('archive note shows only for a one-to-one remap in effect naming the member', () => {
     const now = 1_800_000_000_000;
     const valid = makeRemap({ effective_at: now - 1000 });
+    const archiveRemapShareNote = (rows: RecordedRemap[], id: string, name: string, at: number) =>
+      archiveNote({ remaps: () => rows }, id, name, at);
     expect(archiveRemapShareNote([valid], 'wren', 'Wren', now)).toBe(
       'If you share Wren’s remap with friends, that stops. Unarchiving Wren doesn’t start it again.',
     );
