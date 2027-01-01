@@ -1,3 +1,4 @@
 src/lib/core/pkg/
+fixture-core/
 e2e/results/
 perf/results/

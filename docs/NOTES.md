@@ -827,6 +827,9 @@ needs `#[serde(default)]`; (2) it never meets an unknown member, so a type with 
 A struct a host hands over must be an object, never an array of fields (`tagged::Input`): `[]` is not saved metadata.
 A signed op's body (`server_auth`) keeps serde's own reader. Raw bytes mislead here: bodies this alike compress well, so
 98 KB raw was once 5.7 KB gzip-9. Cut a group's bodies out of the code section and compress the rest to see its share.
+An export that only tests call still ships: put it in `crates/chorus-wasm/src/fixtures.rs` and call it through
+`web/src/lib/testing/fixture-core.ts` (six exports there: 1,494 bytes less). A `Cannot find module` for `fixture-core` means
+`node web/build-core.mjs` has not run in this checkout since.
 A new field of `MemStore` is about 1.4 KB raw; a map or list type that is there already costs nothing more.
 
 ## `verify.py --perf` silently skipped core's ignored benches (2026-12-15, Claude Opus 5.5)

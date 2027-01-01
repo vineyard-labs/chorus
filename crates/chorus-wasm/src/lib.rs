@@ -6,6 +6,9 @@
 use chorus_core::api;
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "fixtures")]
+mod fixtures;
+
 fn wrap(r: Result<String, String>) -> Result<String, JsError> {
     r.map_err(|m| JsError::new(&m))
 }
@@ -64,30 +67,9 @@ pub fn compose(
     wrap(api::compose(src, speakers_json, options_json, default_authors_json, names_json))
 }
 
-#[wasm_bindgen(js_name = foldFront)]
-pub fn fold_front(ops_json: &str) -> Result<String, JsError> {
-    wrap(api::fold_front(ops_json))
-}
-
 #[wasm_bindgen(js_name = identityShown)]
 pub fn identity_shown(projection: &str, account: &str, at: f64) -> Result<String, JsError> {
     wrap(api::identity_shown(projection, account, at as i64))
-}
-
-/// Own-account named-front state. Follower views require separate reveal-time filtering.
-#[wasm_bindgen(js_name = resolveFrontSystem)]
-pub fn resolve_front_system(system_json: &str) -> Result<String, JsError> {
-    wrap(api::resolve_front_system(system_json))
-}
-
-#[wasm_bindgen(js_name = foldFrontSystem)]
-pub fn fold_front_system(account_id: &str, ops_json: &str) -> Result<String, JsError> {
-    wrap(api::fold_front_system(account_id, ops_json))
-}
-
-#[wasm_bindgen(js_name = frontEffectiveHistory)]
-pub fn front_effective_history(account_id: &str, front_id: &str, ops_json: &str) -> Result<String, JsError> {
-    wrap(api::front_effective_history(account_id, front_id, ops_json))
 }
 
 #[wasm_bindgen(js_name = namedFrontDaily)]
@@ -109,11 +91,6 @@ pub fn front_daily(intervals_json: &str, now: f64, offsets_json: &str) -> Result
 #[wasm_bindgen]
 pub fn project(ops_json: &str) -> Result<String, JsError> {
     wrap(api::project(ops_json))
-}
-
-#[wasm_bindgen(js_name = validateOp)]
-pub fn validate_op(op_json: &str) -> Result<String, JsError> {
-    wrap(api::validate_op(op_json))
 }
 
 #[wasm_bindgen(js_name = feedParse)]
@@ -179,14 +156,8 @@ pub fn handover_view(input_json: &str) -> Result<String, JsError> {
     wrap(api::handover_view(input_json))
 }
 
-/// IDENTITY §4.2: what a recorded member id reads as (see `chorus_core::api::lineage_resolve`).
-/// `reading` is `record` or `current`; times are milliseconds.
-#[wasm_bindgen(js_name = lineageResolve)]
-pub fn lineage_resolve(rows_json: &str, id: &str, written_at: f64, at: f64, reading: &str) -> Result<String, JsError> {
-    wrap(api::lineage_resolve(rows_json, id, written_at as i64, at as i64, reading))
-}
-
-/// IDENTITY §4.2 for a screen of records in one call: `[{id, written_at}]` → one answer each.
+/// IDENTITY §4.2: what recorded member ids read as, for a screen of records in one call: `[{id, written_at}]` → one
+/// answer each. `reading` is `record` or `current`; times are milliseconds.
 #[wasm_bindgen(js_name = lineageResolveMany)]
 pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: f64, reading: &str) -> Result<String, JsError> {
     wrap(api::lineage_resolve_many(rows_json, items_json, at as i64, reading))
