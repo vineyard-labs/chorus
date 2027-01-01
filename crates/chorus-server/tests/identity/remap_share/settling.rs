@@ -302,7 +302,7 @@ fn strip_is_per_reader_and_bucket_only_ember_stays_wren() {
 #[test]
 fn cards_search_and_reactions_follow_release_and_stop() {
     use chorus_server::{access, api_data::Principal, posts};
-    let on = share::enable_for_test();
+    let _on = share::enable_for_test();
     let w = ready("read_cards");
     let c = &w.conn;
     make_account(c, &uid(90), "outside");
@@ -356,9 +356,10 @@ fn cards_search_and_reactions_follow_release_and_stop() {
     assert_eq!(activity["items"][0]["member_name"], "Ember");
     assert_eq!(activity["reactions"][uid(713)][0]["member_name"], "Ember");
     assert_eq!(posts::one(c, &w.bob, &uid(713)).unwrap().unwrap()["reactions"][0]["member_name"], "Ember");
-    drop(on);
-    assert_eq!(read(&w.bob).to_string(), baseline.to_string());
-    let _on = share::enable_for_test();
+    {
+        let _off = share::disable_for_test();
+        assert_eq!(read(&w.bob).to_string(), baseline.to_string());
+    }
     share::stop(c, &w.acct, &uid(100), due + 1).unwrap();
     assert_eq!(read(&w.bob).to_string(), baseline.to_string());
 }

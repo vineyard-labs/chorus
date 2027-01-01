@@ -675,9 +675,14 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
         c.execute("UPDATE device SET caps = '[\"ident2\"]' WHERE id = ?1", [&dev_a]).unwrap();
     }
 
-    // 1. Default OFF constant: GET returns mode:"off", PUT returns 503 (even on malformed JSON),
-    // DELETE still works!
-    const { assert!(!share::ENABLED, "round 1 ships with ENABLED = false") };
+    // 1. On by default, also in the server's lanes. Switched off: GET returns mode:"off", PUT returns
+    // 503 (even on malformed JSON), DELETE still works!
+    const { assert!(share::ENABLED) };
+    let r = client.get(format!("{base}/remaps/sharing")).bearer_auth(&tok_a).send().await.unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["mode"], "on");
+    assert_eq!(body["items"][0]["can_share"], true);
+    state.remap_sharing_for_test.store(false, Relaxed);
     let r = client.get(format!("{base}/remaps/sharing")).bearer_auth(&tok_a).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers().get("cache-control").unwrap(), "private, no-store");
@@ -715,7 +720,7 @@ async fn http_routes_foreign_id_write_bar_device_only_and_off_constant() {
     assert_eq!(r_del_off.status(), StatusCode::OK);
     assert_eq!(r_del_off.headers().get("cache-control").unwrap(), "private, no-store");
 
-    // Turn sharing on for this server's lanes to test active HTTP flows.
+    // And on again for this server's lanes, to test active HTTP flows.
     state.remap_sharing_for_test.store(true, Relaxed);
 
     // 2. API token is rejected (device sessions only), and every 401 carries `private, no-store`.

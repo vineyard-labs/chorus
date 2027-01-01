@@ -2,7 +2,7 @@
 //!
 //! This module is the one owner of `remap_share` and `remap_share_reader` (D-443; guarded by
 //! `tests/guards/remap_share_choke_point.rs`). Nothing here enters the op log, projections, sync,
-//! or exports. Sharing starts off until the final round flips [`ENABLED`].
+//! or exports. [`ENABLED`] is the program's default; an operator can switch sharing off (OPS.md).
 
 #[cfg(any(test, feature = "test-hooks"))]
 use std::cell::Cell;
@@ -22,9 +22,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// Master switch (A12): off until round 8 flips it. When `true`, `CHORUS_REMAP_SHARING=off` turns
-/// it off; the environment variable can never turn it on.
-pub const ENABLED: bool = false;
+/// Master switch (A12). `CHORUS_REMAP_SHARING=off` turns it off; the environment variable can never
+/// turn it on. The fallback build of a release is the same code with `false` here (OPS.md, "Sharing remaps").
+pub const ENABLED: bool = true;
 
 /// Printed after a backup restore (A10).
 pub const RESTORE_NOTE: &str = "Remap sharing is off after a restore. Share again if you want to.";
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn off_switch_truth_table() {
-        const { assert!(!ENABLED, "must stay off until round 8") };
+        const { assert!(ENABLED, "sharing ships on; only a fallback build has it off") };
         assert!(!enabled_from(false, None));
         assert!(!enabled_from(false, Some("on")));
         assert!(!enabled_from(false, Some("1")));
