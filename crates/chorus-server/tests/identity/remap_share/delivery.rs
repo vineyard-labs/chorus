@@ -180,7 +180,11 @@ fn delayed_post_and_reply_use_released_names_but_keep_the_subscribed_member() {
 fn chat_mention_respects_names_off_and_uses_a_bare_initial() {
     use chorus_server::{access, activity};
     let _on = share::enable_for_test();
-    for mode in ["shared", "kept", "hidden", "waiting", "off", "stop", "none"] {
+    for (kept, mode) in [false, true]
+        .into_iter()
+        .flat_map(|kept| ["shared", "waiting", "off", "stop", "none"].map(|mode| (kept, mode)))
+        .chain([(false, "hidden")])
+    {
         let w = setup();
         let c = &w.conn;
         let scope = format!("space:{}", w.space);
@@ -189,7 +193,7 @@ fn chat_mention_respects_names_off_and_uses_a_bare_initial() {
         }
         let bob = session(w.bob.clone(), "dev1-bob".into());
         push(c, &bob, mk_op(&bob, 709, "member.create", 1, Some(&uid(709)), 0, json!({"name":"June"})), T, false);
-        let channel = if mode == "kept" {
+        let channel = if kept {
             push(
                 c,
                 &bob,
@@ -227,7 +231,7 @@ fn chat_mention_respects_names_off_and_uses_a_bare_initial() {
         let read = || {
             c.query_row(
                 "SELECT payload FROM notification WHERE kind=?2 AND recipient_account_id=?1",
-                params![w.bob, if mode == "kept" { "member_dm" } else { "mention" }],
+                params![w.bob, if kept { "member_dm" } else { "mention" }],
                 |r| r.get::<_, String>(0),
             )
             .unwrap()
@@ -248,10 +252,22 @@ fn chat_mention_respects_names_off_and_uses_a_bare_initial() {
             .find(|i| i["message_id"] == uid(711))
             .unwrap_or_else(|| panic!("{mode} {inbox} queued {queued} stored {}", read()));
         match mode {
-            "kept" => {
+            _ if kept => {
                 assert!(queued.contains("_base_title"));
-                assert_eq!(item["sender"], json!({"name":"Ember","glyph":"E"}));
-                assert_eq!(item["title"], "Ember · @alice · for June");
+                let name = if mode == "shared" {
+                    assert_eq!(item["sender"], json!({"name":"Ember","glyph":"E"}));
+                    "Ember"
+                } else {
+                    assert_eq!(
+                        item["sender"],
+                        json!({"name":"Wren","glyph":"W","avatar_blob":"avatar","color":"#abcdef"})
+                    );
+                    let mut expected: Value = serde_json::from_str(&queued).unwrap();
+                    expected.as_object_mut().unwrap().remove("_base_title");
+                    assert_eq!(serde_json::from_str::<Value>(&read()).unwrap(), expected);
+                    "Wren"
+                };
+                assert_eq!(item["title"], format!("{name} · @alice · for June"));
                 assert_eq!(item["reply_as"], uid(709));
                 assert!(item.get("_base_title").is_none());
             }
