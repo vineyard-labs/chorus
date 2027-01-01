@@ -1394,6 +1394,18 @@ Use `bucket.set` to create a bucket in a fixture. Ingest can store an unknown `b
 without projecting a bucket, so a test that only purges it can pass without exercising a real audience.
 Removing one of two buckets must clear the share during purge. The minute pass accepts a surviving bucket.
 
+## Trying the published apps against a local server (I3x, 2027-01-01)
+
+- The **release** APK refuses plain http, but takes Chorus Home's pinned certificate (D-071): set `lan_listen =
+  "127.0.0.1:<port>"`, run `adb reverse tcp:<port> tcp:<port>`, and open `chorus://127.0.0.1:<port>/i/<code>#pin=<pin>` with a
+  device invite. `invite --kind device` prints the pin. So the exact file people have can be tried, no debug build needed.
+- Start the emulator with `-read-only -no-snapshot`: what the run installs and writes is gone when it ends.
+- The APK and web bundle of each deploy are in `F:/DunBuild/chorus-linux/chorus-linux-<commit>.tar.gz`. Take them from there,
+  not from a checkout. `-NoBuild` packs the `web/dist` of the checkout it runs in, whatever its age: look at the bundle's
+  `app-*.js` name before an Android-only deploy, or it puts an old web app back.
+- A test device that writes its own clock must answer a request at least a millisecond after it. `follow.accept` in
+  the same millisecond as the server's `follow.request` sorts before it, and the follow stays requested.
+
 ## Remap sharing: a write without an answer (I3x, 2027-01-01)
 
 - A PUT nobody answered may still arrive. An "off" read with the same `expect` does not rule it out; only an answered

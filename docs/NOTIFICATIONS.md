@@ -276,7 +276,8 @@ both members' extra delays. At the deadline, reuse the group's original draws an
 with today's delays. A later deadline moves everyone together. A shorter delay or a departing
 reader never brings the release forward. A released reader keeps the name while rights hold.
 Each read checks rights again. Settlement drops readers who lost access, so rejoining starts a
-fresh wait. With sharing switched off the pass continues and reads return no shared names.
+fresh wait. With sharing switched off (OPS.md, "Sharing remaps") the pass continues and reads return no shared names.
+So with no delay a name shows about 15 to 75 seconds after Share: the settle time, then the next pass.
 
 Switches (including quiet hours and each digest item), chat alerts and post or reply alerts
 use the recipient's released names at delivery. The inbox keeps that text even after Stop.

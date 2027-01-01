@@ -890,6 +890,35 @@ updates). What differs from the PC:
   imports `/etc/caddy/sites/*.caddy`, so Chorus's site survives its reinstalls. Chorus can use
   that ntfy as its push distributor (`ntfy_url`).
 
+## Sharing remaps (D-565 to D-567)
+
+On by default since I3x. To switch it off, set `CHORUS_REMAP_SHARING=off` in the service's environment and restart:
+
+```sh
+sudo systemctl edit chorus     # [Service]
+                               # Environment=CHORUS_REMAP_SHARING=off
+sudo systemctl restart chorus
+```
+
+The variable only turns it off. Any other value, or none, leaves the program's own default.
+
+| While it is off | |
+| --- | --- |
+| Friends | read the recorded names at their next load; notifications they already got stay as they are |
+| The person who shared | **Share…** is refused ("Sharing is switched off on this server right now."); **Stop sharing** still works |
+| What was set | stays. Archiving, deleting or reversing still ends a share, and the minute pass goes on |
+| Switched on again | names that were released show again at once, without a new wait |
+
+**The way back.** Once the release with migrations `0054_remap_share` and `0055_access_notice` has started on the data, an
+older program refuses it ("this database was written by a newer build") and changes nothing; a backup made since is refused the same way.
+If the release has a fault, try the variable first when only sharing is at fault. Otherwise install the **fallback**: the
+same code built with `ENABLED = false` in `crates/chorus-server/src/remap/share.rs`. Build it before the deploy and keep it
+beside the release. Never put back an older program or a `pre-migrate-<ms>.db`.
+
+**After a restore** every share is off, also one that was on in the backup, because somebody may have stopped it since.
+The command says "Remap sharing is off after a restore. Share again if you want to." Tell the people who shared: only they can turn it
+on again, and their friends wait again.
+
 ## Pause or resume held review (D-557)
 
 On the service host, run the appropriate command as the service user.

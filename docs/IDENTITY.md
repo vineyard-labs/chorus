@@ -39,8 +39,8 @@ types and adds Advanced effects, priority, row conditions and plain-sentence sit
 per-subsystem switches (`ident1`, keeping D-441 1-level own-device and D-452 external profile posts),
 external `others`-scope release (§10.2), I2 held changes (§8, with a pure op-log turn-on watermark
 and frozen `front.change` v2 for replacements while I6 takes v3 and keeps `hold_late`), and the
-maintainer (§4.5, own capability `ident4m`). Merged reaction counts are built (I3g, D-564). Merged poll tallies and sharing a remap with friends
-(I3x) follow right after step 2.
+maintainer (§4.5, own capability `ident4m`). Merged reaction counts (I3g, D-564) and the first version of
+sharing a remap with friends (I3x, §4.8, D-565 to D-567) are built. Merged poll tallies follow after step 2.
 
 Words used below:
 
@@ -1146,7 +1146,10 @@ server-only register (`remap_share`, `remap_share_reader`, outside the op log, s
 `remap.visibility` stays private). Sharing and stopping need a connection (`GET /remaps/sharing`,
 `PUT`/`DELETE /remaps/{id}/sharing`), Stop always wins, and a restore or move starts with nothing shared. Readers admitted
 together wait for the slowest delay in their group; archiving or deleting either member, reversing the
-remap, or Stop ends sharing at once in the changing transaction. The rest of this section is the later design.
+remap, or Stop ends sharing at once in the changing transaction. It is on by default; an operator can switch it off,
+which hides the names and keeps what was set (OPS.md, "Sharing remaps"). The server puts the name on the cards friends
+already read, so their apps need no update. Only the two apps of the person who shares have new screens
+(REMAP_SHEET.md). The rest of this section is the later design.
 
 - **A remap sends nothing.** No notification, no follower or space view change at the remap's real
   time (R08).
@@ -1386,7 +1389,7 @@ judged again.
   still count each vote, and friends see separate counts." (D-564); while it is off there is no line.
 - **Not in step 1:** merged poll tallies (§4.9), the maintainer (§4.5; built in step 2,
   I3m: until a remap names one, an `ended` member's D-098 chats follow "no longer present" on our side, I3f), sharing a remap with
-  other accounts (§4.8, I3x), remap notes (E3).
+  other accounts (§4.8; its first version is built since, I3x), remap notes (E3).
 
 ---
 
@@ -3553,8 +3556,8 @@ exact owner-facing copy (web and Android), and the wasm budget baseline live in
 3. **Deploy #3 (`ident3`):** Server `I2a1` + `I2a2a` + `I2a2b` + `I2a2c` **together with** Web `I2b` and Android `I2c` stating `CAP_IDENT3`.
 4. **Deploy #4 (`ident4m`):** `I3m` server + Web + Android stating `CAP_IDENT4M` together (or bundled into Deploy #1).
 
-**Left for after step 2:** **I3x** (sharing a remap with friends: plain dated selectors, external
-closure notices, §4.8, §10.2, reusing `R2f2a`/`R2f2b`'s `identity_release` journal), **I3g**'s poll half (merged
+**Left for after step 2:** the later half of **I3x** (the first version shares simple names and is built, D-565 to
+D-567; plain dated selectors and external closure notices, §4.8, §10.2, are not), **I3g**'s poll half (merged
 tallies, §4.9, D-199; reactions are built, D-564), **I5** (blends), **I6** (multi-layer fronts as
 `front.change` v3, locks, frontstuck, layer following, `identity.hold_late`, blend-state relation
 ends, widget cycling, layered follower views D-267), **I7** (view conditions), and
