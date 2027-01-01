@@ -197,8 +197,9 @@ class PushTest {
         org.junit.Assert.assertSame(other, Push.tellable(other, Push.within(5_000L) { lost("hall") }))
         // given back
         org.junit.Assert.assertSame(other, Push.tellable(other, LostChats.NONE))
-        // what is not about a chat never waits for it
+        // one about anything else needs to know only that this phone is signed in (D-569)
         val post = org.json.JSONObject().put("t", "post").put("post_id", "p").put("title", "A post")
-        org.junit.Assert.assertSame(post, Push.tellable(post, null))
+        assertEquals(waits, said(Push.tellable(post, null)))
+        org.junit.Assert.assertSame(post, Push.tellable(post, Push.within(5_000L) { lost("den") }))
     }
 }

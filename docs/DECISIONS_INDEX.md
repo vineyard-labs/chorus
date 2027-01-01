@@ -1,7 +1,7 @@
 # Decisions Index
 
 Generated from [DECISIONS.md](DECISIONS.md) by `scripts/decisions-index.py` (never edit by hand).
-All 425 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
+All 426 entries sorted numerically (including rows added out of order in `DECISIONS.md`).
 Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching that rule.
 
 ## D-001–D-099
@@ -446,3 +446,4 @@ Look up full text and rationale in `DECISIONS.md` by `D-xxx` only when touching 
 - **D-566** *(Owner; Claude Opus 5.6)*: Who sees a shared remap, in groups and after archiving (owner, 2026-12-29; I3x; adds to D-565…
 - **D-567** *(Owner (the first sentence); Claude Opus 5.6, GPT-6.3 Astra (how it is built))*: Reversing a shared remap ends its sharing at once (owner, 2026-12-29; I3x; adds to D-565 and…
 - **D-568** *(Owner; device-local form by claude-opus-5.6)*: A lost chat can be removed from the chat list (owner, 2027-01-01; adds to D-453). A chat this…
+- **D-569** *(Owner; Claude Opus 5.6 (one check for every push, Android and its widget, the cases where the device cannot say))*: A signed-out browser or phone tells nothing of any push that still arrives, and two lines of…
