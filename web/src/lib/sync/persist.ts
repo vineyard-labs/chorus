@@ -94,6 +94,8 @@ export interface Changes {
   removed?: string[];
   /** the core's metadata as its text (`meta_json`): stored as the string it is */
   meta_json?: string;
+  /** the chats this account lost (`lostChats().since`) once all of this is applied; absent: not known now */
+  lost?: Record<string, number>;
   hlc_last: string;
 }
 
@@ -487,6 +489,8 @@ export async function save(ch: Changes, fence: Fence): Promise<number | null> {
     for (const id of ch.removed ?? []) void ops.delete(id);
     const kv = tx.objectStore('kv');
     if (ch.meta_json !== undefined) void kv.put(ch.meta_json, 'meta');
+    // for the service worker, which has no core to ask (plugins/service-worker.ts)
+    if (ch.lost) void kv.put(ch.lost, 'lost');
     void kv.put(ch.hlc_last, 'hlc');
     if (ch.ops.length || ch.removed?.length || ch.meta_json !== undefined) {
       commit = (((await kv.get(COMMIT)) as number | undefined) ?? 0) + 1;

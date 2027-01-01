@@ -1011,7 +1011,16 @@ kept, never deleted. *The server and core support this; web and Android state `a
   by the rules of any other chat (D-097, D-098, pins, archive, clear). Nothing else has them: search, Home,
   forwarding, unread counts and the widgets read the projection, and the inbox items the server told of before
   are left out by `since`. Opened, a lost chat has no channel, so there is nothing to write in or mark read; given
-  back, it is held as lost until the server has gone through it again, and never gives way to another chat.
+  back, it is held as lost until the server has gone through it again, and never gives way to another chat. That
+  goes by `since`, so a link to a chat this device cannot name (its row never came) opens the same pane, headed "Chat".
+- **A push sent before the loss can come after it**, to a browser with no tab open or a phone with no process.
+  What it says is shown only once this device's copy says the chat is readable. The web's service worker has no
+  core: `save` writes `since` to the kv record `lost` in the transaction of the metadata it comes from, and the
+  worker reads that. Android waits for the replica to open (up to 8 s) and asks it. Where the copy cannot say (no
+  record yet, a failed or slow read, an erased copy) the notification says only that something is waiting, names
+  nothing and opens no chat. For a lost chat Android shows nothing; a browser has to show something for each push, so
+  there it is that same notification. Every model Android makes of the replica carries what is lost
+  (`replicaModel`), so a widget drawn in a new process leaves those chats out too.
 - **Taken off the list (D-568).** The device setting `lost_chats_removed` keeps chat → `since`: this loss of it is
   not listed here. Nothing kept goes, no op is written, and a chat that is back, or lost another time, is listed.
 - **Limits.** What an app deleted before it could keep is not on the device any more; only the catch-up after

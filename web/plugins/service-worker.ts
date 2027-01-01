@@ -43,15 +43,42 @@ self.addEventListener('fetch', (e) => {
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch (_) {}
-  const tickle = d.t === 'sync';
-  const url = d.channel_id ? '/#/chat/' + d.channel_id + (d.kind === 'handover' && d.message_id ? '/' + d.message_id : '') : d.post_id ? '/#/journal/post/' + d.post_id : '/#/people';
-  e.waitUntil(self.registration.showNotification(tickle ? 'Chorus' : (d.title || 'Chorus'), {
-    body: tickle ? 'Something new is waiting in Chorus.' : (d.text || ''),
+  e.waitUntil((async () => notify(d, d.t === 'sync' || !!d.channel_id && !await readable(d.channel_id)))());
+});
+
+// Whether this browser's copy says the account can read a chat (D-453, SYNC §6.5 "A lost chat"): a push sent before the
+// chat was lost may come after. Not known (nothing saved, no answer in time): no. The app alone makes the database, and
+// may have to upgrade it: this read never creates it and never holds it open.
+function readable(chat) {
+  return new Promise((done) => {
+    const timer = setTimeout(() => done(false), 1500);
+    const say = (is) => { clearTimeout(timer); done(is); };
+    const open = indexedDB.open('chorus');
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onerror = () => say(false);
+    open.onsuccess = () => {
+      const db = open.result;
+      db.onversionchange = () => db.close();
+      try {
+        const lost = db.transaction('kv').objectStore('kv').get('lost');
+        lost.onsuccess = () => say(!!lost.result && lost.result[chat] === undefined);
+        lost.onerror = () => say(false);
+      } catch (_) { say(false); }
+      db.close(); // once the read is done
+    };
+  });
+}
+
+// \`untold\`: that something waits, and nothing of what or where (a push has to show something)
+function notify(d, untold) {
+  const url = untold ? '/#/people' : d.channel_id ? '/#/chat/' + d.channel_id + (d.kind === 'handover' && d.message_id ? '/' + d.message_id : '') : d.post_id ? '/#/journal/post/' + d.post_id : '/#/people';
+  return self.registration.showNotification(untold ? 'Chorus' : (d.title || 'Chorus'), {
+    body: untold ? 'Something new is waiting in Chorus.' : (d.text || ''),
     tag: d.id || undefined,
     icon: '/icon.svg',
     data: { url },
-  }));
-});
+  });
+}
 
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();

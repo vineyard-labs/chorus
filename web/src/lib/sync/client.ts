@@ -183,7 +183,7 @@ class Refused extends Error {
 /** A failed save and the packet after it, as one save, in the order they happened: a later copy of
  * a row wins over an earlier one or an earlier removal, a later removal over an earlier copy, and the
  * latest metadata. */
-function mergeChanges(a: Changes | null, b: RecordChanges): Changes {
+function mergeChanges(a: Changes | null, b: RecordChanges, lost: Changes['lost']): Changes {
   const ops = new Map<string, StoredRow>((a?.ops ?? []).map((o) => [o.id, o]));
   const removed = new Set(a?.removed ?? []);
   for (const o of b.ops) {
@@ -194,7 +194,7 @@ function mergeChanges(a: Changes | null, b: RecordChanges): Changes {
     ops.delete(id);
     removed.add(id);
   }
-  return { ops: [...ops.values()], removed: [...removed], meta_json: b.meta_json ?? a?.meta_json, hlc_last: b.hlc_last };
+  return { ops: [...ops.values()], removed: [...removed], meta_json: b.meta_json ?? a?.meta_json, lost: lost ?? a?.lost, hlc_last: b.hlc_last };
 }
 
 /** Saved rows for the core. An older row (no `record_format`) that claims a receipt is damaged (an
@@ -1539,6 +1539,7 @@ export class SyncClient {
     this.watchHeld();
     const fresh = readChanges(this.replica.takeRecordChanges());
     if (fresh.meta_json !== undefined || fresh.ops.length || fresh.removed.length) this.lostOf = null;
+    const lost = this.opening ? undefined : this.lostChats().since;
     // this device's own unsent writes (the core's `local_ids`): the journal and the other tabs get
     // only these, never a server copy, another device's write or a receipt. A row another tab
     // committed and handed over (`committed`, that very body) is in IndexedDB already: it is neither
@@ -1561,7 +1562,7 @@ export class SyncClient {
       // the syncing tab: everything, in one fenced transaction; another tab: only the rows it wrote
       // itself and hasn't saved yet, never over a stored copy
       const own = [...this.notSaved.values()];
-      const ch: Changes = fence ? mergeChanges(this.unsaved, fresh) : { ops: own, hlc_last: '' };
+      const ch: Changes = fence ? mergeChanges(this.unsaved, fresh, lost) : { ops: own, hlc_last: '' };
       let commit: number | null;
       try {
         commit = await save(ch, fence ?? ownOps(this.store));

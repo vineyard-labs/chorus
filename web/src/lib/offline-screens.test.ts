@@ -36,6 +36,58 @@ afterAll(async () => {
   await Promise.race([browser?.close(), new Promise((r) => setTimeout(r, 15_000))]);
 }, 30_000);
 
+// a push may have been sent before its chat was lost, and come after (D-453, SYNC §6.5 "A lost chat")
+it('a push about a chat tells of it only while this browser can say it is readable', async () => {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(20_000);
+  const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  await page.goto(`${at}/`);
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+  const worker = page.context().serviceWorkers()[0];
+  const waits = ['Chorus', 'Something new is waiting in Chorus.', '/#/people'];
+  const told = ['Robin in #den', 'the words', '/#/chat/den'];
+  const push = (more: object = {}) => worker.evaluate(async (data) => {
+    const shown: unknown[] = [];
+    const sw = self as unknown as { registration: object };
+    Object.defineProperty(sw.registration, 'showNotification', { configurable: true, value: async (title: string, o: { body: string; data: { url: string } }) => { shown.push(title, o.body, o.data.url); } });
+    const e = new (self as any).PushEvent('push', { data: JSON.stringify(data) });
+    let done: Promise<unknown> = Promise.resolve();
+    Object.defineProperty(e, 'waitUntil', { value: (p: Promise<unknown>) => { done = p; } });
+    self.dispatchEvent(e);
+    await done;
+    return shown;
+  }, { t: 'message', kind: 'mention', id: 'n', title: 'Robin in #den', text: 'the words', channel_id: 'den', message_id: 'm', ...more });
+  /** What the app saved last (`persist.ts` `save`), in the database it made. */
+  const saved = (lost: object | null) => page.evaluate((lost) => new Promise<void>((ok, no) => {
+    const open = indexedDB.open('chorus');
+    open.onerror = () => no(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('kv', 'readwrite');
+      if (lost) tx.objectStore('kv').put(lost, 'lost'); else tx.objectStore('kv').delete('lost');
+      tx.oncomplete = () => { open.result.close(); ok(); };
+      tx.onerror = () => no(tx.error);
+    };
+  }), lost);
+
+  await saved(null); // a copy that doesn't say
+  expect(await push()).toEqual(waits);
+  await saved({ other: 5 });
+  expect(await push()).toEqual(told);
+  await saved({ den: 5 }); // gone, with the push still on its way
+  expect(await push()).toEqual(waits);
+  expect(await push({ t: 'poll', kind: 'poll_nudge' })).toEqual(waits);
+  expect(await push({ channel_id: undefined, post_id: 'p' })).toEqual(['Robin in #den', 'the words', '/#/journal/post/p']);
+  await saved({}); // and back
+  expect(await push()).toEqual(told);
+
+  // nothing kept here (never set up, or erased): the worker says so little, and leaves the making of it to the app
+  await page.goto(`${at}/icon.svg`);
+  await page.evaluate(() => new Promise<void>((ok, no) => { const r = indexedDB.deleteDatabase('chorus'); r.onsuccess = () => ok(); r.onerror = () => no(r.error); }));
+  expect(await push()).toEqual(waits);
+  expect(await page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))).toEqual([]);
+  await page.close();
+}, 60_000);
+
 it('after the first visit every late screen comes from the service worker', async () => {
   const names = [...readFileSync(new URL('./lazy-screens.ts', import.meta.url), 'utf8').matchAll(/import\('\.\/ui\/(?:\w+\/)*(\w+)\.svelte'\)/g)].map((m) => m[1]);
   expect(names).toEqual(expect.arrayContaining(['WaitingForYou', 'Trash', 'RemapList', 'FriendSharing', 'FriendNotify', 'BucketPage', 'AdvancedSharing']));

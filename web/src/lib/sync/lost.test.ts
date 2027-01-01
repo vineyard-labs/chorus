@@ -25,6 +25,8 @@ const open = async (name: string, idb: FakeIdb) => {
   return t;
 };
 const messages = (c: Client) => Object.keys(c.projection()?.rows.message ?? {}).length;
+/** What is saved for the service worker. */
+const kv = (idb: FakeIdb) => idb.stores.get('kv')!.data.get('lost');
 const LOSS = 1_799_999_000_000;
 const access = (state: 'gone' | 'back', since: number) => ({ t: 'access', channel: CHANNEL, space: SPACE.slice(6), state, since });
 
@@ -114,6 +116,43 @@ it('a start says so from what it showed last, before the ops are read', async ()
   release();
   await settle(20);
   expect(b.lostChats()).toEqual(a.lostChats());
+});
+
+// what the service worker asks before it shows a push, which may have been sent before the loss (plugins/service-worker.ts)
+it('which chats are lost is saved with the metadata that says so, for the service worker', async () => {
+  const idb = await denBrowser();
+  const { s, ops } = await losing(idb);
+  const saved = () => idb.commits.filter((c) => c.puts.some((p) => p.store === 'kv' && p.key === 'meta'));
+  expect(kv(idb)).toEqual({ [CHANNEL]: LOSS });
+  expect(saved().at(-1)!.puts).toContainEqual({ store: 'kv', key: 'lost' });
+  // a tab that opens on it says the same, and one that doesn't sync never writes it
+  const b = await open('B', idb);
+  b.create('message.send', SPACE, '0190a000-0000-7000-8000-0000000000f2', { channel_id: 'elsewhere', text: 'x', authors: [] });
+  await settle();
+  expect(kv(idb)).toEqual({ [CHANNEL]: LOSS });
+  expect(idb.commits.filter((c) => c.tab === 'B' && c.puts.some((p) => p.key === 'lost'))).toEqual([]);
+  await back(s, ops, LOSS + 1000);
+  expect(kv(idb)).toEqual({});
+  await (await persistOf('last', idb)).wipe();
+  expect(kv(idb)).toBeUndefined();
+});
+
+it('a loss whose save failed is there with the next one that lands', async () => {
+  const idb = await denBrowser();
+  const a = await open('A', idb);
+  const s = FakeSocket.all.at(-1)!;
+  s.frame(welcome('e1', false));
+  await settle();
+  expect(kv(idb)).toEqual({});
+  const mend = idb.fail((r) => r.key === 'meta');
+  s.frame(access('gone', LOSS));
+  await settle();
+  expect(a.lostChats().since).toEqual({ [CHANNEL]: LOSS });
+  expect(kv(idb)).toEqual({}); // never ahead of what is kept
+  mend();
+  await vi.advanceTimersByTimeAsync(16_000);
+  await settle();
+  expect(kv(idb)).toEqual({ [CHANNEL]: LOSS });
 });
 
 // SYNC §6.5: part of the fence. A Chorus that knows these rows keeps them over a server that was restored

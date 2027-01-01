@@ -12,7 +12,7 @@
 //!    is not inside a `write(…)` call or the body of `function write`, or a `.transaction(` outside
 //!    `function write` and `function read` (one read-only transaction, the consistent head read),
 //!    or exports its database handle;
-//! 3. a `write(…)` call touches the shared sync state (the `meta`, `hlc` or `snapshot` keys, or a
+//! 3. a `write(…)` call touches the shared sync state (the `meta`, `hlc`, `snapshot` or `lost` keys, or a
 //!    removal from `ops`) with an open fence (`{ open: … }`) instead of the generation it was given;
 //!    or ANY store is written with an open fence other than `claim` and `wipe`, the two writes that
 //!    move the fence itself, or an open fence is named for a store anywhere in the file (Kimi r12
@@ -291,7 +291,7 @@ fn scan_persist(rel: &str, src: &str) -> Vec<String> {
                 fence.trim()
             ));
         }
-        let shared = ["'meta'", "'hlc'", "'snapshot'"].iter().any(|k| body.contains(k))
+        let shared = ["'meta'", "'hlc'", "'snapshot'", "'lost'"].iter().any(|k| body.contains(k))
             || (stores.contains("'ops'") && body.contains(".delete("));
         if shared && fence.trim_start().starts_with('{') {
             v.push(format!(
