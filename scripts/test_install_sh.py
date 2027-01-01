@@ -338,7 +338,7 @@ class MayUseTests(InAFolder):
                     self.assertNotIn("cp -p", said)
                     self.assertNotIn("migrated-aside", said)
                     self.assertIn("go forward", said)
-                    self.assertEqual("mv" in said, bool(knows), "only a program that may use the data is offered")
+                    self.assertEqual(bool(re.search(r"(^|\s)mv ", said)), bool(knows), "only a program that may use the data is offered")
 
     def ask(self, **env):
         return self.bash(str(ASK).replace("\\", "/"), "bundle", "opt/data", **env)

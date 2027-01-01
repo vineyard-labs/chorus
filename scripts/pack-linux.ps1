@@ -120,7 +120,8 @@ $version = (git -C $root describe --always --dirty 2>$null)
 if (-not $version) { $version = Get-Date -Format 'yyyyMMdd-HHmm' }
 $tar = Join-Path $Out "chorus-linux-$version.tar.gz"
 if (Test-Path $tar) { Remove-Item $tar }
-tar.exe -czf $tar -C $Out chorus
+# Windows' own tar: Git's tar, first on a Git Bash PATH, reads F:\... as a remote host
+& (Join-Path $env:SystemRoot 'System32\tar.exe') -czf $tar -C $Out chorus
 if ($LASTEXITCODE) { throw 'tar failed' }
 if ($WithData) {
     # The staging copy in the unpacked bundle directory is plaintext of the whole database (Astra
