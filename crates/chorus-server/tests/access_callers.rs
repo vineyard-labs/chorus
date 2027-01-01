@@ -272,7 +272,7 @@ const MESSAGE_ROWS: &[(&str, &str, &str, Row)] = &[
     ("notifier.rs", "source_available", "GET /notifications: a delivered message notification", |f, v, m| {
         notification_listed(f, v, m)
     }),
-    ("app/sync.rs", "fan_out", "live sync: the send op reaches the viewer's device", |f, v, m| {
+    ("app/sync.rs", "fan_out_with", "live sync: the send op reaches the viewer's device", |f, v, m| {
         let send = send_of(&f.w.c, m);
         f.fanned.get(&device(v, "a")).is_some_and(|ids| ids.contains(&send.id))
     }),
@@ -513,7 +513,7 @@ fn a_caller_that_drops_its_check_fails_its_row() {
             let ids: Vec<String> = st.query_map([ch], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
             ids.contains(&m.to_owned())
         }),
-        ("app/sync.rs", "fan_out", "a fan-out to every device holding the scope", |_, _, _| true),
+        ("app/sync.rs", "fan_out_with", "a fan-out to every device holding the scope", |_, _, _| true),
         ("activity.rs", "on_op_scoped", "a notification to every account holding the scope", |f, v, _| {
             chorus_server::access::scope::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
         }),

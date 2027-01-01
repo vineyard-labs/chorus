@@ -2079,7 +2079,7 @@ fn fan_out_with(
         };
         for (account, frame) in frames {
             let ch = crate::access::notices::channel_of(frame);
-            let devices: Vec<String> = peers.holders(&format!("account:{account}")).into_iter().cloned().collect();
+            let devices: Vec<String> = peers.holders(&format!("account:{account}")).cloned().collect();
             for device in devices {
                 if let Some(p) = peers.get_mut(&device)
                     && p.account == *account
@@ -2094,7 +2094,7 @@ fn fan_out_with(
         }
         if let Some(out) = emitted_notices {
             for (account, channel, space, at) in &out.gained {
-                let devices: Vec<String> = peers.holders(&format!("account:{account}")).into_iter().cloned().collect();
+                let devices: Vec<String> = peers.holders(&format!("account:{account}")).cloned().collect();
                 for device in devices {
                     if let Some(p) = peers.get_mut(&device)
                         && p.account == *account
