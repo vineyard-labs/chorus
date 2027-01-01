@@ -485,6 +485,7 @@ fn remap_share_read_settle_and_ingest_budgets() {
 // The throughput floor alone would miss a cheap extra query on every op.
 #[test]
 fn ordinary_ops_return_after_the_kind_check() {
+    assert_eq!(include_str!("../../../src/ingest.rs").matches("remap::share").count(), 2);
     let source = include_str!("../../../src/remap/share.rs");
     let body = source.split_once("pub(crate) fn on_op(").unwrap().1.split_once('{').unwrap().1;
     let prefix = body.split_once('}').unwrap().0;
