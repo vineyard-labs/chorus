@@ -341,6 +341,53 @@ fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
     }
 }
 
+// Three more systems, each sharing a remap and writing as 33 different members.
+fn seed_authors(w: &World, due: i64) {
+    let c = &w.conn;
+    for base in [8000, 8100, 8200] {
+        let owner = uid(base);
+        let (session, _) = make_account(c, &owner, &format!("writer{base}"));
+        c.execute("UPDATE account SET kind='system' WHERE id=?1", [&owner]).unwrap();
+        c.execute(
+            "INSERT INTO space_member(space_id,account_id,joined_hlc) VALUES (?1,?2,'1')",
+            params![w.space, owner],
+        )
+        .unwrap();
+        c.execute("INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at) VALUES(?1,?2,?3,'active','{}','{}',0)",params![owner,w.bob,owner]).unwrap();
+        let scope = format!("space:{}", w.space);
+        access::scope::grant(c, &owner, &scope).unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        for n in base + 1..=base + 34 {
+            let name = if n == base + 34 { "Ember" } else { "Writer" };
+            let body = json!({"name":name,"visibility":{"mode":"server"}});
+            push(&tx, &session, mk_op(&session, n, "member.create", 1, Some(&uid(n)), 0, body), T, false);
+        }
+        tx.execute(
+            "UPDATE member SET visibility=?1 WHERE account_id=?2",
+            params![json!({"mode":"server"}).to_string(), owner],
+        )
+        .unwrap();
+        let rid = uid(base + 35);
+        push(
+            &tx,
+            &session,
+            simple_remap(&session, base + 35, &rid, &uid(base + 1), &uid(base + 34), T - 1000),
+            T,
+            false,
+        );
+        for n in base + 1..=base + 33 {
+            let body = json!({"channel_id":uid(710),"authors":[uid(n)],"text":"hello","entities":[]});
+            let mut op = mk_op(&session, n + 35, "message.send", 1, Some(&uid(n + 35)), 0, body);
+            op.scope = scope.clone();
+            push(&tx, &session, op, T, false);
+        }
+        tx.commit().unwrap();
+        let item = share::list(c, &owner, T).unwrap().items.remove(0);
+        share::put(c, &owner, &rid, Some(&item.expect), &json!({"mode":"server"}), T).unwrap();
+    }
+    share::minute_pass(c, due).unwrap();
+}
+
 #[test]
 fn remap_share_read_settle_and_ingest_budgets() {
     use std::time::{Duration, Instant};
@@ -372,15 +419,31 @@ fn remap_share_read_settle_and_ingest_budgets() {
     let settle = start.elapsed();
     assert_eq!(group(&w), (300, due, Some(due)));
     let start = Instant::now();
-    let page = posts::list(c, &w.bob, &posts::PostQuery { limit: Some(100), ..Default::default() }).unwrap();
-    let posts = start.elapsed();
+    share::minute_pass(c, due + 60_000).unwrap();
+    let idle = start.elapsed();
+    assert_eq!(group(&w), (300, due, Some(due)));
+    let read_page = || {
+        let start = Instant::now();
+        let page = posts::list(c, &w.bob, &posts::PostQuery { limit: Some(100), ..Default::default() }).unwrap();
+        (start.elapsed(), page)
+    };
+    let baseline = {
+        let _off = share::disable_for_test();
+        let (elapsed, page) = read_page();
+        assert_eq!(page["items"][0]["author_cards"][0]["name"], "Wren");
+        elapsed
+    };
+    let (posts, page) = read_page();
     let items = page["items"].as_array().unwrap();
     assert_eq!(items.len(), 100);
     assert!(items.iter().all(|p| p["author_cards"][0]["name"] == "Ember" && p["author_cards"][1]["name"] == "Rin"));
+    seed_authors(&w, due + 60_000);
     let start = Instant::now();
     let cards = access::redact::authors(c, &w.bob, &w.space).unwrap();
     let authors = start.elapsed();
-    assert!(cards["members"].as_array().unwrap().iter().any(|m| m["name"] == "Ember"));
+    let members = cards["members"].as_array().unwrap();
+    assert_eq!(members.len(), 100);
+    assert_eq!(members.iter().filter(|m| m["name"] == "Ember").count(), 4);
     let ops: Vec<_> = (5000..7000)
         .map(|n| {
             let mut op = mk_op(
@@ -405,12 +468,17 @@ fn remap_share_read_settle_and_ingest_budgets() {
         tx.commit().unwrap();
     }
     let rate = ops.len() as f64 / start.elapsed().as_secs_f64();
-    println!("share: 100 posts {posts:?}, authors {authors:?}, 300 readers {settle:?}, read.mark {rate:.0} ops/s");
+    println!(
+        "share: 100 posts {posts:?} (off {baseline:?}), 100 authors {authors:?}, 300 readers {settle:?}, idle {idle:?}, read.mark {rate:.0} ops/s"
+    );
     // SPEC §9 sets the ingestion floor. Use its first-screen allowance as
-    // a local ceiling for each read, and the minute worker interval for settlement.
+    // a local ceiling for each read. Settlement precedes pings on the same writer.
     assert!(posts <= Duration::from_millis(150));
     assert!(authors <= Duration::from_millis(150));
-    assert!(settle < Duration::from_secs(60));
+    assert!(posts.saturating_sub(baseline) <= Duration::from_millis(25));
+    for pass in [settle, idle] {
+        assert!(pass <= Duration::from_millis(250), "settlement blocked the notifier for {pass:?}");
+    }
     assert!(rate >= 2000.);
 }
 
