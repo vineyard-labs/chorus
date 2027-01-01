@@ -584,7 +584,7 @@ fn a_purged_key_record_exports_and_imports_as_a_tombstone() {
 #[test]
 fn import_transaction_emits_no_gone_for_temporary_grant_or_created_denied_channel() {
     use chorus_server::oplog;
-    let mut a = server("import-notice-tx-src");
+    let a = server("import-notice-tx-src");
     let now = chorus_server::now_ms();
     let owner = "0190a1b2-c3d4-7e5f-8a9b-000000000011";
     let guest = "0190a1b2-c3d4-7e5f-8a9b-000000000022";
