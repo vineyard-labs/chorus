@@ -2577,6 +2577,9 @@ fn a_unit_moves_the_held_ledger_whole_or_not_at_all() {
     assert_eq!(dump(&conn), live, "a rebuild of what the unit stored agrees");
 }
 
+/// An `access1` peer adds no notice query to an ordinary send. The two times are of this revision, with
+/// and without such a peer: they say what the peer costs, not what the notice log costs compared with the
+/// server before it (the `Batch` around every push is in both), and only bound both.
 #[test]
 fn sustained_ordinary_sends_with_access1_peer_skip_notice_queries() {
     use chorus_core::sync::CAP_ACCESS1;
@@ -2691,12 +2694,12 @@ fn sustained_ordinary_sends_with_access1_peer_skip_notice_queries() {
         elapsed
     };
 
-    let baseline = run(Vec::new());
+    let without_access1 = run(Vec::new());
     let with_access1 = run(vec![CAP_ACCESS1.into()]);
     eprintln!(
-        "D-453 B2 sustained {N} ordinary sends (production push): baseline={baseline:?}, with_access1={with_access1:?}"
+        "D-453 B2 sustained {N} ordinary sends (production push): without_access1={without_access1:?}, with_access1={with_access1:?}"
     );
-    assert!(baseline < std::time::Duration::from_secs(5), "{N} baseline sends took {baseline:?}");
+    assert!(without_access1 < std::time::Duration::from_secs(5), "{N} sends without the peer took {without_access1:?}");
     assert!(
         with_access1 < std::time::Duration::from_secs(5),
         "{N} sustained ordinary sends with access1 peer took {with_access1:?}"
