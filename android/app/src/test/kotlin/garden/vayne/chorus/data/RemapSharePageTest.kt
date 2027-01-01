@@ -196,7 +196,7 @@ class RemapSharePageTest {
 
     @Test fun asksAgainOnceAChangeHasArrivedAndNotBefore() {
         val page = Server().page
-        assertTrue("the page opens", page.observe(listOf(remap("r1")), live = false))
+        assertTrue("the page opens", page.observe(listOf(remap("r1")), live = true))
         assertFalse(page.observe(listOf(remap("r1")), live = true))
         // reversed here: on its way, then taken
         assertFalse(page.observe(listOf(remap("r1", reversed = true, pending = true)), live = true))
@@ -206,6 +206,31 @@ class RemapSharePageTest {
         assertFalse(page.observe(listOf(remap("r1"), remap("r2")), live = false))
         assertTrue(page.observe(listOf(remap("r1"), remap("r2")), live = true))
         assertFalse(page.observe(listOf(remap("r1"), remap("r2")), live = true))
+    }
+
+    @Test fun aPageOpenedOfflineAsksWhenTheLineComesUp() = runBlocking {
+        val s = Server(on("r1", "Wren", "Ember"))
+        s.online = false
+        suspend fun seen(live: Boolean): Boolean = s.page.observe(listOf(remap("r1")), live).also { if (it) s.page.refresh() }
+        seen(live = false)
+        assertNull("nothing to say about it yet", s.page.button("r1"))
+        assertFalse("still offline", seen(live = false))
+        s.online = true
+        assertTrue(seen(live = true))
+        assertEquals(RemapShare.SHARING_BUTTON, s.page.button("r1"))
+        assertTrue(s.page.canStop("r1"))
+        // what is known is not asked for again at each reconnect (M6)
+        assertFalse(seen(live = false))
+        assertFalse(seen(live = true))
+        assertEquals(listOf("GET"), s.asked)
+    }
+
+    @Test fun aQuestionThatGotNoAnswerIsAskedAgainOnTheNextConnection() {
+        val page = Server().page
+        assertTrue(page.observe(listOf(remap("r1")), live = true))
+        assertFalse("not in a loop", page.observe(listOf(remap("r1")), live = true))
+        assertFalse(page.observe(listOf(remap("r1")), live = false))
+        assertTrue(page.observe(listOf(remap("r1")), live = true))
     }
 
     @Test fun aListReadAcrossAWriteIsAskedForAgain() = runBlocking {

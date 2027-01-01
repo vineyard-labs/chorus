@@ -42,6 +42,7 @@ internal class RemapSharePage(
     private var reading = false
     private var again = false
     private var opened = false
+    private var live = false
 
     /** Each remap as it was when the server was last asked, and those with a change not yet taken. */
     private val asked = mutableMapOf<String, Boolean>()
@@ -74,11 +75,12 @@ internal class RemapSharePage(
             OtherShare(item, ShareNames(item.fromName ?: known?.from ?: NOBODY, item.toName ?: known?.to ?: NOBODY))
         }
 
-    /** Whether to ask now ([refresh]): when the page opens, and again once the server has a remap made,
-     * reversed or applied again here (that counts as opening it anew). Until then its answer would be from
-     * before the change. */
+    /** Whether to ask now ([refresh]): when the page opens, when the connection comes up and the server could
+     * not be asked before, and again once the server has a remap made, reversed or applied again here (that
+     * counts as opening it anew). Until then its answer would be from before the change. */
     fun observe(remaps: List<JSONObject>, live: Boolean): Boolean {
-        var due = !opened
+        var due = !opened || (live && !this.live && mode == null)
+        this.live = live
         for (r in remaps) {
             val id = r.getString("id")
             if (r.optBoolean("pending")) changing += id

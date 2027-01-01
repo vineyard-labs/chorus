@@ -89,7 +89,8 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
     var note by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val upToDate by chorus.upToDate.collectAsState()
-    // I3x M6: GET /remaps/sharing when the page opens, and once more after a change of ours has arrived
+    // I3x M6: GET /remaps/sharing when the page opens (or the line comes up, for a page opened without it),
+    // and once more after a change of ours has arrived
     val sharing = remember(session, owner) {
         session.sharing(owner) {
             val mine = { chorus.device?.takeIf { chorus.editorOwner == owner } }
