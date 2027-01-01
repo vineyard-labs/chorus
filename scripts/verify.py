@@ -47,15 +47,15 @@ import steps
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 # What a change under each path can affect (D-118). Clients reach the server over HTTP, so a server
-# change can't break their tests, and no tree's tests read another's files. Core reaches the clients
+# change can't break their tests, but some server tests scan client sources. Core reaches the clients
 # through wasm and FFI and fixtures are the cross-language contract, so those run everything, as
 # does any path not listed here. The quick checks at the start always run (they read docs/ too).
 EVERYTHING = {'rust', 'wasm', 'web', 'android', 'editor'}
 SCOPES = (
     ('docs/', set()),
     ('crates/chorus-server/', {'rust'}),
-    ('web/', {'web'}),
-    ('android/', {'android'}),
+    ('web/', {'web', 'guards'}),
+    ('android/', {'android', 'guards'}),
     ('tools/pluralspec-editor/', {'editor'}),
 )
 DOCS = {'AGENTS.md', 'CLAUDE.md', 'LICENSE', 'PRODUCT.md', 'PROGRESS.md', 'README.md'}
@@ -119,6 +119,22 @@ RUST_PRIORITY = {
 }
 
 
+# Server integration tests that read client files. access_callers scans only server/src.
+CLIENT_SCANS = {
+    'guards': '',
+    'access_choke_point': '',
+    'sync': 'version_gate::relationship_warning_ownership::',
+}
+
+
+def run_client_scans(profile, env):
+    machine.take_share()
+    for name_filter in dict.fromkeys(CLIENT_SCANS.values()):
+        targets = [arg for name, prefix in CLIENT_SCANS.items() if prefix == name_filter for arg in ('--test', name)]
+        cmd = ['cargo', 'test', '--workspace', '--profile', profile, *targets]
+        run(cmd + (['--', name_filter] if name_filter else []), env=env)
+
+
 def stages_for(paths):
     stages = set()
     for path in paths:
@@ -130,6 +146,8 @@ def stages_for(paths):
                 break
         else:
             return set(EVERYTHING)
+    if 'rust' in stages:
+        stages.discard('guards')  # already in the full Rust run
     return stages
 
 
@@ -650,6 +668,8 @@ def check(stages, tree, base, perf):
     # Cargo builds one after another: several at once only wait on each other's lock.
     profile, env = rust_profile('--quick' in sys.argv)
     binaries, timing = build_rust(profile, env, perf, checkpoint=profile == ITER) if rust else ([], [])
+    if 'guards' in stages and not perf:
+        run_client_scans(profile, env)
     # a client tested against the core of an earlier build proves nothing, so a failed build skips it
     if (run_web or 'wasm' in stages) and build_wasm(run_web) is False and run_web:
         print('(web: skipped — its core did not build)')

@@ -89,6 +89,15 @@ class NameTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    def test_client_sources_select_scans(self):
+        for path in ('web/src/lib/a.ts', 'android/app/src/main/kotlin/x/Chat.kt', 'android/core-bridge/src/main/X.kt'):
+            with self.subTest(path=path):
+                self.assertEqual(t.select([path], TRACKED)[0], {
+                    ('chorus-server', 'guards'): {''},
+                    ('chorus-server', 'access_choke_point'): {''},
+                    ('chorus-server', 'sync'): {'version_gate::relationship_warning_ownership::'},
+                })
+
     def test_a_change_in_rust_and_android_lists_both(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

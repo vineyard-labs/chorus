@@ -57,13 +57,22 @@ def rust_module(inner):
     return ''.join(f'{p}::' for p in parts)
 
 
+CLIENT_ROOTS = ('web/src/', 'android/app/src/main/', 'android/core-bridge/src/main/')
+
+
 def select(paths, tracked):
     """What to run for [paths]: `(rust, web, android, scripts, unmapped)`.
 
     `rust` maps (crate, target) to a set of name filters, where an empty filter means all of it."""
     rust, web, android, scripts, unmapped = {}, [], [], False, []
+    import verify
     integration = integration_tests(tracked)
     for path in paths:
+        if path.startswith(CLIENT_ROOTS):
+            for binary, prefix in verify.CLIENT_SCANS.items():
+                rust.setdefault(('chorus-server', binary), set()).add(prefix)
+            if path not in tracked:  # deleted: still scan, but don't pass a missing file to the client
+                continue
         m = re.match(r'crates/([^/]+)/(src|tests)/(.+\.rs)$', path)
         if m:
             crate, kind, inner = m.groups()
@@ -239,7 +248,7 @@ def main(argv=None):
     else:
         if not named:
             import verify
-            paths = [p for p in verify.changed_paths(args.since) if p in known]
+            paths = [p for p in verify.changed_paths(args.since) if p in known or p.startswith(CLIENT_ROOTS)]
         tests, web, android, scripts, unmapped = select(paths, known)
         if web:
             commands.append((['npx', 'vitest', 'related', '--run', '--passWithNoTests', *web], os.path.join(ROOT, 'web')))

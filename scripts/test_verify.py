@@ -213,6 +213,16 @@ class PassTests(unittest.TestCase):
             verify.main()
         return [c.args[0] for c in changed.call_args_list], record.called
 
+    def test_failed_client_scan_does_not_advance_the_last_pass(self):
+        def step(cmd, *args, **kwargs):
+            if 'guards' in cmd:
+                verify.fail('guards')
+                return False
+            return True
+
+        with patch.object(verify, 'finish'):
+            self.assertEqual(self.outcome(['--changed'], ['web/src/app.ts'], step), ([], False))
+
     def test_changed_starts_from_the_last_pass(self):
         self.assertEqual(self.outcome(["--changed"], ["web/src/app.ts"]), ([], True))
         self.assertEqual(self.outcome(["--changed"], None), (["main"], True))
@@ -248,6 +258,17 @@ class SharedBuildTests(unittest.TestCase):
         ):
             verify.main()
             return [c.args[0] for c in run.call_args_list], os.environ["CHORUS_FFI_PROFILE"]
+
+    def test_client_changes_run_only_the_client_scans_once(self):
+        for path in ('web/src/app.ts', 'android/app/src/main/A.kt'):
+            with self.subTest(path=path):
+                commands, _ = self.commands(['--changed=HEAD'], path)
+                self.assertEqual([c for c in commands if c[:2] == ['cargo', 'test']], [
+                    ['cargo', 'test', '--workspace', '--profile', 'iter', '--test', 'guards', '--test', 'access_choke_point'],
+                    ['cargo', 'test', '--workspace', '--profile', 'iter', '--test', 'sync', '--',
+                     'version_gate::relationship_warning_ownership::'],
+                ])
+                self.assertEqual(verify.stages_for([path, 'crates/chorus-server/src/lib.rs']), {'rust', path.split('/')[0]})
 
     def test_android_tests_load_the_library_the_rust_stage_built(self):
         core = "crates/chorus-core/src/lib.rs"
