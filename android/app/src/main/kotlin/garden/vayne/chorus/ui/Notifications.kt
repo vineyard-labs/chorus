@@ -79,7 +79,10 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
     val shown = Inbox.visible(items, chip, shows)
     var readAs by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
-    var held by remember { mutableStateOf<InboxItem?>(null) }
+    var heldId by remember { mutableStateOf<String?>(null) }
+    // as the list has it now: gone from there (its chat was lost), its options go too
+    val held = items.firstOrNull { it.id == heldId }
+    LaunchedEffect(held == null) { if (held == null) heldId = null }
     var accepting by remember { mutableStateOf<InboxItem?>(null) }
     // who just got accepted, while we may still follow them back (D-129)
     var offerBack by remember { mutableStateOf<InboxItem?>(null) }
@@ -160,7 +163,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
                     }
                 }
                 item(key = item.id) {
-                    InboxRow(item, unread = item.needsYou || !read.read(item), model, onOpen = { open(item) }, onHold = { held = item },
+                    InboxRow(item, unread = item.needsYou || !read.read(item), model, onOpen = { open(item) }, onHold = { heldId = item.id },
                         onAccept = when (item.kind) {
                             "follow_request" -> ({ if (model.isPerson) act("Couldn’t accept. Try again.") {
                                 chorus.create("follow.accept", item.followId!!, JSONObject())
@@ -191,32 +194,32 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
         }
         // the kind it is ("Friends’ switches", F11.3), else its chip's name
         val kind = item.shows?.let { k -> Inbox.SHOWS.firstOrNull { it.first == k }?.second } ?: categoryLabel(item)
-        MenuDrawer(true, { held = null }, item.title, listOfNotNull(kind, compactAgo(item.at).takeIf { !item.untimed }).joinToString(" · ")) {
+        MenuDrawer(true, { heldId = null }, item.title, listOfNotNull(kind, compactAgo(item.at).takeIf { !item.untimed }).joinToString(" · ")) {
             if (!item.needsYou) {
                 val isRead = read.read(item)
                 MenuRow(if (isRead) "Mark as unread" else "Mark as read", R.drawable.ic_check) {
-                    held = null; save(if (isRead) read.unmark(item, items) else read.mark(item))
+                    heldId = null; save(if (isRead) read.unmark(item, items) else read.mark(item))
                 }
             }
             MenuRow(if (item.postId != null) "Open post" else if (item.channelId != null) "Open chat"
-                else if (item.accountId != null && item.actor != null) "Open ${item.actor}" else "Open", R.drawable.ic_chevron_right) { held = null; open(item) }
+                else if (item.accountId != null && item.actor != null) "Open ${item.actor}" else "Open", R.drawable.ic_chevron_right) { heldId = null; open(item) }
             follow?.value?.let { f ->
                 val until = System.currentTimeMillis() + 60 * 60 * 1000
                 MenuRow("Quiet ${f.account.shownName} for an hour", R.drawable.ic_bell_off,
                     "Their switches wait until ${java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(until))}") {
-                    held = null
+                    heldId = null
                     act("Couldn’t quiet them. Try again.") {
                         PeopleApi.setPrefs(checkNotNull(chorus.device), f.id, JSONObject(f.prefs.toString()).put("mute_until", until))
                     }
                 }
                 MenuRow("Notifications from ${f.account.shownName}", R.drawable.ic_bell) {
-                    held = null; routes.onFriends(listOf("friend:${f.account.id}", "notify:${f.id}"))
+                    heldId = null; routes.onFriends(listOf("friend:${f.account.id}", "notify:${f.id}"))
                 }
             }
             item.shows?.let { key ->
                 val label = Inbox.SHOWS.first { it.first == key }.second
                 MenuRow("Hide ${label.lowercase()} here", R.drawable.ic_eye_off) {
-                    held = null
+                    heldId = null
                     scope.launch { runCatching { chorus.create("pref.set", null, Inbox.showsPayload(shows, key, false)) } }
                 }
             }

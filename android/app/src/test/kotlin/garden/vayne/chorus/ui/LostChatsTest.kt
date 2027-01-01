@@ -9,6 +9,7 @@ import garden.vayne.chorus.data.InboxItem
 import garden.vayne.chorus.data.InboxRead
 import garden.vayne.chorus.data.LostChats
 import garden.vayne.chorus.data.Model
+import garden.vayne.chorus.widget.UnreadWidget
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -87,7 +88,7 @@ class LostChatsTest {
     @Test fun openedItSaysSinceWhenAndThereIsNoChatToWriteIn() {
         val m = model(listOf(chat("hall")), said(chat("den")))
         val open = LostChats.opened(m, "home", "den", null)!!
-        assertEquals("den" to since, open.channel.id to open.since)
+        assertEquals("den" to since, open.id to open.since)
         // the composer, its speaker and every send ask for a chat of the model's: there is none
         assertFalse(ChatManage.canSendNow(m, "den", me, listOf("kai")).ok)
         assertNull(LostChats.opened(m, "home", "hall", open))
@@ -121,11 +122,49 @@ class LostChatsTest {
         assertEquals(1, rows(back).first().unread)
     }
 
+    /** A link can name a chat whose row never came here: nothing else opens in its place, and it is held as any other. */
+    @Test fun oneThisPhoneCannotNameIsAsLost() {
+        val said = JSONObject(said(chat("den"))).put("rows", JSONObject()).toString()
+        val m = model(listOf(chat("hall")), said)
+        val open = LostChats.opened(m, "home", "den", null)!!
+        assertEquals(Triple("den", null, since), Triple(open.id, open.channel, open.since))
+        assertEquals(LostHead("Chat", removable = false), lostHead(open, m, null, me, rows(m)))
+        val gap = model(listOf(chat("hall")))
+        val held = LostChats.opened(gap, "home", "den", open)!!
+        assertEquals(open.copy(back = true), held)
+        assertEquals(LostHead("Chat", removable = false), lostHead(held, gap, null, me, rows(gap)))
+        assertEquals(held, LostChats.opened(gap, "", "den", held))
+        assertNull(LostChats.opened(gap, "home", "hall", held))
+        assertNull(LostChats.opened(model(listOf(chat("hall"), chat("den"))), "home", "den", held))
+    }
+
+    @Test fun aSpacesEntryHasTheTimeOfTheChatItTellsOf() {
+        val m = model(listOf(chat("hall"), chat("two", "club")), said(chat("one", "club")))
+        val club = rows(m).filter { it.space.id == "club" }
+        @Suppress("UNCHECKED_CAST")
+        val entry = ChatOrganize.withSpaces(club, emptyList(), { it.channel.id }, { it.at }, { it.title }, { it.unread }, { it.muted },
+            { it.space.id to it.space.name }).single() as ChatOrganize.SpaceEntry<ChatListRow>
+        assertEquals("its place is by the newest of all", 100L, entry.at)
+        assertEquals("two" to 49L, spaceFace(entry.rows).let { it.channel.id to it.latest?.occurredAt })
+        // all of it lost: no time at all
+        val whole = rows(model(listOf(chat("hall")), said(chat("one", "club")))).filter { it.space.id == "club" }
+        assertEquals("one" to null, spaceFace(whole).let { it.channel.id to it.latest })
+    }
+
+    /** The options of a notification are of the row as the list has it now (`without`), never of one kept from before. */
+    @Test fun theOptionsOfANotificationGoWithItsRow() {
+        val page = java.io.File("src/main/kotlin/garden/vayne/chorus/ui/Notifications.kt").readText()
+        assertTrue("val items = model.lost.without(" in page)
+        assertTrue("val held = items.firstOrNull { it.id == heldId }" in page)
+        assertTrue("if (held == null) heldId = null" in page)
+        assertFalse("var held " in page)
+    }
+
     @Test fun aSpaceOpenedWithoutAChatIsItsLostOneNeverAnotherSpaces() {
         val club = table("club" to row("kind" to "shared", "name" to "Club"))
         val whole = model(listOf(chat("hall")), said(chat("one", "club"), spaces = club))
         val open = LostChats.opened(whole, "club", "", null)!!
-        assertEquals("one", open.channel.id)
+        assertEquals("one", open.id)
         assertEquals(open.copy(back = true), LostChats.opened(model(listOf(chat("hall"))), "club", "", open))
         val part = model(listOf(chat("hall"), chat("two", "club")), said(chat("one", "club")))
         assertNull(LostChats.opened(part, "club", "", null)) // it opens the chat that is left
@@ -187,6 +226,9 @@ class LostChatsTest {
         assertTrue(m.lost.quiet("den", null))
         assertFalse(m.lost.quiet("den", since + 1))
         assertFalse(m.lost.quiet("hall", since - 1))
+        // the widget, drawn again from what was read of the inbox before
+        assertEquals(2, UnreadWidget.count(m, items).first)
+        assertEquals(3, UnreadWidget.count(model(listOf(chat("hall"), chat("den"))), items).first)
     }
 
     @Test fun anAccountWithNothingLostPaysNothing() {

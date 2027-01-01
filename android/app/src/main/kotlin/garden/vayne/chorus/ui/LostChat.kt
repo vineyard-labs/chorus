@@ -41,12 +41,13 @@ internal data class LostHead(val title: String, val removable: Boolean)
 
 internal fun lostHead(open: LostChats.Opened, model: Model, viewingAs: String?, accountId: String, rows: List<ChatListRow>): LostHead {
     val c = open.channel
-    val row = rows.firstOrNull { it.channel.id == c.id }
-    val visible = model.lost.names?.let { ChatOrganize.shown(it, viewingAs, accountId)(c.id) } == true
+    val row = rows.firstOrNull { it.channel.id == open.id }
+    val visible = model.lost.names?.let { ChatOrganize.shown(it, viewingAs, accountId)(open.id) } == true
     val title = when {
+        c == null -> "Chat" // its name never came here
         c.kind == "thread" -> "Thread"
         !visible -> if (open.back) "Chat" else "Private chat" // not this reader's to know of now (D-097, D-098)
-        else -> row?.title ?: if (open.space.kind == "dm") open.space.name else c.name
+        else -> row?.title ?: open.space?.takeIf { it.kind == "dm" }?.name ?: c.name
     }
     return LostHead(title, row != null && !open.back)
 }

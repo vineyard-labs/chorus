@@ -1,8 +1,10 @@
 package garden.vayne.chorus.data
 
+import garden.vayne.chorus.widget.UnreadWidget
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -61,6 +63,7 @@ class LostChatTest {
     }
 
     @Test fun aLostChatIsKeptAndHiddenAndComesBack() {
+        var seen = 0
         objects(fixture.getJSONArray("cases")).forEachIndexed { n, case ->
             RoomFile.create(tmp.newFolder("c$n"), 4).use { f ->
                 var r = reopen(f)
@@ -79,6 +82,16 @@ class LostChatTest {
                         val stored = JSONObject().also { o -> f.ops().forEach { (id, json) -> o.put(id, JSONObject(json).opt("seq") ?: JSONObject.NULL) } }
                         assertEquals(at, plain(check.getJSONObject("stored")), plain(stored))
                         assertEquals(at, plain(check.getJSONObject("lost")), plain(JSONObject(r.lostChats())))
+                        // the model a push, a widget or the app makes of it in a process just started knows them too
+                        val m = replicaModel(r, "me", TypingNames("me"), emptyMap())
+                        val lost = check.getJSONObject("lost").optJSONObject("since")?.keySet().orEmpty()
+                        assertEquals(at, lost, m.lost.since.keys)
+                        for (chat in lost) {
+                            seen++
+                            val mention = InboxItem(chat, "mention", "mentions", "mentions", 10, "Robin", "Robin mentioned you", channelId = chat)
+                            assertEquals(at, 0, UnreadWidget.count(m, listOf(mention)).first)
+                            assertNull(at, Push.tellable(JSONObject().put("t", "message").put("channel_id", chat), LostChats.of(r, emptyMap())))
+                        }
                     }
                 }
                 r.close()
@@ -86,7 +99,17 @@ class LostChatTest {
                 assertTrue(f.values().map { it.first }.all { it == "meta" || it == "hlc" })
             }
         }
+        assertTrue(seen > 0)
     }
 
     private fun texts(a: JSONArray) = (0 until a.length()).map(a::getString)
+
+    /** One way to make the app's model (`replicaModel`): a second one would forget what is lost, as `awaitModel` did. */
+    @Test fun everyModelOfTheReplicaKnowsWhatIsLost() {
+        val app = File("src/main/kotlin/garden/vayne/chorus/data/Chorus.kt").readText()
+        assertEquals(2, Regex("""\breplicaModel\(""").findAll(app).count())
+        // the two others are made for one check of a write, from a projection already at hand
+        assertEquals(2, Regex("""\bModel\.parse\(""").findAll(app).count())
+        assertTrue("Model.parse(JSONObject(r.projection())" !in app)
+    }
 }

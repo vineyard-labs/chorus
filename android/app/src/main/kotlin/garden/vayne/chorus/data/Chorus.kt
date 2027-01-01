@@ -818,8 +818,7 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals, previous = _model.value,
-                lost = LostChats.parse(r.lostChats(), lostRemoved))
+            val next = replicaModel(r, dev.accountId, typingNames, lostRemoved, p, _model.value)
             _model.value = next
             wakeAt(next)
             maintainSchedule()
@@ -1096,7 +1095,13 @@ class Chorus private constructor(private val ctx: Context) {
         if (signedOut) return@withContext Model.Empty
         val r = replica ?: return@withContext Model.Empty
         val dev = device ?: return@withContext Model.Empty
-        Model.parse(JSONObject(r.projection()), dev.accountId, typingNames)
+        replicaModel(r, dev.accountId, typingNames, lostRemoved)
+    }
+
+    /** The chats this account lost, once what this phone keeps is read; null when nothing can be said of them (not set up,
+     * signed out, storage that failed). */
+    suspend fun lostChats(): LostChats? = withContext(dispatcher) {
+        if (signedOut || _status.value == Status.StorageError) null else replica?.let { LostChats.of(it, lostRemoved) }
     }
 
     private fun storageFailed(e: Exception) {

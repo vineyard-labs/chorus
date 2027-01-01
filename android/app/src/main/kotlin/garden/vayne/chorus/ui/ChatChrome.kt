@@ -421,6 +421,9 @@ internal fun RowScope.ChatRowBody(model: Model, row: ChatListRow, peer: Member?,
     }
 }
 
+/** The one of a space's chats its entry tells of, name, words and time: its newest, or a lost one once all are (D-453). */
+internal fun spaceFace(rows: List<ChatListRow>): ChatListRow = rows.firstOrNull { it.lost == null } ?: rows.first()
+
 /** A shared space's entry (owner, 2026-11-06): a rounded-square disc, its name, and its newest
  * channel's message under it; a tap lists its channels, a long press pins or archives them all. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -428,7 +431,7 @@ internal fun RowScope.ChatRowBody(model: Model, row: ChatListRow, peer: Member?,
 private fun SpaceEntryRow(entry: ChatOrganize.SpaceEntry<ChatListRow>, compact: Boolean, onOpen: () -> Unit,
     onAction: ((List<ChatListRow>, String) -> Unit)?) {
     val p = LocalChorusPalette.current
-    val latest = entry.rows.firstOrNull { it.lost == null } ?: entry.rows.first()
+    val latest = spaceFace(entry.rows)
     val lost = latest.lost != null // all of it
     var menu by remember { mutableStateOf(false) }
     Box {
@@ -456,7 +459,7 @@ private fun SpaceEntryRow(entry: ChatOrganize.SpaceEntry<ChatListRow>, compact: 
                 }, color = p.ink3, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (entry.at > 0 && !lost) Text(ChatPresentation.listTimeLabel(entry.at), color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp)
+                latest.latest?.let { Text(ChatPresentation.listTimeLabel(it.occurredAt), color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp) }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (entry.muted) Icon(painterResource(R.drawable.ic_bell_off), "Muted", Modifier.size(16.dp), tint = p.ink3)
                     if (entry.unread > 0) ChatCount(entry.unread, !entry.muted)

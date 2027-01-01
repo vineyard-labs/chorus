@@ -174,4 +174,31 @@ class PushTest {
         assertEquals("#", remoteInternalGeneral.glyph)
         assertNull(remoteInternalGeneral.color)
     }
+
+    /** A push sent before its chat was lost can start the process (D-453): what it says waits for what this phone keeps. */
+    @Test
+    fun aPushAboutAChatSaysNothingOfItUntilThisPhoneCan() = kotlinx.coroutines.runBlocking {
+        fun push() = org.json.JSONObject().put("t", "message").put("kind", "mention").put("id", "n").put("title", "Robin in #den")
+            .put("text", "the words").put("channel_id", "den").put("message_id", "m").put("scope", "space:home").put("reply_as", "kai")
+            .put("sender", org.json.JSONObject().put("name", "Robin"))
+        fun lost(chat: String) = LostChats.parse(org.json.JSONObject().put("since", org.json.JSONObject().put(chat, 5L)).toString(), emptyMap())
+        val waits = mapOf("t" to "waiting", "title" to "Chorus", "text" to "Something new is waiting in Chorus.")
+        fun said(p: org.json.JSONObject?) = p?.let { o -> o.keySet().associateWith { o.get(it) } }
+
+        // the store's thread is still reading, or reading failed: that something waits, and nothing else
+        val reading = java.util.concurrent.CountDownLatch(1)
+        assertEquals(waits, said(Push.tellable(push(), Push.within(50L) { reading.await(); lost("den") })))
+        reading.countDown()
+        assertEquals(waits, said(Push.tellable(push(), Push.within(5_000L) { error("the replica does not open") })))
+        assertEquals(waits, said(Push.tellable(push().put("t", "poll"), null)))
+        // read in time
+        assertNull(Push.tellable(push(), Push.within(5_000L) { lost("den") }))
+        val other = push()
+        org.junit.Assert.assertSame(other, Push.tellable(other, Push.within(5_000L) { lost("hall") }))
+        // given back
+        org.junit.Assert.assertSame(other, Push.tellable(other, LostChats.NONE))
+        // what is not about a chat never waits for it
+        val post = org.json.JSONObject().put("t", "post").put("post_id", "p").put("title", "A post")
+        org.junit.Assert.assertSame(post, Push.tellable(post, null))
+    }
 }

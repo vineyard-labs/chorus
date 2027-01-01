@@ -215,7 +215,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val channel = channels.find { it.id == selectedChannel } ?: channels.firstOrNull { it.kind != "thread" && it.memberIds.isEmpty() && it.special == null }
         ?: channels.firstOrNull { it.kind != "thread" && it.special == null } ?: channels.firstOrNull { it.kind != "thread" }
     val drafts = rememberDurableChatDrafts(chorus) ?: return
-    val composer = drafts.getOrPut(channel?.id ?: lostChat?.channel?.id ?: selectedChannel) { ChatDraft() }
+    val composer = drafts.getOrPut(channel?.id ?: lostChat?.id ?: selectedChannel) { ChatDraft() }
     var viewingAs by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedAuthor by composer.author
     var draft by composer.text
@@ -681,7 +681,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     }
     val listRows = remember(allRows) { allRows.filter { it.lost == null } }
     fun unlist(ids: List<String>) {
-        if (lostChat != null && lostChat.channel.id in ids) { selectedSpace = ""; selectedChannel = ""; conversationOpen = false }
+        if (lostChat != null && lostChat.id in ids) { selectedSpace = ""; selectedChannel = ""; conversationOpen = false }
         actions.launch {
             try { chorus.removeLostChats(ids) }
             catch (e: CancellationException) { throw e }
@@ -941,7 +941,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             ?.let { row.channel.id to it }
     }.toMap()
     val typingLabel = if (syncStatus == Status.Live && channel?.let { shownNow(it.id) } == true) garden.vayne.chorus.data.TypingText.label(model, typing[channel?.id].orEmpty()) else null
-    val openId = lostChat?.channel?.id ?: channel?.id
+    val openId = lostChat?.id ?: channel?.id
     val chatRoute = if (expanded) "wide/$openId" else if (infoOpen && lostChat == null) "info/$openId" else if (conversationOpen) "conversation/$openId" else "list"
     val snapshots = remember { mutableMapOf<String, ChatPaneSnapshot>() }
     val latestRoute by androidx.compose.runtime.rememberUpdatedState(chatRoute)
@@ -1113,17 +1113,17 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 onSharedSpace = { error = null; newChat = "message/shared" }, onFriends = { newChat = null; onFriends() },
                 onMembers = ::startMemberDm, onAccount = ::startAccountDm, modifier = pageModifier)
         }
-        else if (expanded || pane == "list") ChatListPane(model, allRows, if (expanded) snapshot.lost?.channel?.id ?: channel?.id else null, readerName,
+        else if (expanded || pane == "list") ChatListPane(model, allRows, if (expanded) snapshot.lost?.id ?: channel?.id else null, readerName,
             openChat, { error = null; newChat = "message" },
             { switchOpen = true }, onSearch, if (expanded) Modifier.width(wide.listDp.dp) else Modifier.weight(1f), readerId = readerId,
             onNewChannel = { editChannel = false; channelEditor = true }, onRowAction = rowAction, previews = listPreviews,
-            onEditFolders = { foldersAt = it ?: "" }, onFolders = { saveFolders(it) }, opened = snapshot.lost?.channel?.id ?: channel?.id, onSpaceAction = spaceRowsAction,
+            onEditFolders = { foldersAt = it ?: "" }, onFolders = { saveFolders(it) }, opened = snapshot.lost?.id ?: channel?.id, onSpaceAction = spaceRowsAction,
             onNewShared = { error = null; newChat = "shared" })
         if (expanded) VerticalDivider(Modifier.fillMaxHeight(), color = p.line)
         if (snapshot.lost != null && (expanded || pane == "conversation")) {
             val head = lostHead(snapshot.lost, model, viewingAs, chorus.device?.accountId.orEmpty(), allRows)
             LostChatPane(head, snapshot.lost.since, Modifier.weight(1f).fillMaxHeight(),
-                onBack = if (expanded) null else ({ conversationOpen = false }), onRemove = { unlist(listOf(snapshot.lost.channel.id)) })
+                onBack = if (expanded) null else ({ conversationOpen = false }), onRemove = { unlist(listOf(snapshot.lost.id)) })
         } else if (pane == "info" && !expanded && channel != null && space != null && (!paneLocked || closedForUs != null)) {
             ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { infoOpen = false; openInlineSearch() },
                 { infoOpen = false }, model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), ::setNotify,

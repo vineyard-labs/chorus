@@ -1,6 +1,15 @@
 package garden.vayne.chorus.data
 
 import org.json.JSONObject
+import uniffi.chorus_ffi.CoreReplica
+
+/**
+ * THE way [Chorus] makes the model of what the replica holds (D-443): [p], its projection, has nothing of a lost chat,
+ * so what the core says of them comes with it. A model without that lists and counts what was told of them before.
+ */
+internal fun replicaModel(r: CoreReplica, accountId: String, typing: TypingNames, removed: Map<String, Long>,
+    p: JSONObject = JSONObject(r.projection()), previous: Model? = null): Model =
+    Model.parse(p, accountId, typing, previous?.lineage, duals = previous?.duals, previous = previous, lost = LostChats.of(r, removed))
 
 /**
  * The chats this account can't view any more (D-453, SYNC §6.5 "A lost chat"), as the screens read them: a lost chat
@@ -47,8 +56,9 @@ class LostChats private constructor(
         return LostChats(since, last, removed, rows, model(out.put("rows", tables)))
     }
 
-    /** A lost chat, opened. [back]: it was given back, and is here once the server has gone through it again. */
-    data class Opened(val channel: ChatChannel, val space: ChatSpace, val since: Long, val back: Boolean = false)
+    /** A lost chat, opened; [channel] and [space] are null for one this device can't name. [back]: it was given back, and
+     * is here once the server has gone through it again. */
+    data class Opened(val id: String, val channel: ChatChannel?, val space: ChatSpace?, val since: Long, val back: Boolean = false)
 
     companion object {
         val NONE = LostChats(emptyMap(), emptyMap(), emptyMap(), JSONObject())
@@ -56,6 +66,8 @@ class LostChats private constructor(
 
         /** The device setting that holds what was taken off the list. */
         const val REMOVED = "setting:lost_chats_removed"
+
+        fun of(r: CoreReplica, removed: Map<String, Long>): LostChats = parse(r.lostChats(), removed)
 
         /** What the core says ([uniffi.chorus_ffi.CoreReplica.lostChats]), with what was [removed] here. */
         fun parse(said: String, removed: Map<String, Long>): LostChats {
@@ -77,12 +89,12 @@ class LostChats private constructor(
          * what was open before, which stays while a chat given back is not here yet.
          */
         fun opened(model: Model, spaceId: String, channelId: String, last: Opened?): Opened? {
-            fun asked(c: ChatChannel) = if (channelId.isNotEmpty()) c.id == channelId
-                else c.spaceId == spaceId && c.kind != "thread" && model.channels.none { it.spaceId == spaceId }
-            val names = model.lost.names
-            val now = names?.channels?.firstOrNull { it.id in model.lost.since && asked(it) }
-            if (now != null) return Opened(now, names.spaces.first { it.id == now.spaceId }, model.lost.since.getValue(now.id))
-            return last?.takeIf { l -> asked(l.channel) && model.channels.none { it.id == l.channel.id } }?.copy(back = true)
+            fun asked(id: String, c: ChatChannel?) = if (channelId.isNotEmpty()) id == channelId
+                else c != null && c.spaceId == spaceId && c.kind != "thread" && model.channels.none { it.spaceId == spaceId }
+            val names = model.lost.names?.channels.orEmpty().associateBy { it.id }
+            for ((id, since) in model.lost.since) if (asked(id, names[id]))
+                return Opened(id, names[id], model.lost.names?.spaces?.firstOrNull { it.id == names[id]?.spaceId }, since)
+            return last?.takeIf { l -> asked(l.id, l.channel) && model.channels.none { it.id == l.id } }?.copy(back = true)
         }
     }
 }
