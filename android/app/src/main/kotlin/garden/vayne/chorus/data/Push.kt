@@ -439,6 +439,13 @@ object Push {
         }
     }
 
+    /** The model, once it is loaded; a notification does not wait long for it. */
+    private suspend fun modelNow(ctx: Context): Model {
+        val chorus = Chorus.get(ctx)
+        if (chorus.status.value != garden.vayne.chorus.data.Status.Loading || chorus.device == null) return chorus.model.value
+        return kotlinx.coroutines.withTimeoutOrNull(1_500L) { runCatching { chorus.awaitModel() }.getOrNull() } ?: chorus.model.value
+    }
+
     internal suspend fun show(ctx: Context, p: JSONObject) {
         val kind = p.optString("t")
         if (kind == "sync") {
@@ -448,21 +455,18 @@ object Push {
         }
         // this phone doesn't ring for this kind (F7.13)
         Rings.keyOf(p)?.let { if (!Rings.isOn(ctx, it)) return }
+        // nothing new is told about a chat we can't view any more (D-453)
+        val time = p.optJSONObject("time")
+        val at = time?.optLong("at", 0L)?.takeIf { it > 0 && time.optString("precision") != "none" }
+        if (p.optString("channel_id").let { it.isNotEmpty() && modelNow(ctx).lost.quiet(it, at) }) return
         ensureChannels(ctx)
         Rings.noteShown(ctx, System.currentTimeMillis())
         val isMessage = kind == "message"
         val highPriority = isMessage || kind == "test"
-        val time = p.optJSONObject("time")
-        val at = time?.optLong("at", 0L)?.takeIf { it > 0 && time.optString("precision") != "none" }
         val nm = ctx.getSystemService(NotificationManager::class.java)
 
         val n = if (isMessage) {
-            val chorus = Chorus.get(ctx)
-            val model = if (chorus.status.value == garden.vayne.chorus.data.Status.Loading && chorus.device != null) {
-                kotlinx.coroutines.withTimeoutOrNull(1_500L) { runCatching { chorus.awaitModel() }.getOrNull() } ?: chorus.model.value
-            } else {
-                chorus.model.value
-            }
+            val model = modelNow(ctx)
             val spec = NotificationIcons.resolveSpec(p, model)
             val key = if (spec.channelId.isNotEmpty()) "chat:${spec.channelId}" else p.optString("message_id").ifEmpty { "chorus" }
             val noteId = key.hashCode()
@@ -479,7 +483,7 @@ object Push {
             val open = PendingIntent.getActivity(
                 ctx, noteId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val cleanIcon = NotificationIcons.renderChatIcon(ctx, chorus.device, spec)
+            val cleanIcon = NotificationIcons.renderChatIcon(ctx, Chorus.get(ctx).device, spec)
             val shortcutId = NotificationIcons.publishConversationShortcut(ctx, spec, cleanIcon, openIntent)
             val largeIcon = if (shortcutId != null) cleanIcon else NotificationIcons.withChorusBadge(ctx, cleanIcon)
 

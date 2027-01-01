@@ -80,6 +80,31 @@ class ReplicaMigrationTest {
         }
     }
 
+    /** 3 → 4 (D-453) is only the fence: the tables and every row stay as they are. */
+    @Test fun aVersion3FileIsFencedAt4WithEveryByteKept() {
+        val (v3, v4) = RoomSchemas.schema(3) to RoomSchemas.schema(4)
+        assertEquals(RoomSchemas.tables(v3), RoomSchemas.tables(v4))
+        assertEquals(v3.getString("identityHash"), v4.getString("identityHash"))
+        RoomFile.create(tmp.root, 3).use { f ->
+            writeVersion1Data(f)
+            val (ops, values) = f.ops() to f.values()
+            f.upgrade(MIGRATION_3_4, 4)
+            assertEquals(4, f.userVersion())
+            assertEquals("the step touches nothing", emptyList<String>(), f.calls)
+            assertEquals(ops, f.ops())
+            assertEquals(values, f.values())
+        }
+    }
+
+    /** An older Chorus must refuse the file, not drop it: no step leads down and nothing may be dropped to open it. */
+    @Test fun noOlderChorusOpensTheFile() {
+        for (step in listOf(MIGRATION_1_2, garden.vayne.chorus.data.seal.SealKeyMigration.MIGRATION_2_3, MIGRATION_3_4))
+            assertEquals(step.startVersion + 1, step.endVersion)
+        val store = java.io.File("src/main/kotlin/garden/vayne/chorus/data/Store.kt").readText()
+        assertTrue("MIGRATION_3_4)" in store)
+        assertTrue("fallbackTo" !in store)
+    }
+
     /** What a version 1 phone holds: a confirmed op from another account, a local write not sent yet, the
      * metadata, the clock, the device record. Written the way version 1's `Store.save` wrote them. Returns
      * the local op's id. */

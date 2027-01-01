@@ -155,7 +155,9 @@ private data class PendingPrivateReply(val message: ChatMessage, val channelId: 
     val spaceId: String? = null, val speakerId: String? = null)
 private data class ChatPaneSnapshot(val channel: garden.vayne.chorus.data.ChatChannel?, val space: ChatSpace?,
     val messages: List<ChatMessage>, val library: List<ChatMessage>, val parent: ChatMessage?,
-    val parentChannel: garden.vayne.chorus.data.ChatChannel?, val reading: ChatReadingPosition)
+    val parentChannel: garden.vayne.chorus.data.ChatChannel?, val reading: ChatReadingPosition,
+    /** A chat we can't view any more (D-453), opened: then there is no channel, and nothing to read or write. */
+    val lost: garden.vayne.chorus.data.LostChats.Opened? = null)
 
 /** Local chat view: internal channels, shared spaces and account DMs use the same projection. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -201,14 +203,19 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             if (requestedSpace != null || requestedChannel != null) onOpenConsumed()
         }
     }
+    // a chat we can't view any more (D-453): then there is no space and no channel here, and so nothing to read or write
+    val lostBefore = remember { arrayOfNulls<garden.vayne.chorus.data.LostChats.Opened>(1) }
+    val lostChat = remember(model, selectedSpace, selectedChannel) {
+        garden.vayne.chorus.data.LostChats.opened(model, selectedSpace, selectedChannel, lostBefore[0]).also { lostBefore[0] = it }
+    }
     // with nothing chosen, not a person's Notes space if there is any other (D-132)
-    val space = model.spaces.find { it.id == selectedSpace } ?: model.spaces.firstOrNull { it.id !in model.personHomes } ?: model.spaces.firstOrNull()
+    val space = if (lostChat != null) null else model.spaces.find { it.id == selectedSpace } ?: model.spaces.firstOrNull { it.id !in model.personHomes } ?: model.spaces.firstOrNull()
     val channels = model.channels.filter { it.spaceId == space?.id }
     // a space opened without a channel: its open one first (a DM's, not a private chat in it, D-098); Handover and Notes only when asked for
     val channel = channels.find { it.id == selectedChannel } ?: channels.firstOrNull { it.kind != "thread" && it.memberIds.isEmpty() && it.special == null }
         ?: channels.firstOrNull { it.kind != "thread" && it.special == null } ?: channels.firstOrNull { it.kind != "thread" }
     val drafts = rememberDurableChatDrafts(chorus) ?: return
-    val composer = drafts.getOrPut(channel?.id ?: selectedChannel) { ChatDraft() }
+    val composer = drafts.getOrPut(channel?.id ?: lostChat?.channel?.id ?: selectedChannel) { ChatDraft() }
     var viewingAs by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedAuthor by composer.author
     var draft by composer.text
@@ -311,6 +318,11 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         threadParentChannel?.let { selectedChannel = it.id }
     }
     BackHandler(active && infoOpen) { infoOpen = false }
+    // what was open over a chat goes with it
+    LaunchedEffect(lostChat != null) {
+        if (lostChat != null) { infoOpen = false; staging = false; headerMenu = false; notifyOpen = false; moreOpen = false; attachPage = ""
+            spaceAction = ""; if (editChannel) { channelEditor = false; editChannel = false } }
+    }
     LaunchedEffect(sharedDraft?.id, channel?.id, chorus.device?.accountId) {
         val incoming = sharedDraft ?: return@LaunchedEffect
         val target = channel ?: return@LaunchedEffect
@@ -663,8 +675,18 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             catch (_: Exception) { /* the partner's name stands in until the next refresh */ }
         }
     }
-    val listRows = remember(model, viewingAs, chorus.device?.accountId, directory, foreignAuthors, privateCards, receipts, chatRefresh) {
-        chatListRows(model, viewingAs, chorus.device?.accountId.orEmpty(), directory, foreignAuthors, privateCards, receipts)
+    // the list alone keeps the chats we can't view any more (D-453); nothing is forwarded or answered there
+    val allRows = remember(model, viewingAs, chorus.device?.accountId, directory, foreignAuthors, privateCards, receipts, chatRefresh) {
+        chatListRows(model, viewingAs, chorus.device?.accountId.orEmpty(), directory, foreignAuthors, privateCards, receipts, withLost = true)
+    }
+    val listRows = remember(allRows) { allRows.filter { it.lost == null } }
+    fun unlist(ids: List<String>) {
+        if (lostChat != null && lostChat.channel.id in ids) { selectedSpace = ""; selectedChannel = ""; conversationOpen = false }
+        actions.launch {
+            try { chorus.removeLostChats(ids) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.message ?: "Could not remove this chat from the list." }
+        }
     }
     var arrangingPins by rememberSaveable { mutableStateOf(false) }
     // the chat folders screen (D-113): "" for its list, or "new", "new:<chat>" or a folder to edit
@@ -678,7 +700,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     }
     fun savePins(pins: List<String>) {
         actions.launch {
-            try { chorus.create("pref.set", null, AccountPrefs.payload(ChatOrganize.PINS, ChatOrganize.pinsValue(pins, model.channels.map { it.id }.toSet()))) }
+            try { chorus.create("pref.set", null, AccountPrefs.payload(ChatOrganize.PINS, ChatOrganize.pinsValue(pins, model.channels.map { it.id }.toSet() + model.lost.since.keys))) }
             catch (e: Exception) { error = e.message ?: "Could not save pinned chats." }
         }
     }
@@ -687,6 +709,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             "pin" -> savePins(ChatOrganize.togglePin(model.accountPrefs.chatPins, row.channel.id))
             "arrange" -> arrangingPins = true
             "remove" -> removing = row
+            "unlist" -> unlist(listOf(row.channel.id))
             // muted is "none"; unmuting goes back to the default for its kind of chat
             "mute" -> actions.launch {
                 // Notes is quiet by default, so unmuting it is "mentions"
@@ -709,6 +732,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         when (action) {
             "pin" -> savePins(model.accountPrefs.chatPins + ids.filter { it !in model.accountPrefs.chatPins })
             "unpin" -> savePins(model.accountPrefs.chatPins - ids.toSet())
+            "unlist" -> unlist(ids)
             "archive" -> actions.launch {
                 try { for (row in rows) chorus.create("pref.set", null, AccountPrefs.payload(ChatOrganize.ARCHIVED + row.channel.id,
                     ChatOrganize.archiveAt(System.currentTimeMillis(), row.latest?.occurredAt))) }
@@ -917,10 +941,11 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             ?.let { row.channel.id to it }
     }.toMap()
     val typingLabel = if (syncStatus == Status.Live && channel?.let { shownNow(it.id) } == true) garden.vayne.chorus.data.TypingText.label(model, typing[channel?.id].orEmpty()) else null
-    val chatRoute = if (expanded) "wide/${channel?.id}" else if (infoOpen) "info/${channel?.id}" else if (conversationOpen) "conversation/${channel?.id}" else "list"
+    val openId = lostChat?.channel?.id ?: channel?.id
+    val chatRoute = if (expanded) "wide/$openId" else if (infoOpen && lostChat == null) "info/$openId" else if (conversationOpen) "conversation/$openId" else "list"
     val snapshots = remember { mutableMapOf<String, ChatPaneSnapshot>() }
     val latestRoute by androidx.compose.runtime.rememberUpdatedState(chatRoute)
-    snapshots[chatRoute] = ChatPaneSnapshot(channel, space, messages, library, threadParent, threadParentChannel, reading)
+    snapshots[chatRoute] = ChatPaneSnapshot(channel, space, messages, library, threadParent, threadParentChannel, reading, lostChat)
     val depth = if (expanded) 1 else (if (conversationOpen) 1 else 0) + (if (channel?.kind == "thread") 1 else 0) + (if (infoOpen) 1 else 0)
     ChorusScene(chatRoute, depth) { shown ->
     DisposableEffect(shown) { onDispose { if (shown != latestRoute) snapshots.remove(shown) } }
@@ -1067,9 +1092,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val partnerFront = dmPartner?.let { other -> chorus.device?.let { friendViews[garden.vayne.chorus.data.FriendFronts.key(it.accountId, other.id)] } }
         ?.let { garden.vayne.chorus.data.FriendFronts.line(it.frontNames) }
     Row(Modifier.fillMaxSize().background(p.bg).imePadding()) {
-        if (arrangingPins) ArrangePins(listRows.filter { it.pinned }, if (expanded) Modifier.width(wide.listDp.dp) else Modifier.weight(1f),
+        if (arrangingPins) ArrangePins(allRows.filter { it.pinned }, if (expanded) Modifier.width(wide.listDp.dp) else Modifier.weight(1f),
             { arrangingPins = false }) { savePins(it); arrangingPins = false }
-        else if (foldersAt != null) ChatFoldersScreen(model, listRows, { saveFolders(it) },
+        else if (foldersAt != null) ChatFoldersScreen(model, allRows, { saveFolders(it) },
             onReadPerMember = { on ->
                 actions.launch {
                     try { chorus.create("pref.set", null, AccountPrefs.payload("chat.read_per_member", on)) }
@@ -1088,14 +1113,18 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 onSharedSpace = { error = null; newChat = "message/shared" }, onFriends = { newChat = null; onFriends() },
                 onMembers = ::startMemberDm, onAccount = ::startAccountDm, modifier = pageModifier)
         }
-        else if (expanded || pane == "list") ChatListPane(model, listRows, if (expanded) channel?.id else null, readerName,
+        else if (expanded || pane == "list") ChatListPane(model, allRows, if (expanded) snapshot.lost?.channel?.id ?: channel?.id else null, readerName,
             openChat, { error = null; newChat = "message" },
             { switchOpen = true }, onSearch, if (expanded) Modifier.width(wide.listDp.dp) else Modifier.weight(1f), readerId = readerId,
             onNewChannel = { editChannel = false; channelEditor = true }, onRowAction = rowAction, previews = listPreviews,
-            onEditFolders = { foldersAt = it ?: "" }, onFolders = { saveFolders(it) }, opened = channel?.id, onSpaceAction = spaceRowsAction,
+            onEditFolders = { foldersAt = it ?: "" }, onFolders = { saveFolders(it) }, opened = snapshot.lost?.channel?.id ?: channel?.id, onSpaceAction = spaceRowsAction,
             onNewShared = { error = null; newChat = "shared" })
         if (expanded) VerticalDivider(Modifier.fillMaxHeight(), color = p.line)
-        if (pane == "info" && !expanded && channel != null && space != null && (!paneLocked || closedForUs != null)) {
+        if (snapshot.lost != null && (expanded || pane == "conversation")) {
+            val head = lostHead(snapshot.lost, model, viewingAs, chorus.device?.accountId.orEmpty(), allRows)
+            LostChatPane(head, snapshot.lost.since, Modifier.weight(1f).fillMaxHeight(),
+                onBack = if (expanded) null else ({ conversationOpen = false }), onRemove = { unlist(listOf(snapshot.lost.channel.id)) })
+        } else if (pane == "info" && !expanded && channel != null && space != null && (!paneLocked || closedForUs != null)) {
             ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { infoOpen = false; openInlineSearch() },
                 { infoOpen = false }, model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), ::setNotify,
                 onShowMessage = { infoOpen = false; jumpTo = it }, modifier = Modifier.weight(1f), title = infoTitle(channel, space),

@@ -53,7 +53,7 @@ class UnreadWidget : AppWidgetProvider() {
         /** The count and whose it is, from the inbox this run last read. */
         internal fun count(ctx: Context, model: Model): Pair<Int, String?> {
             val reader = inboxReader(model, null)
-            val items = Inbox.messages(Chorus.get(ctx).device?.accountId).orEmpty()
+            val items = model.lost.without(Inbox.messages(Chorus.get(ctx).device?.accountId).orEmpty())
             val read = reader?.let { model.accountPrefs.inboxRead[it.id] } ?: InboxRead()
             return Inbox.unread(items, read, model.accountPrefs.inboxShows) to reader?.shownName?.takeIf { !model.isPerson }
         }

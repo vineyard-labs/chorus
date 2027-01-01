@@ -478,11 +478,11 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                     kotlinx.coroutines.delay(60_000)
                 }
             }
-            val unread = inbox?.takeIf { it.first == chorus.device?.accountId }?.second?.let { items ->
+            val unread = inbox?.takeIf { it.first == chorus.device?.accountId }?.second?.let(model.lost::without)?.let { items ->
                 Inbox.unread(items, inboxReader(model, null)?.let { model.accountPrefs.inboxRead[it.id] } ?: InboxRead(), model.accountPrefs.inboxShows)
             } ?: 0
             // the unread widget (F3.8) shows it for the same reader, but only what the server told: changes that wait are no messages
-            val told = inbox?.let { Inbox.messages(chorus.device?.accountId) }?.let { items ->
+            val told = inbox?.let { Inbox.messages(chorus.device?.accountId) }?.let(model.lost::without)?.let { items ->
                 Inbox.unread(items, inboxReader(model, null)?.let { model.accountPrefs.inboxRead[it.id] } ?: InboxRead(), model.accountPrefs.inboxShows)
             }
             val unreadReader = inboxReader(model, null)?.id

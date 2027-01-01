@@ -62,7 +62,7 @@ class LostChatTest {
 
     @Test fun aLostChatIsKeptAndHiddenAndComesBack() {
         objects(fixture.getJSONArray("cases")).forEachIndexed { n, case ->
-            RoomFile.create(tmp.newFolder("c$n"), 3).use { f ->
+            RoomFile.create(tmp.newFolder("c$n"), 4).use { f ->
                 var r = reopen(f)
                 objects(case.getJSONArray("steps")).forEachIndexed { i, step ->
                     val at = "${case.getString("name")}, step $i"
@@ -78,6 +78,7 @@ class LostChatTest {
                         assertEquals(at, texts(check.getJSONArray("shown")), shown(r))
                         val stored = JSONObject().also { o -> f.ops().forEach { (id, json) -> o.put(id, JSONObject(json).opt("seq") ?: JSONObject.NULL) } }
                         assertEquals(at, plain(check.getJSONObject("stored")), plain(stored))
+                        assertEquals(at, plain(check.getJSONObject("lost")), plain(JSONObject(r.lostChats())))
                     }
                 }
                 r.close()

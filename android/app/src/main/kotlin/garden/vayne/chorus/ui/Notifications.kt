@@ -56,7 +56,7 @@ internal fun Notifications(chorus: Chorus, model: Model, routes: InboxRoutes) {
     val scope = rememberCoroutineScope()
     val account = chorus.device?.accountId
     val all by Inbox.state.collectAsState()
-    val items = all?.takeIf { it.first == account }?.second.orEmpty()
+    val items = model.lost.without(all?.takeIf { it.first == account }?.second.orEmpty())
     var loading by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }

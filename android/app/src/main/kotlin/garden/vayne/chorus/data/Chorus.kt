@@ -218,6 +218,7 @@ class Chorus private constructor(private val ctx: Context) {
         heldTimer = null
         _heldMessages.value = emptyMap()
         _keepEverything.value = store.get("setting:keep_everything") != "false"
+        lostRemoved = LostChats.removed(store.get(LostChats.REMOVED))
         _lastSynced.value = store.get(LAST_SYNCED)?.toLongOrNull()
         _fixedIssues.value = SyncIssues.parseFixed(store.get(SyncIssues.KEY))
         val dev = store.get("device")?.let { runCatching { DeviceRecord.fromJson(it) }.getOrNull() }
@@ -817,7 +818,8 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals, previous = _model.value)
+            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals, previous = _model.value,
+                lost = LostChats.parse(r.lostChats(), lostRemoved))
             _model.value = next
             wakeAt(next)
             maintainSchedule()
@@ -828,6 +830,17 @@ class Chorus private constructor(private val ctx: Context) {
             }
             onModel?.invoke(next)
         }
+    }
+
+    /** Chats taken off this device's list (store thread only). */
+    private var lostRemoved: Map<String, Long> = emptyMap()
+
+    /** Take lost chats off this device's list (D-568). Nothing held of them goes, and a chat that is back is listed
+     * again. Other devices keep theirs until it is removed there. */
+    suspend fun removeLostChats(ids: Collection<String>) = withContext(dispatcher) {
+        lostRemoved = _model.value.lost.removing(ids)
+        store.put(LostChats.REMOVED, JSONObject(lostRemoved).toString())
+        rebuild()
     }
 
     private var lineageTimer: Job? = null // store thread only
