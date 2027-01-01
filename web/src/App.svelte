@@ -6,11 +6,9 @@
   import { sync, type Projection, type Status } from './lib/sync/client';
   import Chat from './lib/ui/Chat.svelte';
   import History from './lib/ui/History.svelte';
-  import FrontReview from './lib/ui/FrontReview.svelte';
   import HomeDashboard from './lib/ui/HomeDashboard.svelte';
   import Fronting from './lib/ui/Fronting.svelte';
   import { homeUi } from './lib/home-ui.svelte';
-  import MemberEditor from './lib/ui/MemberEditor.svelte';
   import Members from './lib/ui/Members.svelte';
   import Onboarding from './lib/ui/Onboarding.svelte';
   import Setup from './lib/ui/Setup.svelte';
@@ -23,8 +21,6 @@
   import SystemBoard from './lib/ui/SystemBoard.svelte';
   import Journal from './lib/ui/Journal.svelte';
   import Profile from './lib/ui/Profile.svelte';
-  import FriendProfiles from './lib/ui/FriendProfiles.svelte';
-  import FriendPage from './lib/ui/FriendPage.svelte';
   import More from './lib/ui/More.svelte';
   import Notifications from './lib/ui/Notifications.svelte';
   import { inbox, refreshInbox } from './lib/inbox-state.svelte';
@@ -36,8 +32,6 @@
   import { heldBadge, heldNotification } from './lib/held-badge';
   import { bodyAuthors } from './lib/front-view';
   import Switcher from './lib/ui/Switcher.svelte';
-  import Fronts from './lib/ui/Fronts.svelte';
-  import LayersDisplay from './lib/ui/LayersDisplay.svelte';
   import { frontingUi } from './lib/fronting-ui.svelte';
   import { displayPrefs, front as fdFront } from './lib/fronting-display';
   import UndoToast from './lib/ui/UndoToast.svelte';
@@ -256,11 +250,11 @@
       {:else if router.route.name === 'members'}
         <Members {projection} {dark} tab={router.route.id} remapAt={router.route.memberId} />
       {:else if router.route.name === 'member' && router.route.id}
-        <MemberEditor {projection} id={router.route.id} {dark} page={router.route.memberId} />
+        <Lazy load={screens.memberEditor} atOnce {projection} id={router.route.id} {dark} page={router.route.memberId} />
       {:else if router.route.name === 'friend' && router.route.id && router.route.memberId}
-        <FriendProfiles accountId={router.route.id} memberId={router.route.memberId} {dark} {projection} />
+        <Lazy load={screens.friendProfiles} atOnce accountId={router.route.id} memberId={router.route.memberId} {dark} {projection} />
       {:else if router.route.name === 'friend' && router.route.id}
-        <FriendPage accountId={router.route.id} {dark} {projection} />
+        <Lazy load={screens.friendPage} atOnce accountId={router.route.id} {dark} {projection} />
       {:else if router.route.name === 'profile' && router.route.id}
         <Profile {projection} id={router.route.id} {dark} />
       {:else if router.route.name === 'journal'}
@@ -281,13 +275,13 @@
       {:else if router.route.name === 'search'}
         <Search {projection} {dark} initialScope={router.route.id === "saved" ? "saved" : router.route.id === "posts" ? "posts" : "messages"} />
       {:else if router.route.name === 'fronts'}
-          <Fronts {projection} {dark} />
+          <Lazy load={screens.fronts} atOnce {projection} {dark} />
       {:else if router.route.name === 'layers'}
-          <LayersDisplay {projection} front={router.route.id ?? sync.accountId} />
+          <Lazy load={screens.layersDisplay} atOnce {projection} front={router.route.id ?? sync.accountId} />
         {:else if router.route.name === 'history'}
         <History {projection} {dark} />
       {:else if router.route.name === 'review'}
-        <FrontReview {projection} {dark} front={router.route.id || undefined} />
+        <Lazy load={screens.frontReview} atOnce {projection} {dark} front={router.route.id || undefined} />
       {:else if router.route.name === 'insights'}
         <Lazy load={screens.insights} {projection} />
       {:else if router.route.name === 'stage' && router.route.id}
