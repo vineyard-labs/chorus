@@ -342,7 +342,7 @@ fn random_switch_histories_only_change_at_reveal_release_or_restriction() {
 }
 
 // Three more systems, each sharing a remap and writing as 33 different members.
-fn seed_authors(w: &World, due: i64) {
+fn seed_authors(w: &World) {
     let c = &w.conn;
     for base in [8000, 8100, 8200] {
         let owner = uid(base);
@@ -385,7 +385,14 @@ fn seed_authors(w: &World, due: i64) {
         let item = share::list(c, &owner, T).unwrap().items.remove(0);
         share::put(c, &owner, &rid, Some(&item.expect), &json!({"mode":"server"}), T).unwrap();
     }
+    // Each share draws its own delay (5 to 20 minutes by default), so only their own latest deadline
+    // releases all three.
+    let due = c.query_row("SELECT max(due_at) FROM remap_share_reader", [], |r| r.get(0)).unwrap();
     share::minute_pass(c, due).unwrap();
+    let waiting: i64 = c
+        .query_row("SELECT count(*) FROM remap_share_reader WHERE released_at IS NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(waiting, 0);
 }
 
 #[test]
@@ -437,7 +444,7 @@ fn remap_share_read_settle_and_ingest_budgets() {
     let items = page["items"].as_array().unwrap();
     assert_eq!(items.len(), 100);
     assert!(items.iter().all(|p| p["author_cards"][0]["name"] == "Ember" && p["author_cards"][1]["name"] == "Rin"));
-    seed_authors(&w, due + 60_000);
+    seed_authors(&w);
     let start = Instant::now();
     let cards = access::redact::authors(c, &w.bob, &w.space).unwrap();
     let authors = start.elapsed();
