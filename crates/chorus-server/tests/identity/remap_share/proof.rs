@@ -389,9 +389,8 @@ fn seed_authors(w: &World) {
     // releases all three.
     let due = c.query_row("SELECT max(due_at) FROM remap_share_reader", [], |r| r.get(0)).unwrap();
     share::minute_pass(c, due).unwrap();
-    let waiting: i64 = c
-        .query_row("SELECT count(*) FROM remap_share_reader WHERE released_at IS NULL", [], |r| r.get(0))
-        .unwrap();
+    let waiting: i64 =
+        c.query_row("SELECT count(*) FROM remap_share_reader WHERE released_at IS NULL", [], |r| r.get(0)).unwrap();
     assert_eq!(waiting, 0);
 }
 
