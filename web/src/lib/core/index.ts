@@ -1,7 +1,7 @@
 // Typed wrapper over the chorus-core wasm module (crates/chorus-wasm).
 // Build the module with `pwsh scripts/build-web-core.ps1`; it lands in ./pkg (git-ignored).
 import init, * as wasm from './pkg/chorus_wasm.js';
-import type { EffectiveFrontHistory, FoldedFrontSystem, FrontHistoryInterval, FrontSystem, NamedFrontDailyRow, ResolvedFront } from './fronts';
+import type { FrontHistoryInterval, FrontSystem, NamedFrontDailyRow } from './fronts';
 export type { EffectiveFrontHistory, FoldedFrontSystem, FrontHistoryInterval, FrontSystem, ResolvedFront, NamedFront, FrontLayer, FrontPresence, FrontChange, NamedFrontDailyRow } from './fronts';
 
 /** One of our own messages for ticks (D-131); `acked` once the server has stamped it. */
@@ -206,13 +206,6 @@ export const core = {
     JSON.parse(
       wasm.compose(src, JSON.stringify(speakers), JSON.stringify(options), JSON.stringify(defaults), JSON.stringify(names)),
     ),
-  foldFront: (ops: Json[]): Json => JSON.parse(wasm.foldFront(JSON.stringify(ops))),
-  resolveFrontSystem: (system: FrontSystem): Record<string, ResolvedFront> =>
-    JSON.parse(wasm.resolveFrontSystem(JSON.stringify(system))),
-  foldFrontSystem: (accountId: string, ops: Json[]): FoldedFrontSystem =>
-    JSON.parse(wasm.foldFrontSystem(accountId, JSON.stringify(ops))),
-  frontEffectiveHistory: (accountId: string, frontId: string, ops: Json[]): EffectiveFrontHistory =>
-    JSON.parse(wasm.frontEffectiveHistory(accountId, frontId, JSON.stringify(ops))),
   namedFrontDaily: (intervals: FrontHistoryInterval[], now: number, offsets: [number, number][]): NamedFrontDailyRow[] =>
     JSON.parse(wasm.namedFrontDaily(JSON.stringify(intervals), now, JSON.stringify(offsets))),
   frontDaily: (intervals: Json, now: number, offsets: [number, number][]): Json =>
@@ -222,11 +215,8 @@ export const core = {
   /** The #tags of Notes messages and the chips over them, most used first (D-132, D-091). */
   noteTags: (messages: { text: string; entities: Entity[] }[]): { tags: string[][]; chips: { tag: string; count: number }[] } =>
     JSON.parse(wasm.noteTags(JSON.stringify(messages))),
-  /** What a recorded member id reads as (IDENTITY §4.2). `rows`: the account's projected
-   *  remap rows, `{remaps, entries, members}` (§3.3). */
-  lineageResolve: (rows: Json, id: string, writtenAt: number, at: number, reading: LineageReading): Heirs =>
-    JSON.parse(wasm.lineageResolve(JSON.stringify(rows), id, writtenAt, at, reading)),
-  /** The same for a screen of records in one call, one answer per item. */
+  /** What recorded member ids read as (IDENTITY §4.2), one answer per item of a screen. `rows`: the
+   *  account's projected remap rows, `{remaps, entries, members}` (§3.3). */
   lineageResolveMany: (rows: Json, items: { id: string; written_at?: number }[], at: number, reading: LineageReading): Heirs[] =>
     JSON.parse(wasm.lineageResolveMany(JSON.stringify(rows), JSON.stringify(items), at, reading)),
   /** Which votes count as one (IDENTITY §4.9): each chip is `[member, written at]` per vote, and

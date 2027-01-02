@@ -243,13 +243,13 @@ impl FrontOp {
         let p = op.payload.clone();
         let bad = |e: serde_json::Error| FrontError::Payload(op.kind.clone(), e.to_string());
         let action = match op.kind.as_str() {
-            "front.switch" => FrontAction::Switch(serde_json::from_value(p).map_err(bad)?),
-            "front.add" => FrontAction::Add(serde_json::from_value(p).map_err(bad)?),
-            "front.remove" => FrontAction::Remove(serde_json::from_value(p).map_err(bad)?),
-            "front.update" => FrontAction::Update(serde_json::from_value(p).map_err(bad)?),
-            "front.retract" => FrontAction::Retract(serde_json::from_value(p).map_err(bad)?),
-            "front.unretract" => FrontAction::Unretract(serde_json::from_value(p).map_err(bad)?),
-            "front.amend" => FrontAction::Amend(serde_json::from_value(p).map_err(bad)?),
+            "front.switch" => FrontAction::Switch(crate::json::from_value(p).map_err(bad)?),
+            "front.add" => FrontAction::Add(crate::json::from_value(p).map_err(bad)?),
+            "front.remove" => FrontAction::Remove(crate::json::from_value(p).map_err(bad)?),
+            "front.update" => FrontAction::Update(crate::json::from_value(p).map_err(bad)?),
+            "front.retract" => FrontAction::Retract(crate::json::from_value(p).map_err(bad)?),
+            "front.unretract" => FrontAction::Unretract(crate::json::from_value(p).map_err(bad)?),
+            "front.amend" => FrontAction::Amend(crate::json::from_value(p).map_err(bad)?),
             other => return Err(FrontError::NotFront(other.to_string())),
         };
         Ok(FrontOp {

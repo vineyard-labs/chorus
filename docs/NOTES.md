@@ -820,11 +820,24 @@ reached the same size as seven here. Binaryen's `--merge-similar-functions` shra
 file by 49 KB but added 1,644 bytes gzip-9 at 585ac72d. LLVM's `--ir-outliner` produced
 a `CallIndirect` that wasm-bindgen-cli 0.2.129 could not interpret.
 
-**Structs from arrays (2026-12-29).** serde can read a struct from an object or from an array of its fields in
-order, and `serde_json::Value` compiles both. Nobody sends us the second, yet its readers were 98 KB of the raw core
-(`visit_array` in the name section). `api::parse` now reads through `tagged::Input`, which takes a struct from an
-object only: 5,695 bytes gzip-9 less for what the hosts pass in. The structs **inside** those, and the payloads read with
-`from_value`, still carry both; the same wrapper carried down to nested values is the next saving of this kind.
+**One reader of JSON values (SIZE-ROOM, 2027-01-01).** Core reads a type from a `Value` through `json::from_value`,
+never `serde_json::from_value`. `serde_json` compiles two struct readers for each type: a loop over an object's names,
+and a straight line over an array of the fields in order (4,273 and 2,568 bytes for `FinalOpJson`). Ours hands an
+object's members to the second in the order of the fields, and answers everything else (what kind was it, what was
+expected) in functions that exist once, with the same projection output. Its reader sees only a type's name, its fields'
+names and each field's type, so (`choke_points.rs` holds all but the last): (1) a type with `deny_unknown_fields` says so in
+its name, `rename = "strict"`. A list of Rust names stood here first, and two types are called `Definition`: every chat
+stage failed to open, and no test had a stage with its `channel_id`. (2) An absent `Option` reads as `None`, so an `Option`
+with another default needs a `deserialize_with`, which gives the field a type of its own and so its default. (A type's name
+as text stays in the wasm; compared as one number it is answered while compiling: 3 KB gzip-9.) (3) No `alias`.
+(4) It owns what it reads, so a borrowed `&str` always fails: `from_value` takes only owned types.
+`json/recorded.json` is what core answered before it: add rows from an older core, never from the code under test.
+A struct a host hands over must be an object, never an array of fields (`tagged::Input`): `[]` is not saved metadata.
+A signed op's body (`server_auth`) keeps serde's own reader. Raw bytes mislead here: bodies this alike compress well, so
+98 KB raw was once 5.7 KB gzip-9. Cut a group's bodies out of the code section and compress the rest to see its share.
+An export that only tests call still ships: put it in `crates/chorus-wasm/src/fixtures.rs` and call it through
+`web/src/lib/testing/fixture-core.ts` (six exports there: 1,494 bytes less). A `Cannot find module` for `fixture-core` means
+`node web/build-core.mjs` has not run in this checkout since.
 A new field of `MemStore` is about 1.4 KB raw; a map or list type that is there already costs nothing more.
 
 ## `verify.py --perf` silently skipped core's ignored benches (2026-12-15, Claude Opus 5.5)

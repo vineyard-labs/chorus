@@ -461,3 +461,131 @@ fn the_bridge_scan_catches_each_way_the_rule_is_broken() {
         assert!(bridge_answers(file, source).is_empty(), "{source} was caught");
     }
 }
+
+// ─── one reader of JSON values (`chorus_core::json`) ───
+
+/// Where core may read a type from a `Value` other than through `json::from_value`: the signed op's strict body,
+/// whose reader stays serde's own.
+const OTHER_READERS: &[&str] = &["json.rs", "server_auth.rs"];
+
+/// Where a source breaks what `json` relies on: its reader sees a type's name, its fields' names in order and each
+/// field's type, and nothing else of what serde's own reader of objects knows.
+fn reader_faults(file: &str, source: &str) -> Vec<String> {
+    let mut faults = Vec::new();
+    let mut fault = |number: usize, what: String| faults.push(format!("{}: {what}", number + 1));
+    // the attributes above this line, whether one of them goes on, and the type they are in: its name, its own
+    // attributes, and how deep in it we are
+    let (mut above, mut open) = (String::new(), false);
+    let (mut inside, mut depth) = (None::<(String, String)>, 0i32);
+    for (number, line) in production_lines(source) {
+        let code = line.split("//").next().unwrap_or_default().trim();
+        if code.contains("serde_json::from_value") && !OTHER_READERS.contains(&file) {
+            fault(number, "reads a value past json::from_value".into());
+        }
+        if open || code.starts_with("#[") {
+            above.push_str(code);
+            open = above.matches('[').count() > above.matches(']').count();
+            continue;
+        }
+        let kind = ["struct ", "enum "].into_iter().find(|k| code.starts_with(k) || code.contains(&format!(" {k}")));
+        if let (None, Some(kind), true) = (&inside, kind, above.contains("Deserialize")) {
+            let name = code.split(kind).nth(1).unwrap_or_default();
+            let name: String = name.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let (refuses, says) = (above.contains("deny_unknown_fields"), above.contains("rename = \"strict\""));
+            if refuses && (!says || kind == "enum ") {
+                fault(number, format!("`{name}`: deny_unknown_fields needs a struct with rename = \"strict\""));
+            }
+            if !refuses && (says || name == "strict") {
+                fault(number, format!("`{name}` goes by \"strict\" and does not deny_unknown_fields"));
+            }
+            depth = 0;
+            inside = Some((name, std::mem::take(&mut above)));
+        }
+        if let Some((name, own)) = &inside {
+            if above.contains("alias = ") {
+                fault(number, "an alias is a name of its own to the reader".into());
+            }
+            for field in code.split(['{', ',']).filter_map(|f| f.split_once(": Option<")).map(|(f, _)| f.trim()) {
+                let field = field.trim_start_matches("pub ").trim_start_matches("pub(crate) ");
+                // the reader makes an absent Option None, so None must be what its default says
+                if above.contains("default = ") && !above.contains("with = ") {
+                    fault(number, format!("`{field}` has a default of its own: add deserialize_with"));
+                }
+                let written = source.split(&format!("impl Default for {name} {{")).nth(1);
+                let written = written.and_then(|w| w.split("\n}").next()).unwrap_or_default();
+                if own.contains("serde(default)")
+                    && !own.contains("Default,")
+                    && !own.contains("Default)")
+                    && !written.contains(&format!(" {field}: None"))
+                {
+                    fault(number, format!("`{field}`: the Default of `{name}` must make it None"));
+                }
+            }
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if depth == 0 && (code.ends_with('}') || code.ends_with(';')) {
+                inside = None;
+            }
+        }
+        if !code.is_empty() {
+            above.clear();
+        }
+    }
+    faults
+}
+
+#[test]
+fn what_the_json_reader_relies_on_holds_in_every_type() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    let (mut faults, mut strict) = (Vec::new(), 0);
+    for path in &files {
+        let rel = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+        if rel.ends_with("tests.rs")
+            || rel.contains("/tests/")
+            || rel.starts_with("access/")
+            || rel.contains("conformance")
+            || OTHER_READERS.contains(&rel.as_str())
+        {
+            continue;
+        }
+        let source = std::fs::read_to_string(path).expect("read");
+        strict += source.matches("rename = \"strict\"").count();
+        faults.extend(reader_faults(&rel, &source).into_iter().map(|f| format!("src/{rel}:{f}")));
+    }
+    assert!(faults.is_empty(), "see chorus_core::json:\n{}", faults.join("\n"));
+    assert!(strict >= 5, "the scan no longer finds the strict types");
+}
+
+#[test]
+fn the_json_reader_scan_catches_each_way_it_is_broken() {
+    let faults = |s: &str| reader_faults("other.rs", s).len();
+    assert_eq!(faults("let a = serde_json::from_value(v);"), 1);
+    // strict and permissive types of one name: each is judged by what it says itself
+    let strict = "#[derive(Deserialize)]\n#[serde(rename = \"strict\", deny_unknown_fields)]\npub struct Definition {\n    a: u8,\n}\n";
+    let permissive = "#[derive(Deserialize)]\npub struct Definition {\n    a: u8,\n}\n";
+    assert_eq!(faults(&format!("{strict}{permissive}")), 0);
+    assert_eq!(faults(&strict.replace("rename = \"strict\", ", "")), 1, "refused nowhere");
+    assert_eq!(faults(&strict.replace(", deny_unknown_fields", "")), 1, "a permissive type by the strict name");
+    assert_eq!(faults(&permissive.replace("Definition", "strict")), 1, "or by its own");
+    assert_eq!(faults(&strict.replace("pub struct", "pub enum")), 1, "a variant has no name to go by");
+    assert_eq!(
+        faults(&strict.replace("(rename = \"strict\", deny", "(\n    deny").replace("fields)]", "fields\n)]")),
+        1
+    );
+    // an absent Option is None
+    let field = |own: &str, at: &str| {
+        format!("#[derive({own}Deserialize)]\n#[serde(default)]\nstruct A {{\n    {at}a: Option<u8>,\n}}\n")
+    };
+    assert_eq!(faults(&field("Default, ", "")), 0);
+    assert_eq!(faults(&field("Default, ", "#[serde(default = \"one\")]\n")), 1);
+    assert_eq!(faults(&field("Default, ", "#[serde(default = \"one\", deserialize_with = \"f\")]\n")), 0);
+    let written = |v: &str| {
+        format!(
+            "{}impl Default for A {{\n    fn default() -> Self {{\n        A {{ a: {v} }}\n    }}\n}}\n",
+            field("", "")
+        )
+    };
+    assert_eq!((faults(&written("None")), faults(&written("Some(1)"))), (0, 1));
+    assert_eq!(faults("#[derive(Deserialize)]\nstruct A {\n    #[serde(alias = \"b\")]\n    a: u8,\n}"), 1);
+}

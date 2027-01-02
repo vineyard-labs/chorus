@@ -136,7 +136,7 @@ pub fn decode_sql_effects(columns: &[(&str, Option<&str>)]) -> Result<EffectOver
             map.insert(key.to_string(), val);
         }
     }
-    serde_json::from_value(Value::Object(map))
+    crate::json::from_value(Value::Object(map))
 }
 
 pub(super) fn is_contains(id: &str, account: &str) -> bool {
@@ -180,7 +180,9 @@ pub fn is_stable_bridge(account: &str, row_id: &str, type_id: Option<&str>, ends
         RowEnds::Decoded(ends) => ends,
         RowEnds::Raw(raw) => {
             let Some(arr) = raw.and_then(Value::as_array) else { return false };
-            let Ok(ends) = arr.iter().map(End::deserialize).collect::<Result<Vec<End>, _>>() else {
+            let Ok(ends) =
+                arr.iter().map(|end| crate::json::from_value::<End>(end.clone())).collect::<Result<Vec<End>, _>>()
+            else {
                 return false;
             };
             decoded = ends;
@@ -261,11 +263,11 @@ fn is_sourced(op: &Op) -> bool {
 /// (ignoring v1 cosmetic fields like `name`/`color`/`icon` and absent v2 fields in partial writes).
 pub fn contains_type_matches_template(fields: &serde_json::Map<String, Value>) -> bool {
     let directed_eq = |v: &Value, expected: Directed| {
-        serde_json::from_value::<Directed>(v.clone()).ok().is_some_and(|d| d == expected)
+        crate::json::from_value::<Directed>(v.clone()).ok().is_some_and(|d| d == expected)
     };
     let is_off_directed = |v: &Value| {
         v.is_null()
-            || serde_json::from_value::<Directed>(v.clone())
+            || crate::json::from_value::<Directed>(v.clone())
                 .ok()
                 .is_some_and(|d| d == Directed::OFF || d == Directed::default())
     };
@@ -314,7 +316,7 @@ pub fn payload_enables_see_messages(payload: &serde_json::Map<String, Value>, is
         return false;
     }
     // On a type, any non-off `see_messages` value enables it (templates write `"off"`).
-    serde_json::from_value::<Directed>(v.clone()).ok().is_none_or(|d| d != Directed::OFF && d != Directed::default())
+    crate::json::from_value::<Directed>(v.clone()).ok().is_none_or(|d| d != Directed::OFF && d != Directed::default())
 }
 
 /// IDENTITY_STEP2 §3 (R2a2), the positive legacy fast path: whether `cfg` holds nothing that a
@@ -575,7 +577,7 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     }
     if is_type {
         // D-537: "inherit" is refused on reltype.set; Effects parser rejects it and any unknown keys.
-        let effects: Effects = serde_json::from_value(p.clone()).map_err(|_| bad())?;
+        let effects: Effects = crate::json::from_value(p.clone()).map_err(|_| bad())?;
         if let Some(PresentValue::ByPurpose(map)) = &effects.present
             && map.keys().any(|k| !expand::PURPOSES.contains(&k.as_str()))
         {
@@ -586,7 +588,7 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
         if op.v < 3 && payload_has_inherit(p) {
             return Err(bad());
         }
-        let overrides: EffectOverrides = serde_json::from_value(p.clone()).map_err(|_| bad())?;
+        let overrides: EffectOverrides = crate::json::from_value(p.clone()).map_err(|_| bad())?;
         if let Override::Set(PresentOverride::ByPurpose(map)) = &overrides.present
             && map.keys().any(|k| !expand::PURPOSES.contains(&k.as_str()))
         {
@@ -639,7 +641,7 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
             return Err(bad());
         }
         if has("ends") {
-            let ends: Vec<End> = serde_json::from_value(p["ends"].clone()).map_err(|_| bad())?;
+            let ends: Vec<End> = crate::json::from_value(p["ends"].clone()).map_err(|_| bad())?;
             let role = |r| ends.iter().any(|e| e.role == r);
             if !(2..=32).contains(&ends.len())
                 || ends.iter().any(|e| e.id.is_empty() || e.kind == EndKind::State)
@@ -685,7 +687,7 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 deleted: !f["deleted_at"].is_null(),
                 is_self: f["is_self"] == true || f["is_self"] == 1,
                 visibility: f["visibility"].clone(),
-                notify_policy: serde_json::from_value(f["notify_policy"].clone()).unwrap_or_default(),
+                notify_policy: crate::json::from_value(f["notify_policy"].clone()).unwrap_or_default(),
                 ..Member::default()
             },
         );
@@ -722,7 +724,7 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
             match key {
                 "identity.limit" => cfg.limit = v.as_u64().map_or(DEFAULT_LIMIT, |n| n.clamp(1, 32) as u8),
                 "identity.fronting_layers" => {
-                    cfg.prefs.fronting_layers = serde_json::from_value(v.clone()).unwrap_or_default()
+                    cfg.prefs.fronting_layers = crate::json::from_value(v.clone()).unwrap_or_default()
                 }
                 "chat.hide_private" => cfg.prefs.hide_private = v != false,
                 _ => {
@@ -731,7 +733,7 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                         let op_id = f["op_id"].as_str().unwrap_or_default().to_string();
                         cfg.prefs.member_subsystem.insert(m.into(), (v.as_str().map(str::to_owned), clock, op_id));
                     } else if let Some(c) = key.strip_prefix("chat_exclude:") {
-                        cfg.prefs.chat_exclude.insert(c.into(), serde_json::from_value(v.clone()).unwrap_or_default());
+                        cfg.prefs.chat_exclude.insert(c.into(), crate::json::from_value(v.clone()).unwrap_or_default());
                     }
                 }
             }
@@ -765,7 +767,7 @@ pub fn type_from_fields(id: &str, f: &Value) -> Option<RelType> {
     if f["directional"].is_null() {
         data["directional"] = Value::Bool(directional_or_default(None, symmetric));
     }
-    serde_json::from_value(data).ok()
+    crate::json::from_value(data).ok()
 }
 
 /// The relation a projected `relationship` row's fields describe (IDENTITY §3.3, §3.6), read
@@ -808,7 +810,7 @@ pub fn relation_from_fields(
     }
     data["deleted"] =
         Value::Bool(prov.row_deleted(account, id, f["type_id"].as_str(), data.get("ends"), !f["deleted_at"].is_null()));
-    let mut row = serde_json::from_value::<Relation>(data).ok()?;
+    let mut row = crate::json::from_value::<Relation>(data).ok()?;
     // §3.6: a row that names a `migration_source` is the pref's, and its effects are the switches written with it, for
     // the group that `ends` as last written names. Whoever's member those ends name need not be asked: a write that
     // names another one is the row's own, so it decides the link too, and then no switch counts.
@@ -852,7 +854,7 @@ pub fn identity_shown(projection: &Value, account: &str, at: i64) -> expand::Hid
         }
     } else {
         let entries: Vec<crate::front::Entry> =
-            serde_json::from_value(projection["fronts"][account]["current"].clone()).unwrap_or_default();
+            crate::json::from_value(projection["fronts"][account]["current"].clone()).unwrap_or_default();
         decoded.push((
             account,
             false,

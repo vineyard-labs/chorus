@@ -2804,7 +2804,7 @@ pub fn own_journal_write(entry: &serde_json::Value, node: u32) -> bool {
     if fields.contains_key(crate::server_auth::EVIDENCE_FIELD) || fields.contains_key("record_format") {
         return false;
     }
-    let Ok(op) = Op::deserialize(entry) else { return false };
+    let Ok(op) = crate::json::from_value::<Op>(entry.clone()) else { return false };
     !op.id.is_empty() && op.seq.is_none() && !server_stamped(&op) && op.hlc.node == node
 }
 

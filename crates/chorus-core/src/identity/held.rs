@@ -1623,7 +1623,7 @@ fn remap_create(st: &mut State, o: &Op) {
     if lineage::create_problem(&o.payload).is_some() || st.remaps.iter().any(|r| r.remap.id == entity) {
         return;
     }
-    let Ok(mut remap) = serde_json::from_value::<Remap>(o.payload.clone()) else { return };
+    let Ok(mut remap) = crate::json::from_value::<Remap>(o.payload.clone()) else { return };
     remap.id = entity.into();
     remap.hlc = o.hlc;
     remap.reversed = false;

@@ -449,7 +449,7 @@ fn id_list<'a>(v: Option<&'a Value>, key: &str, allow_empty: bool) -> Result<Vec
 fn named<T: serde::de::DeserializeOwned>(v: Option<&Value>, key: &str, allowed: &str) -> Result<Option<T>, String> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| format!("{key} must be one of {allowed}")),
+        Some(v) => crate::json::from_value(v.clone()).map(Some).map_err(|_| format!("{key} must be one of {allowed}")),
     }
 }
 
@@ -634,7 +634,7 @@ pub struct MemberRow {
 
 /// Read the stored enum with the same Value deserializer as the preview.
 fn word<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
-    serde_json::from_value(Value::from(s)).ok()
+    crate::json::from_value(Value::from(s)).ok()
 }
 
 /// The account's [`Lineage`] from its projected remap rows: the one reader of `remap_entry` and
@@ -734,7 +734,7 @@ fn text(f: &Columns, k: &str) -> Option<String> {
     Some(f.get(k)?.as_str()?.to_owned())
 }
 fn optional<T: serde::de::DeserializeOwned>(f: &Columns, k: &str) -> Option<Option<T>> {
-    serde_json::from_value(f.get(k).cloned().unwrap_or_default()).ok()
+    crate::json::from_value(f.get(k).cloned().unwrap_or_default()).ok()
 }
 fn header(id: &str, f: &Columns) -> Option<RemapRow> {
     Some(RemapRow {
@@ -745,9 +745,9 @@ fn header(id: &str, f: &Columns) -> Option<RemapRow> {
         root_id: optional(f, "root_id")?,
         maintainer_id: optional(f, "maintainer_id")?,
         visibility: f.get("visibility").filter(|v| !v.is_null()).cloned(),
-        companion_ids: serde_json::from_value(f.get("companion_ids")?.clone()).ok()?,
+        companion_ids: crate::json::from_value(f.get("companion_ids")?.clone()).ok()?,
         reversed_at: optional(f, "reversed_at")?,
-        hlc: serde_json::from_value(f.get("hlc")?.clone()).ok()?,
+        hlc: crate::json::from_value(f.get("hlc")?.clone()).ok()?,
     })
 }
 fn entry(f: &Columns) -> Option<EntryRow> {

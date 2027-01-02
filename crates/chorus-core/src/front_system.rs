@@ -65,11 +65,11 @@ pub struct Front {
     pub overridden: bool,
     /// None supplies the three original layer IDs to the legacy speaker rule (primary/front,
     /// then its existing fallback). Some(empty) selects nobody; custom IDs require selection.
-    #[serde(default = "default_authorship_layers")]
+    #[serde(default = "default_authorship_layers", deserialize_with = "Option::deserialize")]
     pub authorship_layers: Option<BTreeSet<String>>,
     /// None preserves the legacy unfiltered input to follower ceilings. A new front starts
     /// with Some(empty), keeping it private until its notification layers are configured.
-    #[serde(default = "default_notification_layers")]
+    #[serde(default = "default_notification_layers", deserialize_with = "Option::deserialize")]
     pub notification_layers: Option<BTreeSet<String>>,
     /// Independent channel purposes (D-085). Missing/null keeps that purpose's legacy default;
     /// an explicit empty selection selects nobody. Unknown future purposes default to nobody.

@@ -84,11 +84,11 @@ impl<'de> Deserialize<'de> for Entity {
         let mut map = serde_json::Map::deserialize(d)?;
         let mut take = |k: &'static str| {
             let v = map.remove(k).ok_or_else(|| D::Error::missing_field(k))?;
-            u32::deserialize(v).map_err(D::Error::custom)
+            crate::json::from_value::<u32>(v).map_err(D::Error::custom)
         };
         let (offset, length) = (take("offset")?, take("length")?);
-        let kind =
-            <EntityKind as Deserialize>::deserialize(serde_json::Value::Object(map)).map_err(D::Error::custom)?;
+        let kind = <EntityKind as Deserialize>::deserialize(crate::json::Json(serde_json::Value::Object(map)))
+            .map_err(D::Error::custom)?;
         Ok(Entity { kind, offset, length })
     }
 }
@@ -190,7 +190,7 @@ impl Rich {
             .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|e| serde_json::from_value::<Entity>(e.clone()).ok())
+            .filter_map(|e| crate::json::from_value::<Entity>(e.clone()).ok())
             .collect();
         Rich { text, entities }
     }

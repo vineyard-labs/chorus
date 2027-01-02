@@ -10,6 +10,10 @@ authors.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# What only the web's fixture tests call (src/fixtures.rs). The shipped core is built without it.
+fixtures = []
+
 [dependencies]
 chorus-core = { path = "../chorus-core", features = ["editor"] }
 serde_json = "1"

@@ -25,7 +25,7 @@ fn js<T: serde::Serialize>(v: &T) -> String {
 
 /// Through a `Value`: then every type is deserialized from `Value` only, not also from text, which
 /// halves the serde code in the web core (R25, NOTES.md). Bulk op lists use [`parse_ops`].
-fn parse<T: for<'de> Deserialize<'de>>(what: &str, s: &str) -> Result<T, String> {
+fn parse<T: serde::de::DeserializeOwned>(what: &str, s: &str) -> Result<T, String> {
     let v = parse_value(what, s)?;
     T::deserialize(crate::tagged::Input(v)).map_err(|e| format!("bad {what} JSON: {e}"))
 }
@@ -257,8 +257,9 @@ pub fn front_daily(intervals_json: &str, now: i64, offsets_json: &str) -> Result
     let raw: Vec<Value> = parse("front intervals", intervals_json)?;
     let mut intervals = Vec::with_capacity(raw.len());
     for (position, v) in raw.into_iter().enumerate() {
-        let subject_type: SubjectType = serde_json::from_value(v["subject_type"].clone()).map_err(|e| e.to_string())?;
-        let level: Level = serde_json::from_value(v["level"].clone()).map_err(|e| e.to_string())?;
+        let subject_type: SubjectType =
+            crate::json::from_value(v["subject_type"].clone()).map_err(|e| e.to_string())?;
+        let level: Level = crate::json::from_value(v["level"].clone()).map_err(|e| e.to_string())?;
         let start_at = v["start_at"].as_i64().ok_or("interval start_at missing")?;
         intervals.push(Interval {
             id: v["id"].as_str().unwrap_or("").into(),
@@ -487,7 +488,7 @@ fn lineage_rows(rows_json: &str) -> Result<crate::identity::lineage::Lineage, St
 }
 
 fn reading(s: &str) -> Result<crate::identity::lineage::Reading, String> {
-    serde_json::from_value(Value::String(s.to_string())).map_err(|_| format!("bad reading {s:?}: record or current"))
+    crate::json::from_value(Value::String(s.to_string())).map_err(|_| format!("bad reading {s:?}: record or current"))
 }
 
 /// §4.2: what the member id `id`, recorded at `written_at`, reads as at `at` → `{ids, recorded_as,
@@ -803,7 +804,7 @@ fn delivered_page<'a>(scope: &str, ops: impl IntoIterator<Item = &'a Op>, to: i6
 fn decode_unsigned_wire_op(raw: &str) -> serde_json::Result<Op> {
     let row: Value = serde_json::from_str(raw)?;
     require_unsigned_wire_value(&row)?;
-    serde_json::from_value(row)
+    crate::json::from_value(row)
 }
 
 fn decode_legacy_frame(raw: &str) -> serde_json::Result<Frame> {
@@ -813,7 +814,7 @@ fn decode_legacy_frame(raw: &str) -> serde_json::Result<Frame> {
     {
         rows.iter().try_for_each(require_unsigned_wire_value)?;
     }
-    serde_json::from_value(frame)
+    crate::json::from_value(frame)
 }
 
 /// JSON facade over [`crate::replica::Replica`].
@@ -865,7 +866,7 @@ pub const STREAM_STOPPED: &str = "sync stream stopped at a refused frame; reconn
 /// A saved row as a record-aware host stores it: the record's id (its key), the format and the
 /// complete record as Rust wrote it.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename = "strict", deny_unknown_fields)]
 struct SavedRowIn {
     id: String,
     record_format: u8,
@@ -1480,7 +1481,7 @@ impl JsonReplica {
     /// `{"can_erase": "<item id>"}`.
     pub fn held_answer(&mut self, question: &str) -> Result<String, String> {
         #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
+        #[serde(rename = "strict", deny_unknown_fields)]
         struct Question {
             #[serde(default)]
             view: bool,

@@ -15,13 +15,14 @@ use sha2::{Digest, Sha256};
 use crate::front::{self, FrontAction, FrontOp, Notify, Subject, SubjectType};
 use crate::front_system::{self, Front, Layer, Presence, ResolvedFront, System};
 use crate::hlc::Hlc;
+use crate::json;
 use crate::lww::Clocks;
 use crate::op::{self, Op};
 
 /// A sparse field patch. Explicit null restores a purpose's legacy default; missing leaves it
 /// unchanged. New fronts still start with explicit defaults (including no notification layers).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename = "strict", deny_unknown_fields)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -42,7 +43,7 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Resu
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename = "strict", deny_unknown_fields)]
 pub struct LayerPatch {
     pub layer_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,26 +139,32 @@ impl<'a> Fields<'a> {
     }
 }
 
-fn required<'a, T: Deserialize<'a>>(fields: &mut Fields<'a>, key: &str) -> Result<T, String> {
-    T::deserialize(fields.remove(key).ok_or_else(|| format!("missing {key}"))?).map_err(|e| format!("{key}: {e}"))
+fn required<T: serde::de::DeserializeOwned>(fields: &mut Fields<'_>, key: &str) -> Result<T, String> {
+    json::from_value(fields.remove(key).ok_or_else(|| format!("missing {key}"))?.clone())
+        .map_err(|e| format!("{key}: {e}"))
 }
 
 fn optional<T: serde::de::DeserializeOwned>(fields: &mut Fields<'_>, key: &str) -> Result<Option<T>, String> {
-    fields.remove(key).map(Option::<T>::deserialize).transpose().map(Option::flatten).map_err(|e| format!("{key}: {e}"))
+    fields
+        .remove(key)
+        .map(|v| json::from_value::<Option<T>>(v.clone()))
+        .transpose()
+        .map(Option::flatten)
+        .map_err(|e| format!("{key}: {e}"))
 }
 
 fn notification(fields: &mut Fields<'_>) -> Result<Notify, String> {
     fields
         .remove("notify")
-        .map(Notify::deserialize)
+        .map(|v| json::from_value::<Notify>(v.clone()))
         .transpose()
         .map(|v| v.unwrap_or(Notify::Default))
         .map_err(|e| format!("notify: {e}"))
 }
 
 fn parse_change(mut fields: Fields<'_>) -> Result<Change, String> {
-    let action: &str = required(&mut fields, "action")?;
-    let change = match action {
+    let action: String = required(&mut fields, "action")?;
+    let change = match action.as_str() {
         "switch" => Change::Switch {
             entries: required(&mut fields, "entries")?,
             based_on: optional(&mut fields, "based_on")?,
@@ -191,7 +198,11 @@ fn parse_change(mut fields: Fields<'_>) -> Result<Change, String> {
             target_op_id: required(&mut fields, "target_op_id")?,
             occurred_at: optional(&mut fields, "occurred_at")?,
             entries: optional(&mut fields, "entries")?,
-            note: fields.remove("note").map(Option::<String>::deserialize).transpose().map_err(|e| e.to_string())?,
+            note: fields
+                .remove("note")
+                .map(|v| json::from_value::<Option<String>>(v.clone()))
+                .transpose()
+                .map_err(|e| e.to_string())?,
         },
         _ => return Err(format!("unknown front action {action}")),
     };
@@ -370,8 +381,8 @@ impl Event {
         let mut history_only = false;
         let mut replaces = Vec::new();
         let action = match o.kind.as_str() {
-            "front.define" => Action::Define(serde_json::from_value(o.payload.clone()).map_err(|e| e.to_string())?),
-            "front.layer" => Action::Layer(serde_json::from_value(o.payload.clone()).map_err(|e| e.to_string())?),
+            "front.define" => Action::Define(json::from_value(o.payload.clone()).map_err(|e| e.to_string())?),
+            "front.layer" => Action::Layer(json::from_value(o.payload.clone()).map_err(|e| e.to_string())?),
             "front.change" => {
                 // the version is what the payload is (D-536): a v1 op carrying `replaces`, or a v2
                 // one without it, is never folded
@@ -449,7 +460,7 @@ fn change_payload(value: &serde_json::Value) -> Result<(Change, Option<i64>, boo
             if !history_only {
                 return Err("a replacement is history_only".into());
             }
-            Vec::<String>::deserialize(list).map_err(|e| e.to_string())?
+            json::from_value::<Vec<String>>(list.clone()).map_err(|e| e.to_string())?
         }
     };
     let change = parse_change(fields)?;

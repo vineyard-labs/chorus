@@ -235,7 +235,7 @@ fn permissive(field: &str, a: &Value, b: &Value) -> Value {
             serde_json::json!({"min_s": g(a, "min_s").min(g(b, "min_s")), "max_s": g(a, "max_s").min(g(b, "max_s"))})
         }
         "time" => {
-            let open = |v: &Value| serde_json::from_value::<TimeRule>(v.clone()).map(TimeRule::openness).unwrap_or(-1);
+            let open = |v: &Value| crate::json::from_value::<TimeRule>(v.clone()).map(TimeRule::openness).unwrap_or(-1);
             if open(a) >= open(b) { a.clone() } else { b.clone() }
         }
         "max_per_day" | "quiet_hours" => {
@@ -288,7 +288,7 @@ pub fn effective_ceiling(account_default: &Value, buckets: &[&Value], follow_ove
     }
     layer(&mut out, &Value::Object(from_buckets));
     layer(&mut out, follow_override);
-    serde_json::from_value(Value::Object(out)).unwrap_or_default()
+    crate::json::from_value(Value::Object(out)).unwrap_or_default()
 }
 
 // ─── member policy and follower prefs (§2.4, §4) ─────────────────────────────

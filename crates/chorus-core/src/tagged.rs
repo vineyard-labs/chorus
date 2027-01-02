@@ -10,6 +10,7 @@
 //!
 //! Only unit and struct variants are supported, which is all the tagged enums here have.
 
+use crate::json::Json;
 use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 use serde::ser::{self, Impossible, SerializeMap, Serializer};
 use serde_json::{Map, Value};
@@ -69,24 +70,31 @@ impl<'de> de::Deserializer<'de> for De {
 }
 
 /// A JSON value read into a host's input. As `Value` itself, except that a struct is read from an object only:
-/// serde also reads one from an array of its fields in order, which nobody sends, and that second reader
-/// cost the web core as much as the first (NOTES.md, "Wasm size").
+/// serde also reads one from an array of its fields in order, which nobody sends. What is inside reads as anywhere
+/// else in core ([`Json`]).
 pub struct Input(pub Value);
+
+macro_rules! to_json {
+    ($($f:ident)*) => {$(
+        fn $f<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            Json(self.0).$f(visitor)
+        }
+    )*};
+}
 
 impl<'de> de::Deserializer<'de> for Input {
     type Error = serde_json::Error;
 
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        self.0.deserialize_any(visitor)
-    }
-
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _fields: &'static [&'static str],
+        name: &'static str,
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.0.deserialize_map(visitor)
+        if self.0.is_array() {
+            return Err(crate::json::wrong(&self.0, &visitor));
+        }
+        Json(self.0).deserialize_struct(name, fields, visitor)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -95,11 +103,7 @@ impl<'de> de::Deserializer<'de> for Input {
         variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.0.deserialize_enum(name, variants, visitor)
-    }
-
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        self.0.deserialize_option(visitor)
+        Json(self.0).deserialize_enum(name, variants, visitor)
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -107,12 +111,16 @@ impl<'de> de::Deserializer<'de> for Input {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.0.deserialize_newtype_struct(name, visitor)
+        Json(self.0).deserialize_newtype_struct(name, visitor)
     }
 
+    // each to its own, not through `deserialize_any`: that compiles a case for every kind of value
+    to_json! { deserialize_any deserialize_option deserialize_seq deserialize_map deserialize_str deserialize_string
+    deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_u8 deserialize_u16
+    deserialize_u32 deserialize_u64 deserialize_f32 deserialize_f64 deserialize_ignored_any }
+
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
-        unit unit_struct seq tuple tuple_struct map identifier ignored_any
+        i128 u128 char bytes byte_buf unit unit_struct tuple tuple_struct identifier
     }
 }
 
@@ -161,10 +169,10 @@ impl<'de> de::VariantAccess<'de> for Rest {
 
     fn struct_variant<V: Visitor<'de>>(
         self,
-        _fields: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        de::Deserializer::deserialize_map(Value::Object(self.0), visitor)
+        de::Deserializer::deserialize_struct(Json(Value::Object(self.0)), "", fields, visitor)
     }
 }
 

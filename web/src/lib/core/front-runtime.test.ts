@@ -1,12 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { beforeAll, expect, it } from 'vitest';
-import { core, loadCore } from './index';
+import { loadCore } from './index';
 import { WebReplica } from './pkg/chorus_wasm.js';
+import { fixtureCore, loadFixtureCore } from '../testing/fixture-core';
 import { applyDelta, type Delta } from '../sync/delta';
 import type { Projection } from '../sync/client';
 
 beforeAll(async () => {
   await loadCore(readFileSync(new URL('./pkg/chorus_wasm_bg.wasm', import.meta.url)));
+  await loadFixtureCore();
 });
 
 const body = '0192f8c2-0000-7000-8000-0000000000a1';
@@ -24,10 +26,10 @@ it('keeps runtime named-front deltas equal to the shared history fold across edi
     client = d.full ? JSON.parse(replica.projection()) as Projection : applyDelta(client, d);
     expect(client).toEqual(JSON.parse(replica.projection()));
     if (visible.length) {
-      const folded = core.foldFrontSystem(body, visible);
+      const folded = fixtureCore.foldFrontSystem(body, visible);
       expect(client.front_systems?.[body]).toEqual({ system: folded.system, resolved: folded.resolved });
       expect(JSON.parse(replica.frontSystemHistory(body))).toEqual(folded);
-      expect(JSON.parse(replica.effectiveFrontHistory(body, body))).toEqual(core.frontEffectiveHistory(body, body, visible));
+      expect(JSON.parse(replica.effectiveFrontHistory(body, body))).toEqual(fixtureCore.frontEffectiveHistory(body, body, visible));
     } else expect(client.front_systems).toBeUndefined();
   };
   const create = (kind: string, front: string, payload: unknown) => {

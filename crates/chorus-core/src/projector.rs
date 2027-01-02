@@ -57,7 +57,7 @@ use crate::sync::Digest;
 pub const PROJECTION_VERSION: u32 = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename = "strict", deny_unknown_fields)]
 pub struct ProjectionDigest {
     pub version: u32,
     pub ops: Digest,

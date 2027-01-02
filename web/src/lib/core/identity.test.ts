@@ -7,6 +7,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as wasm from './pkg/chorus_wasm.js';
+import { fixtureCore, loadFixtureCore } from '../testing/fixture-core';
 import {
   core,
   loadCore,
@@ -86,6 +87,7 @@ it('preview bridge matrix', () => {
 
 beforeAll(async () => {
   await loadCore(readFileSync(fileURLToPath(new URL('./pkg/chorus_wasm_bg.wasm', import.meta.url))));
+  await loadFixtureCore();
 });
 
 it('matches the device chat vectors through wasm', () => {
@@ -112,7 +114,7 @@ describe('identity call cases through the actual wasm bridge', () => {
     const run = (): unknown => {
       switch (c.call) {
         case 'lineage_resolve':
-          return core.lineageResolve(input.rows, input.id as string, (input.written_at as number) ?? 0,
+          return fixtureCore.lineageResolve(input.rows, input.id as string, (input.written_at as number) ?? 0,
             input.at as number, input.reading as LineageReading);
         case 'lineage_resolve_many':
           return core.lineageResolveMany(input.rows, input.items as { id: string; written_at?: number }[],
@@ -136,10 +138,10 @@ describe('identity call cases through the actual wasm bridge', () => {
 describe('identity calls with malformed input throw', () => {
   const rows = { remaps: [], entries: [], members: [] };
   it('lineageResolve: rows that are not a lineage', () => {
-    expect(() => core.lineageResolve('not rows', 'a', 0, 0, 'current')).toThrow();
+    expect(() => fixtureCore.lineageResolve('not rows', 'a', 0, 0, 'current')).toThrow();
   });
   it('lineageResolve: an unknown reading', () => {
-    expect(() => core.lineageResolve(rows, 'a', 0, 0, 'sideways' as LineageReading)).toThrow();
+    expect(() => fixtureCore.lineageResolve(rows, 'a', 0, 0, 'sideways' as LineageReading)).toThrow();
   });
   it('lineageResolveMany: items that are not a list', () => {
     expect(() => core.lineageResolveMany(rows, { id: 'a' } as unknown as { id: string }[], 0, 'record')).toThrow();
