@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-Chat: inline editing, photo albums, swipeable folders, inline search and history paging
-Journal: swipeable feeds, pull-to-refresh, inline replies and collapsing profile headers
-Fronting & Members: grid view, insights breakdown, inline switch notes, photo widgets and Quick Settings tile
+Share a simple remap with friends, and they see the new name after your usual delay
+A chat you can no longer see stays in your list, greyed, until you take it off
+Guests in a channel see messages from when they were let in, unless you allow older ones

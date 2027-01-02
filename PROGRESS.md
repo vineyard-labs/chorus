@@ -218,6 +218,8 @@ UI4, UI5, UI8, UI9, UI10, UI11a–c, UI12a–d, UI13.
 
 ## Log
 
+- 2027-01-02 Claude Opus 5.5 — Release D cut on t3/release-d: everything since C except B4 (sharing simple remaps, lost chats kept greyed, guest history from when they were let in, D-454). Gate --android and --perf passed at 7f292d3a, rehearsal and browser suite passed (release-d-rehearsal-report.md). The owner OK'd the three What's new lines on 2027-01-02. The way back is the fallback build with sharing remaps off, never C's program (C can't read D's schema).
+
 - [x] WEBFIX 2027-01-01 Astra — rebuilt b38ab5b6 (app-hsMxZUUW.js), guarded Linux packaging with web build metadata and explicit -WebCommit. Local only.
 
 - 2027-01-01 Codex — Carried UI-YE, UI-JOURNAL and UI-PROFILE from t3/ui-year-end (f8cc2796, 2681dde2, 32ee8517, 300f1083, 21c72ddc). Kept D-564 reaction handling and integration Android release notes.
