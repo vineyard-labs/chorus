@@ -228,6 +228,8 @@ test('one internal channel shared with a follower (channel permissions)', async 
   await desk.page.getByLabel('Message', { exact: true }).press('Enter');
   await expect(stars.page.getByLabel('See it permission')).toHaveValue('allow');
   await expect(stars.page.getByText('this shares just this channel with them')).toBeVisible();
+  // the note is older than Robin's way in: only this shows it (D-454)
+  await stars.page.getByLabel('Can see older messages').check();
   await stars.page.locator('details.perms').getByRole('button', { name: 'Save' }).click();
   await expect(stars.page.locator('details.perms li', { hasText: 'Robin' })).toContainText('can view');
 
